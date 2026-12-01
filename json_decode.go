@@ -178,6 +178,9 @@ type jsonDecoder struct {
 	// other branch after a record, map, or array fails.
 	tagging int
 	restart bool
+	// rejectKeys makes iterateRecordFields return an error for a key that
+	// names no field, rather than skip the key. See [RejectUnknownKeys].
+	rejectKeys bool
 }
 
 var errLookAhead = errors.New("avro json: union object decoded again with look-ahead")
@@ -1204,8 +1207,9 @@ func (ctx *jsonDecoder) decodeRecord(v reflect.Value, node *schemaNode, toAny bo
 }
 
 // iterateRecordFields drives the record field loop: we dispatch each key to
-// handle, skip unknown keys, then invoke fillDefault for any absent field that
-// has a schema default, erroring otherwise. fillDefault may be nil.
+// handle, skip unknown keys (or reject them under rejectKeys), then invoke
+// fillDefault for any absent field that has a schema default, erroring
+// otherwise. fillDefault may be nil.
 func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx int, key string) error, fillDefault func(idx int) error) error {
 	seen := make([]bool, len(node.fields))
 	// We track which JSON key claimed each field, so a name and its alias
@@ -1232,6 +1236,9 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 				}
 			}
 			if idx < 0 {
+				if ctx.rejectKeys {
+					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.name), truncForError(key))
+				}
 				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
 					return err
 				}

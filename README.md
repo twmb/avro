@@ -651,6 +651,9 @@ var user User
 err = schema.DecodeJSON(jsonBytes, &user)
 ```
 
+`DecodeJSON` skips a JSON object key that names no field of its record. Pass
+`RejectUnknownKeys()` to return an error for such a key instead.
+
 `Decode` and `DecodeJSON` also accept `TaggedUnions()` to wrap union values
 when decoding into `*any`:
 

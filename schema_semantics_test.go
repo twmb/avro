@@ -9603,6 +9603,137 @@ func TestMatrix_JSONSkipUnknownFieldAcceptsValid(t *testing.T) {
 	}
 }
 
+// TestMatrix_JSONRejectUnknownKeys crosses where a record sits in a schema with
+// the decode target and with the keys of the record's JSON object, and decodes
+// each document with and without [avro.RejectUnknownKeys]. Without the option,
+// we skip a key that names no field, so the document decodes as its twin
+// without that key. With it, that key errors, and every other document decodes
+// as it does without the option: an alias still binds, and a map key is data.
+func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
+	const in = `{"type":"record","name":"In","fields":[` +
+		`{"name":"a","type":"long","aliases":["old_a"]},` +
+		`{"name":"m","type":{"type":"map","values":"long"},"default":{}}]}`
+	const ok = `{"a":7}`
+	const wantErr = `record "In" has no field "zzz"`
+	type In struct {
+		A int64            `avro:"a"`
+		M map[string]int64 `avro:"m"`
+	}
+	type Out struct {
+		F In `avro:"f"`
+	}
+	type Diamond struct {
+		F In `avro:"f"`
+		G In `avro:"g"`
+	}
+	type target struct {
+		name string
+		new  func() any
+	}
+	anyT := target{"any", func() any { return new(any) }}
+	mapT := target{"map", func() any { return new(map[string]any) }}
+
+	// Each key case is an In document, and the document a skip leaves.
+	keys := []struct {
+		name, doc, twin string
+		unknown         bool
+	}{
+		{"canonical name", `{"a":1}`, `{"a":1}`, false},
+		{"alias", `{"old_a":1}`, `{"old_a":1}`, false},
+		{"map key", `{"a":1,"m":{"zzz":2}}`, `{"a":1,"m":{"zzz":2}}`, false},
+		{"unknown scalar", `{"a":1,"zzz":2}`, `{"a":1}`, true},
+		{"unknown object first", `{"zzz":{"a":1},"a":1}`, `{"a":1}`, true},
+	}
+	// Each placement puts the In document x in a schema, beside an In without
+	// unknown keys where the schema has more than one In.
+	placements := []struct {
+		name, schema string
+		doc          func(x string) string
+		targets      []target
+	}{
+		{"flat", in, func(x string) string { return x },
+			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}},
+		{"nested", `{"type":"record","name":"Out","fields":[{"name":"f","type":` + in + `}]}`,
+			func(x string) string { return `{"f":` + x + `}` },
+			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}},
+		{"diamond", `{"type":"record","name":"D","fields":[{"name":"f","type":` + in + `},{"name":"g","type":"In"}]}`,
+			func(x string) string { return `{"f":` + ok + `,"g":` + x + `}` },
+			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}},
+		{"recursive", `{"type":"record","name":"Node","fields":[{"name":"v","type":` + in + `},{"name":"next","type":["null","Node"]}]}`,
+			func(x string) string { return `{"v":` + ok + `,"next":{"v":` + x + `,"next":null}}` },
+			[]target{anyT, mapT}},
+		{"array", `{"type":"array","items":` + in + `}`,
+			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}},
+		{"map value", `{"type":"map","values":` + in + `}`,
+			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}},
+		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}},
+		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}},
+	}
+
+	realized := 0
+	for _, p := range placements {
+		s := avro.MustParse(p.schema)
+		for _, tg := range p.targets {
+			for _, k := range keys {
+				t.Run(p.name+"/"+tg.name+"/"+k.name, func(t *testing.T) {
+					doc := []byte(p.doc(k.doc))
+					skipped, twin := tg.new(), tg.new()
+					if err := s.DecodeJSON(doc, skipped); err != nil {
+						t.Fatalf("without the option, %s: %v", doc, err)
+					}
+					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin); err != nil {
+						t.Fatalf("twin of %s: %v", doc, err)
+					}
+					if !reflect.DeepEqual(skipped, twin) {
+						t.Fatalf("without the option, %s decoded as %#v, want its twin's %#v", doc, skipped, twin)
+					}
+					strict := tg.new()
+					err := s.DecodeJSON(doc, strict, avro.RejectUnknownKeys())
+					if k.unknown {
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("with the option, %s returned %v, want an error containing %q", doc, err, wantErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("with the option, %s: %v", doc, err)
+					}
+					if !reflect.DeepEqual(strict, skipped) {
+						t.Fatalf("with the option, %s decoded as %#v, want %#v", doc, strict, skipped)
+					}
+				})
+				realized++
+			}
+		}
+	}
+
+	// On a resolved schema, src is in the writer's shape, so a key that only
+	// the writer has is a field.
+	writer := avro.MustParse(`{"type":"record","name":"In","fields":[{"name":"a","type":"long"},{"name":"w","type":"long"}]}`)
+	res, err := avro.Resolve(writer, avro.MustParse(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		doc     string
+		unknown bool
+	}{
+		{`{"a":1,"w":2}`, false},
+		{`{"a":1,"w":2,"zzz":3}`, true},
+	} {
+		var got any
+		err := res.DecodeJSON([]byte(c.doc), &got, avro.RejectUnknownKeys())
+		if c.unknown != (err != nil) || err != nil && !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("resolved, with the option, %s returned %v, want an error containing %q: %v", c.doc, err, wantErr, c.unknown)
+		}
+		realized++
+	}
+
+	if realized != 82 {
+		t.Fatalf("realized %d cells, want 82", realized)
+	}
+}
+
 // TestRegression_JSONSkipDepthBounded confirms the strict (now recursive)
 // skip validator keeps the old iterative skipCompound's DoS resistance. A
 // pathologically deep skipped value errors rather than overflowing the stack.
