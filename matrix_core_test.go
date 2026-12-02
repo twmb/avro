@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf16"
 
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/internal/avrotest"
@@ -7750,6 +7752,97 @@ func TestMatrix_LaxNames(t *testing.T) {
 				t.Fatalf("rebuilt lax schema wire differs: err=%v\n w1=%x\n w2=%x", err, w1, w2)
 			}
 		})
+	}
+}
+
+// javaAcceptsName is Java's UTF_VALIDATOR, written as Java runs it: over the
+// name's UTF-16 chars, where each half of a surrogate pair is neither a letter
+// nor a digit.
+func javaAcceptsName(name string) bool {
+	units := utf16.Encode([]rune(name))
+	if len(units) == 0 {
+		return false
+	}
+	for i, u := range units {
+		c := rune(u)
+		if !(c == '_' || unicode.IsLetter(c) || i > 0 && unicode.IsDigit(c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// TestMatrix_JavaNaming holds avro.JavaNaming to Java's verdicts on a table
+// of names, then checks a sample of names in every position Parse validates
+// a name, under WithLaxNames(avro.JavaNaming).
+func TestMatrix_JavaNaming(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		java bool
+	}{
+		{"a", true},
+		{"_a", true},
+		{"a1", true},
+		{"1a", false},
+		{"\u00e9", true},  // a non-ASCII letter
+		{"\u0663", false}, // an Arabic-Indic digit cannot lead
+		{"a\u0663", true}, // but can follow
+		{"a-b", false},
+		{"\U0001d400", false}, // a letter outside the BMP is two surrogates
+		{"", false},
+	} {
+		if got := avro.JavaNaming(c.name) == nil; got != c.java {
+			t.Errorf("JavaNaming(%+q) accepts %v, Java accepts %v", c.name, got, c.java)
+		}
+	}
+
+	names := []string{
+		"a", "_", "A1", "_9", "", "1a", "a-b", "a b", "é", "名前", "a٣", "٣a",
+		"ǅx", "ʰ", "á", "Ⅻ", "\U0001d400", "a\U0001d400", "a�",
+	}
+	positions := []struct {
+		name   string
+		schema func(c string) string
+	}{
+		{"record name", func(c string) string { return `{"type":"record","name":` + c + `,"fields":[]}` }},
+		{"field name", func(c string) string {
+			return `{"type":"record","name":"R","fields":[{"name":` + c + `,"type":"int"}]}`
+		}},
+		{"enum name", func(c string) string { return `{"type":"enum","name":` + c + `,"symbols":["A"]}` }},
+		{"enum symbol", func(c string) string { return `{"type":"enum","name":"E","symbols":[` + c + `]}` }},
+		{"fixed name", func(c string) string { return `{"type":"fixed","name":` + c + `,"size":1}` }},
+		{"namespace component", func(c string) string {
+			return `{"type":"record","name":"R","namespace":"ns.` + c[1:len(c)-1] + `","fields":[]}`
+		}},
+		{"fullname namespace part", func(c string) string {
+			return `{"type":"record","name":"` + c[1:len(c)-1] + `.R","fields":[]}`
+		}},
+		{"fullname name part", func(c string) string {
+			return `{"type":"record","name":"ns.` + c[1:len(c)-1] + `","fields":[]}`
+		}},
+		{"nested record name", func(c string) string {
+			return `{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"record","name":` + c + `,"fields":[]}}]}`
+		}},
+		{"recursive record name", func(c string) string {
+			return `{"type":"record","name":` + c + `,"fields":[{"name":"next","type":["null",` + c + `]}]}`
+		}},
+		{"union branch record name", func(c string) string {
+			return `["null",{"type":"record","name":` + c + `,"fields":[]}]`
+		}},
+	}
+	for _, p := range positions {
+		for _, name := range names {
+			if name == "" && p.name == "fullname namespace part" {
+				// Java reads ".R" as R in the null namespace, and Parse
+				// rejects ".R" under any validator.
+				continue
+			}
+			c := string(mustJSON(name))
+			_, err := avro.Parse(p.schema(c), avro.WithLaxNames(avro.JavaNaming))
+			if want := javaAcceptsName(name); (err == nil) != want {
+				t.Errorf("%s %+q: Parse error %v, Java accepts %v", p.name, name, err, want)
+			}
+		}
 	}
 }
 

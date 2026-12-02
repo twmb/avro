@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
 
 // Schema is a compiled Avro schema. Create one with [Parse] or [MustParse],
@@ -182,6 +183,32 @@ func (parseOptLax) schemaOpt() {}
 // the names you reject. [SchemaFor] ignores this option.
 func WithLaxNames(fn func(string) error) SchemaOpt { return parseOptLax{fn} }
 
+var errEmptyName = errors.New("name must be non-empty")
+
+// JavaNaming returns an error for a name that Java's Avro library rejects,
+// for use with [WithLaxNames]. A name passes when its first character is a
+// letter or '_' and the rest are letters, digits, or '_', where letters and
+// digits include non-ASCII ones. Java tests each UTF-16 char, so a character
+// outside the Basic Multilingual Plane never passes.
+func JavaNaming(name string) error {
+	if name == "" {
+		return errEmptyName
+	}
+	for i, r := range name {
+		switch {
+		case r > 0xFFFF:
+			return fmt.Errorf("character %q is outside the Basic Multilingual Plane", r)
+		case r == '_' || unicode.IsLetter(r):
+		case i > 0 && unicode.IsDigit(r):
+		case i == 0:
+			return fmt.Errorf("first character %q is not a letter or '_'", r)
+		default:
+			return fmt.Errorf("character %q is not a letter, digit, or '_'", r)
+		}
+	}
+	return nil
+}
+
 // internalReparseNames is the name validator for our own re-parses of schema
 // text we produced: Resolve's custom-free writer view and SchemaCache's
 // self-contained splice. The original parse already validated the names
@@ -228,7 +255,7 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 			} else {
 				b.checkName = func(s string) error {
 					if s == "" {
-						return errors.New("name must be non-empty")
+						return errEmptyName
 					}
 					return nil
 				}
