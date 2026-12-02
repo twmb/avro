@@ -53,12 +53,14 @@ type SchemaNode struct {
 	Name string // name for record, enum, fixed; on any other kind, an inert attribute as written
 
 	// Namespace is the named type's resolved namespace. [Schema.Root]
-	// fills it for every named type, a child that inherits its enclosing
-	// namespace shows that namespace here, and "" always means the null
-	// namespace, never "inherit". [SchemaNode.Schema] emits a
-	// "namespace":"" escape when a null-namespace type is inside a
-	// namespaced scope, so a round trip keeps the distinction. A dotted
-	// Name takes precedence over this field.
+	// fills it for every named type, and a child that inherits its
+	// enclosing namespace shows that namespace here. "" means the null
+	// namespace, never "inherit", unless the node's own Props hold a string
+	// "namespace", which is then the namespace. A child's "" is the null
+	// namespace whether its parent's namespace comes from this field or from
+	// Props. [SchemaNode.Schema] emits a "namespace":"" escape when a
+	// null-namespace type is inside a namespaced scope, so a round trip
+	// keeps the distinction. A dotted Name takes precedence over this field.
 	Namespace string
 
 	Aliases []string // alternate names for named types (record, enum, fixed)
@@ -86,7 +88,11 @@ type SchemaNode struct {
 	// not use it ("items" on an "int") also appears here when its body does
 	// not parse as a schema (a stray "items":3), and the matching structural
 	// field stays zero. A schema-shaped stray body instead appears as written
-	// on Items, Values, or Fields.
+	// on Items, Values, or Fields. [SchemaNode.Schema] ignores a key here
+	// that it writes from a field above, such as "type", or "size" on a
+	// fixed, so the field decides. It also ignores "namespace" on a named
+	// type whose Namespace is set, even where it omits that namespace as
+	// inherited.
 	//
 	// Values use the natural Go types from JSON: string, bool, nil, []any,
 	// map[string]any, int64 for whole numbers, float64 for fractional. A
@@ -1407,10 +1413,11 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 	}
 	// We charge type / name / namespace *before* hashing them into the dedup
 	// map, scanning them, or emitting them as a reference, so a huge shared
-	// Name/Namespace cannot amplify per occurrence. The type switches below
-	// short-circuit on length, so charging once here covers every later
-	// emission of the three.
-	if !b.takeBytes(len(n.Type) + len(n.Name) + len(n.Namespace)) {
+	// name or namespace cannot amplify per occurrence. The namespace is
+	// nodeNamespace's, which fullnames and scopes read, Props included. The
+	// type switches below short-circuit on length, so charging once here
+	// covers every later emission of the three.
+	if !b.takeBytes(len(n.Type) + len(n.Name) + len(nodeNamespace(n))) {
 		d.fail(errSchemaTreeBytes())
 		return nil
 	}
@@ -1594,11 +1601,16 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 		// "namespace":"" to escape inheritance for a null-namespace type in a
 		// namespaced scope, the value otherwise. A dotted Name carries its own
 		// namespace and gets no attribute, since the spec ignores it there.
-		switch eff := n.Namespace; {
+		switch eff := nodeNamespace(n); {
 		case eff == enclosingNS:
 			// inherited (or both null): omit
 		case eff == "":
-			m["namespace"] = ""
+			// A namespace in Props that nodeNamespace skips, as it is not a
+			// string, goes out as written for the parse to judge, so the
+			// escape would hide it.
+			if _, ok := n.Props["namespace"]; !ok {
+				m["namespace"] = ""
+			}
 		default:
 			m["namespace"] = eff
 		}
@@ -1688,6 +1700,12 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 				fd["doc"] = b.emitString(d, f.Doc)
 			}
 			for k, v := range f.Props {
+				// A key the field's attributes wrote above wins over the
+				// same key in Props, so Props cannot change the field's
+				// type or name.
+				if _, wrote := fd[k]; wrote {
+					continue
+				}
 				// We emit the Props key as a JSON object key, so charge it,
 				// then the value through the depth+node+byte-bounded walk.
 				if !b.takeBytes(len(k)) {
@@ -1704,7 +1722,12 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 		m["fields"] = fields
 	}
 	for k, v := range n.Props {
-		if logicalFieldWins(n, k) {
+		// A key the node's fields wrote above wins over the same key in
+		// Props, so Props cannot change the node's type, size, or name, and
+		// a set LogicalType, Precision, or Scale wins. A named type's set
+		// Namespace wins too where we omit it as inherited. Props still
+		// supplies a key the fields left out.
+		if _, wrote := m[k]; wrote || k == "namespace" && isNamedKind(n.Type) && n.Namespace != "" {
 			continue
 		}
 		if !b.takeBytes(len(k)) {
@@ -1863,12 +1886,25 @@ func kindRefShape(n *SchemaNode) bool {
 }
 
 // nodeFullname returns n's fullname by resolveScope over the node's own
-// Name and Namespace. Namespace is already resolved, so it stands in for a
-// written attribute and "" means the null namespace; a dotted Name takes
-// precedence over it, as at parse.
+// Name and nodeNamespace. The namespace is already resolved, so it stands in
+// for a written attribute and "" means the null namespace; a dotted Name
+// takes precedence over it, as at parse.
 func nodeFullname(n *SchemaNode) string {
-	fullname, _ := resolveScope(n.Name, n.Namespace, true, "")
+	fullname, _ := resolveScope(n.Name, nodeNamespace(n), true, "")
 	return fullname
+}
+
+// nodeNamespace returns the namespace Schema writes for n: Namespace, or a
+// string "namespace" in Props on a named type you build by hand with
+// Namespace "". Every scope and fullname the walk computes reads it, so the
+// namespace Props supply also scopes the node's children.
+func nodeNamespace(n *SchemaNode) string {
+	if n.Namespace == "" && isNamedKind(n.Type) {
+		if ns, ok := n.Props["namespace"].(string); ok {
+			return ns
+		}
+	}
+	return n.Namespace
 }
 
 // nsForChildren returns the namespace scope in effect inside n: a named
@@ -1880,7 +1916,7 @@ func nsForChildren(n *SchemaNode, enclosing string) string {
 	// either way). A name on any other kind scopes nothing, as in the parser
 	// and nodeChildScope. The scope is resolveScope's, as for nodeFullname.
 	if n != nil && isNamedKind(n.Type) {
-		_, ns := resolveScope(n.Name, n.Namespace, true, "")
+		_, ns := resolveScope(n.Name, nodeNamespace(n), true, "")
 		return ns
 	}
 	return enclosing

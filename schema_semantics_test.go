@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc64"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -5428,6 +5429,240 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 					t.Errorf("edited Props came back %#v; want %#v", back.Props, wantProps)
 				}
 			})
+		}
+	}
+
+	// A node you build by hand, in a record field "f": the logical type on
+	// the type, in its fields or only in its Props, or in the field's Props
+	// beside the type or beside ["null", type], in a record in the null
+	// namespace or in "n.s". In the "bound" rows, the type's fields set every
+	// key its kind binds and the field sets its doc, aliases, and order,
+	// while the Props of each hold a different value for every one of those
+	// keys and its type and name. In the "supplied" rows, the fields leave
+	// those keys unset and Props supply them, a fixed's namespace included.
+	// In both, the type's Props hold a key no kind binds. A key the fields
+	// set decides, and Props supply the rest: Schema must build what the same
+	// schema parsed from text builds, OkLogicalType must give the spec's
+	// verdict, and the unbound key must survive.
+	handCells := 0
+	for _, lg := range logicals {
+		for _, u := range unders {
+			kind := strings.TrimRight(u.label, "0123456789")
+			wantLT, wantP, wantS, wantOK := want(lg, u)
+			for _, pl := range []string{"type-fields", "type-props", "field-level", "field-level-union"} {
+				if pl == "type-fields" && lg.name == "" {
+					continue // LogicalType holds only a string
+				}
+				for _, mode := range []string{"none", "bound", "supplied"} {
+					for _, recNS := range []string{"", "n.s"} {
+						handCells++
+						t.Run(fmt.Sprintf("hand-built/%s/%s/%s/%s/ns=%s", lg.label, u.label, pl, mode, recNS), func(t *testing.T) {
+							typ := avro.SchemaNode{Type: kind}
+							switch kind {
+							case "fixed":
+								typ.Name, typ.Size = "F", len(u.wire)
+							case "array":
+								typ.Items = &avro.SchemaNode{Type: "int"}
+							}
+							other := "string"
+							if kind == "string" {
+								other = "int"
+							}
+							field := avro.SchemaField{Name: "f"}
+							typAttrs, fieldAttrs := "", ""
+							switch mode {
+							case "none":
+								if kind == "fixed" && recNS != "" {
+									typAttrs = `,"namespace":""` // Namespace "" is the null namespace
+								}
+							case "bound":
+								typ.Doc, typAttrs = "D", `,"doc":"D"`
+								typ.Props = map[string]any{"type": other, "doc": "d", "order": "descending"}
+								switch kind {
+								case "fixed":
+									typ.Namespace, typ.Aliases = "n.s", []string{"A"}
+									typAttrs += `,"namespace":"n.s","aliases":["A"]`
+									maps.Copy(typ.Props, map[string]any{"name": "G", "namespace": "x.y", "aliases": []any{"Z"}, "size": int64(3)})
+								case "array":
+									typ.Props["items"] = "string"
+								}
+								field.Doc, field.Aliases, field.Order = "FD", []string{"fa"}, "ascending"
+								fieldAttrs = `,"doc":"FD","aliases":["fa"],"order":"ascending"`
+								field.Props = map[string]any{"type": other, "name": "g", "doc": "d", "aliases": []any{"z"}, "order": "descending"}
+							case "supplied":
+								typ.Props, typAttrs = map[string]any{"doc": "d", "order": "descending"}, `,"doc":"d"`
+								if kind == "fixed" {
+									typ.Props["namespace"], typ.Props["aliases"] = "x.y", []any{"Z"}
+									typAttrs += `,"namespace":"x.y","aliases":["Z"]`
+								}
+								field.Props = map[string]any{"doc": "d", "aliases": []any{"z"}, "order": "descending"}
+								fieldAttrs = `,"doc":"d","aliases":["z"],"order":"descending"`
+							}
+							bare := u.bare
+							if typAttrs != "" {
+								bare = u.obj(typAttrs)
+							}
+							field.Type = typ
+							var typText string
+							switch pl {
+							case "type-fields":
+								field.Type.LogicalType = lg.name
+								if lg.name == "decimal" {
+									field.Type.Precision, field.Type.Scale = 4, 2
+								}
+								if mode == "bound" {
+									field.Type.Props["logicalType"], field.Type.Props["precision"], field.Type.Props["scale"] = "bogus", int64(99), int64(98)
+								}
+								typText = u.obj(typAttrs + lg.attrs)
+							case "type-props":
+								if field.Type.Props == nil {
+									field.Type.Props = map[string]any{}
+								}
+								maps.Copy(field.Type.Props, lg.written)
+								typText = u.obj(typAttrs + lg.attrs)
+							case "field-level", "field-level-union":
+								if field.Props == nil {
+									field.Props = map[string]any{}
+								}
+								maps.Copy(field.Props, lg.written)
+								typText = bare + lg.attrs
+								if pl == "field-level-union" {
+									field.Type = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, field.Type}}
+									typText = `["null",` + bare + `]` + lg.attrs
+								}
+							}
+							typText += fieldAttrs
+							wire := u.wire
+							pick := func(n avro.SchemaNode) avro.SchemaNode { return n }
+							if pl == "field-level-union" {
+								wire = append([]byte{0x02}, wire...)
+								pick = func(n avro.SchemaNode) avro.SchemaNode {
+									if len(n.Branches) != 2 {
+										t.Fatalf("the field's type is %q with %d branches; want [null, %s]", n.Type, len(n.Branches), kind)
+									}
+									return n.Branches[1]
+								}
+							}
+							if strings.HasPrefix(pl, "type-") && field.Type.OkLogicalType() != wantOK {
+								t.Errorf("hand-built OkLogicalType = %v; want %v", field.Type.OkLogicalType(), wantOK)
+							}
+							rec := avro.SchemaNode{Type: "record", Name: "R", Namespace: recNS, Fields: []avro.SchemaField{field}}
+							s, err := rec.Schema()
+							if err != nil {
+								t.Fatalf("Schema(): %v", err)
+							}
+							twin := avrotest.MustParse(t, `{"type":"record","name":"R","namespace":"`+recNS+`","fields":[{"name":"f","type":`+typText+`}]}`)
+							if !bytes.Equal(s.Canonical(), twin.Canonical()) {
+								t.Errorf("Schema() built\n%s\nthe text builds\n%s", s, twin)
+							}
+							var v, tv any
+							if _, err := s.Decode(wire, &v); err != nil {
+								t.Fatalf("Decode: %v\n%s", err, s)
+							}
+							if _, err := twin.Decode(wire, &tv); err != nil {
+								t.Fatalf("twin Decode: %v", err)
+							}
+							if !reflect.DeepEqual(v, tv) {
+								t.Errorf("decodes %#v; the text decodes %#v\n%s", v, tv, s)
+							}
+							gf, tf := s.Root().Fields[0], twin.Root().Fields[0]
+							if gf.Name != tf.Name || gf.Doc != tf.Doc || !slices.Equal(gf.Aliases, tf.Aliases) || gf.Order != tf.Order || gf.HasDefault != tf.HasDefault {
+								t.Errorf("field = %q/%q/%v/%q/%v; the text gives %q/%q/%v/%q/%v\n%s",
+									gf.Name, gf.Doc, gf.Aliases, gf.Order, gf.HasDefault, tf.Name, tf.Doc, tf.Aliases, tf.Order, tf.HasDefault, s)
+							}
+							g, tt := pick(gf.Type), pick(tf.Type)
+							if g.Type != tt.Type || g.Name != tt.Name || g.Namespace != tt.Namespace || g.Size != tt.Size ||
+								g.Doc != tt.Doc || !slices.Equal(g.Aliases, tt.Aliases) {
+								t.Errorf("type = %q/%q/%q/%d/%q/%v; the text gives %q/%q/%q/%d/%q/%v\n%s",
+									g.Type, g.Name, g.Namespace, g.Size, g.Doc, g.Aliases, tt.Type, tt.Name, tt.Namespace, tt.Size, tt.Doc, tt.Aliases, s)
+							}
+							if g.LogicalType != wantLT || g.Precision != wantP || g.Scale != wantS || g.OkLogicalType() != wantOK {
+								t.Errorf("type reports %q/%d/%d/%v; want %q/%d/%d/%v\n%s",
+									g.LogicalType, g.Precision, g.Scale, g.OkLogicalType(), wantLT, wantP, wantS, wantOK, s)
+							}
+							if mode != "none" && g.Props["order"] != "descending" {
+								t.Errorf("type Props = %#v; want the unbound order kept\n%s", g.Props, s)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+	if handCells < 500 {
+		t.Fatalf("only %d hand-built cells ran; an axis collapsed", handCells)
+	}
+
+	// A hand-built named record R whose namespace comes from its Namespace
+	// field, only from its Props, or from its Namespace "a.b" over Props
+	// "x.y". R holds a named type G at fields g and h: g defines G, and Schema
+	// writes h as a reference. G is in the null namespace, in its own
+	// Namespace "c.d" over Props "z.w", or in "c.d" only from its Props. A
+	// namespace that Props supply acts as the node's namespace: it scopes the
+	// node's children and is part of every fullname Schema writes. The same
+	// schema written as text is the oracle. A Props namespace that is not a
+	// string supplies nothing: Schema writes it rather than the null
+	// namespace's "" escape, and the parse rejects it.
+	for _, parent := range []struct {
+		label, ns string // ns is the namespace R ends up in
+		node      avro.SchemaNode
+	}{
+		{"field", "x.y", avro.SchemaNode{Type: "record", Name: "R", Namespace: "x.y"}},
+		{"props", "x.y", avro.SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": "x.y"}}},
+		{"field-over-props", "a.b", avro.SchemaNode{Type: "record", Name: "R", Namespace: "a.b", Props: map[string]any{"namespace": "x.y"}}},
+	} {
+		for _, child := range []struct {
+			label, body string // G's text after its name and namespace
+			node        avro.SchemaNode
+			wire        []byte
+		}{
+			{"fixed", `"type":"fixed","size":4`, avro.SchemaNode{Type: "fixed", Name: "G", Size: 4}, make([]byte, 4)},
+			{"enum", `"type":"enum","symbols":["A"]`, avro.SchemaNode{Type: "enum", Name: "G", Symbols: []string{"A"}}, []byte{0x00}},
+			{"record", `"type":"record","fields":[{"name":"x","type":"int"}]`,
+				avro.SchemaNode{Type: "record", Name: "G", Fields: []avro.SchemaField{{Name: "x", Type: avro.SchemaNode{Type: "int"}}}}, []byte{0x00}},
+		} {
+			for _, cns := range []string{"null", "field", "props", "props-nonstring"} {
+				t.Run(fmt.Sprintf("hand-built-scope/%s/%s/%s", parent.label, child.label, cns), func(t *testing.T) {
+					g, ns, full := child.node, "", "G"
+					switch cns {
+					case "field":
+						g.Namespace, ns, full = "c.d", "c.d", "c.d.G"
+						g.Props = map[string]any{"namespace": "z.w"} // the field wins
+					case "props":
+						g.Props, ns, full = map[string]any{"namespace": "c.d"}, "c.d", "c.d.G"
+					case "props-nonstring":
+						g.Props = map[string]any{"namespace": int64(5)}
+					}
+					rec := parent.node
+					rec.Fields = []avro.SchemaField{{Name: "g", Type: g}, {Name: "h", Type: g}}
+					s, err := rec.Schema()
+					if cns == "props-nonstring" {
+						if want := `"namespace" must be a JSON string`; err == nil || !strings.Contains(err.Error(), want) {
+							t.Fatalf("Schema(): %v; want an error containing %s", err, want)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("Schema(): %v", err)
+					}
+					twin := avrotest.MustParse(t, `{"type":"record","name":"R","namespace":"`+parent.ns+`","fields":[{"name":"g","type":{"name":"G","namespace":"`+
+						ns+`",`+child.body+`}},{"name":"h","type":"`+full+`"}]}`)
+					if !bytes.Equal(s.Canonical(), twin.Canonical()) {
+						t.Errorf("Schema() built\n%s\nthe text builds\n%s", s.Canonical(), twin.Canonical())
+					}
+					wire := slices.Concat(child.wire, child.wire)
+					var v, tv any
+					if _, err := s.Decode(wire, &v); err != nil {
+						t.Fatalf("Decode: %v\n%s", err, s)
+					}
+					if _, err := twin.Decode(wire, &tv); err != nil {
+						t.Fatalf("twin Decode: %v", err)
+					}
+					if !reflect.DeepEqual(v, tv) {
+						t.Errorf("decodes %#v; the text decodes %#v\n%s", v, tv, s)
+					}
+				})
+			}
 		}
 	}
 

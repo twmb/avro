@@ -2363,6 +2363,33 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			})
 		})
 
+		// The same with a 1 MiB namespace that only Props supply, which is
+		// part of every reference's fullname. Beside a set Namespace, the
+		// Props namespace is neither written nor charged, so it builds.
+		refsTo := func(dup SchemaNode) (*Schema, error) {
+			fields := make([]SchemaField, refs)
+			for i := range fields {
+				fields[i] = SchemaField{Name: fmt.Sprintf("f%d", i), Type: dup}
+			}
+			return (&SchemaNode{Type: "record", Name: "Outer", Fields: fields}).Schema()
+		}
+		t.Run("props-namespace-via-dedup-references", func(t *testing.T) {
+			reject(t, wantBytes, func() (*Schema, error) {
+				return refsTo(SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": shared},
+					Fields: []SchemaField{{Name: "g", Type: SchemaNode{Type: "long"}}}})
+			})
+		})
+		t.Run("props-namespace-beside-namespace-builds", func(t *testing.T) {
+			s, err := refsTo(SchemaNode{Type: "record", Name: "R", Namespace: "a", Props: map[string]any{"namespace": shared},
+				Fields: []SchemaField{{Name: "g", Type: SchemaNode{Type: "long"}}}})
+			if err != nil {
+				t.Fatalf("an unwritten Props namespace beside a set Namespace should build, got %v", err)
+			}
+			if got := s.Root().Fields[0].Type.Namespace; got != "a" {
+				t.Fatalf("namespace = %.20q; want a", got)
+			}
+		})
+
 		// One shared symbols slice fanned across distinct-named enums:
 		// the node budget (slice elements) prunes the fan-out.
 		t.Run("symbols-slice-across-enums", func(t *testing.T) {
