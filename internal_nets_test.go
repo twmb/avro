@@ -662,7 +662,7 @@ var censusRegistry = []censusQuestion{
 				note: "different-by-design as a SITE: the default's body is kept as raw JSON, so the question is asked of the raw TOKEN (its first byte must be a quote) rather than of a decoded any. It is registered here because it is the same question and the same hazard — its own ruling records that the pre-fix membership check let the Unmarshal zero flow through — and because it is the shape the two decoded-value answerers were brought into line with.",
 			},
 			{
-				repr: "every assertion-read key", site: "getString / jsonNumericInt / stringSliceFrom / the m[k].(T) arms", file: "schema_node.go",
+				repr: "every assertion-read key", site: "getString / stringSliceFrom / the m[k].(T) arms", file: "schema_node.go",
 				note: "different-by-design as an ANSWER, not a site: a JSON null decodes to a nil any, which satisfies no type assertion and matches no case of a type switch, so these reads decline it exactly as they decline a wrong-typed body. They answer the question structurally and need no guard — which is why the hazard is confined to the two re-marshal-then-decode helpers. Registering them is what keeps a later refactor from turning one of them into a typed decode without noticing it has joined this question.",
 			},
 		},
@@ -3497,7 +3497,7 @@ func TestCensus_Q17_SpliceWrapperKeyVerdictAgreesAcrossRepresentations(t *testin
 				if err != nil {
 					return spliceVerdict{}, err
 				}
-				return verdictFromSpliced(*out.Root(), c.key, defObj.Type), nil
+				return verdictFromSpliced(*out.Root(), c.key, c.body, defObj.Type), nil
 			}
 
 			// Answerer 2, the cache splice, on the raw JSON tree. The
@@ -3512,7 +3512,7 @@ func TestCensus_Q17_SpliceWrapperKeyVerdictAgreesAcrossRepresentations(t *testin
 				if err != nil {
 					return spliceVerdict{}, err
 				}
-				return verdictFromSpliced(s.Root().Fields[0].Type, c.key, defObj.Type), nil
+				return verdictFromSpliced(s.Root().Fields[0].Type, c.key, c.body, defObj.Type), nil
 			}
 
 			mv, merr := meta()
@@ -3558,7 +3558,9 @@ func TestCensus_Q17_SpliceWrapperKeyVerdictAgreesAcrossRepresentations(t *testin
 // name+namespace, and that normalization is not this question's answer.
 // Comparing the raw field made every cell disagree. That is the tell that a
 // driver is measuring the wrong thing, since genuine divergence is selective.
-func verdictFromSpliced(n SchemaNode, key, defKind string) spliceVerdict {
+// Props also holds the definition's own logicalType, precision, and scale as
+// written, so the key merged only when Props holds the wrapper's body.
+func verdictFromSpliced(n SchemaNode, key, body, defKind string) spliceVerdict {
 	full := n.Name
 	if !strings.Contains(full, ".") && n.Namespace != "" {
 		full = n.Namespace + "." + full
@@ -3575,9 +3577,9 @@ func verdictFromSpliced(n SchemaNode, key, defKind string) spliceVerdict {
 		structural: structuralFieldFor(&n, key),
 	}
 	if raw, ok := n.Props[key]; ok {
-		v.inProps = true
 		b, _ := json.Marshal(raw)
 		v.propValue = string(b)
+		v.inProps = v.propValue == body
 	}
 	return v
 }
@@ -5218,15 +5220,11 @@ func moduleTestFiles(t *testing.T) []string {
 
 // ---------- coverage_gaps_test.go ----------
 
-// TestCoverage_JSONNumericIntSizeForms exercises jsonNumericInt via the public
-// parse paths that actually reach it: a bare numeric size (int64 arm) and a
-// quoted-string size "16" (string arm, the Avro [INTEGERS] rule), both flowing
-// through getCIInt during Root() metadata-tree construction. The float64 and
-// json.Number arms stay uncovered. They are defensive breadth no current public
-// path produces, so covering them would mean constructing the metadata value by
-// hand. Left uncovered on purpose rather than with a theater test.
+// TestCoverage_JSONNumericIntSizeForms exercises the two size forms that
+// decodeLaxInt reads, in the parse and in Root(): a bare numeric size and a
+// quoted-string size "16" (the Avro [INTEGERS] rule).
 func TestCoverage_JSONNumericIntSizeForms(t *testing.T) {
-	for _, sz := range []string{`16`, `"16"`} { // bare (json.Number) and quoted (string)
+	for _, sz := range []string{`16`, `"16"`} { // bare and quoted
 		s := MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%s}`, sz))
 		root := s.Root()
 		if root.Size != 16 {

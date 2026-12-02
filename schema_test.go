@@ -1706,12 +1706,10 @@ func TestMatrix_SchemaNodeSchemaDeepValueBounded(t *testing.T) {
 		}
 	})
 
-	// Sibling channel: SchemaFor embeds a hand-built CustomType.Schema via
-	// the same value walk (the bare, d==nil path). A deep value there must
-	// also terminate instead of crashing the process. The bare path
-	// truncates the over-deep value rather than erroring, mirroring the
-	// structural walk's documented bare-path behavior. So we assert only
-	// that it returns without a stack-overflow death. The
+	// Sibling channel: SchemaFor converts a hand-built CustomType.Schema
+	// through the same value walk. A deep value there must also terminate
+	// instead of crashing the process, so we assert only that SchemaFor
+	// returns without a stack-overflow death. The
 	// CustomType.Schema is embedded, and its value walk runs, only when a
 	// struct field matches the custom GoType: SchemaFor over a non-struct
 	// errors before any walk. So we use a struct field and a
@@ -2018,10 +2016,9 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 		})
 	}
 
-	// The bare path (SchemaFor's hand-built CustomType.Schema, walked via
-	// toJSON with d==nil) truncates over-budget subtrees rather than
-	// erroring. So the invariant is simply that it terminates instead of
-	// fanning out forever.
+	// SchemaFor converts a hand-built CustomType.Schema through the same
+	// walk. The invariant here is that it terminates instead of fanning out
+	// forever.
 	t.Run("schemafor-bare-path", func(t *testing.T) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -2167,7 +2164,7 @@ func TestSchemaNodeUnmarshalablePropsErrors(t *testing.T) {
 
 // A fixed with a quoted-string size ("16", the spec [INTEGERS] form) must
 // surface Size in the metadata tree and round-trip through Root().Schema().
-// jsonNumericInt previously handled only numeric forms, so Root().Size was 0
+// Root's size read previously handled only numeric forms, so Root().Size was 0
 // and Root().Schema() failed "fixed is missing size". That is a Pattern-13b
 // metadata bug: Parse accepted the quoted size but no test read it back.
 func TestRegression_RootQuotedFixedSize(t *testing.T) {
@@ -2190,9 +2187,9 @@ func TestRegression_RootQuotedFixedSize(t *testing.T) {
 }
 
 // TestMatrix_SchemaNodeWalkBudgetBattery is the consolidated DoS battery for
-// the SchemaNode-to-JSON metadata walk. We reach it two ways: the public
-// SchemaNode.Schema() (dedup path, d != nil, errors), and the bare toJSON()
-// SchemaFor reaches via a hand-built CustomType.Schema (d == nil, truncates).
+// the SchemaNode-to-JSON metadata walk. SchemaNode.Schema() calls the walk,
+// as SchemaFor does for a hand-built CustomType.Schema, and the walk errors
+// when over budget.
 // The walk has three independently-unbounded axes, and a hand-built node
 // drives cost through every recursion point, fan-out point, and per-node
 // payload on each:
@@ -2445,10 +2442,9 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 		})
 	})
 
-	// The bare path (SchemaFor's hand-built CustomType.Schema, toJSON with
-	// d == nil) truncates over-budget output rather than erroring. So the
-	// invariant is that it terminates on every axis: no uncatchable stack
-	// overflow, no unbounded fan-out, no multi-GB marshal.
+	// SchemaFor converts a hand-built CustomType.Schema through the same
+	// walk. The invariant here is that it terminates on every axis: no
+	// uncatchable stack overflow, no unbounded fan-out, no multi-GB marshal.
 	t.Run("bare-path-terminates", func(t *testing.T) {
 		type recForCustom struct{ F int32 }
 		run := func(t *testing.T, sn *SchemaNode) {
@@ -2515,6 +2511,24 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			}
 			if _, err := (&SchemaNode{Type: "union", Branches: branches}).Schema(); err != nil {
 				t.Fatalf("a benign shared 1 KiB doc across 8 branches should build, got %v", err)
+			}
+		})
+		t.Run("lifted-type-own-logicalType", func(t *testing.T) {
+			// The type's own logicalType wins over the field's, and we charge
+			// it once, so a value over half the byte budget builds, whether
+			// only Props holds it or, as in a Root tree, LogicalType too.
+			own := strings.Repeat("l", maxSchemaJSONBytes/2+1<<10)
+			hand := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{
+				Name:  "f",
+				Type:  SchemaNode{Type: "long", Props: map[string]any{"logicalType": own}},
+				Props: map[string]any{"logicalType": "timestamp-millis"},
+			}}}
+			root := MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"long","logicalType":"` +
+				own + `"},"logicalType":"timestamp-millis"}]}`).Root()
+			for _, n := range []*SchemaNode{hand, root} {
+				if _, err := n.Schema(); err != nil {
+					t.Fatalf("a logicalType over half the byte budget should build, got %v", err)
+				}
 			}
 		})
 	})
@@ -3415,13 +3429,6 @@ var presenceOnlyFields = map[string]struct {
 		// emitter is what this cell tests.
 		src: `{"type":"record","name":"R","doc":"","fields":[]}`,
 		key: "doc",
-	},
-	"LogicalType": {
-		// logicalType rides on any kind, so a primitive carrying nothing
-		// but an empty one is exactly the node the shortcut collapses.
-		src:             `{"type":"int","logicalType":""}`,
-		key:             "logicalType",
-		reachesCollapse: true,
 	},
 	"Namespace": {
 		// "namespace":"" is the null-namespace escape, and it says

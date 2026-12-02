@@ -351,8 +351,10 @@ big-decimal carries no schema-level precision or scale; scale is derived
 per value, and rationals with no finite decimal expansion (e.g.
 `big.NewRat(1, 3)`) return an error.
 
-Unknown logical types are ignored per the Avro spec, and the underlying type
-is used as-is.
+An unknown logical type, and a known one on a type it does not fit (a uuid on
+a fixed of size 4), are ignored per the Avro spec, and the underlying type is
+used as-is. `SchemaNode.OkLogicalType` reports whether a node's logical type
+is one we use.
 
 ## Schema Evolution
 

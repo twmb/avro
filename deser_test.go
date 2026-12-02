@@ -9118,8 +9118,8 @@ func TestInvariant_PresenceStateIsValueTransparent(t *testing.T) {
 	if !extracted.Fields[0].docSet {
 		t.Fatal("the extracted field did not record a written doc; the control is broken")
 	}
-	if !extracted.Fields[0].Type.present.has(presLogicalType) {
-		t.Fatal("the extracted type did not record a written logicalType; the control is broken")
+	if lt, ok := extracted.Fields[0].Type.Props["logicalType"]; !ok || lt != "" {
+		t.Fatal("the extracted type did not record a written logicalType in Props; the control is broken")
 	}
 
 	for _, docValue := range []string{"", "x", "a longer doc string"} {

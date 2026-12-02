@@ -150,6 +150,11 @@ type schemaNode struct {
 	// it, so a later Parse registering a CustomType for this logical can
 	// detect the silent drop and error.
 	unknownLogical string
+
+	// rootLogical is the logical type a CustomType callback's SchemaNode
+	// reports, the one [Schema.Root] reports here, as written; logical is
+	// what we encode, decode, and match CustomTypes with.
+	rootLogical string
 }
 
 // jsonDecodeFn is the per-node JSON dispatch shape we use when custom
@@ -825,6 +830,10 @@ type aobject struct {
 	// present records which structural and naming keys the parse arms
 	// consumed from a body of the key's shape; see presenceSet.
 	present presenceSet
+
+	// rootLogical is the logical type [Schema.Root] reports for this object,
+	// read before validateLogical clears or a CustomType restores Logical.
+	rootLogical string
 }
 
 // laxInt is an int that also accepts JSON strings containing integers,
@@ -1652,7 +1661,7 @@ func (b *builder) build(parentName string, s *aschema) error {
 func buildCustomSN(node *schemaNode) *SchemaNode {
 	sn := &SchemaNode{
 		Type:        node.kind,
-		LogicalType: node.logical,
+		LogicalType: node.rootLogical,
 		Name:        node.name,
 		Size:        node.size,
 		Precision:   node.precision,
@@ -2470,6 +2479,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 
 	// Save original logical type before validation clears unknown ones.
 	origLogical := o.Logical
+	o.rootLogical = o.Logical
 	if err := o.validateLogical(); err != nil {
 		return err
 	}
@@ -2597,12 +2607,13 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
-			kind:      o.Type,
-			logical:   o.Logical,
-			ser:       b.ser,
-			deser:     b.deser,
-			precision: *o.Precision,
-			scale:     scale,
+			kind:        o.Type,
+			logical:     o.Logical,
+			rootLogical: o.rootLogical,
+			ser:         b.ser,
+			deser:       b.deser,
+			precision:   *o.Precision,
+			scale:       scale,
 		}
 		b.node = nd
 		return nil
@@ -2621,10 +2632,11 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
-			kind:    o.Type,
-			logical: o.Logical,
-			ser:     b.ser,
-			deser:   b.deser,
+			kind:        o.Type,
+			logical:     o.Logical,
+			rootLogical: o.rootLogical,
+			ser:         b.ser,
+			deser:       b.deser,
 		}
 		b.node = nd
 		return nil
@@ -2650,10 +2662,11 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 	b.canon = aschema{primitive: o.Type}
 	b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 	nd := &schemaNode{
-		kind:    o.Type,
-		logical: o.Logical,
-		ser:     b.ser,
-		deser:   b.deser,
+		kind:        o.Type,
+		logical:     o.Logical,
+		rootLogical: o.rootLogical,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	if o.Logical == "" && origLogical != "" {
 		nd.unknownLogical = origLogical
@@ -2766,6 +2779,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		kind:        "record",
 		name:        o.Name,
 		logical:     o.Logical,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		ser:         b.ser,
@@ -2975,6 +2989,7 @@ func (b *builder) buildEnum(o *aobject) error {
 		kind:        "enum",
 		name:        o.Name,
 		logical:     o.Logical,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		symbols:     o.Symbols,
@@ -3063,10 +3078,11 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	b.meta = fieldMeta{avroType: "array", inner: inner}
 	da.itemMeta = inner
 	arrayNode := &schemaNode{
-		kind:  "array",
-		items: af.node,
-		ser:   b.ser,
-		deser: b.deser,
+		kind:        "array",
+		rootLogical: o.rootLogical,
+		items:       af.node,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	b.node = arrayNode
 	if isFwdRef {
@@ -3140,10 +3156,11 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	b.deser = dm.deser
 	b.meta = fieldMeta{avroType: "map"}
 	mapNode := &schemaNode{
-		kind:   "map",
-		values: mf.node,
-		ser:    b.ser,
-		deser:  b.deser,
+		kind:        "map",
+		rootLogical: o.rootLogical,
+		values:      mf.node,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	b.node = mapNode
 	if isFwdRef {
@@ -3245,6 +3262,7 @@ func (b *builder) buildFixed(o *aobject) error {
 	nd := &schemaNode{
 		kind:        "fixed",
 		name:        o.Name,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		logical:     o.Logical,

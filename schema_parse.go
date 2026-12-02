@@ -166,13 +166,13 @@ func aobjectFromMap(m map[string]any, memo strayShapeMemo) (o *aobject, err erro
 			return nil, err
 		}
 	}
-	// A non-string logicalType can never name a logical type, so it rides
-	// to props verbatim, as in Java, fastavro, and goavro.
+	// A non-string logicalType can never name a logical type, so it is only a
+	// prop, as in Java, fastavro, and goavro.
 	if ls, ok := m["logicalType"].(string); ok {
 		o.Logical = ls
 	}
 	// We consume and shape-validate precision and scale only on a decimal
-	// carrier; anywhere else a malformed value rides to props.
+	// carrier; anywhere else a malformed value is only a prop.
 	if p, err := intPtrFrom(m, "scale"); err != nil {
 		if decimalConsumesPrecisionScale(o.Type, o.Logical) {
 			return nil, err
@@ -214,9 +214,12 @@ func aobjectFromMap(m map[string]any, memo strayShapeMemo) (o *aobject, err erro
 			return nil, schemaTypeMismatch("fields", "array")
 		}
 	}
-	// Extra (non-reserved) properties, normalized by normalizeJSONValue.
+	// Extra properties, normalized by normalizeJSONValue: every attribute that
+	// is not structural, logicalType, precision, and scale included, as
+	// [SchemaNode.Props] holds them.
 	for k, v := range m {
-		if schemaReservedKeyForObject(k, v, o.Type, o.Logical, o.present) {
+		if k != "logicalType" && k != "precision" && k != "scale" &&
+			schemaReservedKeyForObject(k, v, o.Type, "", o.present) {
 			continue
 		}
 		if o.extra == nil {
