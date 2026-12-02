@@ -622,26 +622,37 @@ var afieldComplexKeys = map[string]string{
 // liftTarget returns the aschema that receives a field-level logicalType
 // annotation, or nil when the field carries none or nothing can receive it.
 // Both the lift and its precision/scale verdict navigate through here so
-// they cannot address different types.
+// they cannot address different types. The target is the field's type or
+// its first non-null union branch, and only a primitive or a complex kind's
+// declaration receives the annotation. A named-type reference, bare ("F")
+// or wrapped ({"type":"F"}), receives nothing: we ignore a logicalType on a
+// reference, and a bare reference to a type named after a complex kind
+// would read as a declaration of that kind once wrapped.
 func (f *afield) liftTarget() *aschema {
 	if f.Logical == "" || f.Type == nil {
 		return nil
 	}
-	switch {
-	case f.Type.primitive != "":
-		return f.Type
-	case len(f.Type.union) > 0:
+	t := f.Type
+	if len(t.union) > 0 {
+		t = nil
 		for i := range f.Type.union {
-			if f.Type.union[i].isNullBranch() {
-				continue
+			if !f.Type.union[i].isNullBranch() {
+				t = &f.Type.union[i] // first non-null branch only, like the lift
+				break
 			}
-			return &f.Type.union[i] // first non-null branch only, like the lift
 		}
-		return nil
-	case f.Type.object != nil:
-		return f.Type
+		if t == nil {
+			return nil
+		}
 	}
-	return nil
+	typ := t.primitive
+	if t.object != nil {
+		typ = t.object.Type
+	}
+	if _, prim := serPrimitive[typ]; !prim && (t.object == nil || !isComplexKind(typ)) {
+		return nil
+	}
+	return t
 }
 
 // liftEffectiveLogical reports the lift target's kind and the logical type

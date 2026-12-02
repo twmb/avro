@@ -867,19 +867,48 @@ func TestFieldLevelLogicalType_OneCricketeerRoundTrip(t *testing.T) {
 // consumers. Users wanting strict pre-parse validation add their own validator
 // pass.
 func TestFieldLevelLogicalType_MismatchSoftDrops(t *testing.T) {
-	cases := []string{
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"long","logicalType":"date"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"uuid"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"string","logicalType":"timestamp-millis"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"time-micros"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"bytes","logicalType":"date"}]}`,
+	const arrayRecord = `{"type":"record","name":"array","fields":[{"name":"y","type":"int"}]}`
+	cases := []struct {
+		schema string
+		// wire, when set, is a record whose field "x" must decode as want.
+		wire []byte
+		want any
+	}{
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"long","logicalType":"date"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"uuid"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"string","logicalType":"timestamp-millis"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"time-micros"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"bytes","logicalType":"date"}]}`},
 		// Union variant: same soft-drop through the union-lift path.
-		`{"type":"record","name":"R","fields":[{"name":"x","type":["null","long"],"logicalType":"date"}]}`,
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":["null","long"],"logicalType":"date"}]}`},
+		// A reference takes no lift, so a reference to a record named after
+		// a complex kind stays a reference rather than declaring that kind.
+		{
+			schema: `{"type":"record","name":"R","fields":[{"name":"a","type":` + arrayRecord + `},{"name":"x","type":"array","logicalType":"date"}]}`,
+			wire:   []byte{0x02, 0x04},
+			want:   map[string]any{"y": int32(2)},
+		},
+		{
+			schema: `{"type":"record","name":"R","fields":[{"name":"a","type":` + arrayRecord + `},{"name":"x","type":["null","array"],"logicalType":"date"}]}`,
+			wire:   []byte{0x02, 0x02, 0x04},
+			want:   map[string]any{"y": int32(2)},
+		},
 	}
-	for _, sch := range cases {
-		t.Run(sch, func(t *testing.T) {
-			if _, err := Parse(sch); err != nil {
-				t.Fatalf("expected soft-drop accept, got: %v\n  schema: %s", err, sch)
+	for _, c := range cases {
+		t.Run(c.schema, func(t *testing.T) {
+			s, err := Parse(c.schema)
+			if err != nil {
+				t.Fatalf("expected soft-drop accept, got: %v\n  schema: %s", err, c.schema)
+			}
+			if c.wire == nil {
+				return
+			}
+			var v map[string]any
+			if _, err := s.Decode(c.wire, &v); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !reflect.DeepEqual(v["x"], c.want) {
+				t.Fatalf("field x decodes %#v, want %#v", v["x"], c.want)
 			}
 		})
 	}
