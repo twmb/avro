@@ -191,8 +191,10 @@ type SchemaField struct {
 //
 // Named types appearing multiple times are deduplicated by fullname: the
 // first occurrence emits the definition, later ones emit the fullname as a
-// reference. Two types sharing a short name across namespaces are distinct
-// and both emit definitions.
+// reference. Two occurrences that differ are an error. We compare each with
+// the logical type that a logicalType on its record field gives it. Two types
+// sharing a short name across namespaces are distinct and both emit
+// definitions.
 //
 // A node extracted from a [Schema.Root] tree may reference definitions living
 // elsewhere in the enclosing schema: an earlier field, a prior [SchemaCache]
@@ -471,20 +473,7 @@ func (x *expander) copy(n *SchemaNode, ns string, depth int, follow bool) Schema
 // is f's type before the copy, and ns, depth, and follow are what copy took
 // for in.
 func (x *expander) dropFieldLiftOntoCopy(f *SchemaField, in *SchemaNode, ns string, depth int, follow bool) {
-	if l, _ := f.Props["logicalType"].(string); l == "" {
-		return
-	}
-	// fieldLogicalLift picks the target from the type at each position, so
-	// we pass it only the types.
-	var view any = map[string]any{"type": f.Type.Type}
-	if f.Type.Type == "union" && f.Type.Branches != nil {
-		branches := make([]any, len(f.Type.Branches))
-		for i := range f.Type.Branches {
-			branches[i] = map[string]any{"type": f.Type.Branches[i].Type}
-		}
-		view = branches
-	}
-	branch, _, ok := fieldLogicalLift(f.Props, view)
+	branch, ok := fieldLiftBranch(f)
 	if !ok || branch >= len(in.Branches) {
 		return
 	}
@@ -497,6 +486,41 @@ func (x *expander) dropFieldLiftOntoCopy(f *SchemaField, in *SchemaNode, ns stri
 		delete(f.Props, "precision")
 		delete(f.Props, "scale")
 	}
+}
+
+// fieldLiftBranch returns the union branch of f's type that f's logicalType
+// lifts onto, or -1 for the type itself; ok is false when f lifts nothing.
+func fieldLiftBranch(f *SchemaField) (branch int, ok bool) {
+	if l, _ := f.Props["logicalType"].(string); l == "" {
+		return 0, false
+	}
+	// fieldLogicalLift picks the target from the type at each position, so
+	// we pass it only the types.
+	var view any = map[string]any{"type": f.Type.Type}
+	if f.Type.Type == "union" && f.Type.Branches != nil {
+		branches := make([]any, len(f.Type.Branches))
+		for i := range f.Type.Branches {
+			branches[i] = map[string]any{"type": f.Type.Branches[i].Type}
+		}
+		view = branches
+	}
+	branch, _, ok = fieldLogicalLift(f.Props, view)
+	return branch, ok
+}
+
+// liftedLogical returns, as one string, the LogicalType, Precision, and Scale
+// that Root reports on def, the JSON of a named-type definition, once the
+// record field with attributes fm lifts onto it; nil fm lifts nothing. We
+// compare what Root reports rather than the lifted JSON, which can differ for
+// the same decimal: an explicit "scale":0, or a precision on a record.
+func liftedLogical(fm map[string]any, def any) string {
+	m, _ := def.(map[string]any)
+	o := logicalCarrier(m)
+	if _, t, ok := fieldLogicalLift(fm, def); ok {
+		o = t
+	}
+	l, p, s := reportedLogical(o)
+	return fmt.Sprintf("%q/%d/%d", l, p, s)
 }
 
 // deduper tracks named type definitions during toJSONDedup and records
@@ -520,6 +544,14 @@ type deduper struct {
 	// node renders as a reference to a kind-named type wherever the dedup walk
 	// renders one, and it registers, splices, and compares no definition.
 	snapshot bool
+
+	// liftAt is the node that the record field the walk is in lifts its
+	// logicalType onto, and liftProps is that field's Props. The conflict
+	// check reads both, since a parse applies the lift to that definition
+	// only. lifts holds, by fullname, the liftProps of the first definition.
+	liftAt    *SchemaNode
+	liftProps map[string]any
+	lifts     map[string]map[string]any
 }
 
 // Root returns a SchemaNode tree describing the parsed schema. We preserve all
@@ -1443,6 +1475,10 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 	// as the spec defines name equality. A bare reference from inside a
 	// namespaced scope that collides with an in-scope short name re-binds
 	// in-scope, the same ambiguity Java has.
+	var lift map[string]any // the Props of the field that lifts onto n
+	if n == d.liftAt {
+		lift = d.liftProps
+	}
 	if !d.snapshot && !stray && isNamedKind(n.Type) && nodeFullname(n) != "" {
 		if prev, exists := d.defined[nodeFullname(n)]; exists {
 			// We marshal-compare bodies only for *distinct* nodes: a named
@@ -1450,10 +1486,18 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 			// is definitionally equal. Deferring to an actual collision keeps
 			// the common case O(n) instead of eagerly marshaling every named
 			// type's subtree. The comparison uses toJSONShared, so many
-			// identical-bodied duplicates stay inside the budget.
-			if prev != n && d.err == nil {
-				cur, _ := json.Marshal(n.toJSONShared(d, b))
-				prevB, _ := json.Marshal(prev.toJSONShared(d, b))
+			// identical-bodied duplicates stay inside the budget. A field's
+			// logicalType applies only to the definition we emit, so two
+			// copies also differ when their fields' lifts leave different
+			// logical types on them.
+			prevLift := d.lifts[nodeFullname(n)]
+			if (prev != n || lift != nil || prevLift != nil) && d.err == nil {
+				curJ := n.toJSONShared(d, b)
+				cur, _ := json.Marshal(curJ)
+				prevB := cur
+				if prev != n {
+					prevB, _ = json.Marshal(prev.toJSONShared(d, b))
+				}
 				switch {
 				case b.nodes <= 0:
 					// Budget exhausted mid-comparison: the bodies are
@@ -1463,7 +1507,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 					d.err = errSchemaTreeNodes()
 				case b.bytes < 0:
 					d.err = errSchemaTreeBytes()
-				case string(cur) != string(prevB):
+				case string(cur) != string(prevB) || liftedLogical(lift, curJ) != liftedLogical(prevLift, curJ):
 					d.err = fmt.Errorf("avro: conflicting definitions for named type %q", truncForError(nodeFullname(n)))
 				}
 			}
@@ -1584,6 +1628,12 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 		// register nothing; the wire parser binds neither.
 		if isNamedKind(n.Type) && nodeFullname(n) != "" {
 			d.defined[nodeFullname(n)] = n
+			if lift != nil {
+				if d.lifts == nil {
+					d.lifts = make(map[string]map[string]any)
+				}
+				d.lifts[nodeFullname(n)] = lift
+			}
 		}
 	}
 
@@ -1676,10 +1726,18 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 		fieldStray := stray || !isRecordKind(n.Type)
 		fields := make([]map[string]any, len(n.Fields))
 		for i, f := range n.Fields {
-			fd := map[string]any{
-				"name": b.emitString(d, f.Name),
-				"type": f.Type.toJSONWalk(visited, d, childNS, depth+1, b, fieldStray),
+			name := b.emitString(d, f.Name)
+			at, props := d.liftAt, d.liftProps
+			d.liftAt, d.liftProps = nil, f.Props
+			if branch, ok := fieldLiftBranch(&f); ok {
+				d.liftAt = &f.Type
+				if branch >= 0 {
+					d.liftAt = &f.Type.Branches[branch]
+				}
 			}
+			tj := f.Type.toJSONWalk(visited, d, childNS, depth+1, b, fieldStray)
+			d.liftAt, d.liftProps = at, props
+			fd := map[string]any{"name": name, "type": tj}
 			var drop []string
 			if d.err == nil {
 				fd["type"], drop = unliftFieldType(d, depth+1, b, &f, fd["type"])

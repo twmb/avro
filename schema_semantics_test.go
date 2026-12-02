@@ -5666,6 +5666,203 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 		}
 	}
 
+	// Two hand-built copies of the fixed type F, one in each of the fields
+	// "a" and "b" of a record, or one in each of two CustomType Schema
+	// records under SchemaFor. Each copy has its own logical type or none, a
+	// field-level logicalType beside it or none, and is the field's type or
+	// its first non-null union branch. Beside every logical, own and lifted
+	// alike, a copy's own decimal can meet a field-level decimal that adds an
+	// explicit scale 0, or no scale. The oracle is each field parsed alone
+	// from text: two copies are one definition when they are written alike
+	// and their parses report the same logical type on F. Both producers must
+	// reject two copies that are not one definition, and otherwise build a
+	// schema where each field decodes as its text alone does.
+	type dupLogical struct {
+		label               string
+		ownAttrs, liftAttrs string
+		own, lift           map[string]any
+	}
+	var dupLogicals []dupLogical
+	for _, lg := range logicals {
+		dupLogicals = append(dupLogicals, dupLogical{lg.label, lg.attrs, lg.attrs, lg.written, lg.written})
+	}
+	d4 := `,"logicalType":"decimal","precision":4`
+	d4m := map[string]any{"logicalType": "decimal", "precision": int64(4)}
+	dupLogicals = append(dupLogicals,
+		dupLogical{"decimal-scale0", d4, d4 + `,"scale":0`, d4m, map[string]any{"logicalType": "decimal", "precision": int64(4), "scale": int64(0)}},
+		dupLogical{"decimal-noscale", d4, d4, d4m, d4m},
+	)
+	type dupA struct{ X int }
+	type dupB struct{ Y int }
+	type dupOuter struct {
+		A dupA
+		B dupB
+	}
+	type dupCopy struct {
+		own, lift, union bool
+	}
+	var dupCopies []dupCopy
+	for _, own := range []bool{false, true} {
+		for _, lift := range []bool{false, true} {
+			for _, union := range []bool{false, true} {
+				dupCopies = append(dupCopies, dupCopy{own, lift, union})
+			}
+		}
+	}
+	dupSame, dupConflict := 0, 0
+	for _, lg := range dupLogicals {
+		for _, u := range unders {
+			if !strings.HasPrefix(u.label, "fixed") {
+				continue
+			}
+			type built struct {
+				field avro.SchemaField
+				wire  []byte
+				want  any    // what the field alone decodes
+				lt    string // LogicalType/Precision/Scale its parse reports on F
+			}
+			build := func(c dupCopy) built {
+				def := u.bare
+				typ := avro.SchemaNode{Type: "fixed", Name: "F", Size: len(u.wire)}
+				if c.own {
+					def, typ.Props = u.obj(lg.ownAttrs), maps.Clone(lg.own)
+				}
+				f := avro.SchemaField{Name: "x", Type: typ}
+				wire, text := u.wire, def
+				if c.union {
+					f.Type = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, typ}}
+					wire, text = append([]byte{0x02}, wire...), `["null",`+def+`]`
+				}
+				if c.lift {
+					f.Props, text = maps.Clone(lg.lift), text+lg.liftAttrs
+				}
+				s := avrotest.MustParse(t, `{"type":"record","name":"T","fields":[{"name":"x","type":`+text+`}]}`)
+				var v any
+				if _, err := s.Decode(wire, &v); err != nil {
+					t.Fatalf("Decode %s: %v", s, err)
+				}
+				at := s.Root().Fields[0].Type
+				if c.union {
+					at = at.Branches[1]
+				}
+				return built{f, wire, v.(map[string]any)["x"], fmt.Sprintf("%q/%d/%d", at.LogicalType, at.Precision, at.Scale)}
+			}
+			for _, ca := range dupCopies {
+				for _, cb := range dupCopies {
+					a, b := build(ca), build(cb)
+					same := ca.own == cb.own && a.lt == b.lt
+					if same {
+						dupSame++
+					} else {
+						dupConflict++
+					}
+					t.Run(fmt.Sprintf("defined-twice/%s/%s/%+v/%+v", lg.label, u.label, ca, cb), func(t *testing.T) {
+						check := func(producer string, s *avro.Schema, err error, wantErr string, va, vb func(any) any) {
+							t.Helper()
+							if !same {
+								if err == nil || !strings.Contains(err.Error(), wantErr) {
+									t.Errorf("%s: want an error containing %q for two different definitions, got %v", producer, wantErr, err)
+								}
+								return
+							}
+							if err != nil {
+								t.Errorf("%s: %v", producer, err)
+								return
+							}
+							var v any
+							if _, err := s.Decode(slices.Concat(a.wire, b.wire), &v); err != nil {
+								t.Fatalf("%s: Decode: %v\n%s", producer, err, s)
+							}
+							if got := va(v); !reflect.DeepEqual(got, a.want) {
+								t.Errorf("%s: a decodes %#v; alone it decodes %#v\n%s", producer, got, a.want, s)
+							}
+							if got := vb(v); !reflect.DeepEqual(got, b.want) {
+								t.Errorf("%s: b decodes %#v; alone it decodes %#v\n%s", producer, got, b.want, s)
+							}
+						}
+						fa, fb := a.field, b.field
+						fa.Name, fb.Name = "a", "b"
+						rec := avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{fa, fb}}
+						s, err := rec.Schema()
+						check("Schema", s, err, "conflicting definitions", func(v any) any { return v.(map[string]any)["a"] }, func(v any) any { return v.(map[string]any)["b"] })
+
+						fa.Name, fb.Name = "u", "u"
+						ctA := avro.CustomType{GoType: reflect.TypeFor[dupA](), Schema: &avro.SchemaNode{Type: "record", Name: "CA", Fields: []avro.SchemaField{fa}}}
+						ctB := avro.CustomType{GoType: reflect.TypeFor[dupB](), Schema: &avro.SchemaNode{Type: "record", Name: "CB", Fields: []avro.SchemaField{fb}}}
+						sf, err := avro.SchemaFor[dupOuter](ctA, ctB)
+						if err == nil {
+							// The CustomTypes have no codec; the text decodes.
+							sf, err = avro.Parse(sf.String())
+						}
+						in := func(k string) func(any) any {
+							return func(v any) any { return v.(map[string]any)[k].(map[string]any)["u"] }
+						}
+						check("SchemaFor", sf, err, "two different definitions", in("A"), in("B"))
+					})
+				}
+			}
+		}
+	}
+	if dupSame < 500 || dupConflict < 500 {
+		t.Fatalf("defined-twice ran %d same and %d conflicting pairs; an axis collapsed", dupSame, dupConflict)
+	}
+
+	// A named type defined at field a, with a field-level logicalType beside
+	// it or beside ["null", type], and referenced at field b. Root().Schema()
+	// and Root().ExpandReferences().Schema() must build and decode as the
+	// original. ExpandReferences writes the definition at b too, with what
+	// Root reports at a, so the two copies are one definition.
+	for _, def := range []struct {
+		label, typ string
+		wire       []byte
+	}{
+		{"fixed", `{"type":"fixed","name":"Q","size":8}`, make([]byte, 8)},
+		{"record", `{"type":"record","name":"Q","fields":[{"name":"x","type":"int"}]}`, []byte{0x00}},
+		{"enum", `{"type":"enum","name":"Q","symbols":["A"]}`, []byte{0x00}},
+	} {
+		for _, attrs := range []string{
+			`,"logicalType":"decimal","precision":4,"scale":0`,
+			`,"logicalType":"decimal","precision":4`,
+			`,"logicalType":"decimal","precision":4,"scale":2`,
+			`,"logicalType":"uuid"`,
+			`,"logicalType":"x-tag"`,
+		} {
+			for _, union := range []bool{false, true} {
+				typ, aw := def.typ, def.wire
+				if union {
+					typ, aw = `["null",`+typ+`]`, append([]byte{0x02}, aw...)
+				}
+				src := `{"type":"record","name":"R","fields":[{"name":"a","type":` + typ + attrs + `},{"name":"b","type":"Q"}]}`
+				t.Run(fmt.Sprintf("lifted-referenced/%s/%s/union=%v", def.label, attrs, union), func(t *testing.T) {
+					s := avrotest.MustParse(t, src)
+					wire := slices.Concat(aw, def.wire)
+					var want any
+					if _, err := s.Decode(wire, &want); err != nil {
+						t.Fatalf("Decode: %v", err)
+					}
+					root := s.Root()
+					for _, p := range []struct {
+						label string
+						n     *avro.SchemaNode
+					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}} {
+						ps, err := p.n.Schema()
+						if err != nil {
+							t.Errorf("%s().Schema(): %v", p.label, err)
+							continue
+						}
+						var got any
+						if _, err := ps.Decode(wire, &got); err != nil {
+							t.Fatalf("%s: Decode: %v\n%s", p.label, err, ps)
+						}
+						if !reflect.DeepEqual(got, want) {
+							t.Errorf("%s: decodes %#v; the original decodes %#v\n%s", p.label, got, want, ps)
+						}
+					}
+				})
+			}
+		}
+	}
+
 	// A field-level logicalType beside a named-type reference, bare or
 	// wrapped, as the field's type or the first non-null union branch, lifts
 	// nothing: we ignore a logical type on a reference. Root reports a bare

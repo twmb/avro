@@ -1500,10 +1500,41 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		fields   []SchemaField
 		conflict bool
 	}
+	// Two decimal(4) copies of f, the first with a field-level decimal that
+	// gives scale 0, which both copies already have, or scale 2, which only
+	// the first then has.
+	dec := func() SchemaNode {
+		return SchemaNode{Type: "fixed", Name: "f", Size: 8, LogicalType: "decimal", Precision: 4}
+	}
+	liftScale := func(scale int64) map[string]any {
+		return map[string]any{"logicalType": "decimal", "precision": int64(4), "scale": scale}
+	}
 	rows := []row{{"fixed-size", []SchemaField{
 		{Name: "a", Type: SchemaNode{Type: "fixed", Name: "f", Size: 16}},
 		{Name: "b", Type: SchemaNode{Type: "fixed", Name: "f", Size: 8}}, // same name, different size
+	}, true}, {"decimal-lift-scale0", []SchemaField{
+		{Name: "a", Type: dec(), Props: liftScale(0)},
+		{Name: "b", Type: dec()},
+	}, false}, {"decimal-lift-scale2", []SchemaField{
+		{Name: "a", Type: dec(), Props: liftScale(2)},
+		{Name: "b", Type: dec()},
 	}, true}}
+	// Two copies of a record or enum Q: a logicalType beside one copy only
+	// gives that copy a logical type, while decimal precisions 4 and 6, which
+	// Root reports only on bytes or fixed, leave both copies alike.
+	for _, q := range []SchemaNode{
+		{Type: "record", Name: "Q", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "int"}}}},
+		{Type: "enum", Name: "Q", Symbols: []string{"A"}},
+	} {
+		decimal := func(p int64) map[string]any { return map[string]any{"logicalType": "decimal", "precision": p} }
+		rows = append(rows, row{q.Type + "-lift-one-copy", []SchemaField{
+			{Name: "a", Type: q, Props: map[string]any{"logicalType": "x-tag"}},
+			{Name: "b", Type: q},
+		}, true}, row{q.Type + "-lift-precision-4-vs-6", []SchemaField{
+			{Name: "a", Type: q, Props: decimal(4)},
+			{Name: "b", Type: q, Props: decimal(6)},
+		}, false})
+	}
 
 	ref, empty := SchemaNode{Type: "union"}, SchemaNode{Type: "union", Branches: []SchemaNode{}}
 	doc := func(typ, doc string) SchemaNode { return SchemaNode{Type: typ, Doc: doc} }
