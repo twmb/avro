@@ -196,11 +196,11 @@ func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
 }
 
 // skipValue skips an entire JSON value, such as the value of an unknown record
-// field. We accept
-// the same bare special-float tokens decodeJSONFloat does (NaN, Infinity,
-// -Infinity and their case variants), since fastavro writes them bare and
-// Java writes the quoted form the string arm already skips. Both paths share
-// isBareSpecialFloatStart and parseSpecialFloat, so they cannot drift.
+// field. We accept the same bare special-float tokens decodeJSONFloat does
+// (NaN, Infinity, -Infinity and their case variants), since fastavro before
+// 1.14.0 wrote them bare and Java writes the quoted form the string arm
+// already skips. Both paths share isBareSpecialFloatStart and
+// parseSpecialFloat, so they cannot drift.
 //
 // We validate the value's full grammar, not merely delimit it. A
 // delimit-only skip would be a second, lax JSON parser accepting input the
