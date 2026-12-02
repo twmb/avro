@@ -825,6 +825,11 @@ type aobject struct {
 	Scale     *int   `json:"scale,omitempty"`     // decimal logical type
 	Precision *int   `json:"precision,omitempty"` // decimal logical type
 
+	// scaleErr and precisionErr hold the shape error of a malformed scale or
+	// precision that the object's own logical type did not consume. A
+	// field-level decimal lifted onto the object reads them.
+	scaleErr, precisionErr error
+
 	extra map[string]any // non-reserved properties, populated by aobjectFromMap
 
 	// present records which structural and naming keys the parse arms

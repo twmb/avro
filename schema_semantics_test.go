@@ -6162,13 +6162,26 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 
 	// A type that writes its own value for a key the field-level lift also
 	// sets (a non-string logicalType, a malformed precision) keeps that value
-	// through a rebuild: the field's keys lift the same result back.
+	// through a rebuild: the field's keys lift the same result back. A
+	// malformed precision or scale that the lifted decimal reads from the
+	// type, where the field gives none, is a Parse error naming the key, as
+	// on the nested form.
 	for _, c := range []struct {
 		label, typ, attrs string
 		wire              []byte
+		reject            string // the key the Parse error names, "" to accept
 	}{
-		{"nonstring-logicalType", `{"type":"long","logicalType":5}`, `,"logicalType":"timestamp-millis"`, []byte{0x02}},
-		{"malformed-precision", `{"type":"bytes","precision":"x"}`, `,"logicalType":"decimal","precision":4`, []byte{0x02, 0x01}},
+		{"nonstring-logicalType", `{"type":"long","logicalType":5}`, `,"logicalType":"timestamp-millis"`, []byte{0x02}, ""},
+		{"malformed-precision", `{"type":"bytes","precision":"x"}`, `,"logicalType":"decimal","precision":4`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale-field-scale", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":2`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4`, nil, `"scale"`},
+		{"malformed-scale-fixed", `{"type":"fixed","name":"F","size":8,"scale":"x"}`, `,"logicalType":"decimal","precision":4`, nil, `"scale"`},
+		// A field scale of 0 is the scale an absent one gives, and Root
+		// cannot tell the two apart, so it rejects too.
+		{"field-scale0", `{"type":"bytes"}`, `,"logicalType":"decimal","precision":4,"scale":0`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale-field-scale0", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":0`, nil, `"scale"`},
+		{"malformed-scale-fixed-field-scale0", `{"type":"fixed","name":"F","size":8,"scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":0`, nil, `"scale"`},
+		{"malformed-precision-alone", `{"type":"bytes","precision":"x","scale":2}`, `,"logicalType":"decimal"`, nil, `"precision"`},
 	} {
 		for _, union := range []bool{false, true} {
 			t.Run(fmt.Sprintf("type-own-key/%s/union=%v", c.label, union), func(t *testing.T) {
@@ -6177,6 +6190,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 					typ, wire = `["null",`+typ+`]`, append([]byte{0x02}, wire...)
 				}
 				s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + c.attrs + `}]}`)
+				if c.reject != "" {
+					if err == nil || !strings.Contains(err.Error(), c.reject) {
+						t.Fatalf("Parse: %v; want an error naming %s", err, c.reject)
+					}
+					return
+				}
 				if err != nil {
 					t.Fatalf("Parse: %v", err)
 				}

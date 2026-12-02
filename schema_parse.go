@@ -172,11 +172,13 @@ func aobjectFromMap(m map[string]any, memo strayShapeMemo) (o *aobject, err erro
 		o.Logical = ls
 	}
 	// We consume and shape-validate precision and scale only on a decimal
-	// carrier; anywhere else a malformed value is only a prop.
+	// carrier; anywhere else a malformed value is only a prop, unless a
+	// field-level decimal lifts onto this object, which afieldFromAny checks.
 	if p, err := intPtrFrom(m, "scale"); err != nil {
 		if decimalConsumesPrecisionScale(o.Type, o.Logical) {
 			return nil, err
 		}
+		o.scaleErr = err
 	} else {
 		o.Scale = p
 	}
@@ -184,6 +186,7 @@ func aobjectFromMap(m map[string]any, memo strayShapeMemo) (o *aobject, err erro
 		if decimalConsumesPrecisionScale(o.Type, o.Logical) {
 			return nil, err
 		}
+		o.precisionErr = err
 	} else {
 		o.Precision = p
 	}
@@ -308,6 +311,20 @@ func afieldFromAny(v any, f *afield, memo strayShapeMemo) error {
 		}
 		if scaleErr != nil {
 			return fmt.Errorf("invalid record field %q: %w", "scale", scaleErr)
+		}
+		// The lifted decimal reads the type's own precision or scale where
+		// the field gives none, so a malformed one there rejects, as on the
+		// nested form. Otherwise a malformed scale would read as 0. A field
+		// scale of 0 rejects too: Root reports it as an absent scale, so the
+		// type's malformed one would decide what Schema builds from Root's
+		// node.
+		if t := f.liftTarget().object; t != nil {
+			if f.Precision == nil && t.precisionErr != nil {
+				return fmt.Errorf("invalid schema %q: %w", "precision", t.precisionErr)
+			}
+			if (f.Scale == nil || *f.Scale == 0) && t.scaleErr != nil {
+				return fmt.Errorf("invalid schema %q: %w", "scale", t.scaleErr)
+			}
 		}
 	}
 	f.liftFieldLogicalIntoType()
