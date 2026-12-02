@@ -867,19 +867,48 @@ func TestFieldLevelLogicalType_OneCricketeerRoundTrip(t *testing.T) {
 // consumers. Users wanting strict pre-parse validation add their own validator
 // pass.
 func TestFieldLevelLogicalType_MismatchSoftDrops(t *testing.T) {
-	cases := []string{
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"long","logicalType":"date"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"uuid"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"string","logicalType":"timestamp-millis"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"time-micros"}]}`,
-		`{"type":"record","name":"R","fields":[{"name":"x","type":"bytes","logicalType":"date"}]}`,
+	const arrayRecord = `{"type":"record","name":"array","fields":[{"name":"y","type":"int"}]}`
+	cases := []struct {
+		schema string
+		// wire, when set, is a record whose field "x" must decode as want.
+		wire []byte
+		want any
+	}{
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"long","logicalType":"date"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"uuid"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"string","logicalType":"timestamp-millis"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"int","logicalType":"time-micros"}]}`},
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":"bytes","logicalType":"date"}]}`},
 		// Union variant: same soft-drop through the union-lift path.
-		`{"type":"record","name":"R","fields":[{"name":"x","type":["null","long"],"logicalType":"date"}]}`,
+		{schema: `{"type":"record","name":"R","fields":[{"name":"x","type":["null","long"],"logicalType":"date"}]}`},
+		// A reference takes no lift, so a reference to a record named after
+		// a complex kind stays a reference rather than declaring that kind.
+		{
+			schema: `{"type":"record","name":"R","fields":[{"name":"a","type":` + arrayRecord + `},{"name":"x","type":"array","logicalType":"date"}]}`,
+			wire:   []byte{0x02, 0x04},
+			want:   map[string]any{"y": int32(2)},
+		},
+		{
+			schema: `{"type":"record","name":"R","fields":[{"name":"a","type":` + arrayRecord + `},{"name":"x","type":["null","array"],"logicalType":"date"}]}`,
+			wire:   []byte{0x02, 0x02, 0x04},
+			want:   map[string]any{"y": int32(2)},
+		},
 	}
-	for _, sch := range cases {
-		t.Run(sch, func(t *testing.T) {
-			if _, err := Parse(sch); err != nil {
-				t.Fatalf("expected soft-drop accept, got: %v\n  schema: %s", err, sch)
+	for _, c := range cases {
+		t.Run(c.schema, func(t *testing.T) {
+			s, err := Parse(c.schema)
+			if err != nil {
+				t.Fatalf("expected soft-drop accept, got: %v\n  schema: %s", err, c.schema)
+			}
+			if c.wire == nil {
+				return
+			}
+			var v map[string]any
+			if _, err := s.Decode(c.wire, &v); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+			if !reflect.DeepEqual(v["x"], c.want) {
+				t.Fatalf("field x decodes %#v, want %#v", v["x"], c.want)
 			}
 		})
 	}
@@ -1471,10 +1500,41 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		fields   []SchemaField
 		conflict bool
 	}
+	// Two decimal(4) copies of f, the first with a field-level decimal that
+	// gives scale 0, which both copies already have, or scale 2, which only
+	// the first then has.
+	dec := func() SchemaNode {
+		return SchemaNode{Type: "fixed", Name: "f", Size: 8, LogicalType: "decimal", Precision: 4}
+	}
+	liftScale := func(scale int64) map[string]any {
+		return map[string]any{"logicalType": "decimal", "precision": int64(4), "scale": scale}
+	}
 	rows := []row{{"fixed-size", []SchemaField{
 		{Name: "a", Type: SchemaNode{Type: "fixed", Name: "f", Size: 16}},
 		{Name: "b", Type: SchemaNode{Type: "fixed", Name: "f", Size: 8}}, // same name, different size
+	}, true}, {"decimal-lift-scale0", []SchemaField{
+		{Name: "a", Type: dec(), Props: liftScale(0)},
+		{Name: "b", Type: dec()},
+	}, false}, {"decimal-lift-scale2", []SchemaField{
+		{Name: "a", Type: dec(), Props: liftScale(2)},
+		{Name: "b", Type: dec()},
 	}, true}}
+	// Two copies of a record or enum Q: a logicalType beside one copy only
+	// gives that copy a logical type, while decimal precisions 4 and 6, which
+	// Root reports only on bytes or fixed, leave both copies alike.
+	for _, q := range []SchemaNode{
+		{Type: "record", Name: "Q", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "int"}}}},
+		{Type: "enum", Name: "Q", Symbols: []string{"A"}},
+	} {
+		decimal := func(p int64) map[string]any { return map[string]any{"logicalType": "decimal", "precision": p} }
+		rows = append(rows, row{q.Type + "-lift-one-copy", []SchemaField{
+			{Name: "a", Type: q, Props: map[string]any{"logicalType": "x-tag"}},
+			{Name: "b", Type: q},
+		}, true}, row{q.Type + "-lift-precision-4-vs-6", []SchemaField{
+			{Name: "a", Type: q, Props: decimal(4)},
+			{Name: "b", Type: q, Props: decimal(6)},
+		}, false})
+	}
 
 	ref, empty := SchemaNode{Type: "union"}, SchemaNode{Type: "union", Branches: []SchemaNode{}}
 	doc := func(typ, doc string) SchemaNode { return SchemaNode{Type: typ, Doc: doc} }
@@ -1677,12 +1737,10 @@ func TestMatrix_SchemaNodeSchemaDeepValueBounded(t *testing.T) {
 		}
 	})
 
-	// Sibling channel: SchemaFor embeds a hand-built CustomType.Schema via
-	// the same value walk (the bare, d==nil path). A deep value there must
-	// also terminate instead of crashing the process. The bare path
-	// truncates the over-deep value rather than erroring, mirroring the
-	// structural walk's documented bare-path behavior. So we assert only
-	// that it returns without a stack-overflow death. The
+	// Sibling channel: SchemaFor converts a hand-built CustomType.Schema
+	// through the same value walk. A deep value there must also terminate
+	// instead of crashing the process, so we assert only that SchemaFor
+	// returns without a stack-overflow death. The
 	// CustomType.Schema is embedded, and its value walk runs, only when a
 	// struct field matches the custom GoType: SchemaFor over a non-struct
 	// errors before any walk. So we use a struct field and a
@@ -1989,10 +2047,9 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 		})
 	}
 
-	// The bare path (SchemaFor's hand-built CustomType.Schema, walked via
-	// toJSON with d==nil) truncates over-budget subtrees rather than
-	// erroring. So the invariant is simply that it terminates instead of
-	// fanning out forever.
+	// SchemaFor converts a hand-built CustomType.Schema through the same
+	// walk. The invariant here is that it terminates instead of fanning out
+	// forever.
 	t.Run("schemafor-bare-path", func(t *testing.T) {
 		defer func() {
 			if r := recover(); r != nil {
@@ -2138,7 +2195,7 @@ func TestSchemaNodeUnmarshalablePropsErrors(t *testing.T) {
 
 // A fixed with a quoted-string size ("16", the spec [INTEGERS] form) must
 // surface Size in the metadata tree and round-trip through Root().Schema().
-// jsonNumericInt previously handled only numeric forms, so Root().Size was 0
+// Root's size read previously handled only numeric forms, so Root().Size was 0
 // and Root().Schema() failed "fixed is missing size". That is a Pattern-13b
 // metadata bug: Parse accepted the quoted size but no test read it back.
 func TestRegression_RootQuotedFixedSize(t *testing.T) {
@@ -2161,9 +2218,9 @@ func TestRegression_RootQuotedFixedSize(t *testing.T) {
 }
 
 // TestMatrix_SchemaNodeWalkBudgetBattery is the consolidated DoS battery for
-// the SchemaNode-to-JSON metadata walk. We reach it two ways: the public
-// SchemaNode.Schema() (dedup path, d != nil, errors), and the bare toJSON()
-// SchemaFor reaches via a hand-built CustomType.Schema (d == nil, truncates).
+// the SchemaNode-to-JSON metadata walk. SchemaNode.Schema() calls the walk,
+// as SchemaFor does for a hand-built CustomType.Schema, and the walk errors
+// when over budget.
 // The walk has three independently-unbounded axes, and a hand-built node
 // drives cost through every recursion point, fan-out point, and per-node
 // payload on each:
@@ -2337,6 +2394,33 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			})
 		})
 
+		// The same with a 1 MiB namespace that only Props supply, which is
+		// part of every reference's fullname. Beside a set Namespace, the
+		// Props namespace is neither written nor charged, so it builds.
+		refsTo := func(dup SchemaNode) (*Schema, error) {
+			fields := make([]SchemaField, refs)
+			for i := range fields {
+				fields[i] = SchemaField{Name: fmt.Sprintf("f%d", i), Type: dup}
+			}
+			return (&SchemaNode{Type: "record", Name: "Outer", Fields: fields}).Schema()
+		}
+		t.Run("props-namespace-via-dedup-references", func(t *testing.T) {
+			reject(t, wantBytes, func() (*Schema, error) {
+				return refsTo(SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": shared},
+					Fields: []SchemaField{{Name: "g", Type: SchemaNode{Type: "long"}}}})
+			})
+		})
+		t.Run("props-namespace-beside-namespace-builds", func(t *testing.T) {
+			s, err := refsTo(SchemaNode{Type: "record", Name: "R", Namespace: "a", Props: map[string]any{"namespace": shared},
+				Fields: []SchemaField{{Name: "g", Type: SchemaNode{Type: "long"}}}})
+			if err != nil {
+				t.Fatalf("an unwritten Props namespace beside a set Namespace should build, got %v", err)
+			}
+			if got := s.Root().Fields[0].Type.Namespace; got != "a" {
+				t.Fatalf("namespace = %.20q; want a", got)
+			}
+		})
+
 		// One shared symbols slice fanned across distinct-named enums:
 		// the node budget (slice elements) prunes the fan-out.
 		t.Run("symbols-slice-across-enums", func(t *testing.T) {
@@ -2416,10 +2500,9 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 		})
 	})
 
-	// The bare path (SchemaFor's hand-built CustomType.Schema, toJSON with
-	// d == nil) truncates over-budget output rather than erroring. So the
-	// invariant is that it terminates on every axis: no uncatchable stack
-	// overflow, no unbounded fan-out, no multi-GB marshal.
+	// SchemaFor converts a hand-built CustomType.Schema through the same
+	// walk. The invariant here is that it terminates on every axis: no
+	// uncatchable stack overflow, no unbounded fan-out, no multi-GB marshal.
 	t.Run("bare-path-terminates", func(t *testing.T) {
 		type recForCustom struct{ F int32 }
 		run := func(t *testing.T, sn *SchemaNode) {
@@ -2486,6 +2569,24 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			}
 			if _, err := (&SchemaNode{Type: "union", Branches: branches}).Schema(); err != nil {
 				t.Fatalf("a benign shared 1 KiB doc across 8 branches should build, got %v", err)
+			}
+		})
+		t.Run("lifted-type-own-logicalType", func(t *testing.T) {
+			// The type's own logicalType wins over the field's, and we charge
+			// it once, so a value over half the byte budget builds, whether
+			// only Props holds it or, as in a Root tree, LogicalType too.
+			own := strings.Repeat("l", maxSchemaJSONBytes/2+1<<10)
+			hand := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{
+				Name:  "f",
+				Type:  SchemaNode{Type: "long", Props: map[string]any{"logicalType": own}},
+				Props: map[string]any{"logicalType": "timestamp-millis"},
+			}}}
+			root := MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"long","logicalType":"` +
+				own + `"},"logicalType":"timestamp-millis"}]}`).Root()
+			for _, n := range []*SchemaNode{hand, root} {
+				if _, err := n.Schema(); err != nil {
+					t.Fatalf("a logicalType over half the byte budget should build, got %v", err)
+				}
 			}
 		})
 	})
@@ -3386,13 +3487,6 @@ var presenceOnlyFields = map[string]struct {
 		// emitter is what this cell tests.
 		src: `{"type":"record","name":"R","doc":"","fields":[]}`,
 		key: "doc",
-	},
-	"LogicalType": {
-		// logicalType rides on any kind, so a primitive carrying nothing
-		// but an empty one is exactly the node the shortcut collapses.
-		src:             `{"type":"int","logicalType":""}`,
-		key:             "logicalType",
-		reachesCollapse: true,
 	},
 	"Namespace": {
 		// "namespace":"" is the null-namespace escape, and it says

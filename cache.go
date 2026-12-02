@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -277,7 +278,7 @@ func collectTreeDefs(node any, ns string, visit func(fullname string, def any)) 
 		}
 		walkNodeChildren(v, ns, nodeChildScope(v, ns), nodeChildVisitor{
 			field: func(_ int, fo map[string]any, typeKey, scope string) {
-				collectTreeDefs(fo[typeKey], scope, visit)
+				collectTreeDefs(liftFieldLogicalOntoDef(fo, fo[typeKey]), scope, visit)
 			},
 			flatField: func(_ int, fo map[string]any, kind, scope string) {
 				collectTreeDefs(flatLiftTypeMap(fo, kind), scope, visit)
@@ -286,6 +287,42 @@ func collectTreeDefs(node any, ns string, visit func(fullname string, def any)) 
 			values: func(key, scope string) { collectTreeDefs(v[key], scope, visit) },
 		})
 	}
+}
+
+// liftFieldLogicalOntoDef returns tv, the type of the record field fo, with
+// a copy of the named-type definition that the field-level lift targets in
+// place of that definition, the lifted logicalType, precision, and scale
+// written on the copy. A later Parse splices a stored definition in place of
+// a reference, where nothing lifts, so the definition must carry the logical
+// type we encode and decode it with. When the field lifts nothing onto a
+// definition, we return tv as is.
+func liftFieldLogicalOntoDef(fo map[string]any, tv any) any {
+	branch, target, ok := fieldLogicalLift(fo, tv)
+	if !ok {
+		return tv
+	}
+	def, _ := tv.(map[string]any)
+	union, isUnion := tv.([]any)
+	if isUnion {
+		def, _ = union[branch].(map[string]any)
+	}
+	if typ, _ := def["type"].(string); !isNamedKind(typ) {
+		return tv
+	}
+	def = maps.Clone(def)
+	def["logicalType"] = target.Logical
+	if target.Precision != nil {
+		def["precision"] = *target.Precision
+	}
+	if target.Scale != nil {
+		def["scale"] = *target.Scale
+	}
+	if !isUnion {
+		return def
+	}
+	union = slices.Clone(union)
+	union[branch] = def
+	return union
 }
 
 // inlineTreeDefs replaces the first occurrence of each reference to a
@@ -401,7 +438,17 @@ func inlineNodeChildren(v map[string]any, ns string, defs map[string]any, seen, 
 			}
 		},
 		field: func(_ int, fo map[string]any, typeKey, scope string) {
+			_, _, lifted := fieldLogicalLift(fo, fo[typeKey])
 			fo[typeKey] = inlineTreeDefs(fo[typeKey], scope, defs, seen, inlined)
+			// A definition written in place of a reference, bare or wrapped,
+			// would take the field's logicalType, precision, and scale on
+			// parse, where the reference took nothing, so they go, as in
+			// unliftFieldType.
+			if _, _, ok := fieldLogicalLift(fo, fo[typeKey]); ok && !lifted {
+				delete(fo, "logicalType")
+				delete(fo, "precision")
+				delete(fo, "scale")
+			}
 		},
 		flatField: func(_ int, fo map[string]any, kind, scope string) {
 			if isNamedKind(kind) {

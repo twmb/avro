@@ -3598,7 +3598,7 @@ func TestMatrix_MetadataAPICoerceStringFloatDefault(t *testing.T) {
 // decodeJSONFloat's known-field dispatcher. Without it we crash the entire
 // decode at skipValue's consumeNumberBytes arm, which only accepts digit-led
 // tokens. The input that does it is a record produced by Java's JsonEncoder or
-// fastavro's allow-NaN dumps, with a bare NaN in a writer-only field. Invalid
+// by fastavro before 1.14.0, with a bare NaN in a writer-only field. Invalid
 // bare tokens still error via parseSpecialFloat's exact-match gate, the
 // same strictness as Java's JsonParser.
 func TestMatrix_SkipValueBareSpecialFloat(t *testing.T) {
@@ -17858,10 +17858,10 @@ func TestDifferentialFastavro(t *testing.T) {
 //   - Reject-parity: both must reject the same malformed or unrepresentable
 //     inputs (a bare value against a tagged-union reader, JSON null against a
 //     union with no null branch, lowercase "nan", trailing content).
-//   - Calibration: documented divergences pinned at fastavro's observed
-//     verdict (1.12.2) so an upgrade flips the cell and forces a deliberate
-//     recalibration. fastavro emits a bare NaN where we emit the quoted Java
-//     form, and its json_reader returns our quoted "NaN" as a plain string.
+//   - Calibration: fastavro's observed verdicts (1.14.0) pinned so an
+//     upgrade flips the cell and forces a deliberate recalibration. fastavro
+//     emits the quoted NaN we emit and reads it back as a float NaN, and it
+//     writes the bare empty-name union envelope we write.
 // ---------------------------------------------------------------------------
 
 func TestDifferentialFastavroJSON(t *testing.T) {
@@ -17994,9 +17994,9 @@ func TestDifferentialFastavroJSON(t *testing.T) {
 	})
 
 	t.Run("special float spelling calibration", func(t *testing.T) {
-		// We emit the quoted Java JsonEncoder form by default; fastavro
-		// emits the bare Python json.dumps(allow_nan=True) token. A
-		// documented divergence, pinned at both engines' observed output.
+		// We emit the quoted Java JsonEncoder form by default, and fastavro
+		// 1.14.0 emits the same quoted "NaN" (earlier releases wrote the
+		// bare Python token). Pinned at both engines' observed output.
 		got := twmbJSON(t, `"double"`, math.NaN())
 		if got != `"NaN"` {
 			t.Errorf("twmb NaN spelling: %s, want quoted \"NaN\"", got)
@@ -18006,21 +18006,24 @@ func TestDifferentialFastavroJSON(t *testing.T) {
 		if !resp.OK {
 			t.Fatalf("fastavro json_writer NaN: %s", resp.Err)
 		}
-		if resp.JSON != "NaN" {
-			t.Errorf("fastavro NaN spelling: %q, want bare NaN (recalibrate the parseSpecialFloat docstring if fastavro changed)", resp.JSON)
+		if resp.JSON != `"NaN"` {
+			t.Errorf("fastavro NaN spelling: %q, want quoted \"NaN\" (recalibrate the skipValue docstring if fastavro changed)", resp.JSON)
 		}
-		// We read fastavro's bare token, the lenient accept the bare-token
-		// arm of decodeJSONFloat documents.
 		var f float64
 		if err := avro.MustParse(`"double"`).DecodeJSON([]byte(resp.JSON), &f); err != nil || !math.IsNaN(f) {
-			t.Errorf("twmb DecodeJSON of fastavro bare NaN: %v %v", f, err)
+			t.Errorf("twmb DecodeJSON of fastavro NaN: %v %v", f, err)
 		}
-		// fastavro reads our quoted form as a plain string: it applies
-		// no float validation on JSON read (observed 1.12.2; the quoted
-		// convention is Java's, not fastavro's). Calibration pin.
+		// We still read the bare token older fastavro releases wrote, the
+		// lenient accept the bare-token arm of decodeJSONFloat documents.
+		if err := avro.MustParse(`"double"`).DecodeJSON([]byte(`NaN`), &f); err != nil || !math.IsNaN(f) {
+			t.Errorf("twmb DecodeJSON of a bare NaN: %v %v", f, err)
+		}
+		// fastavro 1.14.0 reads our quoted form as a float NaN, which the
+		// oracle cannot send back as strict JSON, so it reports the read as
+		// not representable. Calibration pin.
 		read := o.call(oracleJob{Op: "jsonread", Schema: json.RawMessage(`"double"`), JSON: got})
-		if !read.OK || len(read.Values) != 1 || fmt.Sprint(read.Values[0]) != "NaN" {
-			t.Errorf("fastavro json_read of quoted NaN: ok=%v values=%v err=%s (recalibrate: fastavro may have added float validation)",
+		if read.OK || !strings.Contains(read.Err, "not JSON compliant: nan") {
+			t.Errorf("fastavro json_read of quoted NaN: ok=%v values=%v err=%s (recalibrate: 1.14.0 read it as a float NaN)",
 				read.OK, read.Values, read.Err)
 		}
 	})
@@ -18080,11 +18083,10 @@ func TestDifferentialFastavroJSON(t *testing.T) {
 		}
 
 		// Calibration: the bare empty-name class ("" fullname). We emit
-		// and round-trip `{"":"A"}`. fastavro's json_writer cannot produce
-		// the envelope (observed 1.12.2: "No key was set", the falsy
-		// fullname never becoming the key) while its json_reader accepts
-		// the "" key, so our emission stays fastavro-readable. An upgrade
-		// that makes the write succeed flips this pin; recalibrate then.
+		// and round-trip `{"":"A"}`. fastavro 1.14.0's json_writer writes
+		// the same envelope (1.12.2 errored with "No key was set"), and its
+		// json_reader accepts the "" key. An upgrade that changes either
+		// flips this pin; recalibrate then.
 		bare := `["null",{"type":"enum","name":"","symbols":["A","B"]}]`
 		bs, err := avro.Parse(bare, avro.WithLaxNames(acceptAll))
 		if err != nil {
@@ -18099,8 +18101,8 @@ func TestDifferentialFastavroJSON(t *testing.T) {
 		}
 		bwrite := o.call(oracleJob{Op: "jsonwrite", Schema: json.RawMessage(bare),
 			Value: json.RawMessage(`"A"`)})
-		if bwrite.OK {
-			t.Errorf("fastavro json_writer wrote the bare empty-name envelope %q (recalibrate: 1.12.2 errored)", bwrite.JSON)
+		if !bwrite.OK || compact(t, bwrite.JSON) != compact(t, string(bgot)) {
+			t.Errorf("fastavro json_writer of the bare empty-name envelope: ok=%v json=%q err=%s, want %s (recalibrate: 1.14.0 wrote it)", bwrite.OK, bwrite.JSON, bwrite.Err, bgot)
 		}
 		bread := o.call(oracleJob{Op: "jsonread", Schema: json.RawMessage(bare), JSON: string(bgot)})
 		if !bread.OK || len(bread.Values) != 1 || fmt.Sprint(bread.Values[0]) != "A" {

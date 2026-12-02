@@ -83,6 +83,16 @@ func (skipUnknown) opt() {}
 // to skip.
 func SkipUnknown() Opt { return skipUnknown{} }
 
+type rejectUnknownKeys struct{}
+
+func (rejectUnknownKeys) opt() {}
+
+// RejectUnknownKeys makes [Schema.DecodeJSON] return an error for a JSON
+// object key that names no field of its record, where by default we skip the
+// key. A key matches a field by the field's name or one of its aliases. Map
+// keys are data, not field names, so maps are unaffected.
+func RejectUnknownKeys() Opt { return rejectUnknownKeys{} }
+
 type aliasInput struct{}
 
 func (aliasInput) opt() {}
@@ -144,6 +154,7 @@ type optConfig struct {
 	tagLogical  bool
 	linkedin    bool
 	skipUnknown bool
+	rejectKeys  bool
 	alias       bool
 	// inDefault is above zero while the JSON encoder writes a field's
 	// default; appendAvroJSONUnion reads it. Every encode builds its own
@@ -163,6 +174,8 @@ func parseOpts(opts []Opt) optConfig {
 			cfg.linkedin = true
 		case skipUnknown:
 			cfg.skipUnknown = true
+		case rejectUnknownKeys:
+			cfg.rejectKeys = true
 		case aliasInput:
 			cfg.alias = true
 		}
@@ -248,8 +261,9 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	sl.tagLogicalTypes = cfg.tagLogical
 	sl.skipUnknown = cfg.skipUnknown
 	ctx := &jsonDecoder{
-		scanner: jsonScanner{data: src},
-		slab:    sl,
+		scanner:    jsonScanner{data: src},
+		slab:       sl,
+		rejectKeys: cfg.rejectKeys,
 	}
 	// A nil pointer that v points at, and that the decode allocates before
 	// its value fails, stays nil.
@@ -286,8 +300,15 @@ func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) e
 	// writer's branch choice: bare, the re-encode would re-derive the branch
 	// by first match and rewrite branch identity whenever a later branch's
 	// value also satisfies an earlier one.
+	//
+	// src is in the writer's shape, so RejectUnknownKeys judges its keys
+	// against the writer's records.
+	interOpts := []Opt{TaggedUnions()}
+	if parseOpts(opts).rejectKeys {
+		interOpts = append(interOpts, RejectUnknownKeys())
+	}
 	var inter any
-	if err := w.DecodeJSON(src, &inter, TaggedUnions()); err != nil {
+	if err := w.DecodeJSON(src, &inter, interOpts...); err != nil {
 		return err
 	}
 	wb, err := w.Encode(inter)

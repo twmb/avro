@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc64"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -116,7 +117,8 @@ type censusAttr struct {
 	// false means defined there, or covered by a dedicated net.
 	fieldLevel bool
 	// surfaced asserts kind-specific as-written surfacing on the metadata
-	// node for censusCaptured cells; nil means the key surfaces nowhere.
+	// node for censusCaptured cells, where nil means the key appears
+	// nowhere, and any further metadata check for censusProps cells.
 	surfaced func(t *testing.T, n *avro.SchemaNode, when string)
 	// propsVal is the normalized Props value expected for censusProps and
 	// field-level cells.
@@ -355,15 +357,17 @@ func censusAttrs() []censusAttr {
 		},
 		{
 			// A recognized logical on a kind it is not valid for soft-drops
-			// off the wire codec (raw encoding), but the metadata keeps the
-			// as-written spelling. date is defined on int only.
+			// off the wire codec (raw encoding). The metadata keeps the
+			// as-written spelling in Props and in LogicalType. date is
+			// defined on int only.
 			key: "logicalType", val: constVal(`"date"`),
 			verdict: func(kind string) censusVerdict {
 				if kind == "int" {
 					return censusSkip
 				}
-				return censusCaptured
+				return censusProps
 			},
+			propsVal: "date",
 			// Field-level logicalType is the #33 lift family, netted by the
 			// feature-by-walker harness's field-logical rows.
 			fieldLevel: false,
@@ -532,6 +536,9 @@ func TestMatrix_AttributePlacementCensus(t *testing.T) {
 					want := map[string]any{attr.key: attr.propsValue(kind)}
 					if !reflect.DeepEqual(root.Props, want) {
 						t.Errorf("Props = %#v; want %#v", root.Props, want)
+					}
+					if attr.surfaced != nil {
+						attr.surfaced(t, root, "parsed")
 					}
 				} else {
 					if _, ok := root.Props[attr.key]; ok {
@@ -1966,8 +1973,8 @@ func reservedDupRows() []reservedDupRow {
 			c("stray", `{"type":"int","aliases":["a"]`, `}`, int32(1), "int", ""),
 			c("binding", `{"type":"record","name":"RecA","aliases":["AA"],"fields":[]`, `}`, map[string]any{}, "record", "RecA"),
 		}, []string{`["b"]`, `[1]`, `12`}},
-		// type and logicalType are consumed on every kind, so the carrier
-		// axis has a single (universal) value.
+		// type and logicalType are read on every kind, so the carrier axis
+		// has a single (universal) value.
 		{"type", []reservedDupCarrier{
 			c("binding", `{"type":"int"`, `}`, int32(1), "int", ""),
 		}, []string{`"long"`, `12`, `[1]`}},
@@ -2076,6 +2083,12 @@ func TestMatrix_ReservedKeyDuplicateSpellings(t *testing.T) {
 		variant := strings.ToUpper(row.key)
 		for _, carrier := range row.carriers {
 			t.Run(row.key+"/"+carrier.label+"/exact-only", func(t *testing.T) {
+				if row.key == "logicalType" {
+					// Props holds logicalType as written, beside the
+					// LogicalType we parse from it.
+					checkReservedDupCell(t, carrier.build(""), carrier, "logicalType", "date", "")
+					return
+				}
 				checkReservedDupCell(t, carrier.build(""), carrier, "", nil, row.key)
 			})
 			for _, body := range row.bodies {
@@ -2627,8 +2640,8 @@ func TestDifferentialFastavroReservedExactCase(t *testing.T) {
 // not consume is a plain custom property. We consume precision/scale as
 // decimal parameters exactly when the node is a recognized decimal carrier,
 // meaning logicalType "decimal" on bytes or fixed, where the parser
-// validates them. Every other placement carries them in Props, matching the
-// field level and both references (fastavro 1.12.2 executed 9/9 accepts).
+// validates them. Every placement carries them in Props as written, matching
+// the field level and both references (fastavro 1.12.2 executed 9/9 accepts).
 // Java's LogicalTypes.fromSchemaImpl returns null when logicalType is absent,
 // so precision is never consulted (LogicalTypes.java:127-130).
 //
@@ -2654,8 +2667,8 @@ func TestMatrix_StrayPrecisionScaleParses(t *testing.T) {
 		props map[string]any
 	}{
 		{"int-precision", `{"type":"int","precision":3}`, map[string]any{"precision": int64(3)}},
-		{"uuid-string-precision", `{"type":"string","logicalType":"uuid","precision":3}`, map[string]any{"precision": int64(3)}},
-		{"timestamp-long-precision", `{"type":"long","logicalType":"timestamp-millis","precision":3}`, map[string]any{"precision": int64(3)}},
+		{"uuid-string-precision", `{"type":"string","logicalType":"uuid","precision":3}`, map[string]any{"logicalType": "uuid", "precision": int64(3)}},
+		{"timestamp-long-precision", `{"type":"long","logicalType":"timestamp-millis","precision":3}`, map[string]any{"logicalType": "timestamp-millis", "precision": int64(3)}},
 		{"record-precision", `{"type":"record","name":"R","precision":3,"fields":[{"name":"a","type":"int"}]}`, map[string]any{"precision": int64(3)}},
 		{"fixed-precision", `{"type":"fixed","name":"F","size":4,"precision":3}`, map[string]any{"precision": int64(3)}},
 		{"array-scale", `{"type":"array","items":"int","scale":1}`, map[string]any{"scale": int64(1)}},
@@ -2698,23 +2711,24 @@ func TestMatrix_BogusLogicalStrayKeysSurfaceAsProps(t *testing.T) {
 		{
 			"decimal-on-int",
 			`{"type":"int","logicalType":"decimal","precision":3}`,
-			want{0, 0, map[string]any{"precision": int64(3)}},
+			want{0, 0, map[string]any{"logicalType": "decimal", "precision": int64(3)}},
 		},
 		{
 			"decimal-on-int-unvalidated-value",
 			`{"type":"int","logicalType":"decimal","precision":-5}`,
-			want{0, 0, map[string]any{"precision": int64(-5)}},
+			want{0, 0, map[string]any{"logicalType": "decimal", "precision": int64(-5)}},
 		},
 		{
 			"unknown-logical-on-int",
 			`{"type":"int","logicalType":"myLogical","precision":3}`,
-			want{0, 0, map[string]any{"precision": int64(3)}},
+			want{0, 0, map[string]any{"logicalType": "myLogical", "precision": int64(3)}},
 		},
 		{
-			// Control: the recognized decimal carrier keeps consuming.
+			// Control: the recognized decimal carrier keeps consuming into
+			// Precision/Scale, and Props holds the keys as written.
 			"decimal-on-bytes-consumed",
 			`{"type":"bytes","logicalType":"decimal","precision":2,"scale":1}`,
-			want{2, 1, nil},
+			want{2, 1, map[string]any{"logicalType": "decimal", "precision": int64(2), "scale": int64(1)}},
 		},
 	}
 	for _, c := range cases {
@@ -2754,7 +2768,7 @@ func TestMatrix_BogusLogicalStrayKeysSurfaceAsProps(t *testing.T) {
 		if ref.Precision != 0 {
 			t.Errorf("reference node consumed stray precision into Precision=%d; want 0", ref.Precision)
 		}
-		wantProps := map[string]any{"precision": int64(3)}
+		wantProps := map[string]any{"logicalType": "decimal", "precision": int64(3)}
 		if !reflect.DeepEqual(ref.Props, wantProps) {
 			t.Errorf("reference node Props = %#v; want %#v", ref.Props, wantProps)
 		}
@@ -2808,7 +2822,7 @@ func TestMatrix_BogusLogicalStrayKeysSurfaceAsProps(t *testing.T) {
 		if sawPrecision != 0 || sawScale != 0 {
 			t.Errorf("callback saw Precision=%d/Scale=%d; want 0/0 (Props-only)", sawPrecision, sawScale)
 		}
-		wantProps := map[string]any{"precision": int64(3)}
+		wantProps := map[string]any{"logicalType": "decimal", "precision": int64(3)}
 		if !reflect.DeepEqual(sawProps, wantProps) {
 			t.Errorf("callback saw Props = %#v; want %#v", sawProps, wantProps)
 		}
@@ -3281,50 +3295,63 @@ func strayPSParamsProps(params [][2]any, body string) map[string]any {
 	return m
 }
 
+// reportedLogical is the LogicalType the metadata reports for the cell: the
+// logicalType as written.
+func (c strayPSCell) reportedLogical() string {
+	logical, _ := strayPSAttrs(c.placement, c.kind)
+	return logical
+}
+
 // assertRouting checks the Props-vs-Precision/Scale routing on the surfaced
-// metadata of s for the cell.
+// metadata of s for the cell. Props holds every attribute as written,
+// LogicalType holds the logicalType as written, and Precision and Scale hold
+// a decimal's parameters on bytes or fixed.
 func (c strayPSCell) assertRouting(t *testing.T, s *avro.Schema, when string) {
 	t.Helper()
 	logical, params := strayPSAttrs(c.placement, c.kind)
 	root := s.Root()
-	if c.level == "type" {
-		if c.consumed() {
-			if root.Precision != 2 || root.Scale != 1 {
-				t.Errorf("%s: consumed cell Precision/Scale = %d/%d; want 2/1", when, root.Precision, root.Scale)
-			}
-			if len(root.Props) != 0 {
-				t.Errorf("%s: consumed cell Props = %#v; want empty", when, root.Props)
-			}
-		} else {
-			if root.Precision != 0 || root.Scale != 0 {
-				t.Errorf("%s: stray keys consumed into Precision/Scale = %d/%d; want 0/0", when, root.Precision, root.Scale)
-			}
-			if want := strayPSParamsProps(params, c.body); !reflect.DeepEqual(root.Props, want) {
-				t.Errorf("%s: Props = %#v; want %#v", when, root.Props, want)
-			}
-			if root.LogicalType != logical {
-				t.Errorf("%s: LogicalType = %q; want as-written %q", when, root.LogicalType, logical)
-			}
-		}
-		return
-	}
-	// Field levels (plain and union-typed): every attribute stays in the
-	// field's Props as written, the wire lift being a codec concession never
-	// extended into the metadata API. The field's type node, the concrete type
-	// or the union node, never consumes them.
-	f := root.Fields[0]
 	want := strayPSParamsProps(params, c.body)
 	if logical != "" {
 		want["logicalType"] = logical
 	}
+	wantP, wantS := 0, 0
+	if c.consumed() {
+		wantP, wantS = 2, 1
+	}
+	if c.level == "type" {
+		if root.Precision != wantP || root.Scale != wantS {
+			t.Errorf("%s: Precision/Scale = %d/%d; want %d/%d", when, root.Precision, root.Scale, wantP, wantS)
+		}
+		if !reflect.DeepEqual(root.Props, want) {
+			t.Errorf("%s: Props = %#v; want %#v", when, root.Props, want)
+		}
+		if root.LogicalType != c.reportedLogical() {
+			t.Errorf("%s: LogicalType = %q; want %q", when, root.LogicalType, c.reportedLogical())
+		}
+		return
+	}
+	// Field levels (plain and union-typed): every attribute stays in the
+	// field's Props as written. The lift's target, the concrete type or the
+	// union's first non-null branch, reports the logical type the lift puts
+	// there, and no type node's Props gains the field's keys.
+	f := root.Fields[0]
 	if !reflect.DeepEqual(f.Props, want) {
 		t.Errorf("%s: field Props = %#v; want %#v", when, f.Props, want)
 	}
-	if f.Type.Precision != 0 || f.Type.Scale != 0 {
-		t.Errorf("%s: field's type node Precision/Scale = %d/%d; want 0/0", when, f.Type.Precision, f.Type.Scale)
+	target := &f.Type
+	if c.level == "union-field" {
+		target = &f.Type.Branches[1]
+		if f.Type.LogicalType != "" || f.Type.Precision != 0 || f.Type.Scale != 0 || len(f.Type.Props) != 0 {
+			t.Errorf("%s: union node LogicalType/Precision/Scale/Props = %q/%d/%d/%#v; want empty", when,
+				f.Type.LogicalType, f.Type.Precision, f.Type.Scale, f.Type.Props)
+		}
 	}
-	if len(f.Type.Props) != 0 {
-		t.Errorf("%s: field's type node Props = %#v; want empty", when, f.Type.Props)
+	if target.LogicalType != c.reportedLogical() || target.Precision != wantP || target.Scale != wantS {
+		t.Errorf("%s: lift target LogicalType/Precision/Scale = %q/%d/%d; want %q/%d/%d", when,
+			target.LogicalType, target.Precision, target.Scale, c.reportedLogical(), wantP, wantS)
+	}
+	if len(target.Props) != 0 {
+		t.Errorf("%s: lift target Props = %#v; want empty", when, target.Props)
 	}
 }
 
@@ -4974,12 +5001,13 @@ func TestMatrix_NonStringLogicalTypeInert(t *testing.T) {
 // TestMatrix_LogicalTypeValueTypes crosses the logicalType attribute's
 // value type (valid string / unknown string / numeric / null) with its
 // placement (type object, record field object). The routing it asserts:
-// a valid string activates the logical (LogicalType field, wire codec
-// engaged). An unknown string is inert but still surfaces as-written on
-// LogicalType. A non-string is inert and rides in Props (type level) or
-// SchemaField.Props (field level) verbatim, exactly like a custom
-// property. It never activates a codec, so the wire bytes match the
-// logical-free twin. Root().Schema() rebuilds preserve every form.
+// every value is in Props (type level) or SchemaField.Props (field level)
+// as written. A valid string also activates the logical (LogicalType field,
+// wire codec engaged), and an unknown string is inert but appears as written
+// on LogicalType. A non-string is inert, like a custom property. It never
+// activates a codec, so the wire bytes match the logical-free twin. At the
+// field level, the field's type reports what the lift puts there.
+// Root().Schema() rebuilds preserve every form.
 func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 	t.Parallel()
 
@@ -4987,12 +5015,12 @@ func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 		name      string
 		val       string // raw JSON for the logicalType value
 		wantField string // expected SchemaNode.LogicalType
-		wantProps any    // expected Props["logicalType"] (nil = absent)
+		wantProps any    // expected Props["logicalType"]
 		wireInert bool   // int encode must match the logical-free twin
 	}
 	cells := []cell{
-		{"valid_string", `"date"`, "date", nil, false},
-		{"unknown_string", `"not-a-logical"`, "not-a-logical", nil, true},
+		{"valid_string", `"date"`, "date", "date", false},
+		{"unknown_string", `"not-a-logical"`, "not-a-logical", "not-a-logical", true},
 		{"numeric", `123`, "", int64(123), true},
 		{"null", `null`, "", nil, true}, // Props stores JSON null as Go nil
 	}
@@ -5004,17 +5032,12 @@ func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 			if n.LogicalType != c.wantField {
 				t.Errorf("LogicalType = %q, want %q", n.LogicalType, c.wantField)
 			}
-			if c.wantField == "" {
-				// Inert non-string: Props carries the raw value verbatim.
-				got, ok := n.Props["logicalType"]
-				if !ok {
-					t.Fatalf("non-string logicalType not in Props: %#v", n.Props)
-				}
-				if !reflect.DeepEqual(got, c.wantProps) {
-					t.Errorf("Props[logicalType] = %#v, want %#v", got, c.wantProps)
-				}
-			} else if _, ok := n.Props["logicalType"]; ok {
-				t.Errorf("string logicalType leaked into Props: %#v", n.Props)
+			got, ok := n.Props["logicalType"]
+			if !ok {
+				t.Fatalf("logicalType not in Props: %#v", n.Props)
+			}
+			if !reflect.DeepEqual(got, c.wantProps) {
+				t.Errorf("Props[logicalType] = %#v, want %#v", got, c.wantProps)
 			}
 			if c.wireInert {
 				// The logical must not engage any codec: the wire image of a
@@ -5032,38 +5055,1180 @@ func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 					t.Errorf("inert logicalType changed wire bytes: %x vs %x", got, want)
 				}
 			}
-			// The rebuild preserves the attribute (on LogicalType or Props).
+			// The rebuild preserves the attribute on LogicalType and Props.
 			rb := avrotest.MustNodeSchema(t, n)
 			rn := rb.Root()
 			if rn.LogicalType != c.wantField {
 				t.Errorf("rebuild LogicalType = %q, want %q", rn.LogicalType, c.wantField)
 			}
-			if c.wantField == "" {
-				got, ok := rn.Props["logicalType"]
-				if !ok {
-					t.Errorf("rebuild dropped the inert logicalType from Props: %#v", rn.Props)
-				} else if !reflect.DeepEqual(got, c.wantProps) {
-					t.Errorf("rebuild Props[logicalType] = %#v, want %#v", got, c.wantProps)
-				}
+			if got, ok := rn.Props["logicalType"]; !ok {
+				t.Errorf("rebuild dropped logicalType from Props: %#v", rn.Props)
+			} else if !reflect.DeepEqual(got, c.wantProps) {
+				t.Errorf("rebuild Props[logicalType] = %#v, want %#v", got, c.wantProps)
 			}
 		})
 		t.Run("field_level_"+c.name, func(t *testing.T) {
 			s := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[{"name":"f","type":"int","logicalType":`+c.val+`}]}`)
 			f := s.Root().Fields[0]
-			// Field-level logicalType always rides in SchemaField.Props
-			// as-written on the metadata surface (the wire-side lift onto
-			// the field's type is a separate, string-only concession). A
-			// non-string spelling takes the identical Props route and lifts
-			// nothing, so the field's type node stays a plain int.
-			if c.wantField == "" && c.wantProps != nil {
-				if got := f.Props["logicalType"]; !reflect.DeepEqual(got, c.wantProps) {
-					t.Errorf("field Props[logicalType] = %#v, want %#v", got, c.wantProps)
-				}
+			// A field-level logicalType is always in SchemaField.Props as
+			// written. The lift onto the field's type is string-only, so a
+			// non-string spelling lifts nothing and the type stays a plain
+			// int, and a string reports on the type's LogicalType.
+			if got, ok := f.Props["logicalType"]; !ok || !reflect.DeepEqual(got, c.wantProps) {
+				t.Errorf("field Props[logicalType] = %#v (present %v), want %#v", got, ok, c.wantProps)
 			}
-			if c.wantField == "" && f.Type.LogicalType != "" {
-				t.Errorf("non-string field logicalType lifted onto the type: %q", f.Type.LogicalType)
+			if f.Type.LogicalType != c.wantField {
+				t.Errorf("field type LogicalType = %q, want %q", f.Type.LogicalType, c.wantField)
+			}
+			if len(f.Type.Props) != 0 {
+				t.Errorf("field type Props = %#v, want empty", f.Type.Props)
 			}
 		})
+	}
+}
+
+// TestMatrix_RootLogicalTypeReporting crosses every spec logical type, an
+// unknown name, and a non-string value with the underlying type (fits and does
+// not fit), the placement (nested on the type, field-level, nested on a union
+// branch, field-level beside a union, and the flat field form), and the depth
+// (flat, recursive, diamond). The independent oracle is the spec's table of
+// which logical fits which type. Root must report LogicalType as written,
+// Precision and Scale only for a decimal on bytes or fixed, OkLogicalType by
+// the spec's table, and every attribute in Props where it was written.
+// Root().Schema() must rebuild the same metadata and the same codec, and the
+// field's type node, converted alone, must decode like the field.
+func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
+	type under struct {
+		label string
+		bare  string                    // the type as a bare JSON value
+		obj   func(attrs string) string // the type as an object carrying attrs
+		wire  []byte                    // one value of the type
+		flat  string                    // the flat field form's type keys, "" if none
+	}
+	prim := func(kind string, wire ...byte) under {
+		return under{kind, strconv.Quote(kind), func(a string) string { return `{"type":` + strconv.Quote(kind) + a + `}` }, wire, ""}
+	}
+	fixed := func(n int) under {
+		return under{
+			fmt.Sprintf("fixed%d", n),
+			fmt.Sprintf(`{"type":"fixed","name":"F","size":%d}`, n),
+			func(a string) string { return fmt.Sprintf(`{"type":"fixed","name":"F","size":%d%s}`, n, a) },
+			make([]byte, n), // zero, which every logical on a fixed accepts
+			fmt.Sprintf(`"type":"fixed","size":%d`, n),
+		}
+	}
+	uuidText := "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+	unders := []under{
+		prim("int", 0x02),
+		prim("long", 0x02),
+		prim("double", 0, 0, 0, 0, 0, 0, 0, 0),
+		prim("string", append([]byte{byte(2 * len(uuidText))}, uuidText...)...),
+		// Two zero bytes: zero as a decimal, and as a big-decimal an empty
+		// unscaled value with scale zero.
+		prim("bytes", 0x04, 0x00, 0x00),
+		fixed(4),
+		fixed(12),
+		fixed(16),
+		{"array", `{"type":"array","items":"int"}`,
+			func(a string) string { return `{"type":"array","items":"int"` + a + `}` },
+			[]byte{0x02, 0x02, 0x00}, `"type":"array","items":"int"`},
+	}
+
+	// fits is the spec's table: the underlying types each logical annotates.
+	fits := map[string][]string{
+		"decimal":                {"bytes", "fixed4", "fixed12", "fixed16"},
+		"big-decimal":            {"bytes"},
+		"uuid":                   {"string", "fixed16"},
+		"date":                   {"int"},
+		"time-millis":            {"int"},
+		"time-micros":            {"long"},
+		"timestamp-millis":       {"long"},
+		"timestamp-micros":       {"long"},
+		"timestamp-nanos":        {"long"},
+		"local-timestamp-millis": {"long"},
+		"local-timestamp-micros": {"long"},
+		"local-timestamp-nanos":  {"long"},
+		"duration":               {"fixed12"},
+	}
+	type logical struct {
+		label   string
+		attrs   string         // JSON attributes, each with a leading comma
+		written map[string]any // attrs as Props holds them
+		name    string         // the string name, "" for a non-string value
+	}
+	var logicals []logical
+	for name := range fits {
+		lg := logical{name, `,"logicalType":` + strconv.Quote(name), map[string]any{"logicalType": name}, name}
+		if name == "decimal" {
+			lg.attrs += `,"precision":4,"scale":2`
+			lg.written["precision"], lg.written["scale"] = int64(4), int64(2)
+		}
+		logicals = append(logicals, lg)
+	}
+	logicals = append(logicals,
+		logical{"unknown", `,"logicalType":"map"`, map[string]any{"logicalType": "map"}, "map"},
+		logical{"non-string", `,"logicalType":7`, map[string]any{"logicalType": int64(7)}, ""},
+	)
+	slices.SortFunc(logicals, func(a, b logical) int { return strings.Compare(a.label, b.label) })
+
+	// want is the oracle's verdict for the logical on the underlying type:
+	// LogicalType as written, and ok when the spec's table has the logical
+	// fit the type. A decimal fits bytes and fixed, the only types that
+	// carry its precision and scale.
+	want := func(lg logical, u under) (lt string, precision, scale int, ok bool) {
+		known, isKnown := fits[lg.name]
+		ok = isKnown && slices.Contains(known, u.label)
+		if ok && lg.name == "decimal" {
+			return lg.name, 4, 2, true
+		}
+		return lg.name, 0, 0, ok
+	}
+
+	type placement struct {
+		label   string
+		field   func(lg logical, u under) string // the field "f" as JSON
+		union   bool                             // the type is ["null", T], the value in branch 1
+		onField bool                             // the attrs are written on the field
+	}
+	placements := []placement{
+		{"nested", func(lg logical, u under) string {
+			return `{"name":"f","type":` + u.obj(lg.attrs) + `}`
+		}, false, false},
+		{"field-level", func(lg logical, u under) string {
+			return `{"name":"f","type":` + u.bare + lg.attrs + `}`
+		}, false, true},
+		{"union-branch", func(lg logical, u under) string {
+			return `{"name":"f","type":["null",` + u.obj(lg.attrs) + `]}`
+		}, true, false},
+		{"field-level-union", func(lg logical, u under) string {
+			return `{"name":"f","type":["null",` + u.bare + `]` + lg.attrs + `}`
+		}, true, true},
+		{"flat-form", func(lg logical, u under) string {
+			return `{"name":"f",` + u.flat + lg.attrs + `}`
+		}, false, false},
+	}
+
+	type depth struct {
+		label  string
+		schema func(field string) string
+		wire   func(fw []byte) []byte
+		at     func(root *avro.SchemaNode) *avro.SchemaField
+	}
+	depths := []depth{
+		{"flat",
+			func(f string) string { return `{"type":"record","name":"Host","fields":[` + f + `]}` },
+			func(fw []byte) []byte { return fw },
+			func(r *avro.SchemaNode) *avro.SchemaField { return &r.Fields[0] }},
+		{"recursive",
+			func(f string) string {
+				return `{"type":"record","name":"Node","fields":[` + f + `,{"name":"next","type":["null","Node"]}]}`
+			},
+			// Through the cycle: a node, then its next node, then null.
+			func(fw []byte) []byte { return slices.Concat(fw, []byte{0x02}, fw, []byte{0x00}) },
+			func(r *avro.SchemaNode) *avro.SchemaField { return &r.Fields[0] }},
+		{"diamond",
+			func(f string) string {
+				return `{"type":"record","name":"Top","fields":[{"name":"a","type":{"type":"record","name":"Shared","fields":[` +
+					f + `]}},{"name":"b","type":"Shared"}]}`
+			},
+			func(fw []byte) []byte { return slices.Concat(fw, fw) },
+			func(r *avro.SchemaNode) *avro.SchemaField { return &r.Fields[0].Type.Fields[0] }},
+	}
+
+	cells, namedViews := 0, 0
+	for _, lg := range logicals {
+		for _, u := range unders {
+			for _, pl := range placements {
+				if pl.label == "flat-form" && u.flat == "" {
+					continue // the flat form needs a complex kind's defining key
+				}
+				for _, dp := range depths {
+					cells++
+					t.Run(lg.label+"/"+u.label+"/"+pl.label+"/"+dp.label, func(t *testing.T) {
+						src := dp.schema(pl.field(lg, u))
+						fw := u.wire
+						if pl.union {
+							fw = append([]byte{0x02}, fw...)
+						}
+						wire := dp.wire(fw)
+						s, err := avro.Parse(src)
+						if err != nil {
+							t.Fatalf("Parse: %v\n%s", err, src)
+						}
+						wantLT, wantP, wantS, wantOK := want(lg, u)
+
+						check := func(when string, root *avro.SchemaNode) {
+							t.Helper()
+							f := dp.at(root)
+							target := &f.Type
+							if pl.union {
+								target = &f.Type.Branches[1]
+								if un := f.Type; un.LogicalType != "" || un.Precision != 0 || un.Scale != 0 || len(un.Props) != 0 {
+									t.Errorf("%s: the union node carries %q/%d/%d/%v; want nothing", when, un.LogicalType, un.Precision, un.Scale, un.Props)
+								}
+							}
+							if target.LogicalType != wantLT || target.Precision != wantP || target.Scale != wantS {
+								t.Errorf("%s: target LogicalType/Precision/Scale = %q/%d/%d; want %q/%d/%d",
+									when, target.LogicalType, target.Precision, target.Scale, wantLT, wantP, wantS)
+							}
+							// OkLogicalType, on the node, on a hand-built copy
+							// of what it reports, and on a hand-built node
+							// with the attributes only in Props, which Schema
+							// writes the same way.
+							hand := avro.SchemaNode{Type: target.Type, Size: target.Size, LogicalType: target.LogicalType, Precision: target.Precision, Scale: target.Scale}
+							handProps := avro.SchemaNode{Type: target.Type, Size: target.Size, Props: lg.written}
+							if target.OkLogicalType() != wantOK || hand.OkLogicalType() != wantOK || handProps.OkLogicalType() != wantOK {
+								t.Errorf("%s: OkLogicalType = %v, hand-built %v, from Props %v; want %v",
+									when, target.OkLogicalType(), hand.OkLogicalType(), handProps.OkLogicalType(), wantOK)
+							}
+							wantTypeProps, wantFieldProps := lg.written, map[string]any(nil)
+							if pl.onField {
+								wantTypeProps, wantFieldProps = nil, lg.written
+							}
+							if !reflect.DeepEqual(target.Props, wantTypeProps) && (len(target.Props) != 0 || len(wantTypeProps) != 0) {
+								t.Errorf("%s: target Props = %#v; want %#v", when, target.Props, wantTypeProps)
+							}
+							if !reflect.DeepEqual(f.Props, wantFieldProps) && (len(f.Props) != 0 || len(wantFieldProps) != 0) {
+								t.Errorf("%s: field Props = %#v; want %#v", when, f.Props, wantFieldProps)
+							}
+						}
+
+						root := s.Root()
+						check("Root", root)
+						check("ExpandReferences", root.ExpandReferences())
+						rb, err := root.Schema()
+						if err != nil {
+							t.Fatalf("Root().Schema(): %v", err)
+						}
+						check("rebuild", rb.Root())
+						if !bytes.Equal(rb.Canonical(), s.Canonical()) {
+							t.Errorf("rebuild changed Canonical:\n got %s\nwant %s", rb.Canonical(), s.Canonical())
+						}
+
+						// The same codec: both decode the sample alike,
+						// and both encode the decoded value to the same
+						// bytes.
+						var v, rv any
+						if _, err := s.Decode(wire, &v); err != nil {
+							t.Fatalf("Decode: %v", err)
+						}
+						if _, err := rb.Decode(wire, &rv); err != nil {
+							t.Fatalf("rebuild Decode: %v", err)
+						}
+						if !reflect.DeepEqual(v, rv) {
+							t.Errorf("rebuild decodes %#v; original %#v", rv, v)
+						}
+						enc, err := s.Encode(v)
+						if err != nil {
+							t.Fatalf("Encode: %v", err)
+						}
+						if renc, err := rb.Encode(v); err != nil || !bytes.Equal(renc, enc) {
+							t.Errorf("rebuild encodes %x, %v; original %x", renc, err, enc)
+						}
+
+						// The field's type alone decodes like the field.
+						ft, err := dp.at(root).Type.Schema()
+						if err != nil {
+							t.Fatalf("field type Schema(): %v", err)
+						}
+						var fv, ev any
+						rec := v.(map[string]any)
+						if dp.label == "diamond" {
+							rec = rec["a"].(map[string]any)
+						}
+						fv = rec["f"]
+						if _, err := ft.Decode(fw, &ev); err != nil {
+							t.Fatalf("field type Decode: %v", err)
+						}
+						if !reflect.DeepEqual(fv, ev) {
+							t.Errorf("the field's type alone decodes %#v; the field decodes %#v", ev, fv)
+						}
+
+						// A CustomType callback sees the target as Root reports
+						// it, with a wildcard CustomType and with one naming
+						// the cell's logical type. Only the wildcard is sure
+						// to run on the target.
+						kind := strings.TrimRight(u.label, "0123456789")
+						ctNames := []string{""}
+						if lg.name != "" {
+							ctNames = append(ctNames, lg.name)
+						}
+						for _, ctName := range ctNames {
+							var seen, gotOK bool
+							var gotLT string
+							var gotP, gotS int
+							ct := avro.CustomType{
+								LogicalType: ctName,
+								Decode: func(v any, n *avro.SchemaNode) (any, error) {
+									if n.Type == kind {
+										seen, gotLT, gotP, gotS, gotOK = true, n.LogicalType, n.Precision, n.Scale, n.OkLogicalType()
+									}
+									return v, nil
+								},
+							}
+							cs, err := avro.Parse(src, ct)
+							if err != nil {
+								t.Fatalf("Parse with CustomType %q: %v", ctName, err)
+							}
+							var cv any
+							if _, err := cs.Decode(wire, &cv); err != nil {
+								t.Fatalf("Decode with CustomType %q: %v", ctName, err)
+							}
+							if !seen {
+								if ctName == "" {
+									t.Errorf("the wildcard callback never saw the %s node", kind)
+								}
+								continue
+							}
+							if ctName != "" {
+								namedViews++
+							}
+							if gotLT != wantLT || gotP != wantP || gotS != wantS || gotOK != wantOK {
+								t.Errorf("CustomType %q callback LogicalType/Precision/Scale/OkLogicalType = %q/%d/%d/%v; want %q/%d/%d/%v",
+									ctName, gotLT, gotP, gotS, gotOK, wantLT, wantP, wantS, wantOK)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+	if cells < 1500 {
+		t.Fatalf("only %d cells ran; an axis collapsed", cells)
+	}
+	if namedViews < cells/2 {
+		t.Fatalf("a CustomType naming the logical type saw the target in only %d of %d cells; that axis collapsed", namedViews, cells)
+	}
+
+	// A node you edit: a set LogicalType, Precision, or Scale wins over the
+	// same key in Props.
+	for _, lg := range logicals {
+		for _, u := range unders {
+			wantLT, wantP, wantS, wantOK := want(lg, u)
+			if !wantOK {
+				continue
+			}
+			t.Run("edited/"+lg.label+"/"+u.label, func(t *testing.T) {
+				rn := avro.MustParse(u.obj("")).Root()
+				rn.LogicalType, rn.Precision, rn.Scale = lg.name, wantP, wantS
+				rn.Props = map[string]any{"logicalType": "bogus", "precision": int64(99), "scale": int64(98)}
+				s, err := rn.Schema()
+				if err != nil {
+					t.Fatalf("Schema(): %v", err)
+				}
+				back := s.Root()
+				if back.LogicalType != wantLT || back.Precision != wantP || back.Scale != wantS {
+					t.Errorf("edited LogicalType/Precision/Scale came back %q/%d/%d; want %q/%d/%d",
+						back.LogicalType, back.Precision, back.Scale, wantLT, wantP, wantS)
+				}
+				wantProps := map[string]any{"logicalType": lg.name, "precision": int64(99), "scale": int64(98)}
+				if wantP != 0 {
+					wantProps["precision"], wantProps["scale"] = int64(wantP), int64(wantS)
+				}
+				if !reflect.DeepEqual(back.Props, wantProps) {
+					t.Errorf("edited Props came back %#v; want %#v", back.Props, wantProps)
+				}
+			})
+		}
+	}
+
+	// A node you build by hand, in a record field "f": the logical type on
+	// the type, in its fields or only in its Props, or in the field's Props
+	// beside the type or beside ["null", type], in a record in the null
+	// namespace or in "n.s". In the "bound" rows, the type's fields set every
+	// key its kind binds and the field sets its doc, aliases, and order,
+	// while the Props of each hold a different value for every one of those
+	// keys and its type and name. In the "supplied" rows, the fields leave
+	// those keys unset and Props supply them, a fixed's namespace included.
+	// In both, the type's Props hold a key no kind binds. A key the fields
+	// set decides, and Props supply the rest: Schema must build what the same
+	// schema parsed from text builds, OkLogicalType must give the spec's
+	// verdict, and the unbound key must survive.
+	handCells := 0
+	for _, lg := range logicals {
+		for _, u := range unders {
+			kind := strings.TrimRight(u.label, "0123456789")
+			wantLT, wantP, wantS, wantOK := want(lg, u)
+			for _, pl := range []string{"type-fields", "type-props", "field-level", "field-level-union"} {
+				if pl == "type-fields" && lg.name == "" {
+					continue // LogicalType holds only a string
+				}
+				for _, mode := range []string{"none", "bound", "supplied"} {
+					for _, recNS := range []string{"", "n.s"} {
+						handCells++
+						t.Run(fmt.Sprintf("hand-built/%s/%s/%s/%s/ns=%s", lg.label, u.label, pl, mode, recNS), func(t *testing.T) {
+							typ := avro.SchemaNode{Type: kind}
+							switch kind {
+							case "fixed":
+								typ.Name, typ.Size = "F", len(u.wire)
+							case "array":
+								typ.Items = &avro.SchemaNode{Type: "int"}
+							}
+							other := "string"
+							if kind == "string" {
+								other = "int"
+							}
+							field := avro.SchemaField{Name: "f"}
+							typAttrs, fieldAttrs := "", ""
+							switch mode {
+							case "none":
+								if kind == "fixed" && recNS != "" {
+									typAttrs = `,"namespace":""` // Namespace "" is the null namespace
+								}
+							case "bound":
+								typ.Doc, typAttrs = "D", `,"doc":"D"`
+								typ.Props = map[string]any{"type": other, "doc": "d", "order": "descending"}
+								switch kind {
+								case "fixed":
+									typ.Namespace, typ.Aliases = "n.s", []string{"A"}
+									typAttrs += `,"namespace":"n.s","aliases":["A"]`
+									maps.Copy(typ.Props, map[string]any{"name": "G", "namespace": "x.y", "aliases": []any{"Z"}, "size": int64(3)})
+								case "array":
+									typ.Props["items"] = "string"
+								}
+								field.Doc, field.Aliases, field.Order = "FD", []string{"fa"}, "ascending"
+								fieldAttrs = `,"doc":"FD","aliases":["fa"],"order":"ascending"`
+								field.Props = map[string]any{"type": other, "name": "g", "doc": "d", "aliases": []any{"z"}, "order": "descending"}
+							case "supplied":
+								typ.Props, typAttrs = map[string]any{"doc": "d", "order": "descending"}, `,"doc":"d"`
+								if kind == "fixed" {
+									typ.Props["namespace"], typ.Props["aliases"] = "x.y", []any{"Z"}
+									typAttrs += `,"namespace":"x.y","aliases":["Z"]`
+								}
+								field.Props = map[string]any{"doc": "d", "aliases": []any{"z"}, "order": "descending"}
+								fieldAttrs = `,"doc":"d","aliases":["z"],"order":"descending"`
+							}
+							bare := u.bare
+							if typAttrs != "" {
+								bare = u.obj(typAttrs)
+							}
+							field.Type = typ
+							var typText string
+							switch pl {
+							case "type-fields":
+								field.Type.LogicalType = lg.name
+								if lg.name == "decimal" {
+									field.Type.Precision, field.Type.Scale = 4, 2
+								}
+								if mode == "bound" {
+									field.Type.Props["logicalType"], field.Type.Props["precision"], field.Type.Props["scale"] = "bogus", int64(99), int64(98)
+								}
+								typText = u.obj(typAttrs + lg.attrs)
+							case "type-props":
+								if field.Type.Props == nil {
+									field.Type.Props = map[string]any{}
+								}
+								maps.Copy(field.Type.Props, lg.written)
+								typText = u.obj(typAttrs + lg.attrs)
+							case "field-level", "field-level-union":
+								if field.Props == nil {
+									field.Props = map[string]any{}
+								}
+								maps.Copy(field.Props, lg.written)
+								typText = bare + lg.attrs
+								if pl == "field-level-union" {
+									field.Type = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, field.Type}}
+									typText = `["null",` + bare + `]` + lg.attrs
+								}
+							}
+							typText += fieldAttrs
+							wire := u.wire
+							pick := func(n avro.SchemaNode) avro.SchemaNode { return n }
+							if pl == "field-level-union" {
+								wire = append([]byte{0x02}, wire...)
+								pick = func(n avro.SchemaNode) avro.SchemaNode {
+									if len(n.Branches) != 2 {
+										t.Fatalf("the field's type is %q with %d branches; want [null, %s]", n.Type, len(n.Branches), kind)
+									}
+									return n.Branches[1]
+								}
+							}
+							if strings.HasPrefix(pl, "type-") && field.Type.OkLogicalType() != wantOK {
+								t.Errorf("hand-built OkLogicalType = %v; want %v", field.Type.OkLogicalType(), wantOK)
+							}
+							rec := avro.SchemaNode{Type: "record", Name: "R", Namespace: recNS, Fields: []avro.SchemaField{field}}
+							s, err := rec.Schema()
+							if err != nil {
+								t.Fatalf("Schema(): %v", err)
+							}
+							twin := avrotest.MustParse(t, `{"type":"record","name":"R","namespace":"`+recNS+`","fields":[{"name":"f","type":`+typText+`}]}`)
+							if !bytes.Equal(s.Canonical(), twin.Canonical()) {
+								t.Errorf("Schema() built\n%s\nthe text builds\n%s", s, twin)
+							}
+							var v, tv any
+							if _, err := s.Decode(wire, &v); err != nil {
+								t.Fatalf("Decode: %v\n%s", err, s)
+							}
+							if _, err := twin.Decode(wire, &tv); err != nil {
+								t.Fatalf("twin Decode: %v", err)
+							}
+							if !reflect.DeepEqual(v, tv) {
+								t.Errorf("decodes %#v; the text decodes %#v\n%s", v, tv, s)
+							}
+							gf, tf := s.Root().Fields[0], twin.Root().Fields[0]
+							if gf.Name != tf.Name || gf.Doc != tf.Doc || !slices.Equal(gf.Aliases, tf.Aliases) || gf.Order != tf.Order || gf.HasDefault != tf.HasDefault {
+								t.Errorf("field = %q/%q/%v/%q/%v; the text gives %q/%q/%v/%q/%v\n%s",
+									gf.Name, gf.Doc, gf.Aliases, gf.Order, gf.HasDefault, tf.Name, tf.Doc, tf.Aliases, tf.Order, tf.HasDefault, s)
+							}
+							g, tt := pick(gf.Type), pick(tf.Type)
+							if g.Type != tt.Type || g.Name != tt.Name || g.Namespace != tt.Namespace || g.Size != tt.Size ||
+								g.Doc != tt.Doc || !slices.Equal(g.Aliases, tt.Aliases) {
+								t.Errorf("type = %q/%q/%q/%d/%q/%v; the text gives %q/%q/%q/%d/%q/%v\n%s",
+									g.Type, g.Name, g.Namespace, g.Size, g.Doc, g.Aliases, tt.Type, tt.Name, tt.Namespace, tt.Size, tt.Doc, tt.Aliases, s)
+							}
+							if g.LogicalType != wantLT || g.Precision != wantP || g.Scale != wantS || g.OkLogicalType() != wantOK {
+								t.Errorf("type reports %q/%d/%d/%v; want %q/%d/%d/%v\n%s",
+									g.LogicalType, g.Precision, g.Scale, g.OkLogicalType(), wantLT, wantP, wantS, wantOK, s)
+							}
+							if mode != "none" && g.Props["order"] != "descending" {
+								t.Errorf("type Props = %#v; want the unbound order kept\n%s", g.Props, s)
+							}
+						})
+					}
+				}
+			}
+		}
+	}
+	if handCells < 500 {
+		t.Fatalf("only %d hand-built cells ran; an axis collapsed", handCells)
+	}
+
+	// A hand-built named record R whose namespace comes from its Namespace
+	// field, only from its Props, or from its Namespace "a.b" over Props
+	// "x.y". R holds a named type G at fields g and h: g defines G, and Schema
+	// writes h as a reference. G is in the null namespace, in its own
+	// Namespace "c.d" over Props "z.w", or in "c.d" only from its Props. A
+	// namespace that Props supply acts as the node's namespace: it scopes the
+	// node's children and is part of every fullname Schema writes. The same
+	// schema written as text is the oracle. A Props namespace that is not a
+	// string supplies nothing: Schema writes it rather than the null
+	// namespace's "" escape, and the parse rejects it.
+	for _, parent := range []struct {
+		label, ns string // ns is the namespace R ends up in
+		node      avro.SchemaNode
+	}{
+		{"field", "x.y", avro.SchemaNode{Type: "record", Name: "R", Namespace: "x.y"}},
+		{"props", "x.y", avro.SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": "x.y"}}},
+		{"field-over-props", "a.b", avro.SchemaNode{Type: "record", Name: "R", Namespace: "a.b", Props: map[string]any{"namespace": "x.y"}}},
+	} {
+		for _, child := range []struct {
+			label, body string // G's text after its name and namespace
+			node        avro.SchemaNode
+			wire        []byte
+		}{
+			{"fixed", `"type":"fixed","size":4`, avro.SchemaNode{Type: "fixed", Name: "G", Size: 4}, make([]byte, 4)},
+			{"enum", `"type":"enum","symbols":["A"]`, avro.SchemaNode{Type: "enum", Name: "G", Symbols: []string{"A"}}, []byte{0x00}},
+			{"record", `"type":"record","fields":[{"name":"x","type":"int"}]`,
+				avro.SchemaNode{Type: "record", Name: "G", Fields: []avro.SchemaField{{Name: "x", Type: avro.SchemaNode{Type: "int"}}}}, []byte{0x00}},
+		} {
+			for _, cns := range []string{"null", "field", "props", "props-nonstring"} {
+				t.Run(fmt.Sprintf("hand-built-scope/%s/%s/%s", parent.label, child.label, cns), func(t *testing.T) {
+					g, ns, full := child.node, "", "G"
+					switch cns {
+					case "field":
+						g.Namespace, ns, full = "c.d", "c.d", "c.d.G"
+						g.Props = map[string]any{"namespace": "z.w"} // the field wins
+					case "props":
+						g.Props, ns, full = map[string]any{"namespace": "c.d"}, "c.d", "c.d.G"
+					case "props-nonstring":
+						g.Props = map[string]any{"namespace": int64(5)}
+					}
+					rec := parent.node
+					rec.Fields = []avro.SchemaField{{Name: "g", Type: g}, {Name: "h", Type: g}}
+					s, err := rec.Schema()
+					if cns == "props-nonstring" {
+						if want := `"namespace" must be a JSON string`; err == nil || !strings.Contains(err.Error(), want) {
+							t.Fatalf("Schema(): %v; want an error containing %s", err, want)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("Schema(): %v", err)
+					}
+					twin := avrotest.MustParse(t, `{"type":"record","name":"R","namespace":"`+parent.ns+`","fields":[{"name":"g","type":{"name":"G","namespace":"`+
+						ns+`",`+child.body+`}},{"name":"h","type":"`+full+`"}]}`)
+					if !bytes.Equal(s.Canonical(), twin.Canonical()) {
+						t.Errorf("Schema() built\n%s\nthe text builds\n%s", s.Canonical(), twin.Canonical())
+					}
+					wire := slices.Concat(child.wire, child.wire)
+					var v, tv any
+					if _, err := s.Decode(wire, &v); err != nil {
+						t.Fatalf("Decode: %v\n%s", err, s)
+					}
+					if _, err := twin.Decode(wire, &tv); err != nil {
+						t.Fatalf("twin Decode: %v", err)
+					}
+					if !reflect.DeepEqual(v, tv) {
+						t.Errorf("decodes %#v; the text decodes %#v\n%s", v, tv, s)
+					}
+				})
+			}
+		}
+	}
+
+	// Two hand-built copies of the fixed type F, one in each of the fields
+	// "a" and "b" of a record, or one in each of two CustomType Schema
+	// records under SchemaFor. Each copy has its own logical type or none, a
+	// field-level logicalType beside it or none, and is the field's type or
+	// its first non-null union branch. Beside every logical, own and lifted
+	// alike, a copy's own decimal can meet a field-level decimal that adds an
+	// explicit scale 0, or no scale. The oracle is each field parsed alone
+	// from text: two copies are one definition when they are written alike
+	// and their parses report the same logical type on F. Both producers must
+	// reject two copies that are not one definition, and otherwise build a
+	// schema where each field decodes as its text alone does.
+	type dupLogical struct {
+		label               string
+		ownAttrs, liftAttrs string
+		own, lift           map[string]any
+	}
+	var dupLogicals []dupLogical
+	for _, lg := range logicals {
+		dupLogicals = append(dupLogicals, dupLogical{lg.label, lg.attrs, lg.attrs, lg.written, lg.written})
+	}
+	d4 := `,"logicalType":"decimal","precision":4`
+	d4m := map[string]any{"logicalType": "decimal", "precision": int64(4)}
+	dupLogicals = append(dupLogicals,
+		dupLogical{"decimal-scale0", d4, d4 + `,"scale":0`, d4m, map[string]any{"logicalType": "decimal", "precision": int64(4), "scale": int64(0)}},
+		dupLogical{"decimal-noscale", d4, d4, d4m, d4m},
+	)
+	type dupA struct{ X int }
+	type dupB struct{ Y int }
+	type dupOuter struct {
+		A dupA
+		B dupB
+	}
+	type dupCopy struct {
+		own, lift, union bool
+	}
+	var dupCopies []dupCopy
+	for _, own := range []bool{false, true} {
+		for _, lift := range []bool{false, true} {
+			for _, union := range []bool{false, true} {
+				dupCopies = append(dupCopies, dupCopy{own, lift, union})
+			}
+		}
+	}
+	dupSame, dupConflict := 0, 0
+	for _, lg := range dupLogicals {
+		for _, u := range unders {
+			if !strings.HasPrefix(u.label, "fixed") {
+				continue
+			}
+			type built struct {
+				field avro.SchemaField
+				wire  []byte
+				want  any    // what the field alone decodes
+				lt    string // LogicalType/Precision/Scale its parse reports on F
+			}
+			build := func(c dupCopy) built {
+				def := u.bare
+				typ := avro.SchemaNode{Type: "fixed", Name: "F", Size: len(u.wire)}
+				if c.own {
+					def, typ.Props = u.obj(lg.ownAttrs), maps.Clone(lg.own)
+				}
+				f := avro.SchemaField{Name: "x", Type: typ}
+				wire, text := u.wire, def
+				if c.union {
+					f.Type = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, typ}}
+					wire, text = append([]byte{0x02}, wire...), `["null",`+def+`]`
+				}
+				if c.lift {
+					f.Props, text = maps.Clone(lg.lift), text+lg.liftAttrs
+				}
+				s := avrotest.MustParse(t, `{"type":"record","name":"T","fields":[{"name":"x","type":`+text+`}]}`)
+				var v any
+				if _, err := s.Decode(wire, &v); err != nil {
+					t.Fatalf("Decode %s: %v", s, err)
+				}
+				at := s.Root().Fields[0].Type
+				if c.union {
+					at = at.Branches[1]
+				}
+				return built{f, wire, v.(map[string]any)["x"], fmt.Sprintf("%q/%d/%d", at.LogicalType, at.Precision, at.Scale)}
+			}
+			for _, ca := range dupCopies {
+				for _, cb := range dupCopies {
+					a, b := build(ca), build(cb)
+					same := ca.own == cb.own && a.lt == b.lt
+					if same {
+						dupSame++
+					} else {
+						dupConflict++
+					}
+					t.Run(fmt.Sprintf("defined-twice/%s/%s/%+v/%+v", lg.label, u.label, ca, cb), func(t *testing.T) {
+						check := func(producer string, s *avro.Schema, err error, wantErr string, va, vb func(any) any) {
+							t.Helper()
+							if !same {
+								if err == nil || !strings.Contains(err.Error(), wantErr) {
+									t.Errorf("%s: want an error containing %q for two different definitions, got %v", producer, wantErr, err)
+								}
+								return
+							}
+							if err != nil {
+								t.Errorf("%s: %v", producer, err)
+								return
+							}
+							var v any
+							if _, err := s.Decode(slices.Concat(a.wire, b.wire), &v); err != nil {
+								t.Fatalf("%s: Decode: %v\n%s", producer, err, s)
+							}
+							if got := va(v); !reflect.DeepEqual(got, a.want) {
+								t.Errorf("%s: a decodes %#v; alone it decodes %#v\n%s", producer, got, a.want, s)
+							}
+							if got := vb(v); !reflect.DeepEqual(got, b.want) {
+								t.Errorf("%s: b decodes %#v; alone it decodes %#v\n%s", producer, got, b.want, s)
+							}
+						}
+						fa, fb := a.field, b.field
+						fa.Name, fb.Name = "a", "b"
+						rec := avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{fa, fb}}
+						s, err := rec.Schema()
+						check("Schema", s, err, "conflicting definitions", func(v any) any { return v.(map[string]any)["a"] }, func(v any) any { return v.(map[string]any)["b"] })
+
+						fa.Name, fb.Name = "u", "u"
+						ctA := avro.CustomType{GoType: reflect.TypeFor[dupA](), Schema: &avro.SchemaNode{Type: "record", Name: "CA", Fields: []avro.SchemaField{fa}}}
+						ctB := avro.CustomType{GoType: reflect.TypeFor[dupB](), Schema: &avro.SchemaNode{Type: "record", Name: "CB", Fields: []avro.SchemaField{fb}}}
+						sf, err := avro.SchemaFor[dupOuter](ctA, ctB)
+						if err == nil {
+							// The CustomTypes have no codec; the text decodes.
+							sf, err = avro.Parse(sf.String())
+						}
+						in := func(k string) func(any) any {
+							return func(v any) any { return v.(map[string]any)[k].(map[string]any)["u"] }
+						}
+						check("SchemaFor", sf, err, "two different definitions", in("A"), in("B"))
+					})
+				}
+			}
+		}
+	}
+	if dupSame < 500 || dupConflict < 500 {
+		t.Fatalf("defined-twice ran %d same and %d conflicting pairs; an axis collapsed", dupSame, dupConflict)
+	}
+
+	// A named type defined at field a, with a field-level logicalType beside
+	// it or beside ["null", type], and referenced at field b. Root().Schema()
+	// and Root().ExpandReferences().Schema() must build and decode as the
+	// original. ExpandReferences writes the definition at b too, with what
+	// Root reports at a, so the two copies are one definition.
+	for _, def := range []struct {
+		label, typ string
+		wire       []byte
+	}{
+		{"fixed", `{"type":"fixed","name":"Q","size":8}`, make([]byte, 8)},
+		{"record", `{"type":"record","name":"Q","fields":[{"name":"x","type":"int"}]}`, []byte{0x00}},
+		{"enum", `{"type":"enum","name":"Q","symbols":["A"]}`, []byte{0x00}},
+	} {
+		for _, attrs := range []string{
+			`,"logicalType":"decimal","precision":4,"scale":0`,
+			`,"logicalType":"decimal","precision":4`,
+			`,"logicalType":"decimal","precision":4,"scale":2`,
+			`,"logicalType":"uuid"`,
+			`,"logicalType":"x-tag"`,
+		} {
+			for _, union := range []bool{false, true} {
+				typ, aw := def.typ, def.wire
+				if union {
+					typ, aw = `["null",`+typ+`]`, append([]byte{0x02}, aw...)
+				}
+				src := `{"type":"record","name":"R","fields":[{"name":"a","type":` + typ + attrs + `},{"name":"b","type":"Q"}]}`
+				t.Run(fmt.Sprintf("lifted-referenced/%s/%s/union=%v", def.label, attrs, union), func(t *testing.T) {
+					s := avrotest.MustParse(t, src)
+					wire := slices.Concat(aw, def.wire)
+					var want any
+					if _, err := s.Decode(wire, &want); err != nil {
+						t.Fatalf("Decode: %v", err)
+					}
+					root := s.Root()
+					for _, p := range []struct {
+						label string
+						n     *avro.SchemaNode
+					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}} {
+						ps, err := p.n.Schema()
+						if err != nil {
+							t.Errorf("%s().Schema(): %v", p.label, err)
+							continue
+						}
+						var got any
+						if _, err := ps.Decode(wire, &got); err != nil {
+							t.Fatalf("%s: Decode: %v\n%s", p.label, err, ps)
+						}
+						if !reflect.DeepEqual(got, want) {
+							t.Errorf("%s: decodes %#v; the original decodes %#v\n%s", p.label, got, want, ps)
+						}
+					}
+				})
+			}
+		}
+	}
+
+	// A field-level logicalType beside a named-type reference, bare or
+	// wrapped, as the field's type or the first non-null union branch, lifts
+	// nothing: we ignore a logical type on a reference. Root reports a bare
+	// reference, ExpandReferences expands it, the rebuild writes it bare, and
+	// a reference to a record named after a complex kind still parses and
+	// decodes as that record.
+	refDefs := []struct {
+		def, kind string
+		wire      []byte
+	}{
+		{`{"type":"fixed","name":"F","size":16}`, "fixed", make([]byte, 16)},
+		{`{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}`, "fixed", make([]byte, 16)},
+		{`{"type":"fixed","name":"F","size":8,"logicalType":"decimal","precision":4,"scale":2}`, "fixed", make([]byte, 8)},
+		{`{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]}`, "record", []byte{0x02}},
+	}
+	for _, lg := range logicals {
+		for i, rd := range refDefs {
+			for _, sp := range [][2]bool{{false, false}, {false, true}, {true, false}, {true, true}} {
+				union, wrapped := sp[0], sp[1]
+				if wrapped && rd.kind == "record" {
+					continue // {"type":"array"} declares an array
+				}
+				t.Run(fmt.Sprintf("lift-onto-reference/%s/def%d/union=%v/wrapped=%v", lg.label, i, union, wrapped), func(t *testing.T) {
+					var defNode struct {
+						Name string `json:"name"`
+					}
+					if err := json.Unmarshal([]byte(rd.def), &defNode); err != nil {
+						t.Fatal(err)
+					}
+					ref, fw := strconv.Quote(defNode.Name), rd.wire
+					if wrapped {
+						ref = `{"type":` + ref + `}`
+					}
+					if union {
+						ref, fw = `["null",`+ref+`]`, append([]byte{0x02}, fw...)
+					}
+					src := `{"type":"record","name":"R","fields":[{"name":"d","type":` + rd.def +
+						`},{"name":"f","type":` + ref + lg.attrs + `}]}`
+					s, err := avro.Parse(src)
+					if err != nil {
+						t.Fatalf("Parse: %v\n%s", err, src)
+					}
+					pick := func(n avro.SchemaNode) avro.SchemaNode {
+						if union {
+							return n.Branches[1]
+						}
+						return n
+					}
+					root := s.Root()
+					target := pick(root.Fields[1].Type)
+					if target.Type != defNode.Name || target.LogicalType != "" || len(target.Props) != 0 {
+						t.Errorf("Root reference = %q/%q/%v; want a bare %q", target.Type, target.LogicalType, target.Props, defNode.Name)
+					}
+					exp := pick(root.ExpandReferences().Fields[1].Type)
+					if exp.Type != rd.kind {
+						t.Errorf("ExpandReferences left the reference as %q; want the %s definition", exp.Type, rd.kind)
+					}
+					// The copied definition, placed under a new field with the
+					// field-level attributes, builds what the definition from
+					// Root builds there.
+					place := func(n avro.SchemaNode) string {
+						rec := avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{{Name: "u", Type: n, Props: lg.written}}}
+						ps, err := rec.Schema()
+						if err != nil {
+							t.Fatalf("placed Schema(): %v", err)
+						}
+						return ps.String()
+					}
+					if got, want := place(exp), place(root.Fields[0].Type); got != want {
+						t.Errorf("the expanded definition under a new field builds\n%s\nthe definition from Root builds\n%s", got, want)
+					}
+					rb, err := root.Schema()
+					if err != nil {
+						t.Fatalf("Root().Schema(): %v", err)
+					}
+					var rebuilt struct {
+						Fields []struct {
+							Type any `json:"type"`
+						} `json:"fields"`
+					}
+					if err := json.Unmarshal([]byte(rb.String()), &rebuilt); err != nil {
+						t.Fatalf("rebuild String: %v", err)
+					}
+					var wantType any = defNode.Name
+					if union {
+						wantType = []any{"null", defNode.Name}
+					}
+					if len(rebuilt.Fields) != 2 || !reflect.DeepEqual(rebuilt.Fields[1].Type, wantType) {
+						t.Errorf("rebuild writes the reference as %#v; want %#v\n%s", rebuilt.Fields, wantType, rb)
+					}
+					wire := slices.Concat(rd.wire, fw)
+					var v, rv any
+					if _, err := s.Decode(wire, &v); err != nil {
+						t.Fatalf("Decode: %v", err)
+					}
+					if _, err := rb.Decode(wire, &rv); err != nil {
+						t.Fatalf("rebuild Decode: %v", err)
+					}
+					if !reflect.DeepEqual(v, rv) {
+						t.Errorf("rebuild decodes %#v; original %#v", rv, v)
+					}
+					if f := v.(map[string]any)["f"]; !reflect.DeepEqual(f, v.(map[string]any)["d"]) {
+						t.Errorf("the reference decodes %#v; the definition decodes %#v", f, v.(map[string]any)["d"])
+					}
+				})
+			}
+		}
+	}
+
+	// A CustomType callback at a reference that carries the attributes
+	// itself, {"type":"F","logicalType":...}, describes F: LogicalType,
+	// Precision, and Scale from F's definition, and Props from the
+	// reference, as Root gives them.
+	for _, lg := range logicals {
+		for i, rd := range refDefs {
+			if rd.kind != "fixed" {
+				continue
+			}
+			t.Run(fmt.Sprintf("wrapped-reference-callback/%s/def%d", lg.label, i), func(t *testing.T) {
+				type view struct {
+					lt    string
+					p, s  int
+					props map[string]any
+				}
+				var seen []view
+				ct := avro.CustomType{AvroType: "fixed", Decode: func(v any, n *avro.SchemaNode) (any, error) {
+					seen = append(seen, view{n.LogicalType, n.Precision, n.Scale, n.Props})
+					return v, nil
+				}}
+				src := `{"type":"record","name":"R","fields":[{"name":"d","type":` + rd.def +
+					`},{"name":"f","type":{"type":"F"` + lg.attrs + `}}]}`
+				s, err := avro.Parse(src, ct)
+				if err != nil {
+					t.Fatalf("Parse: %v\n%s", err, src)
+				}
+				var v any
+				if _, err := s.Decode(slices.Concat(rd.wire, rd.wire), &v); err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				root := s.Root()
+				d, ref := root.Fields[0].Type, root.Fields[1].Type
+				if !reflect.DeepEqual(ref.Props, lg.written) {
+					t.Errorf("Root's reference Props = %#v; want %#v", ref.Props, lg.written)
+				}
+				want := []view{{d.LogicalType, d.Precision, d.Scale, d.Props}, {d.LogicalType, d.Precision, d.Scale, ref.Props}}
+				if !reflect.DeepEqual(seen, want) {
+					t.Errorf("the callbacks saw %+v; want %+v", seen, want)
+				}
+			})
+		}
+	}
+
+	// A record S whose field w references F, defined outside S, with a
+	// field-level logicalType beside the reference. Every producer of S's
+	// text writes F's definition in place of the reference, with F's own
+	// logical type and without the field-level keys, which the lift would
+	// otherwise apply to the definition. The lift targets no reference, so in
+	// the original those keys do nothing. Each producer's schema must decode
+	// w as the original does, and its Root must report F's logical type at
+	// w's type.
+	producers := []struct {
+		label string
+		make  func(t *testing.T, top *avro.Schema, fDef, sDef string) *avro.Schema
+	}{
+		{"extract", func(t *testing.T, top *avro.Schema, _, _ string) *avro.Schema {
+			s, err := top.Root().Fields[1].Type.Schema()
+			if err != nil {
+				t.Fatalf("extracted Schema(): %v", err)
+			}
+			return s
+		}},
+		// ExpandReferences copies F's definition into the reference's place.
+		{"expand", func(t *testing.T, top *avro.Schema, _, _ string) *avro.Schema {
+			s, err := top.Root().Fields[1].Type.ExpandReferences().Schema()
+			if err != nil {
+				t.Fatalf("ExpandReferences().Schema(): %v", err)
+			}
+			return s
+		}},
+		// SchemaCache writes F's definition, from an earlier Parse that
+		// defines F at the field u, in place of the reference in S's text,
+		// which String() and Root read. A field-level logicalType at u lifts
+		// onto F, so the stored definition must carry it.
+		{"cache", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			return mpRunCache(t, []string{fDef}, sDef)
+		}},
+		{"cache-string", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			s, err := avro.Parse(mpRunCache(t, []string{fDef}, sDef).String())
+			if err != nil {
+				t.Fatalf("Parse(String()): %v", err)
+			}
+			return s
+		}},
+		{"cache-rebuild", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			s, err := mpRunCache(t, []string{fDef}, sDef).Root().Schema()
+			if err != nil {
+				t.Fatalf("Root().Schema(): %v", err)
+			}
+			return s
+		}},
+	}
+	for _, lt := range []struct{ label, attrs string }{
+		{"uuid", `,"logicalType":"uuid"`},
+		{"decimal", `,"logicalType":"decimal","precision":4,"scale":2`},
+		{"date", `,"logicalType":"date"`},
+		{"unknown", `,"logicalType":"x"`},
+		{"decimal-bad-precision", `,"logicalType":"decimal","precision":"x"`},
+		{"decimal-bad-scale", `,"logicalType":"decimal","scale":"y"`},
+	} {
+		for _, u := range []struct {
+			label, field string
+			name         string // the name w references
+			size         int    // the wire size of one value, all zero
+			union        bool   // u's type is ["null", F]
+		}{
+			{"plain16", `{"name":"u","type":{"type":"fixed","name":"F","size":16}}`, "F", 16, false},
+			{"plain8", `{"name":"u","type":{"type":"fixed","name":"F","size":8}}`, "F", 8, false},
+			{"uuid16", `{"name":"u","type":{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}}`, "F", 16, false},
+			{"uuid16-lifted", `{"name":"u","type":{"type":"fixed","name":"F","size":16},"logicalType":"uuid"}`, "F", 16, false},
+			{"uuid16-lifted-union", `{"name":"u","type":["null",{"type":"fixed","name":"F","size":16}],"logicalType":"uuid"}`, "F", 16, true},
+			{"decimal8", `{"name":"u","type":{"type":"fixed","name":"F","size":8,"logicalType":"decimal","precision":4,"scale":2}}`, "F", 8, false},
+			{"decimal8-lifted", `{"name":"u","type":{"type":"fixed","name":"F","size":8},"logicalType":"decimal","precision":4,"scale":2}`, "F", 8, false},
+			// A bare reference to a type named after a complex kind, its own
+			// kind or another, reads as a reference, and a wrapped one as a
+			// declaration of the kind.
+			{"record-array", `{"name":"u","type":{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]}}`, "array", 1, false},
+			{"fixed-fixed", `{"name":"u","type":{"type":"fixed","name":"fixed","size":16}}`, "fixed", 16, false},
+			{"record-record", `{"name":"u","type":{"type":"record","name":"record","fields":[{"name":"x","type":"int"}]}}`, "record", 1, false},
+			{"enum-enum", `{"name":"u","type":{"type":"enum","name":"enum","symbols":["A"]}}`, "enum", 1, false},
+		} {
+			ref := strconv.Quote(u.name)
+			for _, sp := range []struct {
+				wType          string
+				union, wrapped bool
+			}{{ref, false, false}, {`{"type":` + ref + `}`, false, true}, {`["null",` + ref + `]`, true, false}, {`["null",{"type":` + ref + `}]`, true, true}} {
+				if sp.wrapped && slices.Contains([]string{"array", "fixed", "record", "enum"}, u.name) {
+					continue
+				}
+				wType, union, fw := sp.wType, sp.union, make([]byte, u.size)
+				if union {
+					fw = append([]byte{0x02}, fw...)
+				}
+				// The sibling t lifts onto a primitive, which no producer
+				// replaces, so each must keep its field-level keys.
+				sDef := `{"type":"record","name":"S","fields":[{"name":"w","type":` + wType + lt.attrs +
+					`},{"name":"t","type":"long","logicalType":"timestamp-millis"}]}`
+				src := `{"type":"record","name":"Top","fields":[` + u.field + `,{"name":"s","type":` + sDef + `}]}`
+				top, err := avro.Parse(src)
+				if err != nil {
+					t.Fatalf("Parse: %v\n%s", err, src)
+				}
+				uw := make([]byte, u.size)
+				if u.union {
+					uw = append([]byte{0x02}, uw...)
+				}
+				var orig any
+				if _, err := top.Decode(slices.Concat(uw, fw, []byte{0x00}), &orig); err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				want := orig.(map[string]any)["s"].(map[string]any)["w"]
+				// F as the codec has it, the lift from u included.
+				fNode := top.Root().Fields[0].Type
+				if u.union {
+					fNode = fNode.Branches[1]
+				}
+				defSite := `{"type":"record","name":"Def","fields":[` + u.field + `]}`
+				for _, pr := range producers {
+					t.Run(fmt.Sprintf("extract-spliced/%s/%s/%s/%s", lt.label, u.label, wType, pr.label), func(t *testing.T) {
+						ps := pr.make(t, top, defSite, sDef)
+						var got any
+						if _, err := ps.Decode(slices.Concat(fw, []byte{0x00}), &got); err != nil {
+							t.Fatalf("Decode: %v", err)
+						}
+						if w := got.(map[string]any)["w"]; !reflect.DeepEqual(w, want) {
+							t.Errorf("decodes w as %#v; the original decodes %#v\n%s", w, want, ps)
+						}
+						if tv, ok := got.(map[string]any)["t"].(time.Time); !ok {
+							t.Errorf("decodes t as %#v; want a time.Time\n%s", got.(map[string]any)["t"], ps)
+						} else if tl := ps.Root().Fields[1].Props["logicalType"]; tl != "timestamp-millis" || !tv.Equal(time.UnixMilli(0)) {
+							t.Errorf("t's Props logicalType = %#v, t = %v; want timestamp-millis and the epoch\n%s", tl, tv, ps)
+						}
+						tgt := ps.Root().Fields[0].Type
+						if union {
+							tgt = tgt.Branches[1]
+						}
+						if tgt.Type != fNode.Type {
+							t.Errorf("w's type is %q; want F's definition, a %s\n%s", tgt.Type, fNode.Type, ps)
+						} else if tgt.LogicalType != fNode.LogicalType || tgt.Precision != fNode.Precision || tgt.Scale != fNode.Scale {
+							t.Errorf("Root reports w's type as %q/%d/%d; F is %q/%d/%d\n%s",
+								tgt.LogicalType, tgt.Precision, tgt.Scale, fNode.LogicalType, fNode.Precision, fNode.Scale, ps)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	// A type that writes its own value for a key the field-level lift also
+	// sets (a non-string logicalType, a malformed precision) keeps that value
+	// through a rebuild: the field's keys lift the same result back. A
+	// malformed precision or scale that the lifted decimal reads from the
+	// type, where the field gives none, is a Parse error naming the key, as
+	// on the nested form.
+	for _, c := range []struct {
+		label, typ, attrs string
+		wire              []byte
+		reject            string // the key the Parse error names, "" to accept
+	}{
+		{"nonstring-logicalType", `{"type":"long","logicalType":5}`, `,"logicalType":"timestamp-millis"`, []byte{0x02}, ""},
+		{"malformed-precision", `{"type":"bytes","precision":"x"}`, `,"logicalType":"decimal","precision":4`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale-field-scale", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":2`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4`, nil, `"scale"`},
+		{"malformed-scale-fixed", `{"type":"fixed","name":"F","size":8,"scale":"x"}`, `,"logicalType":"decimal","precision":4`, nil, `"scale"`},
+		// A field scale of 0 is the scale an absent one gives, and Root
+		// cannot tell the two apart, so it rejects too.
+		{"field-scale0", `{"type":"bytes"}`, `,"logicalType":"decimal","precision":4,"scale":0`, []byte{0x02, 0x01}, ""},
+		{"malformed-scale-field-scale0", `{"type":"bytes","scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":0`, nil, `"scale"`},
+		{"malformed-scale-fixed-field-scale0", `{"type":"fixed","name":"F","size":8,"scale":"x"}`, `,"logicalType":"decimal","precision":4,"scale":0`, nil, `"scale"`},
+		{"malformed-precision-alone", `{"type":"bytes","precision":"x","scale":2}`, `,"logicalType":"decimal"`, nil, `"precision"`},
+	} {
+		for _, union := range []bool{false, true} {
+			t.Run(fmt.Sprintf("type-own-key/%s/union=%v", c.label, union), func(t *testing.T) {
+				typ, wire := c.typ, c.wire
+				if union {
+					typ, wire = `["null",`+typ+`]`, append([]byte{0x02}, wire...)
+				}
+				s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + c.attrs + `}]}`)
+				if c.reject != "" {
+					if err == nil || !strings.Contains(err.Error(), c.reject) {
+						t.Fatalf("Parse: %v; want an error naming %s", err, c.reject)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("Parse: %v", err)
+				}
+				rb, err := s.Root().Schema()
+				if err != nil {
+					t.Fatalf("Root().Schema(): %v", err)
+				}
+				pick := func(n avro.SchemaNode) avro.SchemaNode {
+					if union {
+						return n.Branches[1]
+					}
+					return n
+				}
+				orig, back := s.Root().Fields[0], rb.Root().Fields[0]
+				ot, bt := pick(orig.Type), pick(back.Type)
+				if !reflect.DeepEqual(bt.Props, ot.Props) || !reflect.DeepEqual(back.Props, orig.Props) {
+					t.Errorf("rebuild Props: type %#v, field %#v; want type %#v, field %#v\n%s", bt.Props, back.Props, ot.Props, orig.Props, rb)
+				}
+				if bt.LogicalType != ot.LogicalType || bt.Precision != ot.Precision || bt.Scale != ot.Scale {
+					t.Errorf("rebuild reports %q/%d/%d; original %q/%d/%d", bt.LogicalType, bt.Precision, bt.Scale, ot.LogicalType, ot.Precision, ot.Scale)
+				}
+				var v, rv any
+				if _, err := s.Decode(wire, &v); err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				if _, err := rb.Decode(wire, &rv); err != nil {
+					t.Fatalf("rebuild Decode: %v", err)
+				}
+				if !reflect.DeepEqual(v, rv) {
+					t.Errorf("rebuild decodes %#v; original %#v", rv, v)
+				}
+			})
+		}
 	}
 }
 
@@ -9600,6 +10765,137 @@ func TestMatrix_JSONSkipUnknownFieldAcceptsValid(t *testing.T) {
 				t.Errorf("known field lost after skipping %s: %v", v, out)
 			}
 		})
+	}
+}
+
+// TestMatrix_JSONRejectUnknownKeys crosses where a record sits in a schema with
+// the decode target and with the keys of the record's JSON object, and decodes
+// each document with and without [avro.RejectUnknownKeys]. Without the option,
+// we skip a key that names no field, so the document decodes as its twin
+// without that key. With it, that key errors, and every other document decodes
+// as it does without the option: an alias still binds, and a map key is data.
+func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
+	const in = `{"type":"record","name":"In","fields":[` +
+		`{"name":"a","type":"long","aliases":["old_a"]},` +
+		`{"name":"m","type":{"type":"map","values":"long"},"default":{}}]}`
+	const ok = `{"a":7}`
+	const wantErr = `record "In" has no field "zzz"`
+	type In struct {
+		A int64            `avro:"a"`
+		M map[string]int64 `avro:"m"`
+	}
+	type Out struct {
+		F In `avro:"f"`
+	}
+	type Diamond struct {
+		F In `avro:"f"`
+		G In `avro:"g"`
+	}
+	type target struct {
+		name string
+		new  func() any
+	}
+	anyT := target{"any", func() any { return new(any) }}
+	mapT := target{"map", func() any { return new(map[string]any) }}
+
+	// Each key case is an In document, and the document a skip leaves.
+	keys := []struct {
+		name, doc, twin string
+		unknown         bool
+	}{
+		{"canonical name", `{"a":1}`, `{"a":1}`, false},
+		{"alias", `{"old_a":1}`, `{"old_a":1}`, false},
+		{"map key", `{"a":1,"m":{"zzz":2}}`, `{"a":1,"m":{"zzz":2}}`, false},
+		{"unknown scalar", `{"a":1,"zzz":2}`, `{"a":1}`, true},
+		{"unknown object first", `{"zzz":{"a":1},"a":1}`, `{"a":1}`, true},
+	}
+	// Each placement puts the In document x in a schema, beside an In without
+	// unknown keys where the schema has more than one In.
+	placements := []struct {
+		name, schema string
+		doc          func(x string) string
+		targets      []target
+	}{
+		{"flat", in, func(x string) string { return x },
+			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}},
+		{"nested", `{"type":"record","name":"Out","fields":[{"name":"f","type":` + in + `}]}`,
+			func(x string) string { return `{"f":` + x + `}` },
+			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}},
+		{"diamond", `{"type":"record","name":"D","fields":[{"name":"f","type":` + in + `},{"name":"g","type":"In"}]}`,
+			func(x string) string { return `{"f":` + ok + `,"g":` + x + `}` },
+			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}},
+		{"recursive", `{"type":"record","name":"Node","fields":[{"name":"v","type":` + in + `},{"name":"next","type":["null","Node"]}]}`,
+			func(x string) string { return `{"v":` + ok + `,"next":{"v":` + x + `,"next":null}}` },
+			[]target{anyT, mapT}},
+		{"array", `{"type":"array","items":` + in + `}`,
+			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}},
+		{"map value", `{"type":"map","values":` + in + `}`,
+			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}},
+		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}},
+		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}},
+	}
+
+	realized := 0
+	for _, p := range placements {
+		s := avro.MustParse(p.schema)
+		for _, tg := range p.targets {
+			for _, k := range keys {
+				t.Run(p.name+"/"+tg.name+"/"+k.name, func(t *testing.T) {
+					doc := []byte(p.doc(k.doc))
+					skipped, twin := tg.new(), tg.new()
+					if err := s.DecodeJSON(doc, skipped); err != nil {
+						t.Fatalf("without the option, %s: %v", doc, err)
+					}
+					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin); err != nil {
+						t.Fatalf("twin of %s: %v", doc, err)
+					}
+					if !reflect.DeepEqual(skipped, twin) {
+						t.Fatalf("without the option, %s decoded as %#v, want its twin's %#v", doc, skipped, twin)
+					}
+					strict := tg.new()
+					err := s.DecodeJSON(doc, strict, avro.RejectUnknownKeys())
+					if k.unknown {
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("with the option, %s returned %v, want an error containing %q", doc, err, wantErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("with the option, %s: %v", doc, err)
+					}
+					if !reflect.DeepEqual(strict, skipped) {
+						t.Fatalf("with the option, %s decoded as %#v, want %#v", doc, strict, skipped)
+					}
+				})
+				realized++
+			}
+		}
+	}
+
+	// On a resolved schema, src is in the writer's shape, so a key that only
+	// the writer has is a field.
+	writer := avro.MustParse(`{"type":"record","name":"In","fields":[{"name":"a","type":"long"},{"name":"w","type":"long"}]}`)
+	res, err := avro.Resolve(writer, avro.MustParse(in))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		doc     string
+		unknown bool
+	}{
+		{`{"a":1,"w":2}`, false},
+		{`{"a":1,"w":2,"zzz":3}`, true},
+	} {
+		var got any
+		err := res.DecodeJSON([]byte(c.doc), &got, avro.RejectUnknownKeys())
+		if c.unknown != (err != nil) || err != nil && !strings.Contains(err.Error(), wantErr) {
+			t.Errorf("resolved, with the option, %s returned %v, want an error containing %q: %v", c.doc, err, wantErr, c.unknown)
+		}
+		realized++
+	}
+
+	if realized != 82 {
+		t.Fatalf("realized %d cells, want 82", realized)
 	}
 }
 

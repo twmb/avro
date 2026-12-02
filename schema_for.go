@@ -416,6 +416,14 @@ func canonicalizeTreeValue(v any) any {
 // than a wrong-binding bare reference. Two different definitions claiming
 // one name error rather than emit an unrepresentable schema.
 func dedupNamedTypes(v any, defined map[string]string, enclosingNS string) (any, error) {
+	return dedupFieldNamedTypes(v, defined, enclosingNS, nil)
+}
+
+// dedupFieldNamedTypes is dedupNamedTypes for v, the type of the record field
+// fm, whose logicalType the parse lifts onto v or a branch of v. The lift
+// applies only to the definition we keep, so two copies also differ when
+// their fields' lifts leave different logical types on them.
+func dedupFieldNamedTypes(v any, defined map[string]string, enclosingNS string, fm map[string]any) (any, error) {
 	switch v := v.(type) {
 	case map[string]any:
 		childNS := enclosingNS
@@ -432,6 +440,7 @@ func dedupNamedTypes(v any, defined map[string]string, enclosingNS string) (any,
 				if err != nil {
 					return nil, fmt.Errorf("avro: SchemaFor: marshaling %q for the duplicate-definition check: %w", full, err)
 				}
+				cur = append(cur, liftedLogical(fm, v)...)
 				if prev, exists := defined[full]; exists {
 					if string(cur) != prev {
 						return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
@@ -464,7 +473,7 @@ func dedupNamedTypes(v any, defined map[string]string, enclosingNS string) (any,
 					if _, ok := fields[i]["type"]; !ok {
 						continue
 					}
-					nt, err := dedupNamedTypes(fields[i]["type"], defined, childNS)
+					nt, err := dedupFieldNamedTypes(fields[i]["type"], defined, childNS, fields[i])
 					if err != nil {
 						return nil, err
 					}
@@ -492,8 +501,16 @@ func dedupNamedTypes(v any, defined map[string]string, enclosingNS string) (any,
 		}
 		return v, nil
 	case []any: // union branches
+		at := -1
+		if branch, _, ok := fieldLogicalLift(fm, v); ok {
+			at = branch
+		}
 		for i, elem := range v {
-			nt, err := dedupNamedTypes(elem, defined, enclosingNS)
+			var bfm map[string]any
+			if i == at {
+				bfm = fm
+			}
+			nt, err := dedupFieldNamedTypes(elem, defined, enclosingNS, bfm)
 			if err != nil {
 				return nil, err
 			}

@@ -1294,10 +1294,10 @@ func TestMatrix_ResolvedJSONDecodeRejectsBadWriterJSON(t *testing.T) {
 // Field-level logicalType: where the lift points.
 //
 // A logicalType written as a *sibling* of "type" on a field object is lifted
-// into the type definition for the wire path only. The metadata API keeps
-// reporting the schema as written, the documented scope of the concession.
-// Which node the lift lands on depends on the field's type shape. A bare
-// primitive takes it. A union hands it to the first non-null branch. An
+// into the type definition. The metadata API reports it on the node the lift
+// targets, and keeps the field-level attributes in the field's Props as
+// written. Which node the lift targets depends on the field's type shape. A
+// bare primitive takes it. A union hands it to the first non-null branch. An
 // object takes it unless it already carries one. A union with no non-null
 // branch has nowhere to put it. The oracle is the equivalent nested-form
 // schema.
@@ -1314,21 +1314,17 @@ func TestMatrix_FieldLevelLogicalLiftTargetShapes(t *testing.T) {
 		// schema written the spec-blessed way, and is the oracle.
 		flatType, flatExtra string
 		nestedType          string
-		// metaLogical is what the metadata surface reports for the field's
-		// type node. The lift never writes there, so this is "" unless the
-		// *type* itself carried an annotation.
-		metaLogical string
 	}{
 		{"primitive-target", `"bytes"`, dec,
-			`{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`, ""},
+			`{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`},
 		{"union-first-nonnull-target", `["null","bytes"]`, dec,
-			`["null",{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}]`, ""},
+			`["null",{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}]`},
 		{"object-target", `{"type":"fixed","name":"F","size":8}`, dec,
-			`{"type":"fixed","name":"F","size":8,"logicalType":"decimal","precision":4,"scale":2}`, ""},
+			`{"type":"fixed","name":"F","size":8,"logicalType":"decimal","precision":4,"scale":2}`},
 		{"object-own-logical-wins", `{"type":"bytes","logicalType":"big-decimal"}`, dec,
-			`{"type":"bytes","logicalType":"big-decimal"}`, "big-decimal"},
-		{"union-all-null-no-target", `["null"]`, dec, `["null"]`, ""},
-		{"union-all-null-uuid-no-target", `["null"]`, `,"logicalType":"uuid"`, `["null"]`, ""},
+			`{"type":"bytes","logicalType":"big-decimal"}`},
+		{"union-all-null-no-target", `["null"]`, dec, `["null"]`},
+		{"union-all-null-uuid-no-target", `["null"]`, `,"logicalType":"uuid"`, `["null"]`},
 	}
 
 	rat := new(big.Rat)
@@ -1371,12 +1367,20 @@ func TestMatrix_FieldLevelLogicalLiftTargetShapes(t *testing.T) {
 				t.Fatalf("canonical differs:\n flat %s\nnested %s", flat.Canonical(), nested.Canonical())
 			}
 
-			// The metadata API reports the schema *as written*. The lift does
-			// not reach it, so a field-level annotation stays in the field's
-			// Props and the type node keeps only its own logicalType.
+			// The lift target reports the logical type the lift puts there,
+			// so it reports what the nested form's node reports, while a
+			// field-level annotation stays in the field's Props as written.
 			f := flat.Root().Fields[0]
-			if f.Type.LogicalType != c.metaLogical {
-				t.Fatalf("metadata type logicalType = %q, want %q", f.Type.LogicalType, c.metaLogical)
+			nf := nested.Root().Fields[0]
+			logicals := func(n avro.SchemaNode) []string {
+				out := []string{fmt.Sprintf("%s/%d/%d", n.LogicalType, n.Precision, n.Scale)}
+				for _, b := range n.Branches {
+					out = append(out, fmt.Sprintf("%s/%d/%d", b.LogicalType, b.Precision, b.Scale))
+				}
+				return out
+			}
+			if got, want := logicals(f.Type), logicals(nf.Type); !reflect.DeepEqual(got, want) {
+				t.Fatalf("metadata type logical/precision/scale = %v, want the nested form's %v", got, want)
 			}
 			if c.flatExtra != "" {
 				if _, ok := f.Props["logicalType"]; !ok {

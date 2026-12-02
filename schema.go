@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode"
 )
 
 // Schema is a compiled Avro schema. Create one with [Parse] or [MustParse],
@@ -149,6 +150,11 @@ type schemaNode struct {
 	// it, so a later Parse registering a CustomType for this logical can
 	// detect the silent drop and error.
 	unknownLogical string
+
+	// rootLogical is the logical type a CustomType callback's SchemaNode
+	// reports, the one [Schema.Root] reports here, as written; logical is
+	// what we encode, decode, and match CustomTypes with.
+	rootLogical string
 }
 
 // jsonDecodeFn is the per-node JSON dispatch shape we use when custom
@@ -181,6 +187,32 @@ func (parseOptLax) schemaOpt() {}
 // fullnames and call fn for each name component, and you return an error for
 // the names you reject. [SchemaFor] ignores this option.
 func WithLaxNames(fn func(string) error) SchemaOpt { return parseOptLax{fn} }
+
+var errEmptyName = errors.New("name must be non-empty")
+
+// JavaNaming returns an error for a name that Java's Avro library rejects,
+// for use with [WithLaxNames]. A name passes when its first character is a
+// letter or '_' and the rest are letters, digits, or '_', where letters and
+// digits include non-ASCII ones. Java tests each UTF-16 char, so a character
+// outside the Basic Multilingual Plane never passes.
+func JavaNaming(name string) error {
+	if name == "" {
+		return errEmptyName
+	}
+	for i, r := range name {
+		switch {
+		case r > 0xFFFF:
+			return fmt.Errorf("character %q is outside the Basic Multilingual Plane", r)
+		case r == '_' || unicode.IsLetter(r):
+		case i > 0 && unicode.IsDigit(r):
+		case i == 0:
+			return fmt.Errorf("first character %q is not a letter or '_'", r)
+		default:
+			return fmt.Errorf("character %q is not a letter, digit, or '_'", r)
+		}
+	}
+	return nil
+}
 
 // internalReparseNames is the name validator for our own re-parses of schema
 // text we produced: Resolve's custom-free writer view and SchemaCache's
@@ -228,7 +260,7 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 			} else {
 				b.checkName = func(s string) error {
 					if s == "" {
-						return errors.New("name must be non-empty")
+						return errEmptyName
 					}
 					return nil
 				}
@@ -595,26 +627,37 @@ var afieldComplexKeys = map[string]string{
 // liftTarget returns the aschema that receives a field-level logicalType
 // annotation, or nil when the field carries none or nothing can receive it.
 // Both the lift and its precision/scale verdict navigate through here so
-// they cannot address different types.
+// they cannot address different types. The target is the field's type or
+// its first non-null union branch, and only a primitive or a complex kind's
+// declaration receives the annotation. A named-type reference, bare ("F")
+// or wrapped ({"type":"F"}), receives nothing: we ignore a logicalType on a
+// reference, and a bare reference to a type named after a complex kind
+// would read as a declaration of that kind once wrapped.
 func (f *afield) liftTarget() *aschema {
 	if f.Logical == "" || f.Type == nil {
 		return nil
 	}
-	switch {
-	case f.Type.primitive != "":
-		return f.Type
-	case len(f.Type.union) > 0:
+	t := f.Type
+	if len(t.union) > 0 {
+		t = nil
 		for i := range f.Type.union {
-			if f.Type.union[i].isNullBranch() {
-				continue
+			if !f.Type.union[i].isNullBranch() {
+				t = &f.Type.union[i] // first non-null branch only, like the lift
+				break
 			}
-			return &f.Type.union[i] // first non-null branch only, like the lift
 		}
-		return nil
-	case f.Type.object != nil:
-		return f.Type
+		if t == nil {
+			return nil
+		}
 	}
-	return nil
+	typ := t.primitive
+	if t.object != nil {
+		typ = t.object.Type
+	}
+	if _, prim := serPrimitive[typ]; !prim && (t.object == nil || !isComplexKind(typ)) {
+		return nil
+	}
+	return t
 }
 
 // liftEffectiveLogical reports the lift target's kind and the logical type
@@ -782,11 +825,20 @@ type aobject struct {
 	Scale     *int   `json:"scale,omitempty"`     // decimal logical type
 	Precision *int   `json:"precision,omitempty"` // decimal logical type
 
+	// scaleErr and precisionErr hold the shape error of a malformed scale or
+	// precision that the object's own logical type did not consume. A
+	// field-level decimal lifted onto the object reads them.
+	scaleErr, precisionErr error
+
 	extra map[string]any // non-reserved properties, populated by aobjectFromMap
 
 	// present records which structural and naming keys the parse arms
 	// consumed from a body of the key's shape; see presenceSet.
 	present presenceSet
+
+	// rootLogical is the logical type [Schema.Root] reports for this object,
+	// read before validateLogical clears or a CustomType restores Logical.
+	rootLogical string
 }
 
 // laxInt is an int that also accepts JSON strings containing integers,
@@ -1614,7 +1666,7 @@ func (b *builder) build(parentName string, s *aschema) error {
 func buildCustomSN(node *schemaNode) *SchemaNode {
 	sn := &SchemaNode{
 		Type:        node.kind,
-		LogicalType: node.logical,
+		LogicalType: node.rootLogical,
 		Name:        node.name,
 		Size:        node.size,
 		Precision:   node.precision,
@@ -2432,6 +2484,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 
 	// Save original logical type before validation clears unknown ones.
 	origLogical := o.Logical
+	o.rootLogical = o.Logical
 	if err := o.validateLogical(); err != nil {
 		return err
 	}
@@ -2559,12 +2612,13 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
-			kind:      o.Type,
-			logical:   o.Logical,
-			ser:       b.ser,
-			deser:     b.deser,
-			precision: *o.Precision,
-			scale:     scale,
+			kind:        o.Type,
+			logical:     o.Logical,
+			rootLogical: o.rootLogical,
+			ser:         b.ser,
+			deser:       b.deser,
+			precision:   *o.Precision,
+			scale:       scale,
 		}
 		b.node = nd
 		return nil
@@ -2583,10 +2637,11 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
-			kind:    o.Type,
-			logical: o.Logical,
-			ser:     b.ser,
-			deser:   b.deser,
+			kind:        o.Type,
+			logical:     o.Logical,
+			rootLogical: o.rootLogical,
+			ser:         b.ser,
+			deser:       b.deser,
 		}
 		b.node = nd
 		return nil
@@ -2612,10 +2667,11 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 	b.canon = aschema{primitive: o.Type}
 	b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 	nd := &schemaNode{
-		kind:    o.Type,
-		logical: o.Logical,
-		ser:     b.ser,
-		deser:   b.deser,
+		kind:        o.Type,
+		logical:     o.Logical,
+		rootLogical: o.rootLogical,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	if o.Logical == "" && origLogical != "" {
 		nd.unknownLogical = origLogical
@@ -2728,6 +2784,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		kind:        "record",
 		name:        o.Name,
 		logical:     o.Logical,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		ser:         b.ser,
@@ -2937,6 +2994,7 @@ func (b *builder) buildEnum(o *aobject) error {
 		kind:        "enum",
 		name:        o.Name,
 		logical:     o.Logical,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		symbols:     o.Symbols,
@@ -3025,10 +3083,11 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	b.meta = fieldMeta{avroType: "array", inner: inner}
 	da.itemMeta = inner
 	arrayNode := &schemaNode{
-		kind:  "array",
-		items: af.node,
-		ser:   b.ser,
-		deser: b.deser,
+		kind:        "array",
+		rootLogical: o.rootLogical,
+		items:       af.node,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	b.node = arrayNode
 	if isFwdRef {
@@ -3102,10 +3161,11 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	b.deser = dm.deser
 	b.meta = fieldMeta{avroType: "map"}
 	mapNode := &schemaNode{
-		kind:   "map",
-		values: mf.node,
-		ser:    b.ser,
-		deser:  b.deser,
+		kind:        "map",
+		rootLogical: o.rootLogical,
+		values:      mf.node,
+		ser:         b.ser,
+		deser:       b.deser,
 	}
 	b.node = mapNode
 	if isFwdRef {
@@ -3207,6 +3267,7 @@ func (b *builder) buildFixed(o *aobject) error {
 	nd := &schemaNode{
 		kind:        "fixed",
 		name:        o.Name,
+		rootLogical: o.rootLogical,
 		aliases:     qualifyAliases(o.Aliases, o.Name),
 		bareAliases: bareAliasShorts(o.Aliases),
 		logical:     o.Logical,
