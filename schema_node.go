@@ -235,8 +235,13 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 // definitions each naming the previous twice doubles per level; we return an
 // unexpanded copy rather than a partial one.
 //
+// A logicalType written on a field beside a reference does nothing, so where
+// we expand that reference, we delete the field's logicalType, precision, and
+// scale from its Props rather than let them apply to the definition.
+//
 // [SchemaNode.Schema] collapses repeats back to references on emit, so
-// n.ExpandReferences().Schema() and n.Schema() produce the same schema.
+// n.ExpandReferences().Schema() and n.Schema() have the same canonical form
+// and decode the same way; the expanded one lacks the deleted field keys.
 // SchemaNode.Schema spells a collapsed repeat by fullname, so a reference you
 // wrote as an in-scope short name comes back qualified.
 func (n *SchemaNode) ExpandReferences() *SchemaNode {
@@ -390,6 +395,18 @@ func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
 	return total
 }
 
+// follows returns the definition that copy writes in place of n, or nil when
+// copy keeps n.
+func (x *expander) follows(n *SchemaNode, ns string, depth int, follow bool) *SchemaNode {
+	if !follow || !x.expand || depth > maxSchemaJSONDepth {
+		return nil
+	}
+	if t, fn := x.resolve(n, ns); t != nil && !x.cyclic[fn] {
+		return t
+	}
+	return nil
+}
+
 // copy deep-copies n, replacing it with the definition it names when n is a
 // bare reference to a name the two verdicts admit.
 //
@@ -397,10 +414,8 @@ func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
 // matching stampNameRefs: the parser binds no names there, so nothing in it is
 // a reference. We still copy such a body, we just do not read it for names.
 func (x *expander) copy(n *SchemaNode, ns string, depth int, follow bool) SchemaNode {
-	if follow && x.expand && depth <= maxSchemaJSONDepth {
-		if t, fn := x.resolve(n, ns); t != nil && !x.cyclic[fn] {
-			return x.copy(t, "", depth, true)
-		}
+	if t := x.follows(n, ns, depth, follow); t != nil {
+		return x.copy(t, "", depth, true)
 	}
 	out := *n // struct copy; carries the hidden Root stamps, as an extraction does
 	out.Aliases = slices.Clone(n.Aliases)
@@ -422,10 +437,13 @@ func (x *expander) copy(n *SchemaNode, ns string, depth int, follow bool) Schema
 	}
 	if len(n.Fields) > 0 {
 		out.Fields = slices.Clone(n.Fields)
+		follow := follow && isRecordKind(n.Type)
 		for i := range out.Fields {
-			out.Fields[i].Aliases = slices.Clone(n.Fields[i].Aliases)
-			out.Fields[i].Props = maps.Clone(n.Fields[i].Props)
-			out.Fields[i].Type = x.copy(&n.Fields[i].Type, child, depth+1, follow && isRecordKind(n.Type))
+			f, in := &out.Fields[i], &n.Fields[i].Type
+			f.Aliases = slices.Clone(n.Fields[i].Aliases)
+			f.Props = maps.Clone(n.Fields[i].Props)
+			f.Type = x.copy(in, child, depth+1, follow)
+			x.dropFieldLiftOntoCopy(f, in, child, depth+1, follow)
 		}
 	}
 	if len(n.Branches) > 0 {
@@ -437,6 +455,42 @@ func (x *expander) copy(n *SchemaNode, ns string, depth int, follow bool) Schema
 		}
 	}
 	return out
+}
+
+// dropFieldLiftOntoCopy deletes the field-level logicalType, precision, and
+// scale from f's Props when the lift targets a definition that copy wrote in
+// place of a reference. The lift targets the field's type, or its first
+// non-null union branch, and never a reference, so the keys did nothing
+// beside the reference, and a parse would lift them onto the definition. in
+// is f's type before the copy, and ns, depth, and follow are what copy took
+// for in.
+func (x *expander) dropFieldLiftOntoCopy(f *SchemaField, in *SchemaNode, ns string, depth int, follow bool) {
+	if l, _ := f.Props["logicalType"].(string); l == "" {
+		return
+	}
+	// fieldLogicalLift picks the target from the type at each position, so
+	// we pass it only the types.
+	var view any = map[string]any{"type": f.Type.Type}
+	if f.Type.Type == "union" && f.Type.Branches != nil {
+		branches := make([]any, len(f.Type.Branches))
+		for i := range f.Type.Branches {
+			branches[i] = map[string]any{"type": f.Type.Branches[i].Type}
+		}
+		view = branches
+	}
+	branch, _, ok := fieldLogicalLift(f.Props, view)
+	if !ok || branch >= len(in.Branches) {
+		return
+	}
+	at := in
+	if branch >= 0 {
+		at, depth = &in.Branches[branch], depth+1
+	}
+	if x.follows(at, ns, depth, follow) != nil {
+		delete(f.Props, "logicalType")
+		delete(f.Props, "precision")
+		delete(f.Props, "scale")
+	}
 }
 
 // deduper tracks named type definitions during toJSONDedup and records
@@ -1420,7 +1474,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 	// when the written name binds the stamped target at this position.
 	refType := n.Type
 	stampedRef := false // the stamp, not the written name, binds n here
-	if !stray && nodeRefTargetAgrees(n) && nodeIsNameRefShape(n) {
+	if !stray && nodeIsStampedRef(n) {
 		if fn := nodeFullname(n.refTarget); fn != "" && !d.localNames[fn] {
 			if _, emitted := d.defined[fn]; !emitted && !d.snapshot {
 				// A fresh visited map: a recursive definition reaches back
@@ -1614,8 +1668,9 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 				"name": b.emitString(d, f.Name),
 				"type": f.Type.toJSONWalk(visited, d, childNS, depth+1, b, fieldStray),
 			}
+			var drop []string
 			if d.err == nil {
-				fd["type"] = unliftFieldType(d, depth+1, b, &f, fd["type"])
+				fd["type"], drop = unliftFieldType(d, depth+1, b, &f, fd["type"])
 			}
 			if f.HasDefault || f.Default != nil {
 				// Inverse of the metadata-API normalization: a Root() of
@@ -1640,6 +1695,9 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]struct{}, d *deduper, en
 					continue
 				}
 				fd[k] = boundedSerializableValue(d, depth, b, v)
+			}
+			for _, k := range drop {
+				delete(fd, k)
 			}
 			fields[i] = fd
 		}
@@ -2061,6 +2119,13 @@ func nodeIsNameRefShape(n *SchemaNode) bool {
 	return nodeCarriesNothingBut(n, nameRefUsageSiteExempt)
 }
 
+// nodeIsStampedRef reports whether n is a reference whose stamped definition
+// toJSONWalk may write in n's place: the stamp still binds n's Type, and n
+// carries nothing beyond what a reference may carry.
+func nodeIsStampedRef(n *SchemaNode) bool {
+	return nodeRefTargetAgrees(n) && nodeIsNameRefShape(n)
+}
+
 // nodeRefTargetAgrees reports whether n's stamped refTarget is still the type
 // n's exported Type names. The stamp survives a struct copy, which is how
 // you extract a sub-node, so if you then edit Type the stamp is stale and we
@@ -2430,12 +2495,11 @@ func (n *SchemaNode) logicalParam(k string, v int) (*int, error) {
 // (liftFieldLogicalIntoType) for a record field with attributes fm and type
 // tv as written, over the top level of the type, which is all the lift reads.
 // It returns the union branch the lift chose, or -1 for the type itself, and
-// the LogicalType, Precision, and Scale we report there; ok is false when the
-// field lifts nothing.
-func fieldLogicalLift(fm map[string]any, tv any) (branch int, logical string, precision, scale int, ok bool) {
+// the object there after the lift; ok is false when the field lifts nothing.
+func fieldLogicalLift(fm map[string]any, tv any) (branch int, target *aobject, ok bool) {
 	f := afield{Type: &aschema{}}
 	if f.Logical, _ = fm["logicalType"].(string); f.Logical == "" {
-		return 0, "", 0, 0, false
+		return 0, nil, false
 	}
 	f.Precision, _ = intPtrFrom(fm, "precision")
 	f.Scale, _ = intPtrFrom(fm, "scale")
@@ -2457,22 +2521,21 @@ func fieldLogicalLift(fm map[string]any, tv any) (branch int, logical string, pr
 			}
 		}
 	}
-	target := f.liftTarget()
-	if target == nil {
-		return 0, "", 0, 0, false
+	t := f.liftTarget()
+	if t == nil {
+		return 0, nil, false
 	}
 	f.liftFieldLogicalIntoType()
-	if target.object == nil {
-		return 0, "", 0, 0, false
+	if t.object == nil {
+		return 0, nil, false
 	}
 	branch = -1
 	for i := range f.Type.union {
-		if &f.Type.union[i] == target {
+		if &f.Type.union[i] == t {
 			branch = i
 		}
 	}
-	logical, precision, scale = reportedLogical(target.object)
-	return branch, logical, precision, scale, true
+	return branch, t.object, true
 }
 
 // reportFieldLogicalLift sets the logical type that the parser lifts from the
@@ -2480,7 +2543,7 @@ func fieldLogicalLift(fm map[string]any, tv any) (branch int, logical string, pr
 // typ that the lift chose, so the tree reports the logical type the lift puts
 // there. tv is the field's type as written.
 func reportFieldLogicalLift(fm map[string]any, tv any, typ *SchemaNode) {
-	branch, logical, precision, scale, ok := fieldLogicalLift(fm, tv)
+	branch, target, ok := fieldLogicalLift(fm, tv)
 	if !ok {
 		return
 	}
@@ -2488,40 +2551,49 @@ func reportFieldLogicalLift(fm map[string]any, tv any, typ *SchemaNode) {
 	if branch >= 0 {
 		node = &typ.Branches[branch]
 	}
-	node.LogicalType, node.Precision, node.Scale = logical, precision, scale
+	node.LogicalType, node.Precision, node.Scale = reportedLogical(target)
 }
 
 // unliftFieldType is reportFieldLogicalLift's inverse for emission. tj is the
 // JSON we emitted for f's type, and the lift picks a target object in tj: the
 // type itself, or one of its union branches. When the field's own Props lift
-// the same values back on parse, we write that object's logicalType,
-// precision, and scale as the node behind it (f.Type, or the chosen branch
-// of f.Type) has them in its Props, and leave out a key its Props lack. A
-// rebuild then keeps the field-level form as written, rather than also
-// writing the values on the type.
-func unliftFieldType(d *deduper, depth int, b *walkBudget, f *SchemaField, tj any) any {
-	branch, _, _, _, ok := fieldLogicalLift(f.Props, tj)
+// the same values back on parse, we remove a logicalType, precision, or scale
+// key from that object where the node behind it (f.Type, or the chosen branch
+// of f.Type) does not hold the key in its Props, and we write back the value
+// it does hold. A rebuild then keeps the field-level form as written, rather
+// than also writing the values on the type.
+//
+// drop lists the field's keys to leave out. We set it where Schema wrote a
+// definition in place of a reference at the lift's target: the lift targets
+// no reference, so the field's keys did nothing in the original.
+func unliftFieldType(d *deduper, depth int, b *walkBudget, f *SchemaField, tj any) (out any, drop []string) {
+	branch, _, ok := fieldLogicalLift(f.Props, tj)
 	if !ok {
-		return tj
+		return tj, nil
 	}
 	node := &f.Type
 	m, _ := tj.(map[string]any)
 	union, isUnion := tj.([]any)
 	if isUnion {
 		if branch < 0 || branch >= len(union) || branch >= len(node.Branches) {
-			return tj
+			return tj, nil
 		}
 		node = &node.Branches[branch]
 		m, _ = union[branch].(map[string]any)
 	}
 	if m == nil {
-		return tj
+		return tj, nil
 	}
 	// Where Schema wrote a definition in place of a reference, node is the
-	// reference and m is the definition, so m's keys are the definition's
-	// own and stay.
-	if t, _ := m["type"].(string); t != node.Type {
-		return tj
+	// reference and m is the definition. m's keys are the definition's own
+	// and stay. The lift targets no reference, so the field's keys did
+	// nothing in the original, and we leave them out rather than let the
+	// parse lift them onto the definition. We ask toJSONWalk's own splice
+	// test, since comparing m's type with node.Type misses a type named after
+	// its own kind (a fixed named "fixed"). A reference the walk did not
+	// splice emits its name, where the lift finds no target.
+	if nodeIsStampedRef(node) {
+		return tj, []string{"logicalType", "precision", "scale"}
 	}
 	// A key the type wrote goes back as written, where a set LogicalType,
 	// Precision, or Scale won over it, and the relift below checks that the
@@ -2541,23 +2613,27 @@ func unliftFieldType(d *deduper, depth int, b *walkBudget, f *SchemaField, tj an
 	}
 	// A primitive left with nothing but its type emits bare, as it was
 	// written.
-	var target any = stripped
+	var bare any = stripped
 	if t, ok := stripped["type"].(string); ok && len(stripped) == 1 {
 		if _, prim := serPrimitive[t]; prim {
-			target = t
+			bare = t
 		}
 	}
-	out := target
+	out = bare
 	if isUnion {
 		branches := slices.Clone(union)
-		branches[branch] = target
+		branches[branch] = bare
 		out = branches
 	}
-	if _, l, p, s, ok := fieldLogicalLift(f.Props, out); !ok ||
-		l != node.LogicalType || p != node.Precision || s != node.Scale {
-		return tj
+	_, relifted, ok := fieldLogicalLift(f.Props, out)
+	if !ok {
+		return tj, nil
 	}
-	return out
+	l, p, s := reportedLogical(relifted)
+	if l != node.LogicalType || p != node.Precision || s != node.Scale {
+		return tj, nil
+	}
+	return out, nil
 }
 
 // schemaKeyBinds reports whether a type object of the given kind/logical

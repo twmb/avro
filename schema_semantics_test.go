@@ -5294,6 +5294,7 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 
 						root := s.Root()
 						check("Root", root)
+						check("ExpandReferences", root.ExpandReferences())
 						rb, err := root.Schema()
 						if err != nil {
 							t.Fatalf("Root().Schema(): %v", err)
@@ -5483,8 +5484,23 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 					if target.Type != defNode.Name || target.LogicalType != "" || len(target.Props) != 0 {
 						t.Errorf("Root reference = %q/%q/%v; want a bare %q", target.Type, target.LogicalType, target.Props, defNode.Name)
 					}
-					if got := pick(root.ExpandReferences().Fields[1].Type); got.Type != rd.kind {
-						t.Errorf("ExpandReferences left the reference as %q; want the %s definition", got.Type, rd.kind)
+					exp := pick(root.ExpandReferences().Fields[1].Type)
+					if exp.Type != rd.kind {
+						t.Errorf("ExpandReferences left the reference as %q; want the %s definition", exp.Type, rd.kind)
+					}
+					// The copied definition, placed under a new field with the
+					// field-level attributes, builds what the definition from
+					// Root builds there.
+					place := func(n avro.SchemaNode) string {
+						rec := avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{{Name: "u", Type: n, Props: lg.written}}}
+						ps, err := rec.Schema()
+						if err != nil {
+							t.Fatalf("placed Schema(): %v", err)
+						}
+						return ps.String()
+					}
+					if got, want := place(exp), place(root.Fields[0].Type); got != want {
+						t.Errorf("the expanded definition under a new field builds\n%s\nthe definition from Root builds\n%s", got, want)
 					}
 					rb, err := root.Schema()
 					if err != nil {
@@ -5567,45 +5583,147 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 		}
 	}
 
-	// Extracting a record whose field references F, defined outside it, with
-	// a field-level logicalType beside the reference: Schema writes F's
-	// definition in place of the reference, F's own uuid included, so the
-	// extracted record decodes the field as the original does.
-	for _, lt := range []string{"date", "x"} {
-		for _, uField := range []string{
-			`{"name":"u","type":{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}}`,
-			`{"name":"u","type":{"type":"fixed","name":"F","size":16},"logicalType":"uuid"}`,
+	// A record S whose field w references F, defined outside S, with a
+	// field-level logicalType beside the reference. Every producer of S's
+	// text writes F's definition in place of the reference, with F's own
+	// logical type and without the field-level keys, which the lift would
+	// otherwise apply to the definition. The lift targets no reference, so in
+	// the original those keys do nothing. Each producer's schema must decode
+	// w as the original does, and its Root must report F's logical type at
+	// w's type.
+	producers := []struct {
+		label string
+		make  func(t *testing.T, top *avro.Schema, fDef, sDef string) *avro.Schema
+	}{
+		{"extract", func(t *testing.T, top *avro.Schema, _, _ string) *avro.Schema {
+			s, err := top.Root().Fields[1].Type.Schema()
+			if err != nil {
+				t.Fatalf("extracted Schema(): %v", err)
+			}
+			return s
+		}},
+		// ExpandReferences copies F's definition into the reference's place.
+		{"expand", func(t *testing.T, top *avro.Schema, _, _ string) *avro.Schema {
+			s, err := top.Root().Fields[1].Type.ExpandReferences().Schema()
+			if err != nil {
+				t.Fatalf("ExpandReferences().Schema(): %v", err)
+			}
+			return s
+		}},
+		// SchemaCache writes F's definition, from an earlier Parse that
+		// defines F at the field u, in place of the reference in S's text,
+		// which String() and Root read. A field-level logicalType at u lifts
+		// onto F, so the stored definition must carry it.
+		{"cache", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			return mpRunCache(t, []string{fDef}, sDef)
+		}},
+		{"cache-string", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			s, err := avro.Parse(mpRunCache(t, []string{fDef}, sDef).String())
+			if err != nil {
+				t.Fatalf("Parse(String()): %v", err)
+			}
+			return s
+		}},
+		{"cache-rebuild", func(t *testing.T, _ *avro.Schema, fDef, sDef string) *avro.Schema {
+			s, err := mpRunCache(t, []string{fDef}, sDef).Root().Schema()
+			if err != nil {
+				t.Fatalf("Root().Schema(): %v", err)
+			}
+			return s
+		}},
+	}
+	for _, lt := range []struct{ label, attrs string }{
+		{"uuid", `,"logicalType":"uuid"`},
+		{"decimal", `,"logicalType":"decimal","precision":4,"scale":2`},
+		{"date", `,"logicalType":"date"`},
+		{"unknown", `,"logicalType":"x"`},
+		{"decimal-bad-precision", `,"logicalType":"decimal","precision":"x"`},
+		{"decimal-bad-scale", `,"logicalType":"decimal","scale":"y"`},
+	} {
+		for _, u := range []struct {
+			label, field string
+			name         string // the name w references
+			size         int    // the wire size of one value, all zero
+			union        bool   // u's type is ["null", F]
+		}{
+			{"plain16", `{"name":"u","type":{"type":"fixed","name":"F","size":16}}`, "F", 16, false},
+			{"plain8", `{"name":"u","type":{"type":"fixed","name":"F","size":8}}`, "F", 8, false},
+			{"uuid16", `{"name":"u","type":{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}}`, "F", 16, false},
+			{"uuid16-lifted", `{"name":"u","type":{"type":"fixed","name":"F","size":16},"logicalType":"uuid"}`, "F", 16, false},
+			{"uuid16-lifted-union", `{"name":"u","type":["null",{"type":"fixed","name":"F","size":16}],"logicalType":"uuid"}`, "F", 16, true},
+			{"decimal8", `{"name":"u","type":{"type":"fixed","name":"F","size":8,"logicalType":"decimal","precision":4,"scale":2}}`, "F", 8, false},
+			{"decimal8-lifted", `{"name":"u","type":{"type":"fixed","name":"F","size":8},"logicalType":"decimal","precision":4,"scale":2}`, "F", 8, false},
+			// A bare reference to a type named after a complex kind, its own
+			// kind or another, reads as a reference, and a wrapped one as a
+			// declaration of the kind.
+			{"record-array", `{"name":"u","type":{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]}}`, "array", 1, false},
+			{"fixed-fixed", `{"name":"u","type":{"type":"fixed","name":"fixed","size":16}}`, "fixed", 16, false},
+			{"record-record", `{"name":"u","type":{"type":"record","name":"record","fields":[{"name":"x","type":"int"}]}}`, "record", 1, false},
+			{"enum-enum", `{"name":"u","type":{"type":"enum","name":"enum","symbols":["A"]}}`, "enum", 1, false},
 		} {
-			for _, union := range []bool{false, true} {
-				t.Run(fmt.Sprintf("extract-spliced/%s/lifted=%v/union=%v", lt, !strings.Contains(uField, `"uuid"}}`), union), func(t *testing.T) {
-					wType, fw := `"F"`, bytes.Repeat([]byte{1}, 16)
-					if union {
-						wType, fw = `["null","F"]`, append([]byte{0x02}, fw...)
-					}
-					src := `{"type":"record","name":"Top","fields":[` + uField +
-						`,{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"w","type":` + wType +
-						`,"logicalType":"` + lt + `"}]}}]}`
-					s, err := avro.Parse(src)
-					if err != nil {
-						t.Fatalf("Parse: %v\n%s", err, src)
-					}
-					var orig any
-					if _, err := s.Decode(slices.Concat(bytes.Repeat([]byte{1}, 16), fw), &orig); err != nil {
-						t.Fatalf("Decode: %v", err)
-					}
-					sub, err := s.Root().Fields[1].Type.Schema()
-					if err != nil {
-						t.Fatalf("extracted Schema(): %v", err)
-					}
-					var got any
-					if _, err := sub.Decode(fw, &got); err != nil {
-						t.Fatalf("extracted Decode: %v", err)
-					}
-					want := orig.(map[string]any)["s"].(map[string]any)["w"]
-					if w := got.(map[string]any)["w"]; !reflect.DeepEqual(w, want) {
-						t.Errorf("the extracted record decodes w as %#v; the original decodes %#v\n%s", w, want, sub)
-					}
-				})
+			ref := strconv.Quote(u.name)
+			for _, sp := range []struct {
+				wType          string
+				union, wrapped bool
+			}{{ref, false, false}, {`{"type":` + ref + `}`, false, true}, {`["null",` + ref + `]`, true, false}, {`["null",{"type":` + ref + `}]`, true, true}} {
+				if sp.wrapped && slices.Contains([]string{"array", "fixed", "record", "enum"}, u.name) {
+					continue
+				}
+				wType, union, fw := sp.wType, sp.union, make([]byte, u.size)
+				if union {
+					fw = append([]byte{0x02}, fw...)
+				}
+				// The sibling t lifts onto a primitive, which no producer
+				// replaces, so each must keep its field-level keys.
+				sDef := `{"type":"record","name":"S","fields":[{"name":"w","type":` + wType + lt.attrs +
+					`},{"name":"t","type":"long","logicalType":"timestamp-millis"}]}`
+				src := `{"type":"record","name":"Top","fields":[` + u.field + `,{"name":"s","type":` + sDef + `}]}`
+				top, err := avro.Parse(src)
+				if err != nil {
+					t.Fatalf("Parse: %v\n%s", err, src)
+				}
+				uw := make([]byte, u.size)
+				if u.union {
+					uw = append([]byte{0x02}, uw...)
+				}
+				var orig any
+				if _, err := top.Decode(slices.Concat(uw, fw, []byte{0x00}), &orig); err != nil {
+					t.Fatalf("Decode: %v", err)
+				}
+				want := orig.(map[string]any)["s"].(map[string]any)["w"]
+				// F as the codec has it, the lift from u included.
+				fNode := top.Root().Fields[0].Type
+				if u.union {
+					fNode = fNode.Branches[1]
+				}
+				defSite := `{"type":"record","name":"Def","fields":[` + u.field + `]}`
+				for _, pr := range producers {
+					t.Run(fmt.Sprintf("extract-spliced/%s/%s/%s/%s", lt.label, u.label, wType, pr.label), func(t *testing.T) {
+						ps := pr.make(t, top, defSite, sDef)
+						var got any
+						if _, err := ps.Decode(slices.Concat(fw, []byte{0x00}), &got); err != nil {
+							t.Fatalf("Decode: %v", err)
+						}
+						if w := got.(map[string]any)["w"]; !reflect.DeepEqual(w, want) {
+							t.Errorf("decodes w as %#v; the original decodes %#v\n%s", w, want, ps)
+						}
+						if tv, ok := got.(map[string]any)["t"].(time.Time); !ok {
+							t.Errorf("decodes t as %#v; want a time.Time\n%s", got.(map[string]any)["t"], ps)
+						} else if tl := ps.Root().Fields[1].Props["logicalType"]; tl != "timestamp-millis" || !tv.Equal(time.UnixMilli(0)) {
+							t.Errorf("t's Props logicalType = %#v, t = %v; want timestamp-millis and the epoch\n%s", tl, tv, ps)
+						}
+						tgt := ps.Root().Fields[0].Type
+						if union {
+							tgt = tgt.Branches[1]
+						}
+						if tgt.Type != fNode.Type {
+							t.Errorf("w's type is %q; want F's definition, a %s\n%s", tgt.Type, fNode.Type, ps)
+						} else if tgt.LogicalType != fNode.LogicalType || tgt.Precision != fNode.Precision || tgt.Scale != fNode.Scale {
+							t.Errorf("Root reports w's type as %q/%d/%d; F is %q/%d/%d\n%s",
+								tgt.LogicalType, tgt.Precision, tgt.Scale, fNode.LogicalType, fNode.Precision, fNode.Scale, ps)
+						}
+					})
+				}
 			}
 		}
 	}
