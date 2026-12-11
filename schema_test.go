@@ -3619,7 +3619,8 @@ func TestInvariant_BareEmissionCoversPresenceOnlyFields(t *testing.T) {
 			t.Errorf("field %s: the probe schema did not leave the field at its zero (%#v), so this cell is testing the ordinary value case", f.Name, fv.Interface())
 			continue
 		}
-		if !nodePresenceSet(n, f.Name) {
+		bit, _ := presenceBitFor(f.Name)
+		if !n.present.has(bit) {
 			t.Errorf("field %s: the parse did not record the attribute as written, so the probe never reaches the question", f.Name)
 			continue
 		}
@@ -3650,7 +3651,7 @@ func TestInvariant_BareEmissionCoversPresenceOnlyFields(t *testing.T) {
 		// And it must be a fixpoint: the re-parse has to record the presence
 		// again, or the attribute survives one rebuild and dies on the next.
 		back := probe(s.Root())
-		if !nodePresenceSet(back, f.Name) {
+		if !back.present.has(bit) {
 			t.Errorf("field %s: the re-parse did not record the attribute, so a second rebuild would drop it", f.Name)
 			continue
 		}

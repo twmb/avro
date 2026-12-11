@@ -2068,24 +2068,39 @@ func collectLocalNames(n *SchemaNode, names map[string]bool, visited map[*Schema
 // state is derived bookkeeping, not as-written content, so it is skipped.
 func nodeCarriesNothingBut(n *SchemaNode, exempt func(*SchemaNode, string) bool) bool {
 	rv := reflect.ValueOf(n).Elem()
-	t := rv.Type()
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() || f.Name == "Type" || exempt(n, f.Name) {
+	for _, f := range schemaNodeContentFields {
+		if exempt(n, f.name) {
 			continue
 		}
-		if !rv.Field(i).IsZero() || nodePresenceSet(n, f.Name) {
+		if !rv.Field(f.index).IsZero() || n.present.has(f.bit) {
 			return false
 		}
 	}
 	return true
 }
 
-// nodePresenceSet reports whether the named exported field carries content
-// by presence alone.
-func nodePresenceSet(n *SchemaNode, field string) bool {
-	b, ok := presenceBitFor(field)
-	return ok && n.present.has(b)
+// schemaNodeContentFields lists the fields nodeCarriesNothingBut walks:
+// SchemaNode's exported fields other than Type, each with its presence bit, or
+// 0 where it has none. We derive it from the struct once, at init, so a field
+// added later is in it and no call repeats reflect's field lookup.
+var schemaNodeContentFields = func() []schemaNodeContentField {
+	t := reflect.TypeFor[SchemaNode]()
+	var fs []schemaNodeContentField
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if !f.IsExported() || f.Name == "Type" {
+			continue
+		}
+		bit, _ := presenceBitFor(f.Name)
+		fs = append(fs, schemaNodeContentField{index: i, name: f.Name, bit: bit})
+	}
+	return fs
+}()
+
+type schemaNodeContentField struct {
+	index int
+	name  string
+	bit   presenceSet
 }
 
 // presenceSet is a bit per attribute a decoding arm consumed from a body of
