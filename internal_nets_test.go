@@ -7873,6 +7873,91 @@ func BenchmarkParseSchema(b *testing.B) {
 	})
 }
 
+// benchInnerSchema is a 20-field record with logical types, a union, an
+// enum, a fixed, defaults, and a reference to its own enum.
+const benchInnerSchema = `{"type":"record","name":"Inner","namespace":"com.example","fields":[
+	{"name":"f0","type":"int"},
+	{"name":"f1","type":"long","default":0},
+	{"name":"f2","type":"string","doc":"a string"},
+	{"name":"f3","type":["null","string"],"default":null},
+	{"name":"f4","type":"double"},
+	{"name":"f5","type":{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}},
+	{"name":"f6","type":{"type":"int","logicalType":"date"}},
+	{"name":"f7","type":{"type":"long","logicalType":"timestamp-millis"}},
+	{"name":"f8","type":{"type":"array","items":"string"}},
+	{"name":"f9","type":{"type":"map","values":"long"}},
+	{"name":"f10","type":{"type":"enum","name":"Color","symbols":["RED","GREEN","BLUE"]}},
+	{"name":"f11","type":{"type":"fixed","name":"Hash","size":16}},
+	{"name":"f12","type":"boolean"},
+	{"name":"f13","type":"float"},
+	{"name":"f14","type":"bytes"},
+	{"name":"f15","type":["null","long"],"default":null},
+	{"name":"f16","type":"string","aliases":["old16"]},
+	{"name":"f17","type":"int","default":7},
+	{"name":"f18","type":{"type":"string","logicalType":"uuid"}},
+	{"name":"f19","type":"Color"}
+]}`
+
+// benchRefsSchema is a record with 200 fields of type Inner: the first field
+// defines Inner and the other 199 reference it by name.
+var benchRefsSchema = func() string {
+	var sb strings.Builder
+	sb.WriteString(`{"type":"record","name":"Outer","namespace":"com.example","fields":[`)
+	sb.WriteString(`{"name":"r0","type":` + benchInnerSchema + `}`)
+	for i := 1; i < 200; i++ {
+		fmt.Fprintf(&sb, `,{"name":"r%d","type":"Inner"}`, i)
+	}
+	sb.WriteString(`]}`)
+	return sb.String()
+}()
+
+func BenchmarkRoot(b *testing.B) {
+	for _, bc := range []struct{ name, schema string }{
+		{"Complex", benchSuperheroSchema},
+		{"Inner", benchInnerSchema},
+		{"Refs", benchRefsSchema},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			s := mustParse(b, bc.schema)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				s.Root()
+			}
+		})
+	}
+}
+
+func BenchmarkSchemaNodeSchema(b *testing.B) {
+	refs := mustParse(b, benchRefsSchema).Root()
+	for _, bc := range []struct {
+		name string
+		n    *SchemaNode
+	}{
+		// Ref converts a reference to Inner extracted from a Root tree, so
+		// the conversion emits the definition the stamp points at.
+		{"Ref", &refs.Fields[1].Type},
+		{"Record", mustParse(b, benchInnerSchema).Root()},
+		{"Refs", refs},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := bc.n.Schema(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkExpandReferences(b *testing.B) {
+	root := mustParse(b, benchRefsSchema).Root()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		root.ExpandReferences()
+	}
+}
+
 func BenchmarkMapEncode(b *testing.B) {
 	s := mustParse(b, `{"type":"map","values":"string"}`)
 	m := map[string]string{
