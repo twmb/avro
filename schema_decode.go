@@ -145,7 +145,11 @@ func (d *schemaDecoder) value(depth int) (any, error) {
 		}
 		return d.array(depth)
 	case '"':
-		return d.str()
+		s, err := d.str()
+		if err != nil {
+			return nil, err
+		}
+		return s, nil
 	case 't':
 		return d.literal("true", true)
 	case 'f':
@@ -192,7 +196,7 @@ func (d *schemaDecoder) object(depth int) (any, error) {
 		}
 		// Last duplicate key wins, which is what a decode into a map does
 		// and what every reference implementation produces.
-		m[k.(string)] = v
+		m[k] = v
 		d.space()
 		if d.at >= len(d.in) {
 			return nil, d.eof("unexpected end of object")
@@ -243,12 +247,10 @@ func (d *schemaDecoder) array(depth int) (any, error) {
 	}
 }
 
-// str decodes a JSON string. We return any so the value dispatch has one
-// return shape; object() asserts the string back for a key.
-//
-// The common case, no escapes and valid UTF-8, hands back a substring of the
-// input, so a schema's keys and string values cost no allocation at all.
-func (d *schemaDecoder) str() (any, error) {
+// str decodes a JSON string. The common case, no escapes and valid UTF-8,
+// hands back a substring of the input, so a key costs no allocation and a
+// string value costs only the box value() puts it in.
+func (d *schemaDecoder) str() (string, error) {
 	d.at++ // opening quote
 	start := d.at
 	highByte := false
@@ -266,20 +268,20 @@ func (d *schemaDecoder) str() (any, error) {
 			return d.strEscaped(start)
 		case c < 0x20:
 			// RFC 8259 section 7: the control characters must be escaped.
-			return nil, d.errorf("unescaped control character %#x in string at offset %d", c, d.at)
+			return "", d.errorf("unescaped control character %#x in string at offset %d", c, d.at)
 		}
 		if c >= utf8.RuneSelf {
 			highByte = true
 		}
 		d.at++
 	}
-	return nil, d.eof("unterminated string")
+	return "", d.eof("unterminated string")
 }
 
 // strEscaped finishes a string that carries at least one escape, copying into
 // scratch. The cursor sits on the first backslash and start marks the opening
 // quote's first content byte.
-func (d *schemaDecoder) strEscaped(start int) (any, error) {
+func (d *schemaDecoder) strEscaped(start int) (string, error) {
 	buf := append(d.buf[:0], d.in[start:d.at]...)
 	for d.at < len(d.in) {
 		c := d.in[d.at]
@@ -295,7 +297,7 @@ func (d *schemaDecoder) strEscaped(start int) (any, error) {
 		case c == '\\':
 			d.at++
 			if d.at >= len(d.in) {
-				return nil, d.eof("unterminated escape")
+				return "", d.eof("unterminated escape")
 			}
 			e := d.in[d.at]
 			d.at++
@@ -315,20 +317,20 @@ func (d *schemaDecoder) strEscaped(start int) (any, error) {
 			case 'u':
 				r, err := d.unicodeEscape()
 				if err != nil {
-					return nil, err
+					return "", err
 				}
 				buf = utf8.AppendRune(buf, r)
 			default:
-				return nil, d.errorf("invalid escape %q at offset %d", e, d.at-1)
+				return "", d.errorf("invalid escape %q at offset %d", e, d.at-1)
 			}
 		case c < 0x20:
-			return nil, d.errorf("unescaped control character %#x in string at offset %d", c, d.at)
+			return "", d.errorf("unescaped control character %#x in string at offset %d", c, d.at)
 		default:
 			buf = append(buf, c)
 			d.at++
 		}
 	}
-	return nil, d.eof("unterminated string")
+	return "", d.eof("unterminated string")
 }
 
 // unicodeEscape reads the four hex digits after \u, pairing a leading

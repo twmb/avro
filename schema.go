@@ -2774,8 +2774,8 @@ func (b *builder) buildRecord(o *aobject) error {
 	// We create the record ser/deser and register early so
 	// self-referencing fields (e.g. array items, map values)
 	// can resolve the type by name during field building.
-	sr := &serRecord{}
-	dr := &deserRecord{}
+	sr := &serRecord{fields: make([]serRecordField, 0, len(o.Fields))}
+	dr := &deserRecord{fields: make([]deserRecordField, 0, len(o.Fields))}
 	b.ser = sr.ser
 	b.deser = dr.deser
 	b.meta = fieldMeta{avroType: "record", serRecord: sr, deserRecord: dr}
@@ -2791,6 +2791,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		deser:       b.deser,
 		serRecord:   sr,
 		deserRecord: dr,
+		fields:      make([]fieldNode, 0, len(o.Fields)),
 	}
 	// A reference inside the record's own fields wires its custom types
 	// before build sets the props, so the node has them from the start.
@@ -2816,7 +2817,7 @@ func (b *builder) buildRecord(o *aobject) error {
 	b.building[nd] = struct{}{}
 	defer delete(b.building, nd)
 
-	var names []string
+	names := make([]string, 0, len(o.Fields))
 	seenFields := make(map[string]bool, len(o.Fields))
 	for i, of := range o.Fields {
 		if err := b.validNameErr(of.Name); err != nil {
@@ -2851,22 +2852,24 @@ func (b *builder) buildRecord(o *aobject) error {
 		meta := new(fieldMeta)
 		*meta = bf.meta
 		fieldIdx := len(sr.fields)
+		// The ser, deser, and node fields only read nameVal, so they share one.
+		nameVal := reflect.ValueOf(of.Name)
 		sr.fields = append(sr.fields, serRecordField{
 			name:    of.Name,
-			nameVal: reflect.ValueOf(of.Name),
+			nameVal: nameVal,
 			fn:      bf.ser,
 			meta:    meta,
 		})
 		drf := deserRecordField{
 			name:    of.Name,
-			nameVal: reflect.ValueOf(of.Name),
+			nameVal: nameVal,
 			fn:      bf.deser,
 			fnIface: ifaceFnFor(meta),
 			meta:    meta,
 		}
 		fn := fieldNode{
 			name:    of.Name,
-			nameVal: reflect.ValueOf(of.Name),
+			nameVal: nameVal,
 			aliases: fieldAliases[i],
 			node:    bf.node,
 		}
