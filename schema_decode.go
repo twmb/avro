@@ -26,9 +26,8 @@ const maxJSONValueNesting = 10000
 // tree every schema path is written against: map[string]any for objects,
 // []any for arrays, string, bool, nil, and json.Number for every number. We
 // return how many bytes the value consumed, so each caller decides what
-// trailing content means. This is the one decoder for schema JSON;
-// unmarshalAnyPreservePrecision layers normalizeJSONValue over it for the
-// metadata paths.
+// trailing content means. unmarshalAnyPreservePrecision resolves the numbers
+// in this decoder's result for the metadata paths.
 //
 // Numbers come back as their literal, never resolved to int64 or float64.
 // The parse path re-marshals a decoded default into o.Default / f.Default for

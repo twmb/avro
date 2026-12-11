@@ -3610,7 +3610,26 @@ func unmarshalAnyPreservePrecision(raw string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return normalizeJSONValue(v), nil
+	return normalizeJSONNumbersInPlace(v), nil
+}
+
+// normalizeJSONNumbersInPlace is normalizeJSONValue for a tree that nothing
+// else references, such as one we just decoded: it replaces each json.Number
+// inside v's maps and slices rather than copying them.
+func normalizeJSONNumbersInPlace(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			t[k] = normalizeJSONNumbersInPlace(e)
+		}
+	case []any:
+		for i, e := range t {
+			t[i] = normalizeJSONNumbersInPlace(e)
+		}
+	case json.Number:
+		return normalizeJSONNumber(t)
+	}
+	return v
 }
 
 // mapTree returns a copy of a decoded JSON tree with leaf applied to every

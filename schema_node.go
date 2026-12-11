@@ -2517,8 +2517,16 @@ func decimalConsumesPrecisionScale(typ, logical string) bool {
 // logicalCarrier reads the keys a logical type depends on from the type
 // object m into a parse-tree object, the input of the parser's own logical
 // checks. A key whose body is malformed reads as absent.
+//
+// The body is in fillLogicalCarrier so that this wrapper inlines, and a caller
+// that only reads the object gets it on the stack.
 func logicalCarrier(m map[string]any) *aobject {
 	o := &aobject{}
+	fillLogicalCarrier(o, m)
+	return o
+}
+
+func fillLogicalCarrier(o *aobject, m map[string]any) {
 	o.Type, _ = m["type"].(string)
 	o.Logical, _ = m["logicalType"].(string)
 	o.Precision, _ = intPtrFrom(m, "precision")
@@ -2528,7 +2536,6 @@ func logicalCarrier(m map[string]any) *aobject {
 			o.Size = &l
 		}
 	}
-	return o
 }
 
 // reportedLogical returns the LogicalType, Precision, and Scale that
