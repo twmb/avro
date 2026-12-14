@@ -210,6 +210,13 @@ type optSchemaOpts []avro.SchemaOpt
 func (optSchemaOpts) readerOpt() {}
 func (optSchemaOpts) writerOpt() {}
 
+type optParseSchema struct {
+	fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)
+}
+
+func (optParseSchema) readerOpt() {}
+func (optParseSchema) writerOpt() {}
+
 type optDecodeOpts []avro.Opt
 
 func (optDecodeOpts) readerOpt() {}
@@ -355,6 +362,18 @@ func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompresse
 // schema requires an option to parse at all. [NewWriter] ignores
 // WithSchemaOpts: you already parsed the schema you pass to NewWriter.
 func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
+
+// WithParseSchema overrides [avro.Parse] for parsing the file header's
+// "avro.schema" JSON in [NewReader] and [NewAppendWriter]. We pass the header
+// schema string and any [WithSchemaOpts] options to fn. Callers opening many
+// files with repeated writer schemas can cache returned [*avro.Schema] values,
+// which are immutable and safe for concurrent use; caching solely by schema
+// JSON is safe only when [WithSchemaOpts] (such as [avro.CustomType] or
+// [avro.WithLaxNames]) are constant across calls. A nil fn resets to
+// [avro.Parse]. [NewWriter] ignores WithParseSchema.
+func WithParseSchema(fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)) Opt {
+	return optParseSchema{fn}
+}
 
 // WithDecodeOpts passes [avro.Opt] values to the [avro.Schema.Decode] behind
 // every [Reader.Decode], overriding the default of no options. Without it you
@@ -933,16 +952,17 @@ func (w *Writer) Reset(dst io.Writer) error {
 //
 // We honor [WithBlockCount] and [WithBlockBytes]. [WithCodec] supplies an
 // implementation for a non-built-in codec, matched by name against the
-// header. [WithSchemaOpts] applies to the header-schema parse, which you need
-// whenever that schema requires an option to parse at all (say
-// [avro.WithLaxNames] for a file written with a lax-named schema). We ignore
-// [WithSchema], [WithSyncMarker], and [WithMetadata]: the header is already
-// on disk and we never rewrite it, so the schema, sync marker, and metadata
-// always come from the existing file. Java's DataFileWriter.appendTo and
-// fastavro's append mode behave the same. We likewise ignore any other
-// option.
+// header. [WithSchemaOpts] and [WithParseSchema] apply to the header-schema
+// parse, which you need whenever that schema requires an option to parse at
+// all (say [avro.WithLaxNames] for a file written with a lax-named schema) or
+// when caching parsed schemas. We ignore [WithSchema], [WithSyncMarker], and
+// [WithMetadata]: the header is already on disk and we never rewrite it, so
+// the schema, sync marker, and metadata always come from the existing file.
+// Java's DataFileWriter.appendTo and fastavro's append mode behave the same.
+// We likewise ignore any other option.
 func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error) {
 	var schemaOpts []avro.SchemaOpt
+	var parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)
 	var customCodecs []Codec
 	adopted := -1
 	// The header names one codec, so every other supplied codec is an offer
@@ -954,13 +974,15 @@ func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error)
 		switch o := o.(type) {
 		case optSchemaOpts:
 			schemaOpts = append(schemaOpts, o...)
+		case optParseSchema:
+			parseSchema = o.fn
 		case optCodec:
 			customCodecs = append(customCodecs, o.c)
 		}
 	}
 	src := &checkedReader{r: rws}
 	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts)
+	schema, meta, sync, err := readHeader(br, src, schemaOpts, parseSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -1148,7 +1170,7 @@ func noEOF(err error) error {
 // readHeader never returns a bare io.EOF: NewReader has no end-of-stream
 // sentinel, since a stream that ends anywhere inside the header is truncated.
 // We normalize every read error through noEOF, for uniformity with readBlock.
-func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOpt) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
+func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOpt, parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
 	var m [4]byte
 	if _, err = io.ReadFull(br, m[:]); err != nil {
 		return nil, nil, sync, fmt.Errorf("ocf: reading magic: %w", noEOF(err))
@@ -1168,9 +1190,15 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 	if !ok {
 		return nil, nil, sync, errors.New("ocf: missing avro.schema in metadata")
 	}
-	schema, err = avro.Parse(string(schemaBytes), schemaOpts...)
+	if parseSchema == nil {
+		parseSchema = avro.Parse
+	}
+	schema, err = parseSchema(string(schemaBytes), schemaOpts...)
 	if err != nil {
 		return nil, nil, sync, fmt.Errorf("ocf: parsing schema: %w", err)
+	}
+	if schema == nil {
+		return nil, nil, sync, errors.New("ocf: parsing schema: nil schema")
 	}
 
 	if _, err = io.ReadFull(br, sync[:]); err != nil {
@@ -1189,6 +1217,7 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 	var maxBlockBytes int64
 	var maxDecompressed int64
 	var schemaOpts []avro.SchemaOpt
+	var parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)
 	var decodeOpts []avro.Opt
 	adopted := -1
 	// The header names one codec; every other supplied codec is an offer this
@@ -1212,6 +1241,8 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 			maxDecompressed = o.n
 		case optSchemaOpts:
 			schemaOpts = append(schemaOpts, o...)
+		case optParseSchema:
+			parseSchema = o.fn
 		case optDecodeOpts:
 			decodeOpts = append(decodeOpts, o...)
 		}
@@ -1228,7 +1259,7 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 
 	src := &checkedReader{r: r}
 	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts)
+	schema, meta, sync, err := readHeader(br, src, schemaOpts, parseSchema)
 	if err != nil {
 		return nil, err
 	}

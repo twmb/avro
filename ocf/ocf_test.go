@@ -2916,7 +2916,7 @@ func parseOCF(t testing.TB, file []byte) parsedOCF {
 	br := bufio.NewReader(bytes.NewReader(file))
 	var p parsedOCF
 	var err error
-	if p.schema, p.meta, p.sync, err = readHeader(br, &checkedReader{}, nil); err != nil {
+	if p.schema, p.meta, p.sync, err = readHeader(br, &checkedReader{}, nil, nil); err != nil {
 		t.Fatalf("parse header: %v", err)
 	}
 	name := "null"
@@ -8441,4 +8441,224 @@ func TestGenerative_OCFWriterOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+///////////////////////
+// WITH PARSE SCHEMA //
+///////////////////////
+
+func TestWithParseSchema(t *testing.T) {
+	writeOCF := func(t *testing.T, s *avro.Schema, recs ...any) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		w := mustNewWriter(t, &buf, s)
+		for _, rec := range recs {
+			if err := w.Encode(rec); err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+		}
+		mustClose(t, w)
+		return buf.Bytes()
+	}
+
+	s1 := avrotest.MustParse(t, recordSchema)
+	s2 := avrotest.MustParse(t, `{"type":"record","name":"item","fields":[{"name":"id","type":"long"}]}`)
+	data1 := writeOCF(t, s1, &person{Name: "Alice", Age: 30}, &person{Name: "Bob", Age: 25})
+	type item struct {
+		ID int64 `avro:"id"`
+	}
+	data2 := writeOCF(t, s2, &item{ID: 42})
+
+	t.Run("cache_reuse_and_distinct_schemas", func(t *testing.T) {
+		cache := map[string]*avro.Schema{}
+		var parses int
+		parse := func(raw string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
+			if s, ok := cache[raw]; ok {
+				return s, nil
+			}
+			parses++
+			s, err := avro.Parse(raw, opts...)
+			if err != nil {
+				return nil, err
+			}
+			cache[raw] = s
+			return s, nil
+		}
+
+		want := []person{{Name: "Alice", Age: 30}, {Name: "Bob", Age: 25}}
+		var first *avro.Schema
+		for range 3 {
+			r := mustNewReader(t, bytes.NewReader(data1), WithParseSchema(parse))
+			if first == nil {
+				first = r.Schema()
+			} else if r.Schema() != first {
+				t.Fatalf("expected cached *avro.Schema pointer reuse")
+			}
+			got := drainAll[person](t, r)
+			mustClose(t, r)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %v, want %v", got, want)
+			}
+		}
+		if parses != 1 {
+			t.Fatalf("parses = %d, want 1", parses)
+		}
+
+		r := mustNewReader(t, bytes.NewReader(data2), WithParseSchema(parse))
+		got := drainAll[item](t, r)
+		mustClose(t, r)
+		if !reflect.DeepEqual(got, []item{{ID: 42}}) {
+			t.Fatalf("got %v, want [{42}]", got)
+		}
+		if parses != 2 {
+			t.Fatalf("parses = %d, want 2", parses)
+		}
+	})
+
+	t.Run("forwards_schema_opts", func(t *testing.T) {
+		lax := avrotest.MustParse(t, `{"type":"record","name":"1bad","fields":[{"name":"a","type":"int"}]}`, avro.WithLaxNames(nil))
+		raw := writeOCF(t, lax, map[string]any{"a": int32(7)})
+		var gotOpts int
+		r := mustNewReader(t, bytes.NewReader(raw),
+			WithSchemaOpts(avro.WithLaxNames(nil)),
+			WithParseSchema(func(s string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
+				gotOpts = len(opts)
+				return avro.Parse(s, opts...)
+			}),
+		)
+		defer mustClose(t, r)
+		if gotOpts != 1 {
+			t.Fatalf("forwarded %d schema opts, want 1", gotOpts)
+		}
+	})
+
+	t.Run("errors_and_nil_fallback", func(t *testing.T) {
+		sentinel := errors.New("boom")
+		_, err := NewReader(bytes.NewReader(data1), WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+			return nil, sentinel
+		}))
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want %v", err, sentinel)
+		}
+
+		_, err = NewReader(bytes.NewReader(data1), WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+			return nil, nil
+		}))
+		if err == nil || !strings.Contains(err.Error(), "nil schema") {
+			t.Fatalf("err = %v, want nil schema error", err)
+		}
+
+		r := mustNewReader(t, bytes.NewReader(data1),
+			WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+				return nil, sentinel
+			}),
+			WithParseSchema(nil),
+		)
+		mustClose(t, r)
+	})
+
+	t.Run("new_writer_ignores", func(t *testing.T) {
+		var buf bytes.Buffer
+		w := mustNewWriter(t, &buf, s1, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+			panic("NewWriter must ignore WithParseSchema")
+		}))
+		mustClose(t, w)
+	})
+
+	t.Run("append_writer", func(t *testing.T) {
+		sentinel := errors.New("boom")
+		if _, err := NewAppendWriter(&seekBuf{data: slices.Clone(data1)}, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+			return nil, sentinel
+		})); !errors.Is(err, sentinel) {
+			t.Fatalf("err = %v, want %v", err, sentinel)
+		}
+		if _, err := NewAppendWriter(&seekBuf{data: slices.Clone(data1)}, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+			return nil, nil
+		})); err == nil || !strings.Contains(err.Error(), "nil schema") {
+			t.Fatalf("err = %v, want nil schema error", err)
+		}
+		wReset := mustNewAppendWriter(t, &seekBuf{data: slices.Clone(data1)},
+			WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return nil, sentinel }),
+			WithParseSchema(nil),
+		)
+		mustClose(t, wReset)
+
+		sb := &seekBuf{data: slices.Clone(data1)}
+		var calls, gotOpts int
+		w := mustNewAppendWriter(t, sb,
+			WithSchemaOpts(avro.WithLaxNames(nil)),
+			WithParseSchema(func(_ string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
+				calls++
+				gotOpts = len(opts)
+				return s1, nil
+			}),
+		)
+		if w.Schema() != s1 {
+			t.Fatalf("w.Schema() != cached s1")
+		}
+		if err := w.Encode(&person{Name: "Carol", Age: 40}); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, w)
+		if calls != 1 || gotOpts != 1 {
+			t.Fatalf("calls=%d gotOpts=%d, want 1, 1", calls, gotOpts)
+		}
+
+		r := mustNewReader(t, bytes.NewReader(sb.data))
+		got := drainAll[person](t, r)
+		mustClose(t, r)
+		want := []person{{Name: "Alice", Age: 30}, {Name: "Bob", Age: 25}, {Name: "Carol", Age: 40}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	})
+}
+
+func BenchmarkNewReaderCachedSchema(b *testing.B) {
+	const schemaJSON = `{
+		"type":"record","name":"event","fields":[
+			{"name":"id","type":"long"},
+			{"name":"tenant","type":"string"},
+			{"name":"kind","type":"string"},
+			{"name":"ts","type":"long"},
+			{"name":"ok","type":"boolean"},
+			{"name":"score","type":"double"},
+			{"name":"tags","type":{"type":"array","items":"string"}},
+			{"name":"attrs","type":{"type":"map","values":"string"}}
+		]
+	}`
+	s := avrotest.MustParse(b, schemaJSON)
+	var buf bytes.Buffer
+	mustClose(b, mustNewWriter(b, &buf, s))
+	raw := buf.Bytes()
+
+	b.Run("default", func(b *testing.B) {
+		var br bytes.Reader
+		b.ReportAllocs()
+		for b.Loop() {
+			br.Reset(raw)
+			mustClose(b, mustNewReader(b, &br))
+		}
+	})
+
+	b.Run("cached", func(b *testing.B) {
+		cache := map[string]*avro.Schema{s.String(): s}
+		parse := func(src string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
+			if cached, ok := cache[src]; ok {
+				return cached, nil
+			}
+			parsed, err := avro.Parse(src, opts...)
+			if err != nil {
+				return nil, err
+			}
+			cache[src] = parsed
+			return parsed, nil
+		}
+		var br bytes.Reader
+		b.ReportAllocs()
+		for b.Loop() {
+			br.Reset(raw)
+			mustClose(b, mustNewReader(b, &br, WithParseSchema(parse)))
+		}
+	})
 }
