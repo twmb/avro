@@ -78,7 +78,11 @@ type CustomType struct {
 	// carries a "namespace":"" escape). Note that a null-namespace type
 	// used on two or more fields under WithNamespace is an error, because
 	// Avro has no way to reference the null namespace from inside another
-	// namespace.
+	// namespace. So is a reference by short name to a null-namespace type
+	// inside a namespace where a parse binds that name to the namespace's
+	// own type. Under a dotted [WithName] without WithNamespace, a
+	// null-namespace type takes the namespace of that name instead, as the
+	// record's other types do.
 	//
 	// We work on a private copy, so SchemaFor never mutates your
 	// SchemaNode or anything reachable from it. A schema over the

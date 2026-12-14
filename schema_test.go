@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1698,6 +1699,7 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 
 	ref, empty := SchemaNode{Type: "union"}, SchemaNode{Type: "union", Branches: []SchemaNode{}}
 	doc := func(typ, doc string) SchemaNode { return SchemaNode{Type: typ, Doc: doc} }
+	props := func(typ string, v any) SchemaNode { return SchemaNode{Type: typ, Props: map[string]any{"k": v}} }
 	stamped := MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"fixed","name":"union","size":2}},{"name":"u","type":"union"}]}`).Root().Fields[1].Type
 	pairs := []struct {
 		name     string
@@ -1712,6 +1714,9 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		{"empty-union-nil-vs-empty", "", ref, empty, false},
 		{"stamped-union-ref-vs-empty-union", "", stamped, empty, true},
 		{"stamped-union-ref-equal", "", stamped, stamped, false},
+		{"union-ref-props", "union", props("union", "v"), props("union", "v"), false},
+		{"union-ref-props-differ", "union", props("union", "v"), props("union", "w"), true},
+		{"empty-union-props-json-cannot-write", "", props("union", map[bool]string{true: "x"}), props("union", map[bool]string{true: "x"}), false},
 	}
 	wraps := []struct {
 		name string
@@ -3166,6 +3171,27 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 				t.Fatalf("the walk left %d bytes, err %v; want 0 and no error", got, err)
 			}
 		})
+		t.Run("schemafor-named-chain", func(t *testing.T) {
+			// A CustomType whose Schema is a chain of 500 named records:
+			// SchemaFor compares each definition by its own attributes, so it
+			// allocates about what Schema does, rather than marshaling each
+			// definition's subtree.
+			root := &SchemaNode{}
+			cur := root
+			for i := range 500 {
+				cur.Type, cur.Name, cur.Fields = "record", fmt.Sprintf("D%d", i), []SchemaField{{Name: "f"}}
+				cur = &cur.Fields[0].Type
+			}
+			cur.Type = "int"
+			var serr, ferr error
+			sb := allocatedBytes(func() { _, serr = root.Schema() })
+			fb := allocatedBytes(func() {
+				_, ferr = SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: root})
+			})
+			if serr != nil || ferr != nil || fb > 4*sb {
+				t.Fatalf("SchemaFor allocated %d bytes (%v) where Schema allocated %d (%v)", fb, ferr, sb, serr)
+			}
+		})
 		t.Run("lifted-type-own-logicalType", func(t *testing.T) {
 			// The type's own logicalType wins over the field's, and we charge
 			// it once, so a value over half the byte budget builds, whether
@@ -3188,6 +3214,16 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 }
 
 // ---------- schema_node_namespace_test.go ----------
+
+// allocatedBytes returns the bytes fn allocates. A test that calls it runs
+// alone, so the count is fn's own.
+func allocatedBytes(fn func()) uint64 {
+	var m0, m1 runtime.MemStats
+	runtime.ReadMemStats(&m0)
+	fn()
+	runtime.ReadMemStats(&m1)
+	return m1.TotalAlloc - m0.TotalAlloc
+}
 
 // collectNamedTypes puts each named type that n's tree defines in table, by
 // fullname.
@@ -3220,11 +3256,204 @@ func genReach(n *SchemaNode) []*SchemaNode {
 	return out
 }
 
+// customValue is a Go type that tests give a CustomType Schema, and
+// customHolder a struct for SchemaFor that holds one.
+type customValue struct{ V int64 }
+
+type customHolder struct{ M customValue }
+
+// TestMatrix_SchemaNodeNullNamespaceRepeat crosses each way Schema writes a
+// reference to an enum N in the null namespace by name, inside namespace b,
+// with a type b.N defined before the reference, after it, and not at all.
+// With b.N before it, the name binds b.N, and Schema, ExpandReferences, and
+// SchemaFor return an error, since Avro has no way to name the null namespace
+// there, unless N can be defined there instead. Otherwise all three convert,
+// and a parse binds the name to N, or to b.N where a producer writes the
+// reference before both types.
+func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
+	enum := SchemaNode{Type: "enum", Name: "N", Symbols: []string{"A"}}
+	const tree = `{"type":"record","name":"Top","fields":[{"name":"e","type":{"type":"enum","name":"N","symbols":["A"]}},{"name":"r","type":{"type":"record","name":"R","namespace":"b","fields":[{"name":"x","type":"N"}]}}]}`
+	producers := []struct {
+		// after reports that b's type comes after the reference. build takes
+		// the short name of b's type, N or M, and xKind is the kind x binds
+		// with b.N, if not the enum N.
+		name  string
+		after bool
+		build func(scope string) *SchemaNode
+		xKind string
+	}{
+		// A value copy of N, written as a repeat inside b.
+		{"value-copy", false, func(scope string) *SchemaNode {
+			return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "e", Type: enum}, {Name: "r", Type: SchemaNode{
+				Type: "record", Name: scope, Namespace: "b", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: "union", Branches: []SchemaNode{enum, {Type: "int"}}}}},
+			}}}}
+		}, ""},
+		// A pointer back to a record N, from inside b.
+		{"back-edge", false, func(scope string) *SchemaNode {
+			n := &SchemaNode{Type: "record", Name: "N", Fields: []SchemaField{{Name: "c", Type: SchemaNode{
+				Type: "record", Name: scope, Namespace: "b", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: "array"}}},
+			}}}}
+			n.Fields[0].Type.Fields[0].Type.Items = n
+			return n
+		}, ""},
+		// A union extracted from Root, whose map names the record around it:
+		// the walk writes the record there and meets N again inside it.
+		{"extracted", false, func(scope string) *SchemaNode {
+			u := MustParse(`{"type":"record","name":"` + scope + `","namespace":"b","fields":[{"name":"f","type":[{"type":"enum","name":"N","namespace":"","symbols":["A"]},{"type":"map","values":"` + scope + `"}]}]}`).Root().Fields[0].Type
+			return &u
+		}, ""},
+		// A Root tree with a reference to N in b, and b's type added after it
+		// or before it.
+		{"edited", true, func(scope string) *SchemaNode {
+			root := MustParse(tree).Root()
+			r := &root.Fields[1].Type
+			r.Fields = append(r.Fields, SchemaField{Name: "n", Type: SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1}})
+			return root
+		}, ""},
+		{"edited-before", false, func(scope string) *SchemaNode {
+			root := MustParse(tree).Root()
+			r := &root.Fields[1].Type
+			r.Fields = append([]SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1}}}, r.Fields...)
+			return root
+		}, ""},
+		// The record b.R extracted from that Root tree, where the walk writes
+		// N at the first reference and names it at a second, with b's type
+		// after both or before both.
+		{"spliced", true, func(scope string) *SchemaNode {
+			r := MustParse(tree).Root().Fields[1].Type
+			r.Fields = append(r.Fields[:1:1], SchemaField{Name: "y", Type: r.Fields[0].Type},
+				SchemaField{Name: "n", Type: SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1}})
+			return &r
+		}, ""},
+		{"spliced-before", false, func(scope string) *SchemaNode {
+			r := MustParse(tree).Root().Fields[1].Type
+			r.Fields = []SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1}},
+				r.Fields[0], {Name: "y", Type: r.Fields[0].Type}}
+			return &r
+		}, ""},
+		// The Root tree of a schema that defines b's type after the
+		// reference, which the parse binds to N, and the record b.R
+		// extracted from it.
+		{"parsed", true, func(scope string) *SchemaNode {
+			return MustParse(strings.Replace(tree, `"type":"N"}]`, `"type":"N"},{"name":"n","type":{"type":"fixed","name":"`+scope+`","size":1}}]`, 1)).Root()
+		}, ""},
+		{"parsed-extracted", true, func(scope string) *SchemaNode {
+			r := MustParse(strings.Replace(tree, `"type":"N"}]`, `"type":"N"},{"name":"n","type":{"type":"fixed","name":"`+scope+`","size":1}}]`, 1)).Root().Fields[1].Type
+			return &r
+		}, ""},
+		// The record b.R extracted from a schema where x comes before both
+		// types, so the parse binds it to b's type. The walk writes N first,
+		// at the reference in the null-namespace record Q, so x must name b.N
+		// by fullname.
+		{"extracted-forward", true, func(scope string) *SchemaNode {
+			r := MustParse(`{"type":"record","name":"Top","fields":[{"name":"r","type":{"type":"record","name":"R","namespace":"b","fields":[
+				{"name":"q","type":{"type":"record","name":"Q","namespace":"","fields":[{"name":"u","type":"N"}]}},{"name":"x","type":"N"},
+				{"name":"n","type":{"type":"fixed","name":"` + scope + `","size":1}}]}},{"name":"e","type":{"type":"enum","name":"N","symbols":["A"]}}]}`).Root().Fields[0].Type
+			return &r
+		}, "fixed"},
+		// The record b.R built by hand, with x before both types and b's type
+		// inside a record from another schema that a stamped reference names.
+		// The parse binds x to b's type.
+		{"stamped-forward", true, func(scope string) *SchemaNode {
+			w := MustParse(`{"type":"record","name":"S","fields":[{"name":"w","type":{"type":"record","name":"W","namespace":"b","fields":[
+				{"name":"n","type":{"type":"fixed","name":"` + scope + `","size":1}}]}},{"name":"v","type":"b.W"}]}`).Root().Fields[1].Type
+			return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "r", Type: SchemaNode{
+				Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "N"}}, {Name: "w", Type: w}},
+			}}, {Name: "e", Type: enum}}}
+		}, "fixed"},
+		// b's type defined only inside the second of two copies of a record X,
+		// so the walk writes it at the first reference that binds it, which
+		// is X's own and not x.
+		{"orphan", true, func(scope string) *SchemaNode {
+			x := func(f SchemaNode) SchemaNode {
+				return SchemaNode{Type: "record", Name: "X", Namespace: "b", Fields: []SchemaField{{Name: "f", Type: f}}}
+			}
+			return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "e", Type: enum},
+				{Name: "r", Type: SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "N"}}}}},
+				{Name: "a", Type: x(SchemaNode{Type: "b." + scope})},
+				{Name: "c", Type: x(SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1})}}}
+		}, ""},
+		// The record T extracted from a schema where T names N and then b.R,
+		// and b.R defines b's type and then N with a "namespace":"" escape.
+		// The walk writes N where b.R defines it, behind a forward reference,
+		// since x has no spelling for N where b's type comes first.
+		{"stamped-defined-inside", true, func(scope string) *SchemaNode {
+			t := MustParse(`{"type":"record","name":"S","namespace":"b","fields":[{"name":"r","type":{"type":"record","name":"R","fields":[
+				{"name":"n","type":{"type":"fixed","name":"` + scope + `","size":1}},{"name":"x","type":{"type":"enum","name":"N","namespace":"","symbols":["A"]}}]}},
+				{"name":"t","type":{"type":"record","name":"Top","namespace":"","fields":[{"name":"q","type":"N"},{"name":"r","type":"b.R"}]}}]}`).Root().Fields[1].Type
+			return &t
+		}, ""},
+		// The same tree built by hand, with no stamp on the reference.
+		{"hand-built", true, func(scope string) *SchemaNode {
+			return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "e", Type: enum}, {Name: "r", Type: SchemaNode{
+				Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "N"}},
+					{Name: "n", Type: SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1}}},
+			}}}}
+		}, ""},
+	}
+	walkers := []struct {
+		name string
+		run  func(*SchemaNode) (*Schema, error)
+	}{
+		{"Schema", func(n *SchemaNode) (*Schema, error) { return n.Schema() }},
+		{"ExpandReferences", func(n *SchemaNode) (*Schema, error) { return n.ExpandReferences().Schema() }},
+		{"SchemaFor", func(n *SchemaNode) (*Schema, error) {
+			return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})
+		}},
+	}
+	// refKinds returns the kinds the parse gave the fields x and y of b.R,
+	// with their names.
+	refKinds := func(s *Schema) (kinds []string) {
+		seen := map[*schemaNode]bool{}
+		var walk func(n *schemaNode)
+		walk = func(n *schemaNode) {
+			if n == nil || seen[n] {
+				return
+			}
+			seen[n] = true
+			for _, f := range n.fields {
+				if n.name == "b.R" && (f.name == "x" || f.name == "y") {
+					kinds = append(kinds, f.name+":"+f.node.kind)
+				}
+				walk(f.node)
+			}
+			walk(n.items)
+			walk(n.values)
+			for _, b := range n.branches {
+				walk(b)
+			}
+		}
+		walk(s.node)
+		return kinds
+	}
+	for _, p := range producers {
+		for _, w := range walkers {
+			for _, scope := range []string{"N", "M"} {
+				t.Run(p.name+"/"+w.name+"/b."+scope, func(t *testing.T) {
+					s, err := w.run(p.build(scope))
+					want := "x:enum"
+					if p.xKind != "" && scope == "N" {
+						want = "x:" + p.xKind
+					}
+					switch {
+					case scope == "N" && !p.after && (err == nil || !strings.Contains(err.Error(), `null-namespace type "N" recurs inside namespace "b"`)):
+						t.Errorf("with b.N before the reference, want the null-namespace error, got %v", err)
+					case (scope == "M" || p.after) && err != nil:
+						t.Errorf("want no error, got %v", err)
+					case err == nil && slices.ContainsFunc(refKinds(s), func(k string) bool { return k != want && k != "y:enum" }):
+						t.Errorf("the references bind %v, want %s and y:enum: %s", refKinds(s), want, s)
+					}
+				})
+			}
+		}
+	}
+}
+
 // fingerprintRoundTrip parses schema, runs it through the Root().Schema()
 // metadata round-trip, and asserts the schema identity (fingerprint) is
 // unchanged. The metadata API is the documented way to programmatically
 // inspect and re-emit a schema; a fingerprint change means the re-emission
-// silently described a different schema.
+// described a different schema.
 func fingerprintRoundTrip(t *testing.T, schema string) {
 	t.Helper()
 	s, err := Parse(schema)

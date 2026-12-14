@@ -189,7 +189,8 @@ func (parseOptLax) schemaOpt() {}
 // overriding our default of the Avro strict name regex [A-Za-z_][A-Za-z0-9_]*.
 // A nil fn requires only non-empty names; otherwise we split dot-separated
 // fullnames and call fn for each name component, and you return an error for
-// the names you reject. [SchemaFor] ignores this option.
+// the names you reject. In [SchemaFor], fn also sees the Go name of a generic
+// type, such as "Box[int32]", which we otherwise refuse.
 func WithLaxNames(fn func(string) error) SchemaOpt { return parseOptLax{fn} }
 
 var errEmptyName = errors.New("name must be non-empty")

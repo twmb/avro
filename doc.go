@@ -186,7 +186,7 @@
 //
 // # Parsing options
 //
-// [Parse] and [SchemaCache.Parse] accept [WithLaxNames] to allow
+// [Parse], [SchemaCache.Parse], and [SchemaFor] accept [WithLaxNames] to allow
 // non-standard characters in type and field names. Pass [JavaNaming] to
 // WithLaxNames to accept the names Java's Avro library accepts.
 //
