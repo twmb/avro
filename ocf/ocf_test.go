@@ -529,6 +529,19 @@ func TestDecodeError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected decode error")
 	}
+
+	// The failed datum is not consumed: the same target fails the same way,
+	// and another target decodes it.
+	if err2 := r.Decode(&n); err2 == nil || err2.Error() != err.Error() {
+		t.Fatalf("second Decode into the same target: got %v, want %v", err2, err)
+	}
+	var s2 string
+	if err := r.Decode(&s2); err != nil || s2 != v {
+		t.Fatalf("retry into a string: got %q, %v, want %q", s2, err, v)
+	}
+	if err := r.Decode(&s2); err != io.EOF {
+		t.Fatalf("after the retried datum: got %v, want io.EOF", err)
+	}
 }
 
 func TestTrailingBytesInBlock(t *testing.T) {
@@ -907,6 +920,25 @@ func TestWithSyncMarker(t *testing.T) {
 	}
 	if out != 42 {
 		t.Fatalf("got %d, want 42", out)
+	}
+
+	// With a fixed marker, the same options write the same bytes. A writer
+	// that wrote metadata in map order wrote a key order that varied from
+	// run to run, so we write many files.
+	meta := map[string][]byte{"a": []byte("1"), "b": []byte("2"), "c": []byte("3")}
+	var first []byte
+	for i := range 50 {
+		var buf bytes.Buffer
+		w := mustNewWriter(t, &buf, s, WithSyncMarker(marker), WithMetadata(meta))
+		if err := w.Encode(&v); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, w)
+		if i == 0 {
+			first = buf.Bytes()
+		} else if !bytes.Equal(buf.Bytes(), first) {
+			t.Fatalf("file %d differs from file 0 under the same options:\n%x\n%x", i, buf.Bytes(), first)
+		}
 	}
 }
 
@@ -1687,33 +1719,125 @@ func TestZstdCodecShared(t *testing.T) {
 	}
 }
 
+// TestWithSchema writes header text that describes the writer's schema, and
+// is refused text that does not: a reader decodes with the header text, so
+// text that does not parse wrote a file no reader opens, and text with the
+// enum symbols swapped read every value back as another symbol. The canonical
+// form strips logical types, and text with a timestamp's unit or a decimal's
+// scale changed read every value back scaled.
 func TestWithSchema(t *testing.T) {
 	fullSchema := `{"type":"record","name":"person","fields":[{"name":"name","type":"string","doc":"The name"},{"name":"age","type":"int"}]}`
-	s := avrotest.MustParse(t, fullSchema)
-
-	var buf bytes.Buffer
-	w := mustNewWriter(t, &buf, s, WithSchema(fullSchema))
-	if err := w.Encode(&person{"Alice", 30}); err != nil {
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, []byte(fullSchema), "", "  "); err != nil {
 		t.Fatal(err)
 	}
-	mustClose(t, w)
-
-	r := mustNewReader(t, &buf)
-	defer r.Close()
-
-	// The header should contain the full schema, not the canonical form.
-	got := string(r.Metadata()["avro.schema"])
-	if got != fullSchema {
-		t.Fatalf("schema in header:\n  got  %s\n  want %s", got, fullSchema)
+	enumSchema := `{"type":"record","name":"person","fields":[{"name":"name","type":"string"},{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}}]}`
+	laxSchema := `{"type":"record","name":"per-son","fields":[{"name":"name","type":"string"},{"name":"age","type":"int"}]}`
+	lax := avro.WithLaxNames(nil)
+	millis := `{"type":"long","logicalType":"timestamp-millis"}`
+	micros := `{"type":"long","logicalType":"timestamp-micros"}`
+	decimal := func(precision, scale int) string {
+		return fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, precision, scale)
 	}
-
-	// Data should still decode correctly.
-	var out person
-	if err := r.Decode(&out); err != nil {
-		t.Fatal(err)
+	deep := func(leaf string) string {
+		return `{"type":"record","name":"D","fields":[{"name":"f","type":["null",{"type":"array","items":{"type":"map","values":` + leaf + `}}]}]}`
 	}
-	if out != (person{"Alice", 30}) {
-		t.Fatalf("got %v, want {Alice 30}", out)
+	ts := time.UnixMilli(1700000000123).UTC()
+	// A named type in a nullable field and in a later field, which defines it.
+	// The canonical form moves the definition to the first field.
+	forward := func(ns, first, second string) string {
+		return `{"type":"record","name":"W","namespace":"` + ns + `","fields":[{"name":"a","type":["null",` + first + `]},{"name":"b","type":` + second + `}]}`
+	}
+	dec := func(scale int) string {
+		return fmt.Sprintf(`{"type":"fixed","name":"N","size":2,"logicalType":"decimal","precision":4,"scale":%d}`, scale)
+	}
+	plain := `{"type":"fixed","name":"N","size":2}`
+	fwdRecord := forward("", `"T"`, `{"type":"record","name":"T","fields":[{"name":"t","type":`+millis+`}]}`)
+	fwdIn := map[string]any{"a": nil, "b": big.NewRat(123, 100)}
+	for _, c := range []struct {
+		name   string
+		schema string
+		opts   []avro.SchemaOpt
+		text   string
+		reject bool
+		in     any // the value written, the person record if nil
+		want   any // the value read back, in if nil
+	}{
+		{"the full text", fullSchema, nil, fullSchema, false, nil, nil},
+		{"the canonical form", fullSchema, nil, string(avro.MustParse(fullSchema).Canonical()), false, nil, nil},
+		{"the full text reformatted", fullSchema, nil, indented.String(), false, nil, nil},
+		{"a lax name the schema accepted", laxSchema, []avro.SchemaOpt{lax}, laxSchema, false, nil, nil},
+		{"text that does not parse", fullSchema, nil, `{"type":`, true, nil, nil},
+		{"enum symbols swapped", enumSchema, nil, strings.Replace(enumSchema, `["A","B"]`, `["B","A"]`, 1), true, nil, nil},
+		{"timestamp-millis under a timestamp-micros text", millis, nil, micros, true, nil, nil},
+		{"decimal scale 2 under a scale 4 text", decimal(10, 2), nil, decimal(10, 4), true, nil, nil},
+		{"decimal precision 10 under a precision 12 text", decimal(10, 2), nil, decimal(12, 2), true, nil, nil},
+		{"a logical type in a union, array, and map differs", deep(millis), nil, deep(micros), true, nil, nil},
+		{"a text that adds a logical type", `"long"`, nil, millis, true, nil, nil},
+		{"a text that drops the logical type", millis, nil, `"long"`, false, ts, ts.UnixMilli()},
+		{
+			"the canonical form of a forward reference", fwdRecord, nil, string(avro.MustParse(fwdRecord).Canonical()), false,
+			map[string]any{"a": nil, "b": map[string]any{"t": ts}}, map[string]any{"a": nil, "b": map[string]any{"t": ts.UnixMilli()}},
+		},
+		{"a decimal fixed defined at its first use", forward("", `"N"`, dec(2)), nil, forward("", dec(2), `"N"`), false, fwdIn, nil},
+		{"the same in a namespace", forward("n", `"N"`, dec(2)), nil, forward("n", dec(2), `"n.N"`), false, fwdIn, nil},
+		{"the first use at another scale", forward("", `"N"`, dec(2)), nil, forward("", dec(1), `"N"`), true, nil, nil},
+		{
+			"the first of two types named N at another scale",
+			forward("", strings.Replace(dec(2), `"N"`, `"x.N"`, 1), strings.Replace(dec(2), `"N"`, `"y.N"`, 1)), nil,
+			forward("", strings.Replace(dec(1), `"N"`, `"x.N"`, 1), strings.Replace(dec(2), `"N"`, `"y.N"`, 1)), true, nil, nil,
+		},
+		{"a reference to a type named array", forward("", strings.Replace(plain, `"N"`, `"array"`, 1), `"array"`), nil,
+			forward("", strings.Replace(plain, `"N"`, `"array"`, 1), `"array"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a reference to a type named map", forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), nil,
+			forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a logical type on a reference", forward("", `"N"`, plain), nil, forward("", `{"type":"N","logicalType":"decimal","precision":4}`, plain), false,
+			map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{
+			"a field's logical type written on its type",
+			`{"type":"record","name":"F","fields":[{"name":"t","type":"long","logicalType":"timestamp-millis"}]}`, nil,
+			`{"type":"record","name":"F","fields":[{"name":"t","type":` + millis + `}]}`, false,
+			map[string]any{"t": ts}, nil,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := avro.MustParse(c.schema, c.opts...)
+			var buf bytes.Buffer
+			w, err := NewWriter(&buf, s, WithSchema(c.text))
+			if c.reject {
+				if err == nil {
+					t.Fatal("NewWriter accepted the text")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			in, want := c.in, c.want
+			if in == nil {
+				in = map[string]any{"name": "Alice", "age": int32(30)}
+			}
+			if want == nil {
+				want = in
+			}
+			if err := w.Encode(in); err != nil {
+				t.Fatal(err)
+			}
+			mustClose(t, w)
+
+			r := mustNewReader(t, &buf, WithSchemaOpts(c.opts...))
+			defer r.Close()
+			if got := string(r.Metadata()["avro.schema"]); got != c.text {
+				t.Fatalf("schema in header:\n  got  %s\n  want %s", got, c.text)
+			}
+			var out any
+			if err := r.Decode(&out); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(out, want) {
+				t.Fatalf("got %v, want %v", out, want)
+			}
+		})
 	}
 }
 
@@ -1878,6 +2002,16 @@ func TestReservedMetadataKey(t *testing.T) {
 	}))
 	if err == nil {
 		t.Fatal("expected error for avro.* metadata key")
+	}
+
+	// The error names the first reserved key in key order.
+	for range 20 {
+		_, err := NewWriter(&buf, s, WithMetadata(map[string][]byte{
+			"avro.c": nil, "avro.a": nil, "avro.b": nil,
+		}))
+		if err == nil || !strings.Contains(err.Error(), `"avro.a"`) {
+			t.Fatalf("want the error to name avro.a, got %v", err)
+		}
 	}
 }
 
@@ -2752,36 +2886,107 @@ func TestAppendWriterIgnoresHeaderOptions(t *testing.T) {
 // per-block datum counts, validating each block's sync marker.
 func parseBlockCounts(t *testing.T, data []byte) []int64 {
 	t.Helper()
-	br := bufio.NewReader(bytes.NewReader(data))
-	_, _, sync, err := readHeader(br, &checkedReader{}, nil)
-	if err != nil {
+	var counts []int64
+	for _, b := range parseOCF(t, data).blocks {
+		counts = append(counts, b.count)
+	}
+	return counts
+}
+
+// parsedOCF is an OCF as a hand parse of its container framing sees it.
+type parsedOCF struct {
+	schema *avro.Schema
+	meta   map[string][]byte
+	sync   [16]byte
+	blocks []parsedBlock
+}
+
+type parsedBlock struct {
+	count  int64
+	stored []byte // the block's bytes as the file stores them
+	data   []byte // stored, decompressed by a built-in codec
+}
+
+// parseOCF parses an OCF's container framing by hand, validating each block's
+// sync marker, and decompresses each block with the built-in codec the header
+// names.
+func parseOCF(t testing.TB, file []byte) parsedOCF {
+	t.Helper()
+	br := bufio.NewReader(bytes.NewReader(file))
+	var p parsedOCF
+	var err error
+	if p.schema, p.meta, p.sync, err = readHeader(br, &checkedReader{}, nil); err != nil {
 		t.Fatalf("parse header: %v", err)
 	}
-	var counts []int64
+	name := "null"
+	if c, ok := p.meta["avro.codec"]; ok {
+		name = string(c)
+	}
+	codec, _, err := resolveCodec(name, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer codec.Close()
 	for {
-		count, err := binary.ReadVarint(br)
+		var b parsedBlock
+		b.count, err = binary.ReadVarint(br)
 		if err == io.EOF {
-			return counts
+			return p
 		}
 		if err != nil {
-			t.Fatalf("block %d count: %v", len(counts), err)
+			t.Fatalf("block %d count: %v", len(p.blocks), err)
 		}
 		size, err := binary.ReadVarint(br)
 		if err != nil {
-			t.Fatalf("block %d size: %v", len(counts), err)
+			t.Fatalf("block %d size: %v", len(p.blocks), err)
 		}
-		if _, err := io.CopyN(io.Discard, br, size); err != nil {
-			t.Fatalf("block %d data: %v", len(counts), err)
+		b.stored = make([]byte, size)
+		if _, err := io.ReadFull(br, b.stored); err != nil {
+			t.Fatalf("block %d data: %v", len(p.blocks), err)
 		}
 		var s2 [16]byte
 		if _, err := io.ReadFull(br, s2[:]); err != nil {
-			t.Fatalf("block %d sync: %v", len(counts), err)
+			t.Fatalf("block %d sync: %v", len(p.blocks), err)
 		}
-		if s2 != sync {
-			t.Fatalf("block %d sync mismatch", len(counts))
+		if s2 != p.sync {
+			t.Fatalf("block %d sync mismatch", len(p.blocks))
 		}
-		counts = append(counts, count)
+		if b.data, err = codec.Decompress(b.stored); err != nil {
+			t.Fatalf("block %d decompress: %v", len(p.blocks), err)
+		}
+		p.blocks = append(p.blocks, b)
 	}
+}
+
+// datums cuts each datum's encoding out of p's decompressed blocks with the
+// root package's Decode.
+func (p parsedOCF) datums(t testing.TB) [][]byte {
+	t.Helper()
+	var out [][]byte
+	for i, b := range p.blocks {
+		rest := b.data
+		for range b.count {
+			var v any
+			after, err := p.schema.Decode(rest, &v)
+			if err != nil {
+				t.Fatalf("block %d datum %d: %v", i, len(out), err)
+			}
+			out = append(out, rest[:len(rest)-len(after)])
+			rest = after
+		}
+		if len(rest) != 0 {
+			t.Fatalf("block %d: %d trailing bytes", i, len(rest))
+		}
+	}
+	return out
+}
+
+// largest returns the sizes of p's largest block, stored and decompressed.
+func (p parsedOCF) largest() (stored, data int) {
+	for _, b := range p.blocks {
+		stored, data = max(stored, len(b.stored)), max(data, len(b.data))
+	}
+	return stored, data
 }
 
 // fiveByteDatum encodes to exactly 5 wire bytes (length varint 0x08 + 4).
@@ -4861,6 +5066,38 @@ func TestRegression_OCFNilCodecOfferIsNeverClosed(t *testing.T) {
 
 // ---------- decompress_limit_test.go ----------
 
+type vendoredOCF struct {
+	name string
+	data []byte
+}
+
+// vendoredOCFs returns the foreign OCFs vendored under testdata, other than
+// the files that are corrupt by design.
+func vendoredOCFs(t *testing.T) []vendoredOCF {
+	t.Helper()
+	var out []vendoredOCF
+	for _, pattern := range []string{"testdata/*.avro", "testdata/avro-share/*.avro"} {
+		paths, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range paths {
+			if strings.Contains(path, "invalid") || strings.Contains(path, "short-crc") {
+				continue
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, vendoredOCF{strings.TrimPrefix(path, "testdata/"), data})
+		}
+	}
+	if len(out) < 8 {
+		t.Fatalf("found %d vendored files, want the weather files, bigdec, and syncInMeta", len(out))
+	}
+	return out
+}
+
 // ocfWith assembles an OCF: header (schema + codec) + one block (count, size,
 // compressed payload, sync).
 func ocfWith(schemaJSON, codec string, count int64, compressed []byte) []byte {
@@ -4887,11 +5124,14 @@ func ocfWith(schemaJSON, codec string, count int64, compressed []byte) []byte {
 // header, a zstd instance you supply, plain and NopCloser-wrapped, a custom
 // codec with and without BoundedDecompressor, and the null codec, whose
 // decompressed size is the block itself. A block past the cap is refused
-// with the over-limit error before it is materialized, and one under the cap
-// decodes. The cap's own extremes are cells too: MaxInt64 must not wrap when
-// the deflate reader adds one to it, 0 is unlimited, a sub-MiB cap binds
-// zstd to the byte, and a cap under zstd's minimum window is raised to the
-// window rather than refusing a tiny frame.
+// with the over-limit error, and one under the cap decodes. The cap's own
+// extremes are cells too: MaxInt64 must not wrap when the deflate reader adds
+// one to it, 0 is unlimited, and a sub-MiB cap binds zstd to the byte, over
+// every frame in the block. A zstd frame is read under a cap below its window
+// up to an 8 MiB window. A memory limit pinned in ZstdCodec's dopts binds
+// under the default cap, and a pin over the cap leaves the cap binding. Each
+// vendored foreign file reads under a small cap and under a cap at its largest
+// block, and is refused one byte under that.
 func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 	const cap = 1 << 20
 	zeros := make([]byte, 4<<20)
@@ -4902,7 +5142,28 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 	dw.Close()
 	zenc, _ := zstd.NewWriter(nil)
 	zst := zenc.EncodeAll(zeros, nil)
+	// frames holds two frames of 512 KiB, with a skippable frame between.
+	frame := zenc.EncodeAll(zeros[:512<<10], nil)
+	frames := slices.Concat(frame, []byte{0x50, 0x2a, 0x4d, 0x18, 3, 0, 0, 0, 'a', 'b', 'c'}, frame)
 	zenc.Close()
+	// streamed is a frame for a 100-byte payload that declares a window of
+	// the given size and no content size, as a streaming writer does.
+	streamed := func(window int) []byte {
+		var buf bytes.Buffer
+		zw, err := zstd.NewWriter(&buf, zstd.WithWindowSize(window))
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw.Write(make([]byte, 100))
+		zw.Flush() // writes the header before Close knows the size
+		zw.Close()
+		var h zstd.Header
+		if err := h.Decode(buf.Bytes()); err != nil || h.HasFCS || h.WindowSize != uint64(window) {
+			t.Fatalf("streamed frame: window %d, declares a size %v, %v", h.WindowSize, h.HasFCS, err)
+		}
+		return buf.Bytes()
+	}
+	tinyBytes := `{"type":"fixed","name":"F","size":100}`
 	// written is a one-block file our own writer produced for datum.
 	written := func(codec Codec, schema string, datum any) []byte {
 		var buf bytes.Buffer
@@ -4917,14 +5178,15 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 	hello := strings.Repeat("hello world ", 2000)
 	half := make([]byte, 512<<10)
 	tiny := make([]byte, 100)
-	for _, c := range []struct {
+	type capRow struct {
 		name   string
 		data   []byte
 		opts   []ReaderOpt
 		cap    int64 // -1 leaves the default
 		reject bool  // want the over-limit rejection
-		want   any   // an accepted block's datum, when the file holds a real one
-	}{
+		want   any   // the file's datum, or a []any of its datums, when it holds real ones
+	}
+	rows := []capRow{
 		{"deflate bomb at the cap", ocfWith(`"null"`, "deflate", 1, defBuf.Bytes()), nil, cap, true, nil},
 		{"deflate bomb under a raised cap", ocfWith(`"null"`, "deflate", 1, defBuf.Bytes()), nil, 8 << 20, false, nil},
 		{"snappy bomb at the cap", ocfWith(`"null"`, "snappy", 1, snap), nil, cap, true, nil},
@@ -4945,7 +5207,33 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 		{"512 KiB zstd block under a 256 KiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, 256 << 10, true, nil},
 		{"512 KiB zstd block under a 1 MiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, cap, false, half},
 		{"100 byte zstd block under a 512 byte cap", written(zstdInstance(), `"bytes"`, tiny), []ReaderOpt{WithCodec(zstdInstance())}, 512, false, tiny},
-	} {
+		{"2 MiB zstd block under a 1 MiB pin in dopts", written(zstdInstance(), `"bytes"`, zeros[:2<<20]), []ReaderOpt{WithCodec(MustZstdCodec(nil, []zstd.DOption{zstd.WithDecoderMaxMemory(1 << 20)}))}, -1, true, nil},
+		{"zstd frames one byte over the cap together", ocfWith(`"null"`, "zstandard", 1, frames), nil, cap - 1, true, nil},
+		{"zstd frames at the cap together", ocfWith(`"null"`, "zstandard", 1, frames), nil, cap, false, nil},
+		{"zstd 8 MiB window under a 4 KiB cap", ocfWith(tinyBytes, "zstandard", 1, streamed(8<<20)), nil, 4 << 10, false, tiny},
+		{"zstd 8 MiB window one byte under its block", ocfWith(tinyBytes, "zstandard", 1, streamed(8<<20)), nil, 99, true, nil},
+		{"zstd 8 MiB window one byte under its block, 64 MiB pin in dopts", ocfWith(tinyBytes, "zstandard", 1, streamed(8<<20)), []ReaderOpt{WithCodec(MustZstdCodec(nil, []zstd.DOption{zstd.WithDecoderMaxMemory(64 << 20)}))}, 99, true, nil},
+		{"zstd 16 MiB window under a 4 KiB cap", ocfWith(tinyBytes, "zstandard", 1, streamed(16<<20)), nil, 4 << 10, true, nil},
+		{"zstd 16 MiB window under a 16 MiB cap", ocfWith(tinyBytes, "zstandard", 1, streamed(16<<20)), nil, 16 << 20, false, tiny},
+	}
+	for _, f := range vendoredOCFs(t) {
+		p := parseOCF(t, f.data)
+		var want []any
+		for _, d := range p.datums(t) {
+			var v any
+			if _, err := p.schema.Decode(d, &v); err != nil {
+				t.Fatalf("%s: %v", f.name, err)
+			}
+			want = append(want, v)
+		}
+		_, largest := p.largest()
+		rows = append(rows,
+			capRow{f.name + " under a 64 KiB cap", f.data, nil, 64 << 10, false, want},
+			capRow{f.name + " at its largest block", f.data, nil, int64(largest), false, want},
+			capRow{f.name + " one byte under its largest block", f.data, nil, int64(largest) - 1, true, nil},
+		)
+	}
+	for _, c := range rows {
 		t.Run(c.name, func(t *testing.T) {
 			opts := c.opts
 			if c.cap >= 0 {
@@ -4953,9 +5241,15 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 			}
 			r := mustNewReader(t, bytes.NewReader(c.data), opts...)
 			defer r.Close()
-			var v any
-			err := r.Decode(&v)
-			over := err != nil && strings.Contains(err.Error(), "exceeds")
+			var got []any
+			var err error
+			for err == nil {
+				var v any
+				if err = r.Decode(&v); err == nil {
+					got = append(got, v)
+				}
+			}
+			over := strings.Contains(err.Error(), "exceeds") || errors.Is(err, zstd.ErrWindowSizeExceeded)
 			if c.reject {
 				if !over {
 					t.Fatalf("want the over-limit rejection, got %v", err)
@@ -4968,11 +5262,15 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 			if c.want == nil {
 				return // a bomb file holds no datum, so the decode fails on its own terms
 			}
-			if err != nil {
-				t.Fatalf("Decode: %v", err)
+			if err != io.EOF {
+				t.Fatalf("Decode #%d: %v", len(got), err)
 			}
-			if !reflect.DeepEqual(v, c.want) {
-				t.Fatalf("decoded %d bytes of %T, want the written datum", len(fmt.Sprint(v)), v)
+			want, ok := c.want.([]any)
+			if !ok {
+				want = []any{c.want}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("decoded %d datums, want the %d written", len(got), len(want))
 			}
 		})
 	}

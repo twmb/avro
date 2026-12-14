@@ -63,6 +63,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 		custom:      reader.custom,
 		customBaked: reader.customBaked,
 	}
+	s.danglingText = reader.danglingText
 	s.resolveWriter = writer
 	s.resolveReader = reader
 	// decodeJSONResolved turns writer-shaped JSON into writer binary before

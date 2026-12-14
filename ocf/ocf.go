@@ -85,6 +85,7 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"reflect"
 	"slices"
@@ -94,6 +95,7 @@ import (
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 	"github.com/twmb/avro"
+	"github.com/twmb/avro/internal/dangling"
 	"github.com/twmb/avro/internal/optmark"
 )
 
@@ -264,7 +266,10 @@ func WithSyncMarker(sync [16]byte) WriterOpt { return optSyncMarker{sync} }
 // [avro.Parse], with logicalType, precision, scale, doc, aliases, and default
 // all preserved, matching Java's DataFileWriter and fastavro. Use WithSchema
 // if you want different header text, say the Parsing Canonical Form from
-// [avro.Schema.Canonical].
+// [avro.Schema.Canonical]. [NewWriter] returns an error unless the text parses
+// to a schema with the same canonical form as the schema it writes with, and
+// unless each logical type the text declares, with its precision and scale,
+// is the schema's at the same place. The text can leave a logical type out.
 func WithSchema(schema string) WriterOpt { return optSchema{schema} }
 
 // WithReaderSchema gives us a reader schema to resolve the file's writer
@@ -331,13 +336,16 @@ const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 // write blocks (via [WithBlockBytes]) that decompress beyond the default.
 //
 // We pass the limit to the codec's [BoundedDecompressor.DecompressBounded],
-// which refuses an over-cap block before allocating it. The limit applies to
-// every codec that implements BoundedDecompressor: a codec we resolve by name
-// from the file header, and a codec you supply via [WithCodec], including a
-// codec wrapped by [NopCloser]. All four built-in codecs implement it. A codec
-// that does not implement BoundedDecompressor decompresses unbounded, and
-// there is no post-decompression check, since the allocation would already
-// have happened. Supply a self-bounding codec for untrusted data.
+// which refuses an over-cap block before allocating it. The exception is a
+// zstd block, which can allocate up to 8 MiB under a smaller limit, or up to a
+// memory limit pinned in the codec's options; see [ZstdCodec]. The limit
+// applies to every codec that implements
+// BoundedDecompressor: a codec we resolve by name from the file header, and a
+// codec you supply via [WithCodec], including a codec wrapped by [NopCloser].
+// All four built-in codecs implement it. A codec that does not implement
+// BoundedDecompressor decompresses unbounded, and there is no
+// post-decompression check, since the allocation would already have happened.
+// Supply a self-bounding codec for untrusted data.
 func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompressedBytes{n} }
 
 // WithSchemaOpts passes [avro.SchemaOpt] values, such as [avro.CustomType] or
@@ -382,13 +390,19 @@ func SnappyCodec() Codec { return snappyCodec{} }
 // override. You can share one ZstdCodec across readers and writers via
 // [NopCloser].
 //
-// ZstdCodec implements [BoundedDecompressor]: we build the decoder lazily on
-// first read with [zstd.WithDecoderMaxMemory] set from the reader's
-// [WithMaxDecompressedBlockBytes] cap, and then cache that decoder. Note that
-// a ZstdCodec shared across readers with different caps therefore honors the
-// first reader's cap; set [zstd.WithDecoderMaxMemory] in dopts to pin a bound
-// regardless of reader. We raise a cap below [zstd.MinWindowSize] (1 KiB) to
-// zstd.MinWindowSize, since a smaller limit would reject every frame.
+// ZstdCodec implements [BoundedDecompressor]: we refuse a block that
+// decompresses to more than the reader's [WithMaxDecompressedBlockBytes] cap.
+// We build the decoder lazily on first read with [zstd.WithDecoderMaxMemory] set to the
+// cap, or to 8 MiB if the cap is smaller, and then cache that decoder. The
+// decoder refuses a frame whose window is larger than its memory limit. A
+// streaming writer at zstd levels 1 through 19 declares a window of at most
+// 8 MiB, so we read its frames under any cap. A block over the cap can make
+// the decoder allocate up to its memory limit before we refuse the block.
+//
+// Note that a ZstdCodec shared across readers keeps the memory limit of the
+// first reader that reads with it. Set zstd.WithDecoderMaxMemory in dopts to
+// pin a bound regardless of reader: it replaces ours, and we still refuse a
+// block that decompresses to more than each reader's cap.
 func ZstdCodec(eopts []zstd.EOption, dopts []zstd.DOption) (Codec, error) {
 	eopts = append([]zstd.EOption{zstd.WithEncoderConcurrency(1)}, eopts...)
 	enc, err := zstd.NewWriter(nil, eopts...)
@@ -493,8 +507,9 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (_ *Writer, err e
 		case optBlockBytes:
 			wr.maxBytes = o.n
 		case optMetadata:
-			for k, v := range o.m {
-				wr.userMeta = append(wr.userMeta, kv{k, v})
+			// Sorted, so the header is the same from run to run.
+			for _, k := range slices.Sorted(maps.Keys(o.m)) {
+				wr.userMeta = append(wr.userMeta, kv{k, o.m[k]})
 			}
 		case optSyncMarker:
 			wr.sync = o.sync
@@ -525,6 +540,20 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (_ *Writer, err e
 			return nil, fmt.Errorf("ocf: metadata key %q is reserved (avro.* namespace)", truncForError(e.key))
 		}
 	}
+	// A reader decodes with the header text, so the text must describe s. We
+	// accept every name, since s already passed your name rules. The
+	// canonical form strips logical types, so we compare those apart.
+	if wr.schemaJSON != "" {
+		hs, err := avro.Parse(wr.schemaJSON, avro.WithLaxNames(func(string) error { return nil }))
+		if err != nil {
+			return nil, fmt.Errorf("ocf: parsing WithSchema text: %w", err)
+		}
+		if !bytes.Equal(hs.Canonical(), s.Canonical()) || !sameLogicalTypes(hs.Root(), s.Root()) {
+			return nil, errors.New("ocf: WithSchema text describes a different schema than the one passed to NewWriter")
+		}
+	} else if dangling.Text(s) {
+		return nil, errors.New("ocf: the schema's text names a type it does not define, so no reader could parse the header")
+	}
 
 	if wr.maxCount < 0 {
 		wr.maxCount = 0
@@ -543,6 +572,90 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (_ *Writer, err e
 		return nil, err
 	}
 	return wr, nil
+}
+
+// sameLogicalTypes reports whether every logical type that the header text's
+// tree t declares, with its precision and scale, is the one the schema's tree
+// s has at the same place. t may drop a logical type, as the canonical form
+// does. The two trees have the same canonical form, so they define the same
+// named types, though each tree may define a type at another of the type's
+// occurrences. We compare the two definitions of each fullname, and then the
+// two trees, without following a reference.
+func sameLogicalTypes(t, s *avro.SchemaNode) bool {
+	tDefs, sDefs := make(map[string]*avro.SchemaNode), make(map[string]*avro.SchemaNode)
+	addDefinitions(t, tDefs)
+	addDefinitions(s, sDefs)
+	for name, def := range tDefs {
+		if !sameLogicalTypesWithin(def, sDefs[name]) {
+			return false
+		}
+	}
+	return sameLogicalTypesWithin(t, s)
+}
+
+// sameLogicalTypesWithin is sameLogicalTypes for t and s and the unnamed types
+// in them.
+func sameLogicalTypesWithin(t, s *avro.SchemaNode) bool {
+	if l := t.LogicalType; l != "" && (l != s.LogicalType || t.Precision != s.Precision || t.Scale != s.Scale) {
+		return false
+	}
+	tc, sc := children(t), children(s)
+	for i := range tc {
+		if unnamed(tc[i]) && unnamed(sc[i]) && !sameLogicalTypesWithin(tc[i], sc[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// addDefinitions adds each named type that n's tree defines to defs, by
+// fullname.
+func addDefinitions(n *avro.SchemaNode, defs map[string]*avro.SchemaNode) {
+	switch n.Type {
+	case "record", "error", "enum", "fixed":
+		name := n.Name
+		if n.Namespace != "" && !strings.Contains(name, ".") {
+			name = n.Namespace + "." + name
+		}
+		defs[name] = n
+	}
+	for _, c := range children(n) {
+		addDefinitions(c, defs)
+	}
+}
+
+// unnamed reports whether n is neither a named type nor a reference to one.
+func unnamed(n *avro.SchemaNode) bool {
+	switch n.Type {
+	case "null", "boolean", "int", "long", "float", "double", "string", "bytes", "array", "map", "union":
+		return true
+	}
+	return false
+}
+
+// children returns the types directly inside n. A reference to a type named
+// "array" or "map" has that Type, and no Items or Values.
+func children(n *avro.SchemaNode) []*avro.SchemaNode {
+	var out []*avro.SchemaNode
+	switch n.Type {
+	case "record", "error":
+		for i := range n.Fields {
+			out = append(out, &n.Fields[i].Type)
+		}
+	case "union":
+		for i := range n.Branches {
+			out = append(out, &n.Branches[i])
+		}
+	case "array":
+		if n.Items != nil {
+			out = append(out, n.Items)
+		}
+	case "map":
+		if n.Values != nil {
+			out = append(out, n.Values)
+		}
+	}
+	return out
 }
 
 func (w *Writer) writeHeader() error {
@@ -1179,7 +1292,11 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 // header, data, or sync marker cut short, returns an error matching
 // [io.ErrUnexpectedEOF] instead, never one matching [io.EOF].
 //
-// Decoding into v follows the rules of [avro.Schema.Decode].
+// Decoding into v follows the rules of [avro.Schema.Decode]. An error decoding
+// a datum leaves the datum unconsumed: the next Decode decodes the same datum,
+// so you can retry it with another v. A Reader cannot skip a datum, so a datum
+// that fails for every v fails every later Decode. To read past it, give a new
+// Reader the file's header followed by the blocks after the failing one.
 func (rd *Reader) Decode(v any) error {
 	if rd.closed {
 		return errClosed
@@ -1216,7 +1333,9 @@ func (rd *Reader) Decode(v any) error {
 	return nil
 }
 
-// Schema returns the schema parsed from the file header.
+// Schema returns the schema we decode with: the schema parsed from the file
+// header, or the [avro.Resolve] of it against the reader schema from
+// [WithReaderSchema] or [WithReaderSchemaFunc].
 func (rd *Reader) Schema() *avro.Schema { return rd.schema }
 
 // Metadata returns the raw metadata from the file header, both "avro.*" and
@@ -1302,8 +1421,8 @@ func (rd *Reader) readBlock() error {
 		if count == 0 {
 			continue
 		}
-		// The codec's bounded path refuses an over-cap block before
-		// allocating it; every built-in implements BoundedDecompressor, and a
+		// The codec's bounded path refuses an over-cap block, before
+		// allocating it except in zstd; every built-in implements BoundedDecompressor, and a
 		// custom codec that does not is unbounded.
 		var block []byte
 		if b, ok := rd.codec.(BoundedDecompressor); ok {
@@ -1345,9 +1464,10 @@ const maxOCFZeroByteSlack = 4 << 10
 // wire and WithMaxDecompressedBlockBytes bounds what that block inflates to.
 // Each built-in codec implements BoundedDecompressor and refuses an over-cap
 // block before allocating it: snappy through a DecodedLen pre-check, deflate
-// through an io.LimitReader, zstd through WithDecoderMaxMemory, and null by
-// rejecting an over-cap raw block. Java and fastavro leave the decompressed
-// side unbounded.
+// through an io.LimitReader, zstd through the sizes its frames declare, and
+// null by rejecting an over-cap raw block. A zstd block that declares no size
+// is decoded under a memory limit of at least zstdWindowFloor and checked
+// after. Java and fastavro leave the decompressed side unbounded.
 
 type nullCodec struct{}
 
@@ -1476,34 +1596,40 @@ func (c *zstdCodec) Decompress(src []byte) ([]byte, error) {
 	return c.DecompressBounded(src, 0)
 }
 
-// DecompressBounded lazily builds the decoder on first use, applying max as
-// zstd.WithDecoderMaxMemory so DecodeAll refuses a frame whose declared window
-// would inflate past the cap: the window bound an output limiter cannot
-// provide. We cache and reuse the decoder (preserving zstd's decoder reuse),
-// so per the [BoundedDecompressor] contract only the first call's max is
-// honored (max is constant across a Reader's blocks).
+// zstdWindowFloor is the least memory limit we give a zstd decoder. The
+// decoder refuses a frame whose window is larger than its memory limit, and a
+// streaming zstd writer declares its level's window whatever the block's size:
+// 2 MiB at the reference library's default level, and up to 8 MiB through
+// level 19. Java writes such frames. A smaller limit would refuse those blocks
+// however small they are, so we check a block's size against max ourselves.
+const zstdWindowFloor = 8 << 20
+
+// DecompressBounded lazily builds the decoder on first use, with
+// zstd.WithDecoderMaxMemory set to max, or to zstdWindowFloor if max is
+// smaller, unless c.dopts sets it. We cache and reuse the decoder, so only the
+// first call's max sets that limit. Every call refuses a block that decodes to
+// more than max bytes.
 func (c *zstdCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	c.decOnce.Do(func() {
-		dopts := append([]zstd.DOption{zstd.WithDecoderConcurrency(1)}, c.dopts...)
+		// Our options come first, so an option in your dopts wins.
+		dopts := []zstd.DOption{zstd.WithDecoderConcurrency(1)}
 		if max > 0 {
 			m := uint64(max)
-			// Raise a sub-1-KiB cap up to zstd.MinWindowSize: the decoder gives
-			// every frame a window of at least MinWindowSize and clamps its
-			// max-window down to WithDecoderMaxMemory, so a cap below
-			// MinWindowSize would reject even a tiny valid frame. At or above
-			// that bound the cap is exact: a sub-MiB
-			// WithMaxDecompressedBlockBytes bounds zstd to the byte.
-			if m < zstd.MinWindowSize {
-				m = zstd.MinWindowSize
+			if m < zstdWindowFloor {
+				m = zstdWindowFloor
 			}
 			dopts = append(dopts, zstd.WithDecoderMaxMemory(m))
 		}
-		c.dec, c.decErr = zstd.NewReader(nil, dopts...)
+		c.dec, c.decErr = zstd.NewReader(nil, append(dopts, c.dopts...)...)
 	})
 	if c.decErr != nil {
 		return nil, fmt.Errorf("ocf: creating zstd decoder: %w", c.decErr)
 	}
-	return c.dec.DecodeAll(src, nil)
+	out, err := c.dec.DecodeAll(src, nil)
+	if err == nil && max > 0 && int64(len(out)) > max {
+		return nil, fmt.Errorf("ocf: decompressed block %d bytes exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", len(out), max)
+	}
+	return out, err
 }
 
 func (c *zstdCodec) Close() error {

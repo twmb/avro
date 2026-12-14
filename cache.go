@@ -7,7 +7,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/twmb/avro/internal/dangling"
 )
+
+func init() { dangling.Text = func(s any) bool { return s.(*Schema).danglingText } }
 
 // SchemaCache accumulates named types across multiple [SchemaCache.Parse]
 // calls, so that a schema can reference types defined in previously parsed
@@ -173,6 +177,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 			sp := &cacheSplice{defs: c.defs, named: b.named, seen: make(map[string]bool)}
 			tree = sp.inlineTreeDefs(tree, s.node, "")
 			if sp.spliced {
+				s.danglingText = true // until we adopt the rebuild below
 				if marshaled, merr := json.Marshal(tree); merr == nil {
 					s2, rerr := Parse(string(marshaled), opts...)
 					if rerr != nil {
@@ -194,6 +199,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 						// nothing has used this schema yet.
 						s.c = s2.c
 						s.full = s2.full
+						s.danglingText = false
 					}
 				}
 			}

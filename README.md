@@ -606,8 +606,9 @@ for {
 
 The reader's `Schema()` method returns the schema parsed from the file header,
 which you can pass as the writer schema to `Resolve`. Alternatively, pass
-`WithReaderSchema` and the reader resolves for you. `WithDecodeOpts` passes
-decode options such as `TaggedUnions()` through to each `Decode`.
+`WithReaderSchema` and the reader resolves for you; `Schema()` then returns
+that resolution. `WithDecodeOpts` passes decode options such as
+`TaggedUnions()` through to each `Decode`.
 
 ### Codecs
 
