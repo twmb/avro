@@ -11090,8 +11090,9 @@ func TestInvariant_WideCyclicWalkReachesEveryEntryPoint(t *testing.T) {
 		}
 	})
 	wantEveryMagnitudeTerminates(t, cell, "Resolve/wide-scc", func(width int) func() error {
-		parsed := MustParse(at(width))
-		return func() error { _, err := Resolve(parsed, parsed); return err }
+		w, r := selfResolvePair(at(width))
+		ws, rs := MustParse(w), MustParse(r)
+		return func() error { _, err := Resolve(ws, rs); return err }
 	})
 	// The writer field is dropped, which compiles a skip: a separate
 	// derivation of the same per-element bound.

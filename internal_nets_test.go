@@ -3846,6 +3846,26 @@ func wantTerminate(t *testing.T, name string, fn func() error) {
 	dosRun(t, name, fn)
 }
 
+// selfResolvePair returns a writer and a reader whose resolution decodes the
+// schema's binary wire through resolved decoders. Resolve returns the reader
+// itself for two copies of one schema, so the writer has the schema as the
+// field f of a record, and the reader adds the field zz with a default. A
+// one-field record encodes as its field, so the resolution reads the schema's
+// wire as it is.
+func selfResolvePair(schemaJSON string) (writer, reader string) {
+	rec := func(extra string) string {
+		return `{"type":"record","name":"SelfResolveWrap","fields":[{"name":"f","type":` + schemaJSON + `}` + extra + `]}`
+	}
+	return rec(""), rec(`,{"name":"zz","type":["null","long"],"default":null}`)
+}
+
+// mustSelfResolve parses the pair selfResolvePair returns and resolves it.
+func mustSelfResolve(tb testing.TB, schemaJSON string) *Schema {
+	tb.Helper()
+	w, r := selfResolvePair(schemaJSON)
+	return mustResolve(tb, mustParse(tb, w), mustParse(tb, r))
+}
+
 // dosMaxErrLen bounds an error string built from a 1 MiB hostile input. The
 // content-truncating helpers cap user fragments at 40/80 chars, so even a
 // message stitching several of them plus structural framing stays far below
@@ -3935,8 +3955,9 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 		_, err := s.Decode(wire, &n)
 		return err
 	})
-	// Resolved-decode path carries its own depth bump (resolve.go:400).
-	resolved := mustResolve(t, s, s)
+	// Resolved-decode path carries its own depth bump
+	// (resolvedRecord.buildDeser).
+	resolved := mustSelfResolve(t, recursiveNodeSchema)
 	wantRejectIs(t, "Decode/resolved/recursive-wire", errTooDeep, func() error {
 		var n any
 		_, err := resolved.Decode(wire, &n)
@@ -4523,6 +4544,42 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 		return nil
 	})
 
+	// A cache keeps the definition of each named type, and nested definitions
+	// share storage, so a wide record inside many others costs its size once.
+	nested := `"int"`
+	for i := range 2000 {
+		nested += fmt.Sprintf(`},{"name":"w%d","type":"int"`, i)
+	}
+	nested = `{"type":"record","name":"W","fields":[{"name":"w","type":` + nested + `}]}`
+	for i := range 300 {
+		nested = fmt.Sprintf(`{"type":"record","name":"N%d","fields":[{"name":"f","type":%s}]}`, i, nested)
+	}
+	parse := allocatedBytes(func() { MustParse(nested) })
+	if cached := allocatedBytes(func() {
+		var c SchemaCache
+		if _, err := c.Parse(nested); err != nil {
+			t.Fatal(err)
+		}
+	}); cached > 3*parse {
+		t.Errorf("SchemaCache.Parse allocated %d bytes for nested definitions, where Parse allocated %d", cached, parse)
+	}
+
+	// Schema walks a failing tree again in sorted key order, and prints each
+	// map key once to sort, not once for each comparison.
+	loop := []any{nil}
+	loop[0] = loop
+	wide := map[string]any{"loop": loop}
+	for i := range 100_000 {
+		wide[strconv.Itoa(i)] = nil
+	}
+	if b := allocatedBytes(func() {
+		if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": wide}}).Schema(); err == nil {
+			t.Error("Schema accepted a slice that holds itself")
+		}
+	}); b > 40<<20 {
+		t.Errorf("a failing Schema allocated %d bytes to sort 100,001 map keys", b)
+	}
+
 	// The shared-reference DAG axis, driven at two depths so the cells can tell
 	// a bound from a cost merely linear in it. Without a memo this is 2^depth,
 	// so the pair is an 8192x separation, and a flat result is the bound
@@ -4558,8 +4615,9 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 			}
 		})
 		wantEveryMagnitudeTerminates(t, cell, "Resolve/shared-node-"+form.name, func(d int) func() error {
-			ds := MustParse(form.build(d))
-			return func() error { _, err := Resolve(ds, ds); return err }
+			w, r := selfResolvePair(form.build(d))
+			ws, rs := MustParse(w), MustParse(r)
+			return func() error { _, err := Resolve(ws, rs); return err }
 		})
 		// The writer field is dropped, which compiles a skip: a separate
 		// derivation of the same per-element bound.
@@ -4965,8 +5023,10 @@ func TestDoSBattery_C11_SchemaDeclaredMagnitude(t *testing.T) {
 		})
 		// Resolution derives the same bounds a second and third time: once
 		// for the resolved reader tree, once for the skip of a dropped field.
+		selfW, selfR := selfResolvePair(maxIntSchema(sh.schema))
+		sw, sr := mustParse(t, selfW), mustParse(t, selfR)
 		wantTerminate(t, "Resolve/"+sh.name, func() error {
-			_, err := Resolve(s, s)
+			_, err := Resolve(sw, sr)
 			return err
 		})
 		wantTerminate(t, "CheckCompatibility/"+sh.name, func() error {
@@ -6735,12 +6795,22 @@ func FuzzEncodeHostile(f *testing.F) {
 // pairs every fuzzSchemas entry with every other entry to surface
 // resolution edge cases (alias mismatches, recursive cycle handling,
 // promote chain panics).
+//
+// A value the resolution decodes must encode under the reader and decode
+// back to itself. When the writer decodes the same bytes, both decodes
+// consume the same bytes. When the writer's JSON for its value decodes back
+// to that value, the resolved DecodeJSON of that JSON gives the value the
+// resolved Decode gave.
 func FuzzResolveBroad(f *testing.F) {
 	for i := range fuzzSchemas {
 		for j := range fuzzSchemas {
 			f.Add(uint8(i), uint8(j), []byte{})
 			f.Add(uint8(i), uint8(j), []byte{0})
 			f.Add(uint8(i), uint8(j), []byte{2, 84})
+			// Zero bytes decode under every schema here, records
+			// included: zero numbers, empty strings and containers,
+			// and the first branch of each union.
+			f.Add(uint8(i), uint8(j), make([]byte, 64))
 		}
 	}
 	f.Fuzz(func(t *testing.T, wIdx, rIdx uint8, data []byte) {
@@ -6750,11 +6820,54 @@ func FuzzResolveBroad(f *testing.F) {
 		if err != nil {
 			return
 		}
-		var v any
-		res.Decode(data, &v)
 		// Vary target shape too.
 		var v2 interface{ Foo() }
 		res.Decode(data, &v2)
+		var v any
+		rest, err := res.Decode(data, &v)
+		if err != nil {
+			return
+		}
+		rb, err := r.Encode(v)
+		if err != nil {
+			t.Fatalf("the reader cannot encode what the resolution decoded: %v\nvalue: %#v", err, v)
+		}
+		var back any
+		if _, err := r.Decode(rb, &back); err != nil || !fuzzEqual(back, v) {
+			t.Fatalf("the reader's round trip changed the resolved value: err=%v\n got: %#v\nwant: %#v", err, back, v)
+		}
+		var wv any
+		wrest, err := w.Decode(data, &wv)
+		if err != nil {
+			return
+		}
+		if len(wrest) != len(rest) {
+			t.Fatalf("the writer consumed %d bytes, the resolution %d", len(data)-len(wrest), len(data)-len(rest))
+		}
+		js, err := w.EncodeJSON(wv, TaggedUnions())
+		if err != nil {
+			return
+		}
+		var wj any
+		if err := w.DecodeJSON(js, &wj); err != nil || !fuzzEqual(wj, wv) {
+			return // the writer's JSON does not carry this value
+		}
+		// The JSON carries the writer's value, whose binary form can differ
+		// from data's (a decimal 0 written as empty bytes comes back as one
+		// zero byte), so the resolved DecodeJSON matches the resolved decode
+		// of that value's binary form.
+		wb, err := w.Encode(wj)
+		if err != nil {
+			return
+		}
+		var want any
+		if _, err := res.Decode(wb, &want); err != nil {
+			t.Fatalf("the resolution cannot decode the writer's binary of its JSON value: %v", err)
+		}
+		var vj any
+		if err := res.DecodeJSON(js, &vj); err != nil || !fuzzEqual(vj, want) {
+			t.Fatalf("the resolved DecodeJSON differs from Decode: err=%v\nJSON: %s\n got: %#v\nwant: %#v", err, js, vj, want)
+		}
 	})
 }
 
@@ -6959,7 +7072,11 @@ func FuzzDepthBounds(f *testing.F) {
 	// cost to every iteration without exercising anything the first iteration
 	// didn't: the per-exec-cost class that starves fuzz workers into missing
 	// the coordinator's -fuzztime shutdown deadline.
-	resolvedSame := mustResolve(f, rs, rs)
+	resolvedSame := mustSelfResolve(f, recursiveSchema)
+	type selfResolved struct {
+		F  node   `avro:"f"`
+		ZZ *int64 `avro:"zz"`
+	}
 	rdrSchema := mustParse(f, `{"type":"record","name":"Node","fields":[{"name":"value","type":"int"}]}`)
 	resolvedDrop := mustResolve(f, rs, rdrSchema)
 	arrSchema := mustParse(f, `{"type":"array","items":"int"}`)
@@ -7003,13 +7120,13 @@ func FuzzDepthBounds(f *testing.F) {
 			var n node
 			rs.Decode(src, &n)
 		case 1:
-			// Deeply nested binary into resolved decode (writer == reader).
+			// Deeply nested binary into a resolved decode of the same Node.
 			var src []byte
 			for range int(nesting) {
 				src = append(src, 0, 0x02)
 			}
 			src = append(src, 0)
-			var n node
+			var n selfResolved
 			resolvedSame.Decode(src, &n)
 		case 2:
 			// Deeply nested binary skipped via resolve (reader drops "next").

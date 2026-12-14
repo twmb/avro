@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -11809,6 +11810,846 @@ func TestParity_ResolveMatrix(t *testing.T) {
 				t.Errorf("mismatch:\n  got  %T %v\n  want %T %v", got, got, c.expect, c.expect)
 			}
 		})
+	}
+}
+
+// TestGenerative_ResolvePairs builds random writer schemas and derives a
+// reader from each by the evolution steps the spec allows: promotion, logical
+// types added or dropped, a reader union around a type or a writer union
+// narrowed to one type, enum symbols added, dropped with a default, or
+// reordered, fields added with a default, dropped, renamed through an alias,
+// or reordered, named types renamed through an alias, and a namespace change.
+// The oracle is an independent projection of each generated value: the
+// resolved decode of the writer's bytes must equal the reader's decode of the
+// projected value encoded with the reader.
+//
+// Each pair also checks that CheckCompatibility and Resolve agree; that used
+// targets decode alike through the resolution and the reader; that the
+// resolved DecodeJSON agrees with Decode; that both schemas rebuilt from
+// Root(), and each matched field's type extracted from Root(), resolve alike;
+// and that a resolved schema passed back to Resolve as either argument, or
+// decoding a single-object message, decodes as the reader it was built from.
+// Some pairs take an incompatible step, and those check only that the two
+// verdicts agree.
+func TestGenerative_ResolvePairs(t *testing.T) {
+	seeds := 3000
+	if testing.Short() {
+		seeds = 300
+	}
+	var n rpCounts
+	for seed := range seeds {
+		rpRunSeed(t, int64(seed), &n)
+		if n.failures > 20 {
+			t.FailNow()
+		}
+	}
+	// Each axis must run, or a generator change can collapse it unseen.
+	for name, c := range map[string]int{
+		"compatible pairs": n.pairs, "incompatible pairs": n.broken, "values": n.values,
+		"recursive pairs": n.recursive, "pairs with a union": n.unions, "extracted fields": n.extracted,
+	} {
+		if c < seeds/20 {
+			t.Errorf("only %d %s over %d seeds", c, name, seeds)
+		}
+	}
+}
+
+type rpCounts struct {
+	failures, pairs, broken, values, recursive, unions, extracted int
+}
+
+// rpType is a schema the generator builds and renders to JSON.
+type rpType struct {
+	kind, logical string
+	name, ns      string
+	aliases       []string
+	symbols       []string
+	enumDef       string
+	size          int
+	items         *rpType // array items or map values
+	branches      []*rpType
+	fields        []rpField
+}
+
+type rpField struct {
+	name    string
+	aliases []string
+	t       *rpType
+	defJSON string // "" means no default
+	defVal  any    // the default as the reader decodes it with TaggedUnions
+}
+
+func (t *rpType) full() string {
+	if t.ns == "" {
+		return t.name
+	}
+	return t.ns + "." + t.name
+}
+
+func (t *rpType) named() bool { return t.kind == "record" || t.kind == "enum" || t.kind == "fixed" }
+
+func rpQuote(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// json renders t, defining each named type where it is first used.
+func (t *rpType) json(defined map[*rpType]bool) string {
+	if t.named() {
+		if defined[t] {
+			return rpQuote(t.full())
+		}
+		defined[t] = true
+	}
+	switch t.kind {
+	case "array":
+		return `{"type":"array","items":` + t.items.json(defined) + `}`
+	case "map":
+		return `{"type":"map","values":` + t.items.json(defined) + `}`
+	case "union":
+		parts := make([]string, len(t.branches))
+		for i, b := range t.branches {
+			parts[i] = b.json(defined)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	case "enum", "fixed", "record":
+	default:
+		if t.logical != "" {
+			return `{"type":` + rpQuote(t.kind) + `,"logicalType":` + rpQuote(t.logical) + `}`
+		}
+		return rpQuote(t.kind)
+	}
+	s := `{"type":` + rpQuote(t.kind) + `,"name":` + rpQuote(t.name) + `,"namespace":` + rpQuote(t.ns)
+	if len(t.aliases) > 0 {
+		s += `,"aliases":` + rpQuote(t.aliases)
+	}
+	switch t.kind {
+	case "enum":
+		s += `,"symbols":` + rpQuote(t.symbols)
+		if t.enumDef != "" {
+			s += `,"default":` + rpQuote(t.enumDef)
+		}
+	case "fixed":
+		s += `,"size":` + rpQuote(t.size)
+	case "record":
+		s += `,"fields":[`
+		for i, f := range t.fields {
+			if i > 0 {
+				s += ","
+			}
+			s += `{"name":` + rpQuote(f.name) + `,"type":` + f.t.json(defined)
+			if len(f.aliases) > 0 {
+				s += `,"aliases":` + rpQuote(f.aliases)
+			}
+			if f.defJSON != "" {
+				s += `,"default":` + f.defJSON
+			}
+			s += "}"
+		}
+		s += "]"
+	}
+	return s + "}"
+}
+
+type rpGen struct {
+	r    *rand.Rand
+	seq  int
+	done []*rpType // finished named types, which a later type can reference
+}
+
+func (g *rpGen) name(prefix string) string { g.seq++; return fmt.Sprint(prefix, g.seq) }
+
+var rpPrims = []string{"null", "boolean", "int", "long", "float", "double", "bytes", "string"}
+
+func (g *rpGen) leaf() *rpType {
+	t := &rpType{kind: rpPrims[g.r.Intn(len(rpPrims))]}
+	if g.r.Intn(6) == 0 {
+		t.logical = map[string]string{"int": "date", "long": "timestamp-millis"}[t.kind]
+	}
+	return t
+}
+
+func (g *rpGen) typ(depth int) *rpType {
+	if depth >= 3 {
+		return g.leaf()
+	}
+	if len(g.done) > 0 && g.r.Intn(6) == 0 {
+		return g.done[g.r.Intn(len(g.done))]
+	}
+	switch g.r.Intn(10) {
+	case 0, 1, 2:
+		return g.leaf()
+	case 3:
+		t := &rpType{kind: "enum", name: g.name("E"), ns: "w"}
+		for range 1 + g.r.Intn(4) {
+			t.symbols = append(t.symbols, g.name("S"))
+		}
+		g.done = append(g.done, t)
+		return t
+	case 4:
+		t := &rpType{kind: "fixed", name: g.name("X"), ns: "w", size: g.r.Intn(4)}
+		g.done = append(g.done, t)
+		return t
+	case 5:
+		return &rpType{kind: "array", items: g.typ(depth + 1)}
+	case 6:
+		return &rpType{kind: "map", items: g.typ(depth + 1)}
+	case 7:
+		// Distinct branch kinds keep the projection's choice of branch
+		// unambiguous.
+		u := &rpType{kind: "union"}
+		kinds := map[string]bool{}
+		for n := 1 + g.r.Intn(3); len(u.branches) < n; {
+			b := g.leaf()
+			if g.r.Intn(3) == 0 {
+				b = g.typ(depth + 1)
+			}
+			if b.kind != "union" && !kinds[b.kind] {
+				kinds[b.kind] = true
+				u.branches = append(u.branches, b)
+			}
+		}
+		return u
+	}
+	return g.record(depth)
+}
+
+func (g *rpGen) record(depth int) *rpType {
+	t := &rpType{kind: "record", name: g.name("R"), ns: "w"}
+	for range 1 + g.r.Intn(4) {
+		t.fields = append(t.fields, rpField{name: g.name("f"), t: g.typ(depth + 1)})
+	}
+	if g.r.Intn(4) == 0 {
+		// A reference to the record itself, behind a null branch.
+		self := &rpType{kind: "union", branches: []*rpType{{kind: "null"}, t}}
+		if g.r.Intn(2) == 0 {
+			self.branches[0], self.branches[1] = t, self.branches[0]
+		}
+		t.fields = slices.Insert(t.fields, g.r.Intn(len(t.fields)+1), rpField{name: g.name("self"), t: self})
+	}
+	g.done = append(g.done, t)
+	return t
+}
+
+// rpUnion is a generated union value: the branch index and its value.
+type rpUnion struct {
+	idx int
+	v   any
+}
+
+func (g *rpGen) val(t *rpType, depth int) any {
+	switch t.kind {
+	case "null":
+		return nil
+	case "boolean":
+		return g.r.Intn(2) == 0
+	case "int":
+		return int32(g.r.Intn(2000) - 1000)
+	case "long":
+		return int64(g.r.Intn(2000)-1000) + int64(g.r.Intn(2))<<40
+	case "float":
+		return float32(g.r.Intn(200)-100) / 4
+	case "double":
+		return float64(g.r.Intn(200)-100) / 8
+	case "bytes", "fixed":
+		b := make([]byte, t.size)
+		if t.kind == "bytes" {
+			b = make([]byte, g.r.Intn(4))
+		}
+		g.r.Read(b)
+		return b
+	case "string":
+		return strings.Repeat("s", g.r.Intn(4))
+	case "enum":
+		return t.symbols[g.r.Intn(len(t.symbols))]
+	case "array":
+		out := make([]any, g.r.Intn(3))
+		for i := range out {
+			out[i] = g.val(t.items, depth+1)
+		}
+		return out
+	case "map":
+		out := map[string]any{}
+		for i := range g.r.Intn(3) {
+			out[fmt.Sprint("k", i)] = g.val(t.items, depth+1)
+		}
+		return out
+	case "union":
+		i := g.r.Intn(len(t.branches))
+		if depth > 6 {
+			// A recursive record ends at its null branch.
+			for j, b := range t.branches {
+				if b.kind == "null" {
+					i = j
+				}
+			}
+		}
+		return rpUnion{i, g.val(t.branches[i], depth+1)}
+	case "record":
+		out := map[string]any{}
+		for _, f := range t.fields {
+			out[f.name] = g.val(f.t, depth+1)
+		}
+		return out
+	}
+	panic(t.kind)
+}
+
+func rpTag(t *rpType) string {
+	if t.named() {
+		return t.full()
+	}
+	return t.kind
+}
+
+var rpPromo = map[string][]string{
+	"int":    {"long", "float", "double"},
+	"long":   {"float", "double"},
+	"float":  {"double"},
+	"string": {"bytes"},
+	"bytes":  {"string"},
+}
+
+// rpMatch is the projection's choice of reader branch for a writer type: the
+// first branch of the same kind and name, or else the first branch the
+// writer's kind promotes to.
+func rpMatch(r, w *rpType) *rpType {
+	for _, b := range r.branches {
+		if b.kind == w.kind && (!w.named() || b.name == w.name || slices.Contains(b.aliases, w.full())) {
+			return b
+		}
+	}
+	for _, b := range r.branches {
+		if slices.Contains(rpPromo[w.kind], b.kind) {
+			return b
+		}
+	}
+	panic("no reader branch for " + w.kind)
+}
+
+// rpProject returns the reader's value for a writer's generated value, as
+// Encode takes it with TaggedUnions. With the writer as the reader, it
+// returns the writer's value.
+func rpProject(w, r *rpType, v any) any {
+	if w.kind == "union" && r.kind != "union" {
+		u := v.(rpUnion)
+		return rpProject(w.branches[u.idx], r, u.v)
+	}
+	if r.kind == "union" {
+		wb, wv := w, v
+		if w.kind == "union" {
+			u := v.(rpUnion)
+			wb, wv = w.branches[u.idx], u.v
+		}
+		rb := rpMatch(r, wb)
+		if rb.kind == "null" {
+			return nil
+		}
+		return map[string]any{rpTag(rb): rpProject(wb, rb, wv)}
+	}
+	switch r.kind {
+	case "array":
+		out := []any{}
+		for _, e := range v.([]any) {
+			out = append(out, rpProject(w.items, r.items, e))
+		}
+		return out
+	case "map":
+		out := map[string]any{}
+		for k, e := range v.(map[string]any) {
+			out[k] = rpProject(w.items, r.items, e)
+		}
+		return out
+	case "record":
+		out := map[string]any{}
+		for _, rf := range r.fields {
+			out[rf.name] = rf.defVal
+			for _, wf := range w.fields {
+				if wf.name == rf.name || slices.Contains(rf.aliases, wf.name) {
+					out[rf.name] = rpProject(wf.t, rf.t, v.(map[string]any)[wf.name])
+				}
+			}
+		}
+		return out
+	case "enum":
+		if s := v.(string); slices.Contains(r.symbols, s) {
+			return s
+		}
+		return r.enumDef
+	}
+	switch w.kind + ">" + r.kind {
+	case "int>long":
+		return int64(v.(int32))
+	case "int>float":
+		return float32(v.(int32))
+	case "int>double":
+		return float64(v.(int32))
+	case "long>float":
+		return float32(v.(int64))
+	case "long>double":
+		return float64(v.(int64))
+	case "float>double":
+		return float64(v.(float32))
+	case "string>bytes":
+		return []byte(v.(string))
+	case "bytes>string":
+		return string(v.([]byte))
+	}
+	return v
+}
+
+// rpMut derives a reader from a writer.
+type rpMut struct {
+	g      *rpGen
+	memo   map[*rpType]*rpType
+	ns     string // the reader's namespace
+	breakP int    // one in breakP chances takes an incompatible step; 0 for none
+	broken bool
+	unions bool // the writer or the reader has a union
+}
+
+func (m *rpMut) chance(n int) bool { return m.g.r.Intn(n) == 0 }
+
+// breakStep reports whether to take an incompatible step here.
+func (m *rpMut) breakStep() bool {
+	if m.breakP > 0 && m.chance(m.breakP) {
+		m.broken = true
+		return true
+	}
+	return false
+}
+
+func (m *rpMut) rename(t, w *rpType) {
+	if m.chance(4) {
+		t.name, t.aliases = w.name+"N", []string{w.full()}
+	}
+}
+
+func (m *rpMut) copy(w *rpType, inUnion bool) *rpType {
+	if c := m.memo[w]; c != nil {
+		return c
+	}
+	switch w.kind {
+	case "enum":
+		t := &rpType{kind: "enum", name: w.name, ns: m.ns, symbols: slices.Clone(w.symbols)}
+		m.memo[w] = t
+		if m.chance(3) {
+			t.symbols = append(t.symbols, m.g.name("S"))
+		}
+		if len(t.symbols) > 1 && m.chance(3) {
+			i := m.g.r.Intn(len(t.symbols))
+			t.symbols = slices.Delete(t.symbols, i, i+1)
+			if !m.breakStep() {
+				t.enumDef = t.symbols[m.g.r.Intn(len(t.symbols))]
+			}
+		}
+		m.g.r.Shuffle(len(t.symbols), func(i, j int) { t.symbols[i], t.symbols[j] = t.symbols[j], t.symbols[i] })
+		m.rename(t, w)
+		return t
+	case "fixed":
+		t := &rpType{kind: "fixed", name: w.name, ns: m.ns, size: w.size}
+		m.memo[w] = t
+		m.rename(t, w)
+		return t
+	case "array", "map":
+		return &rpType{kind: w.kind, items: m.copy(w.items, false)}
+	case "union":
+		m.unions = true
+		if k := rpWidest(w); !inUnion && k != "" && m.chance(4) {
+			return &rpType{kind: k}
+		}
+		t := &rpType{kind: "union"}
+		for _, b := range w.branches {
+			t.branches = append(t.branches, m.copy(b, true))
+		}
+		// Reader branch kinds must stay distinct: on a collision, every
+		// branch goes back to its writer kind.
+		seen := map[string]bool{}
+		dup := false
+		for _, b := range t.branches {
+			dup = dup || seen[b.kind]
+			seen[b.kind] = true
+		}
+		if dup {
+			clear(seen)
+			for i, b := range t.branches {
+				if b.kind != w.branches[i].kind {
+					t.branches[i] = &rpType{kind: w.branches[i].kind, logical: w.branches[i].logical}
+				}
+				seen[t.branches[i].kind] = true
+			}
+		}
+		for _, k := range rpPrims {
+			if !seen[k] && m.chance(6) {
+				t.branches = append(t.branches, &rpType{kind: k})
+				seen[k] = true
+			}
+		}
+		m.g.r.Shuffle(len(t.branches), func(i, j int) { t.branches[i], t.branches[j] = t.branches[j], t.branches[i] })
+		return t
+	case "record":
+		t := &rpType{kind: "record", name: w.name, ns: m.ns}
+		m.memo[w] = t
+		m.rename(t, w)
+		for _, f := range w.fields {
+			if m.chance(5) {
+				continue // the reader drops the field
+			}
+			nf := rpField{name: f.name, t: m.copy(f.t, false)}
+			if m.chance(5) {
+				nf.name, nf.aliases = f.name+"n", []string{f.name}
+			}
+			t.fields = append(t.fields, nf)
+		}
+		if m.chance(3) {
+			nf := m.defaultField()
+			if nf.t.kind != "union" && m.breakStep() {
+				nf.defJSON = ""
+			}
+			t.fields = slices.Insert(t.fields, m.g.r.Intn(len(t.fields)+1), nf)
+		}
+		m.g.r.Shuffle(len(t.fields), func(i, j int) { t.fields[i], t.fields[j] = t.fields[j], t.fields[i] })
+		return t
+	}
+	// A primitive.
+	t := &rpType{kind: w.kind, logical: w.logical}
+	if m.breakStep() {
+		for _, k := range rpPrims {
+			if k != w.kind && !slices.Contains(rpPromo[w.kind], k) {
+				t.kind, t.logical = k, ""
+				break
+			}
+		}
+		return t
+	}
+	if ps := rpPromo[w.kind]; len(ps) > 0 && m.chance(3) {
+		t.kind, t.logical = ps[m.g.r.Intn(len(ps))], ""
+	}
+	if m.chance(5) {
+		switch {
+		case t.logical != "":
+			t.logical = ""
+		case t.kind == "int":
+			t.logical = "date"
+		case t.kind == "long":
+			t.logical = "timestamp-micros"
+		}
+	}
+	if !inUnion && t.kind != "null" && m.chance(4) {
+		m.unions = true
+		u := &rpType{kind: "union", branches: []*rpType{{kind: "null"}, t}}
+		if t.kind != "string" && m.chance(2) {
+			u.branches = append(u.branches, &rpType{kind: "string"})
+		}
+		m.g.r.Shuffle(len(u.branches), func(i, j int) { u.branches[i], u.branches[j] = u.branches[j], u.branches[i] })
+		return u
+	}
+	return t
+}
+
+// rpWidest returns a kind every branch of a writer union resolves to, or "".
+func rpWidest(w *rpType) string {
+	if b := w.branches[0]; len(w.branches) == 1 && !b.named() && b.kind != "array" && b.kind != "map" {
+		return b.kind
+	}
+	num, str := true, true
+	for _, b := range w.branches {
+		num = num && slices.Contains([]string{"int", "long", "float", "double"}, b.kind)
+		str = str && (b.kind == "string" || b.kind == "bytes")
+	}
+	switch {
+	case num:
+		return "double"
+	case str:
+		return []string{"string", "bytes"}[len(w.branches)%2]
+	}
+	return ""
+}
+
+func (m *rpMut) defaultField() rpField {
+	name := m.g.name("d")
+	switch m.g.r.Intn(8) {
+	case 0:
+		return rpField{name: name, t: &rpType{kind: "int"}, defJSON: "7", defVal: int32(7)}
+	case 1:
+		return rpField{name: name, t: &rpType{kind: "string"}, defJSON: `"dd"`, defVal: "dd"}
+	case 2:
+		return rpField{name: name, t: &rpType{kind: "union", branches: []*rpType{{kind: "null"}, {kind: "long"}}}, defJSON: "null"}
+	case 3:
+		return rpField{name: name, t: &rpType{kind: "union", branches: []*rpType{{kind: "long"}, {kind: "null"}}}, defJSON: "5", defVal: map[string]any{"long": int64(5)}}
+	case 4:
+		return rpField{name: name, t: &rpType{kind: "array", items: &rpType{kind: "double"}}, defJSON: "[1.5,2]", defVal: []any{1.5, 2.0}}
+	case 5:
+		e := &rpType{kind: "enum", name: m.g.name("DE"), ns: m.ns, symbols: []string{"A", "B"}}
+		return rpField{name: name, t: e, defJSON: `"B"`, defVal: "B"}
+	case 6:
+		rec := &rpType{kind: "record", name: m.g.name("DR"), ns: m.ns, fields: []rpField{
+			{name: "x", t: &rpType{kind: "int"}, defJSON: "3"},
+			{name: "y", t: &rpType{kind: "string"}},
+		}}
+		return rpField{name: name, t: rec, defJSON: `{"y":"why"}`, defVal: map[string]any{"x": int32(3), "y": "why"}}
+	}
+	fx := &rpType{kind: "fixed", name: m.g.name("DF"), ns: m.ns, size: 2}
+	return rpField{name: name, t: fx, defJSON: `"ab"`, defVal: []byte("ab")}
+}
+
+func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
+	t.Helper()
+	g := &rpGen{r: rand.New(rand.NewSource(seed))}
+	w := g.record(0)
+	m := &rpMut{g: g, memo: map[*rpType]*rpType{}, ns: []string{"w", "rd"}[g.r.Intn(2)]}
+	if g.r.Intn(4) == 0 {
+		m.breakP = 6
+	}
+	r := m.copy(w, false)
+	wJSON, rJSON := w.json(map[*rpType]bool{}), r.json(map[*rpType]bool{})
+	fail := func(format string, args ...any) {
+		t.Helper()
+		n.failures++
+		t.Errorf("seed %d: %s\nwriter: %s\nreader: %s", seed, fmt.Sprintf(format, args...), wJSON, rJSON)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			fail("panic: %v", p)
+		}
+	}()
+	ws, err := avro.Parse(wJSON)
+	if err != nil {
+		fail("writer parse: %v", err)
+		return
+	}
+	rs, err := avro.Parse(rJSON)
+	if err != nil {
+		fail("reader parse: %v", err)
+		return
+	}
+	cerr := avro.CheckCompatibility(ws, rs)
+	res, rerr := avro.Resolve(ws, rs)
+	switch {
+	case (cerr == nil) != (rerr == nil):
+		fail("CheckCompatibility: %v, Resolve: %v", cerr, rerr)
+		return
+	case m.broken:
+		n.broken++
+		return
+	case cerr != nil:
+		fail("a pair compatible by construction was rejected: %v", cerr)
+		return
+	}
+	n.pairs++
+	if strings.Contains(wJSON, `"name":"self`) {
+		n.recursive++
+	}
+	if m.unions {
+		n.unions++
+	}
+
+	// Both schemas rebuilt from Root(), and each matched field's type
+	// extracted from Root(), resolve as the parsed schemas do.
+	wroot, rroot := ws.Root(), rs.Root()
+	wre, err1 := wroot.Schema()
+	rre, err2 := rroot.Schema()
+	if err1 != nil || err2 != nil {
+		fail("Root().Schema(): %v, %v", err1, err2)
+		return
+	}
+	rebuilt, err := avro.Resolve(wre, rre)
+	if err != nil {
+		fail("Resolve of the Root() rebuilds: %v", err)
+		return
+	}
+	type extracted struct {
+		wf, rf      *rpField
+		ws, rs, res *avro.Schema
+	}
+	var subs []extracted
+	for ri := range r.fields {
+		for wi := range w.fields {
+			rf, wf := &r.fields[ri], &w.fields[wi]
+			if wf.name != rf.name && !slices.Contains(rf.aliases, wf.name) {
+				continue
+			}
+			sw, err1 := wroot.Fields[wi].Type.Schema()
+			sr, err2 := rroot.Fields[ri].Type.Schema()
+			if err1 != nil || err2 != nil {
+				fail("field %s: Schema() of the extracted types: %v, %v", rf.name, err1, err2)
+				return
+			}
+			sres, err := avro.Resolve(sw, sr)
+			if err != nil {
+				fail("field %s: Resolve of the extracted types: %v", rf.name, err)
+				return
+			}
+			subs = append(subs, extracted{wf, rf, sw, sr, sres})
+			n.extracted++
+		}
+	}
+
+	// The resolution passed back to Resolve. As the reader, it reads the
+	// reader's bytes as the reader does. As the writer, it resolves into the
+	// reader with one more field as the reader does.
+	back, err := avro.Resolve(rs, res)
+	if err != nil {
+		fail("Resolve(reader, resolved): %v", err)
+		return
+	}
+	r.fields = append(r.fields, rpField{name: "zz", t: &rpType{kind: "union", branches: []*rpType{{kind: "null"}, {kind: "long"}}}, defJSON: "null"})
+	rzJSON := r.json(map[*rpType]bool{})
+	r.fields = r.fields[:len(r.fields)-1]
+	rz, err := avro.Parse(rzJSON)
+	if err != nil {
+		fail("reader with zz parse: %v", err)
+		return
+	}
+	viaRes, err1 := avro.Resolve(res, rz)
+	viaR, err2 := avro.Resolve(rs, rz)
+	if err1 != nil || err2 != nil {
+		fail("Resolve(resolved, reader with zz): %v; Resolve(reader, reader with zz): %v", err1, err2)
+		return
+	}
+
+	var lastW, lastR []byte
+	for range 4 {
+		v := g.val(w, 0)
+		wv, pv := rpProject(w, w, v), rpProject(w, r, v)
+		wb, err := ws.AppendEncode(nil, wv, avro.TaggedUnions())
+		if err != nil {
+			fail("writer encode: %v\nvalue: %#v", err, wv)
+			return
+		}
+		rb, err := rs.AppendEncode(nil, pv, avro.TaggedUnions())
+		if err != nil {
+			fail("reader encode of the projection: %v\nvalue: %#v", err, pv)
+			return
+		}
+		var got, want any // the decodes without TaggedUnions
+		for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}} {
+			var gotOpt, wantOpt, viaRebuilt any
+			rest, err := res.Decode(wb, &gotOpt, opts...)
+			if err != nil || len(rest) != 0 {
+				fail("resolved decode: %d bytes left, err %v", len(rest), err)
+				return
+			}
+			if _, err := rs.Decode(rb, &wantOpt, opts...); err != nil {
+				fail("reader decode: %v", err)
+				return
+			}
+			if !reflect.DeepEqual(gotOpt, wantOpt) {
+				fail("the resolved decode (%d opts) differs from the projection:\n got: %#v\nwant: %#v", len(opts), gotOpt, wantOpt)
+				return
+			}
+			if _, err := rebuilt.Decode(wb, &viaRebuilt, opts...); err != nil || !reflect.DeepEqual(viaRebuilt, gotOpt) {
+				fail("the Root() rebuilds resolve to %#v (%v), the parsed schemas to %#v", viaRebuilt, err, gotOpt)
+				return
+			}
+			for _, sb := range subs {
+				fv := v.(map[string]any)[sb.wf.name]
+				fb, err1 := sb.ws.AppendEncode(nil, rpProject(sb.wf.t, sb.wf.t, fv), avro.TaggedUnions())
+				pb, err2 := sb.rs.AppendEncode(nil, rpProject(sb.wf.t, sb.rf.t, fv), avro.TaggedUnions())
+				if err1 != nil || err2 != nil {
+					fail("field %s: encoding the extracted types: %v, %v", sb.rf.name, err1, err2)
+					return
+				}
+				var gs, wsv any
+				_, err1 = sb.res.Decode(fb, &gs, opts...)
+				_, err2 = sb.rs.Decode(pb, &wsv, opts...)
+				if err1 != nil || err2 != nil || !reflect.DeepEqual(gs, wsv) {
+					fail("field %s extracted: resolved %#v (%v), want %#v (%v)", sb.rf.name, gs, err1, wsv, err2)
+					return
+				}
+			}
+			if len(opts) == 0 {
+				got, want = gotOpt, wantOpt
+			}
+			n.values++
+		}
+
+		// A target from the previous value, decoded again.
+		prevW, prevR := lastW, lastR
+		lastW, lastR = wb, rb
+		for _, mk := range []func() any{
+			func() any { return new(avro.ArrayRecord) },
+			func() any { return new(map[string]any) },
+			func() any { return new(any) },
+		} {
+			for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}} {
+				gt, wt := mk(), mk()
+				var err1, err2 error
+				if prevW != nil {
+					_, err1 = res.Decode(prevW, gt, opts...)
+					_, err2 = rs.Decode(prevR, wt, opts...)
+				}
+				if err1 == nil && err2 == nil {
+					_, err1 = res.Decode(wb, gt, opts...)
+					_, err2 = rs.Decode(rb, wt, opts...)
+				}
+				if (err1 == nil) != (err2 == nil) || !reflect.DeepEqual(gt, wt) {
+					fail("a %T target (%d opts): resolved %#v (%v), reader %#v (%v)", gt, len(opts), gt, err1, wt, err2)
+					return
+				}
+			}
+		}
+
+		// The resolved DecodeJSON of the writer's JSON.
+		wj, err := ws.AppendEncodeJSON(nil, wv, avro.TaggedUnions())
+		if err != nil {
+			fail("writer JSON encode: %v", err)
+			return
+		}
+		var gj any
+		if err := res.DecodeJSON(wj, &gj); err != nil || !reflect.DeepEqual(gj, got) {
+			fail("the resolved DecodeJSON gives %#v (%v), Decode %#v\nJSON: %s", gj, err, got, wj)
+			return
+		}
+
+		// The resolution passed back, on both wires.
+		var gBack any
+		if _, err := back.Decode(rb, &gBack); err != nil || !reflect.DeepEqual(gBack, want) {
+			fail("Resolve(reader, resolved) decodes the reader's bytes to %#v (%v), want %#v", gBack, err, want)
+			return
+		}
+		rj, err := rs.AppendEncodeJSON(nil, pv, avro.TaggedUnions())
+		if err != nil {
+			fail("reader JSON encode: %v", err)
+			return
+		}
+		for _, viaJSON := range []bool{false, true} {
+			var a, b any
+			var err1, err2 error
+			if viaJSON {
+				err1, err2 = viaRes.DecodeJSON(rj, &a), viaR.DecodeJSON(rj, &b)
+			} else {
+				_, err1 = viaRes.Decode(rb, &a)
+				_, err2 = viaR.Decode(rb, &b)
+			}
+			if err1 != nil || err2 != nil || !reflect.DeepEqual(a, b) {
+				fail("Resolve(resolved, reader with zz) (JSON %v) gives %#v (%v), want %#v (%v)", viaJSON, a, err1, b, err2)
+				return
+			}
+		}
+
+		// A single-object message has its producer's fingerprint, and the
+		// resolution decodes both producers' messages.
+		for _, msg := range []struct {
+			producer string
+			s        *avro.Schema
+			v        any
+			want     any
+		}{{"the writer", ws, wv, got}, {"the reader", rs, pv, want}, {"the resolution", res, pv, want}} {
+			so, err := msg.s.AppendSingleObject(nil, msg.v, avro.TaggedUnions())
+			if err != nil {
+				fail("AppendSingleObject: %v", err)
+				return
+			}
+			var a any
+			if rest, err := res.DecodeSingleObject(so, &a); err != nil || len(rest) != 0 || !reflect.DeepEqual(a, msg.want) {
+				fail("the resolution decodes a single-object message of %s to %#v (%d bytes left, err %v), want %#v", msg.producer, a, len(rest), err, msg.want)
+				return
+			}
+		}
 	}
 }
 

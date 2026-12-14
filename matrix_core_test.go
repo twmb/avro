@@ -45,7 +45,7 @@ import (
 // plus, per composed schema:
 //	s2 = s.Root().Schema():  fingerprint(s2)==fingerprint(s),
 //	    s2-binEnc(a1)==w1, s2-jsonEnc(a1)==j1, s2-binDec(w1)≈a1
-//	identity Resolve(s', s''): resolved binDec(w1) ≈ a1
+//	realResolve(s): resolved binDec(w1) ≈ a1
 // ---------------------------------------------------------------------------
 
 // matEqual: Avro-semantic equality over decoded any-trees, extended for the
@@ -945,7 +945,7 @@ func innerCtxKind(label string) string {
 //       canonicalization; the oracle can, e.g. a float32 encoder that quiets
 //       a signaling NaN.
 //   (b) the wire round-trips through the schema's own reader, natural and
-//       identity-resolved.
+//       resolved.
 //   (c) parse-time / metadata-API observations agree with the wire and are
 //       deterministic.
 // ===========================================================================
@@ -1215,9 +1215,8 @@ func gMetadata(t *testing.T, schemaJSON string) {
 
 // gNaNCell runs the binary-bit-exact battery for a jsonLossy (NaN-payload)
 // value. We assert binary bit-exact (independent oracle + stable re-encode +
-// SOE + identity-resolved) and JSON only value-equal (a NaN), never
-// wire-stable. This is the provable split runCore's stricter JSON-wire check
-// cannot express.
+// SOE + resolved) and JSON only value-equal (a NaN), never wire-stable. This
+// is the provable split runCore's stricter JSON-wire check cannot express.
 func gNaNCell(t *testing.T, schemaJSON string, top bool, mv gval, vin any) {
 	t.Helper()
 	s := avro.MustParse(schemaJSON)
@@ -1245,11 +1244,8 @@ func gNaNCell(t *testing.T, schemaJSON string, top bool, mv gval, vin any) {
 	if _, err := s.DecodeSingleObject(soe, &aSoe); err != nil || !matEqual(aSoe, a1) {
 		t.Fatalf("SOE NaN round-trip: err=%v", err)
 	}
-	// Identity-resolved binary decode is bit-exact too.
-	res, err := avro.Resolve(s, s)
-	if err != nil {
-		t.Fatalf("Resolve: %v", err)
-	}
+	// The resolved binary decode is bit-exact too.
+	res := realResolve(t, schemaJSON)
 	var ar any
 	if _, err := res.Decode(w1, &ar); err != nil {
 		t.Fatalf("resolved decode: %v", err)
@@ -1616,8 +1612,8 @@ func TestMatrix_CustomResurrectedLogicalInContext(t *testing.T) {
 					if err != nil {
 						t.Fatalf("parse custom: %v\nschema: %s", err, schema)
 					}
-					plainR := mustIdentityResolve(t, plain)
-					csR := mustIdentityResolve(t, cs)
+					plainR := realResolve(t, schema)
+					csR := realResolve(t, schema, sh.opt)
 					for _, in := range c.inputs {
 						v := cx.wrap(in)
 						pbin, peb := plain.Encode(v)
@@ -2453,7 +2449,7 @@ func TestMatrix_GenerativeJSONNumberBoundary(t *testing.T) {
 // decode target, capped at maxIndirectDepth. A chain bottoming at a non-pointer
 // base within the cap is accepted, one level deeper rejected. That single cap
 // must hold at every context and across every path: binary encode, JSON encode,
-// natural and identity-resolved decode of both wires. Otherwise a wire one path
+// natural and resolved decode of both wires. Otherwise a wire one path
 // emits is one another path refuses. The bug shape is a context-local peel that
 // drifts by re-indirecting an already-peeled value: a union target indirected
 // at two stages, or a container element unwrapped one level inline then handed
@@ -2464,7 +2460,7 @@ func TestMatrix_GenerativeJSONNumberBoundary(t *testing.T) {
 //
 // We cross depth {0, 1, at-cap, past-cap} x context {top, record field,
 // 2-branch null union, 3+-branch union, array, map} x base primitive x
-// {binary, JSON} encode x {binary, JSON} wire x {natural, identity-resolved}
+// {binary, JSON} encode x {binary, JSON} wire x {natural, resolved}
 // decode. That asserts (a) all six paths agree on accept/reject against the
 // explicit cap, so a "reject everything" regression is caught too, (b) an
 // accepted value round-trips to the identical base on every path, and (c)
@@ -2712,10 +2708,7 @@ func TestMatrix_GenerativePointerIndirection(t *testing.T) {
 		for _, pc := range ptrCtxs() {
 			t.Run(b.label+"/"+b.sample.Type().String()+"/"+pc.label, func(t *testing.T) {
 				s := avro.MustParse(pc.schema(b))
-				res, err := avro.Resolve(s, s)
-				if err != nil {
-					t.Fatalf("identity Resolve: %v\nschema: %s", err, pc.schema(b))
-				}
+				res := realResolve(t, pc.schema(b))
 				// Canonical wires from the bare (depth-0) base in this context;
 				// depth 0 is always within the cap, so both encodes must succeed.
 				cbin, err := s.AppendEncode(nil, pc.input(b, 0).Interface())
@@ -2962,10 +2955,7 @@ func TestMatrix_GenerativePointerIndirectionUnsafeContainers(t *testing.T) {
 			t.Run(b.label+"/"+cx.label, func(t *testing.T) {
 				recSchema := fmt.Sprintf(`{"type":"record","name":"PtrCOuter","fields":[{"name":"f","type":%s}]}`, cx.fieldSchema(b.avro))
 				s := avro.MustParse(recSchema)
-				res, err := avro.Resolve(s, s)
-				if err != nil {
-					t.Fatalf("identity Resolve: %v\nschema: %s", err, recSchema)
-				}
+				res := realResolve(t, recSchema)
 				// We take the canonical wires from the generic any-tree input.
 				// It carries no Go pointer wrapping, so it always encodes
 				// (depth-0-equivalent). It is both the wire every accepted typed
@@ -3503,7 +3493,7 @@ func rawUnderlyingValue(kind string, size int) any {
 
 func runResurrectionCell(t *testing.T, c resurrectionCell) {
 	plain := avro.MustParse(c.schema)
-	plainR := mustIdentityResolve(t, plain)
+	plainR := realResolve(t, c.schema)
 
 	// All three resurrecting CustomType shapes must reduce to the plain schema.
 	shapes := []struct {
@@ -3518,7 +3508,7 @@ func runResurrectionCell(t *testing.T, c resurrectionCell) {
 	for _, sh := range shapes {
 		t.Run(sh.name, func(t *testing.T) {
 			cs := avro.MustParse(c.schema, sh.opt)
-			csR := mustIdentityResolve(t, cs)
+			csR := realResolve(t, c.schema, sh.opt)
 
 			// Targets to decode into: *any plus every logical-typed target.
 			targets := append([]func() any{func() any { return new(any) }}, c.targets...)
@@ -3568,8 +3558,8 @@ func runResurrectionCell(t *testing.T, c resurrectionCell) {
 			// wraps the widening deser with promotionDeserForLogical to re-apply
 			// the reader's logical. A resurrected wrong-kind logical must NOT be
 			// re-applied there either: the promoted decode must equal the plain
-			// (soft-dropped) reader's promoted decode. This is the resolved-deser
-			// axis the identity resolve above does not reach. ---
+			// (soft-dropped) reader's promoted decode. The resolution above
+			// resolves the schema against itself, so it never promotes. ---
 			if src, ok := promotionSourceFor(c.kind); ok {
 				w := avro.MustParse(src.schema)
 				wire, werr := w.Encode(src.value)
@@ -3633,13 +3623,90 @@ func encodeJSONOrNil(s *avro.Schema, v any) []byte {
 	return b
 }
 
-func mustIdentityResolve(t *testing.T, s *avro.Schema) *avro.Schema {
+// schemaDecoder is what a matrix decodes through: a *avro.Schema, or a
+// realResolved.
+type schemaDecoder interface {
+	Decode(src []byte, v any, opts ...avro.Opt) ([]byte, error)
+	DecodeJSON(src []byte, v any, opts ...avro.Opt) error
+}
+
+// realResolved decodes a schema's own wires through resolved decoders. Resolve
+// returns the reader itself for two copies of one schema, so realResolve makes
+// the schema the field f of a record and gives the reader a second field, zz,
+// with a default. A one-field record encodes as its field, so the resolution
+// reads the schema's binary wire as it is; the JSON wire becomes {"f":...}.
+type realResolved struct{ res *avro.Schema }
+
+func realResolve(t testing.TB, schemaJSON string, opts ...avro.SchemaOpt) realResolved {
 	t.Helper()
-	r, err := avro.Resolve(s, s)
-	if err != nil {
-		t.Fatalf("identity Resolve failed: %v", err)
+	rec := func(extra string) string {
+		return `{"type":"record","name":"RealResolveWrap","fields":[{"name":"f","type":` + schemaJSON + `}` + extra + `]}`
 	}
-	return r
+	w, err := avro.Parse(rec(""), opts...)
+	if err != nil {
+		t.Fatalf("parse wrapped writer: %v\nschema: %s", err, schemaJSON)
+	}
+	r, err := avro.Parse(rec(`,{"name":"zz","type":["null","long"],"default":null}`), opts...)
+	if err != nil {
+		t.Fatalf("parse wrapped reader: %v\nschema: %s", err, schemaJSON)
+	}
+	res, err := avro.Resolve(w, r)
+	if err != nil {
+		t.Fatalf("Resolve: %v\nschema: %s", err, schemaJSON)
+	}
+	if res == r {
+		t.Fatalf("Resolve returned the reader, so no resolved decoder runs\nschema: %s", schemaJSON)
+	}
+	return realResolved{res}
+}
+
+func (rr realResolved) Decode(src []byte, v any, opts ...avro.Opt) ([]byte, error) {
+	var rest []byte
+	err := rr.decode(v, func(rec any) (err error) {
+		rest, err = rr.res.Decode(src, rec, opts...)
+		return err
+	})
+	return rest, err
+}
+
+func (rr realResolved) DecodeJSON(src []byte, v any, opts ...avro.Opt) error {
+	doc := append(append([]byte(`{"f":`), src...), '}')
+	return rr.decode(v, func(rec any) error { return rr.res.DecodeJSON(doc, rec, opts...) })
+}
+
+// decode runs dec into a new value of the reader record, and then sets the
+// value v points to from the field f. A *any v gets the record as a map, and
+// any other v gets it as a struct with a field of v's element type.
+func (rr realResolved) decode(v any, dec func(rec any) error) error {
+	tv := reflect.ValueOf(v).Elem()
+	if tv.Type() == reflect.TypeFor[any]() {
+		var x any
+		if err := dec(&x); err != nil {
+			return err
+		}
+		m, ok := x.(map[string]any)
+		if zz, has := m["zz"]; !ok || len(m) != 2 || !has || zz != nil {
+			return fmt.Errorf("the resolved record decoded to %#v, want f and a nil zz", x)
+		}
+		if m["f"] == nil {
+			tv.SetZero()
+		} else {
+			tv.Set(reflect.ValueOf(m["f"]))
+		}
+		return nil
+	}
+	p := reflect.New(reflect.StructOf([]reflect.StructField{
+		{Name: "F", Type: tv.Type(), Tag: `avro:"f"`},
+		{Name: "ZZ", Type: reflect.TypeFor[*int64](), Tag: `avro:"zz"`},
+	}))
+	if err := dec(p.Interface()); err != nil {
+		return err
+	}
+	if zz := p.Elem().Field(1); !zz.IsNil() {
+		return fmt.Errorf("the resolved record decoded zz to %d, want nil", zz.Elem().Int())
+	}
+	tv.Set(p.Elem().Field(0))
+	return nil
 }
 
 // encResult renders an encode outcome for comparison: "<rejected>" or the hex
@@ -3661,19 +3728,19 @@ func decResult(target any, err error) string {
 	return fmt.Sprintf("%#v", reflect.ValueOf(target).Elem().Interface())
 }
 
-func decBin(s *avro.Schema, wire []byte, mk func() any) string {
+func decBin(s schemaDecoder, wire []byte, mk func() any) string {
 	tgt := mk()
 	_, err := s.Decode(wire, tgt)
 	return decResult(tgt, err)
 }
 
-func decJSON(s *avro.Schema, wire []byte, mk func() any) string {
+func decJSON(s schemaDecoder, wire []byte, mk func() any) string {
 	tgt := mk()
 	err := s.DecodeJSON(wire, tgt)
 	return decResult(tgt, err)
 }
 
-func assertSelfReadableBin(t *testing.T, cs, csR *avro.Schema, wire []byte, in any) {
+func assertSelfReadableBin(t *testing.T, cs *avro.Schema, csR schemaDecoder, wire []byte, in any) {
 	t.Helper()
 	var v any
 	if _, err := cs.Decode(wire, &v); err != nil {
@@ -3685,7 +3752,7 @@ func assertSelfReadableBin(t *testing.T, cs, csR *avro.Schema, wire []byte, in a
 	}
 }
 
-func assertSelfReadableJSON(t *testing.T, cs, csR *avro.Schema, wire []byte, in any) {
+func assertSelfReadableJSON(t *testing.T, cs *avro.Schema, csR schemaDecoder, wire []byte, in any) {
 	t.Helper()
 	var v any
 	if err := cs.DecodeJSON(wire, &v); err != nil {
@@ -5407,10 +5474,7 @@ func TestMatrix_ConcurrentSchemaUse(t *testing.T) {
 			}
 			wantCanon := string(ref.Canonical())
 
-			res, err := avro.Resolve(avro.MustParse(c.schema), avro.MustParse(c.schema))
-			if err != nil {
-				t.Fatalf("Resolve: %v", err)
-			}
+			res := realResolve(t, c.schema)
 
 			var wg sync.WaitGroup
 			errs := make(chan error, goroutines)
@@ -10512,14 +10576,10 @@ func TestMatrix_JSONNumberPolicy(t *testing.T) {
 					t.Fatalf("JSON decode into json.Number target rejected for numeric schema: %v", err)
 				}
 
-				// Resolved-decode path (identity resolution): a json.Number
-				// target must decode the same through resolve.go's resolved
-				// deser, not just the natural deser.
-				res, rerr := avro.Resolve(avro.MustParse(pos.schema(sc.schema)), avro.MustParse(pos.schema(sc.schema)))
-				if rerr != nil {
-					t.Fatalf("identity Resolve: %v", rerr)
-				}
-				if _, err := res.Decode(wire, pos.target(jnType).Interface()); err != nil {
+				// Resolved-decode path: a json.Number target must decode the
+				// same through resolve.go's resolved deser, not just the
+				// natural deser.
+				if _, err := realResolve(t, pos.schema(sc.schema)).Decode(wire, pos.target(jnType).Interface()); err != nil {
 					t.Fatalf("resolved decode into json.Number target rejected for numeric schema: %v", err)
 				}
 
@@ -11628,7 +11688,7 @@ func TestMatrix_PromotionPrecision(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Recursion matrix: we drive recursive schemas through every carrier kind, at
 // several depths, through every wire path (the six-step core + rebuild +
-// identity resolve from matrix_core). Then come TaggedUnions, typed-struct
+// resolved decode from matrix_core). Then come TaggedUnions, typed-struct
 // targets, and promotion-inside-recursion.
 // ---------------------------------------------------------------------------
 
