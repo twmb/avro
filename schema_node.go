@@ -239,6 +239,8 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 // ExpandReferences returns a copy of n's tree with every name reference
 // replaced by the definition it names, so each occurrence of a repeated named
 // type carries the full body rather than only the first. n is not modified.
+// This is not a deep copy; Props values and field defaults are shared with n,
+// and the occurrences of one named type share their subtrees.
 //
 // A reference resolves the way [SchemaNode.Schema] resolves it, so a subtree
 // extracted from a [Schema.Root] tree expands even when the definition lives
@@ -247,14 +249,26 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 // Some references stay as they are. A name that closes a cycle never expands,
 // since expanding a recursive definition does not terminate. A reference that
 // carries attributes of its own ({"type":"Inner","doc":"x"}) stays, because a
-// definition cannot hold a second doc. And if the fully expanded tree would
-// exceed an internal ceiling, nothing expands at all, since a chain of
-// definitions each naming the previous twice doubles per level; we return an
-// unexpanded copy rather than a partial one.
+// definition cannot hold a second doc.
+//
+// Nothing expands if one of these is true of n's tree together with the
+// definitions outside the tree that it references:
+//
+//   - the expanded tree would hold more than 262,144 nodes, counting each
+//     occurrence of a body, or nest deeper than 4,000 levels
+//   - a node holds itself
+//   - one short name is defined in the null namespace and in another namespace
+//   - references from two Root calls bring in two definitions of one fullname
+//
+// We then return an unexpanded copy rather than a partial expansion. A cycle
+// stays a cycle in that copy, and the copy shares no node with n.
 //
 // A logicalType written on a field beside a reference does nothing, so where
 // we expand that reference, we delete the field's logicalType, precision, and
-// scale from its Props rather than let them apply to the definition.
+// scale from its Props rather than let them apply to the definition. A
+// logicalType on a field beside a named type's definition applies to that
+// type everywhere, so each copy of the definition that replaces a reference
+// has the LogicalType, Precision, and Scale that the field gives it.
 //
 // [SchemaNode.Schema] collapses repeats back to references on emit, so
 // n.ExpandReferences().Schema() and n.Schema() have the same canonical form
@@ -265,18 +279,33 @@ func (n *SchemaNode) ExpandReferences() *SchemaNode {
 	if n == nil {
 		return nil
 	}
-	x := &expander{
-		table:  map[string]*SchemaNode{},
-		cyclic: map[string]bool{},
-		onPath: map[string]bool{},
-		done:   map[string]bool{},
-		sizes:  map[string]int{},
+	return newExpander(n).clone(n)
+}
+
+// newExpander runs the passes that decide what clone writes for n. Where a
+// tree has no node that resolve could bind, or two definitions that one name
+// could mean, nothing expands, so we skip the passes that decide what does.
+func newExpander(n *SchemaNode) *expander {
+	x := &expander{table: map[string]*SchemaNode{}, seen: map[*SchemaNode]bool{}}
+	if _, names, twice := collectTreeNames(n, x.seen, x.table); twice || hasShadowedName(names) || !mayReference(x.seen) {
+		return x
 	}
-	collectLocalNames(n, func(fn string, def *SchemaNode) { x.table[fn] = def }, map[*SchemaNode]bool{}, 0, nil)
-	x.markCycles(n, "", 0)
-	x.expand = x.sizeOf(n, "", 0) <= maxExpandedNodes
-	out := x.copy(n, "", 0, true)
-	return &out
+	x.cyclic, x.onPath, x.done, x.sizes = map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]int{}
+	x.markCycles(n)
+	x.expand = !x.cut && x.sizeOf(n, "", 0) <= maxExpandedNodes && !x.cut
+	return x
+}
+
+// mayReference reports whether resolve could bind a node of nodes in some
+// scope: a node that carries only its Type, which names no primitive, and
+// names a kind only in the shape of a reference to a type of that name.
+func mayReference(nodes map[*SchemaNode]bool) bool {
+	for m := range nodes {
+		if _, prim := serPrimitive[m.Type]; !prim && (!reusedKindName(m.Type) || kindRefShape(m)) && nodeCarriesOnlyType(m) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxExpandedNodes bounds the node count a fully expanded tree may reach. It
@@ -287,34 +316,90 @@ func (n *SchemaNode) ExpandReferences() *SchemaNode {
 // hundreds.
 const maxExpandedNodes = 1 << 18
 
-// expander carries one ExpandReferences run. The three passes are separate
-// because each needs the previous one's answer for the whole tree: cycles
-// decide which references may be followed, that set decides a name's
-// expanded size, and that total decides whether anything expands. Each pass
-// is linear in the tree.
+// expander carries one ExpandReferences run. markCycles, sizeOf, and clone
+// run after the first pass, each over the whole tree, because each needs the
+// answer of the one before it: cycles decide which references may be
+// followed, that set decides a name's expanded size, and that total decides
+// whether anything expands. markCycles and sizeOf remember each node they
+// finish, per scope, so a tree that holds one node on many paths costs them
+// what it holds, not what it unfolds to. sizeOf walks a node met again on its
+// own path only under a name opened since. clone then writes each node once
+// per scope as well, so the occurrences of one definition share one copy of
+// its body.
 type expander struct {
-	table  map[string]*SchemaNode // fullname -> definition
+	table  map[string]*SchemaNode // fullname => definition
 	cyclic map[string]bool        // names that reach themselves; never expanded
-	onPath map[string]bool        // markCycles: names open on the current path
+	onPath map[string]bool        // markCycles, sizeOf: names open on the path
 	done   map[string]bool        // markCycles: names already walked
-	sizes  map[string]int         // fullname -> expanded node count, saturating
-	expand bool                   // false when the full expansion is over the ceiling
+	sizes  map[string]int         // fullname => expanded node count, saturating
+	expand bool                   // whether clone expands; newExpander decides
+
+	seen map[*SchemaNode]bool // every node the first pass walked
+
+	// items lists the references in the tree in the order a walk meets them,
+	// and frames the part of items in the subtree of each node per scope, which
+	// frameOf finds. Both are markCycles', as is walks, its stack.
+	items   []cycleItem
+	frames  []cycleFrame
+	frameOf map[expandKey]int32
+	walks   []cycleWalk
+
+	// path holds the nodes on sizeOf's current path, each with the count of
+	// onPath when the walk entered it.
+	path map[*SchemaNode]int
+
+	// nodeSizes holds sizeOf's count and height for each node it finished.
+	// cut records that the tree is over the ceiling, or that the copy would
+	// nest past the depth bound or hold a cycle that no name cuts. The passes
+	// then leave part of the tree out, and nothing expands.
+	nodeSizes map[expandKey]expandSize
+	cut       bool
+
+	calls int // list and sizeOfFollow calls and markCycles steps, for tests
+
+	// nodes and the two slice maps hold what clone has copied, and work holds
+	// the slots clone has yet to place. copies holds the struct copies that
+	// clone makes once every node is written. lifts holds what liftOnto
+	// records.
+	nodes    map[expandKey]*SchemaNode
+	fields   map[cloneSliceKey[SchemaField]][]SchemaField
+	branches map[cloneSliceKey[SchemaNode]][]SchemaNode
+	work     []cloneTask
+	copies   []cloneCopy
+	lifts    map[string]cloneLift // by the fullname of the definition
+}
+
+// cloneLift is the LogicalType, Precision, and Scale that a record field's
+// logicalType lifts onto a named type's definition.
+type cloneLift struct {
+	logical   string
+	precision int
+	scale     int
+}
+
+// expandKey is a node as one pass of an expander meets it: the scope its names
+// resolve in, and whether clone follows its references.
+type expandKey struct {
+	n      *SchemaNode
+	ns     string
+	follow bool
 }
 
 // resolve returns the definition n names and the fullname to key it by, or nil
-// when n is not a bare reference to anything. The [Schema.Root] stamp wins,
-// since it is the target the name bound where it was written, as in Java and
-// fastavro, and the tree's own definition of that fullname stands in for it.
-// Without a stamp, n's own tree binds the name. [SchemaNode.Schema] binds in
-// the same order, so the two paths cannot bind one reference to different
-// definitions. A stamped target from outside the tree joins the table, so
-// every later pass sees it.
+// when n is not a bare reference to anything. The [Schema.Root] stamp wins
+// where toJSONWalk writes its target (nodeIsStampedRef), since it is the
+// target the name bound where it was written, as in Java and fastavro, and
+// the tree's own definition of that fullname stands in for it. Otherwise the
+// name binds in the table, which collectTreeNames fills with the tree's
+// definitions and those that stamps bring in. [SchemaNode.Schema] binds in the
+// same order, so the two paths cannot bind one reference to different
+// definitions.
 func (x *expander) resolve(n *SchemaNode, ns string) (*SchemaNode, string) {
 	if !nodeCarriesOnlyType(n) {
 		return nil, ""
 	}
 	var t *SchemaNode
-	if nodeRefTargetAgrees(n) {
+	if nodeIsStampedRef(n) {
 		t = n.refTarget
 		if def, ok := x.table[nodeFullname(t)]; ok {
 			t = def
@@ -326,96 +411,275 @@ func (x *expander) resolve(n *SchemaNode, ns string) (*SchemaNode, string) {
 	if fn == "" {
 		return nil, ""
 	}
-	if _, have := x.table[fn]; !have {
-		x.table[fn] = t
-	}
 	return t, fn
 }
 
 // markCycles fills x.cyclic with a name from every reference cycle, by DFS
 // over the name graph: a reference to a name already open on the path is a
 // back edge, and its head goes in the set. Cutting the heads cuts every
-// cycle, so the follow in copy terminates. The set can be a superset of
-// "on a cycle" in exotic graphs, which only leaves a reference unexpanded.
-func (x *expander) markCycles(n *SchemaNode, ns string, depth int) {
-	if n == nil || depth > maxSchemaJSONDepth {
-		return
+// cycle, so the expanded tree is finite.
+//
+// Opening a name walks the references in its definition's subtree. Definitions
+// nest, so one reference is in the subtree of every definition around it, and
+// walking each subtree in full costs the nodes times the nesting. But a
+// reference has nothing left to do once its name is marked or its walk has
+// ended, and we drop it from items then, so each reference is met about twice
+// however deep the nesting.
+//
+// Where a node holds itself, no name cuts the cycle, and we set cut. We set it
+// too when the tree is over the ceiling or the depth bound before anything
+// expands.
+func (x *expander) markCycles(n *SchemaNode) {
+	x.frameOf = make(map[expandKey]int32, len(x.seen))
+	x.frames = make([]cycleFrame, 0, len(x.seen))
+	if x.list(n, "", 0) > maxExpandedNodes {
+		x.cut = true
 	}
-	if t, fn := x.resolve(n, ns); t != nil {
-		switch {
-		case x.onPath[fn]:
-			x.cyclic[fn] = true
-		case !x.done[fn]:
-			x.onPath[fn] = true
-			x.markCycles(t, "", depth+1) // a definition opens its own scope
-			delete(x.onPath, fn)
-			x.done[fn] = true
+	x.walks = append(x.walks, cycleWalk{end: int32(len(x.items)), from: -1})
+	for len(x.walks) > 0 && !x.cut {
+		x.calls++
+		w := &x.walks[len(x.walks)-1]
+		i := x.undropped(w.at)
+		if i >= w.end {
+			if w.from >= 0 {
+				if fn := x.items[w.from].fn; fn != "" {
+					delete(x.onPath, fn)
+					x.done[fn] = true
+				}
+				x.drop(w.from)
+			}
+			x.walks = x.walks[:len(x.walks)-1]
+			continue
 		}
-		return
-	}
-	child := nsForChildren(n, ns)
-	if n.Type == "array" {
-		x.markCycles(n.Items, child, depth+1)
-	}
-	if n.Type == "map" {
-		x.markCycles(n.Values, child, depth+1)
-	}
-	if isRecordKind(n.Type) {
-		for i := range n.Fields {
-			x.markCycles(&n.Fields[i].Type, child, depth+1)
+		w.at = i + 1
+		switch it := x.items[i]; {
+		case it.fn == "":
+			f := x.frames[it.frame]
+			x.walks = append(x.walks, cycleWalk{at: f.lo, end: f.hi, from: i})
+		case x.onPath[it.fn]:
+			x.cyclic[it.fn] = true
+			x.drop(i)
+		case x.done[it.fn]:
+			x.drop(i)
+		default:
+			x.onPath[it.fn] = true
+			k := expandKey{n: it.def, ns: nsForChildren(it.def, "")}
+			if _, ok := x.frameOf[k]; !ok { // a definition from outside the tree
+				x.list(it.def, "", 0)
+			}
+			f := x.frames[x.frameOf[k]]
+			x.walks = append(x.walks, cycleWalk{at: f.lo, end: f.hi, from: i})
 		}
-	}
-	for i := range n.Branches {
-		x.markCycles(&n.Branches[i], child, depth+1)
 	}
 }
 
-// sizeOf reports how many nodes n expands to, saturating at one past the
-// ceiling so a doubling chain cannot overflow the sum. A reference to a cyclic
-// name counts as the one node it stays.
-func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
-	if n == nil || depth > maxSchemaJSONDepth {
+// cycleItem is a reference, or a second place that holds a node with
+// references in its subtree.
+type cycleItem struct {
+	fn    string      // the name a reference names, or "" for a second place
+	def   *SchemaNode // the definition a reference names
+	frame int32       // the node at a second place
+	next  int32       // this item, or once it is dropped, a later one
+}
+
+// cycleFrame is the part of items, from lo up to hi, in the subtree of one
+// node in one scope. nodes counts the subtree's nodes once per path, up to one
+// past the ceiling. hi is -1 while we list the subtree.
+type cycleFrame struct {
+	lo, hi int32
+	nodes  int
+}
+
+// cycleWalk is a walk of items from `at` up to `end`. `from` is the item that
+// started it, or -1 for markCycles' walk of the whole tree.
+type cycleWalk struct{ at, end, from int32 }
+
+// list appends the references in the subtree of n to items, and returns the
+// count of nodes in the subtree, as cycleFrame's nodes.
+func (x *expander) list(n *SchemaNode, ns string, depth int) int {
+	x.calls++
+	if n == nil {
 		return 0
 	}
+	if depth > maxSchemaJSONDepth {
+		x.cut = true
+		return 0
+	}
+	at := int32(len(x.items))
 	if t, fn := x.resolve(n, ns); t != nil {
-		if x.cyclic[fn] {
-			return 1
+		x.items = append(x.items, cycleItem{fn: fn, def: t, next: at})
+		return 1
+	}
+	// A named type's children resolve in its own scope wherever it is
+	// written, so the scope of n's children tells its frames apart.
+	k := expandKey{n: n, ns: nsForChildren(n, ns)}
+	i, ok := x.frameOf[k]
+	if ok {
+		f := x.frames[i]
+		if f.hi < 0 {
+			x.cut = true // n holds itself
+		} else if f.lo < f.hi {
+			x.items = append(x.items, cycleItem{frame: i, next: at})
 		}
-		if v, ok := x.sizes[fn]; ok {
+		return f.nodes
+	}
+	i = int32(len(x.frames))
+	x.frameOf[k] = i
+	x.frames = append(x.frames, cycleFrame{lo: at, hi: -1})
+	nodes := 1
+	add := func(c *SchemaNode) { nodes = min(nodes+x.list(c, k.ns, depth+1), maxExpandedNodes+1) }
+	switch {
+	case n.Type == "array":
+		add(n.Items)
+	case n.Type == "map":
+		add(n.Values)
+	case isRecordKind(n.Type):
+		for j := range n.Fields {
+			add(&n.Fields[j].Type)
+		}
+	case n.Type == "union":
+		for j := range n.Branches {
+			add(&n.Branches[j])
+		}
+	}
+	x.frames[i].hi, x.frames[i].nodes = int32(len(x.items)), nodes
+	return nodes
+}
+
+// undropped returns the first item at or after i that is not dropped, or a
+// position past every item listed when the last one was dropped.
+func (x *expander) undropped(i int32) int32 {
+	for int(i) < len(x.items) && x.items[i].next != i {
+		if j := x.items[i].next; int(j) < len(x.items) {
+			x.items[i].next = x.items[j].next // halve the path
+		}
+		i = x.items[i].next
+	}
+	return i
+}
+
+// drop takes item i out of every later walk.
+func (x *expander) drop(i int32) {
+	if x.items[i].next == i {
+		x.items[i].next = i + 1
+	}
+}
+
+// enter puts n on the path of sizeOf. again reports that n was on it already,
+// and opened is the count of onPath when the walk last entered n. When opened
+// is the count of onPath now, no name was opened since, and the path stays as
+// it was.
+func (x *expander) enter(n *SchemaNode) (opened int, again bool) {
+	opened, again = x.path[n]
+	if again && opened == len(x.onPath) {
+		return opened, again
+	}
+	if x.path == nil {
+		x.path = map[*SchemaNode]int{}
+	}
+	x.path[n] = len(x.onPath)
+	return opened, again
+}
+
+// leave takes n off the path, back to what enter returned.
+func (x *expander) leave(n *SchemaNode, opened int, again bool) {
+	if again {
+		x.path[n] = opened
+	} else {
+		delete(x.path, n)
+	}
+}
+
+// sizeOf reports how many nodes n expands to, counting each occurrence of a
+// body, saturating at one past the ceiling so a doubling chain cannot
+// overflow the sum. A reference to a cyclic name counts as the one node it
+// stays.
+func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
+	return x.sizeOfFollow(n, ns, depth, true).nodes
+}
+
+// expandSize is sizeOf's answer for a node: how many nodes the copy of the
+// node holds, and how many levels sizeOf walks down to the deepest one, the
+// node's own level included. A reference and its definition are two levels.
+type expandSize struct{ nodes, height int }
+
+// sizeOfFollow is sizeOf for a node that clone reaches with follow. We count
+// every node clone copies, a body at a stray key included, and read references
+// only where clone follows them. A node reached along several paths counts
+// once per path, but we walk it once per scope, so where we meet it again, its
+// height tells whether the copy nests past the depth bound there. A node met
+// again on its own path with no name opened since closes a cycle that no name
+// cuts. Both set cut.
+func (x *expander) sizeOfFollow(n *SchemaNode, ns string, depth int, follow bool) expandSize {
+	x.calls++
+	if n == nil {
+		return expandSize{}
+	}
+	if depth > maxSchemaJSONDepth {
+		x.cut = true
+		return expandSize{}
+	}
+	if follow {
+		if t, fn := x.resolve(n, ns); t != nil {
+			if x.cyclic[fn] {
+				return expandSize{1, 1}
+			}
+			// The non-cyclic names form a DAG, so one memo per name is exact
+			// and the walk stays linear however many references reach it.
+			// The definition's own memo has its height.
+			if nodes, ok := x.sizes[fn]; ok {
+				v := expandSize{nodes, x.nodeSizes[expandKey{t, "", true}].height + 1}
+				if depth+v.height-1 > maxSchemaJSONDepth {
+					x.cut = true
+				}
+				return v
+			}
+			x.onPath[fn] = true
+			v := x.sizeOfFollow(t, "", depth+1, true)
+			delete(x.onPath, fn)
+			v.height++
+			x.sizes[fn] = v.nodes
 			return v
 		}
-		// The non-cyclic names form a DAG, so one memo per name is exact and
-		// the walk stays linear however many references reach it.
-		v := x.sizeOf(t, "", depth+1)
-		x.sizes[fn] = v
+	}
+	k := expandKey{n, ns, follow}
+	if v, ok := x.nodeSizes[k]; ok {
+		if depth+v.height-1 > maxSchemaJSONDepth {
+			x.cut = true
+		}
 		return v
 	}
-	total := 1
+	opened, again := x.enter(n)
+	if again && opened == len(x.onPath) {
+		x.cut = true
+		return expandSize{}
+	}
+	total := expandSize{1, 1}
 	child := nsForChildren(n, ns)
-	add := func(v int) {
-		total = min(total+v, maxExpandedNodes+1)
+	add := func(v expandSize) {
+		total.nodes = min(total.nodes+v.nodes, maxExpandedNodes+1)
+		total.height = max(total.height, v.height+1)
 	}
-	if n.Type == "array" {
-		add(x.sizeOf(n.Items, child, depth+1))
-	}
-	if n.Type == "map" {
-		add(x.sizeOf(n.Values, child, depth+1))
-	}
-	if isRecordKind(n.Type) {
-		for i := range n.Fields {
-			add(x.sizeOf(&n.Fields[i].Type, child, depth+1))
-		}
+	add(x.sizeOfFollow(n.Items, child, depth+1, follow && n.Type == "array"))
+	add(x.sizeOfFollow(n.Values, child, depth+1, follow && n.Type == "map"))
+	for i := range n.Fields {
+		add(x.sizeOfFollow(&n.Fields[i].Type, child, depth+1, follow && isRecordKind(n.Type)))
 	}
 	for i := range n.Branches {
-		add(x.sizeOf(&n.Branches[i], child, depth+1))
+		add(x.sizeOfFollow(&n.Branches[i], child, depth+1, follow && n.Type == "union"))
 	}
+	x.leave(n, opened, again)
+	if x.nodeSizes == nil {
+		x.nodeSizes = map[expandKey]expandSize{}
+	}
+	x.nodeSizes[k] = total
 	return total
 }
 
-// follows returns the definition that copy writes in place of n, or nil when
-// copy keeps n.
-func (x *expander) follows(n *SchemaNode, ns string, depth int, follow bool) *SchemaNode {
-	if !follow || !x.expand || depth > maxSchemaJSONDepth {
+// follows returns the definition that clone writes in place of n, or nil when
+// clone copies n.
+func (x *expander) follows(n *SchemaNode, ns string, follow bool) *SchemaNode {
+	if !follow || !x.expand {
 		return nil
 	}
 	if t, fn := x.resolve(n, ns); t != nil && !x.cyclic[fn] {
@@ -424,76 +688,257 @@ func (x *expander) follows(n *SchemaNode, ns string, depth int, follow bool) *Sc
 	return nil
 }
 
-// copy deep-copies n, replacing it with the definition it names when n is a
-// bare reference to a name the two verdicts admit.
+// cloneTask is a slot of the copy: dst is where the copy of src goes, ns is
+// the scope src's names resolve in, and follow is whether clone follows its
+// references.
+type cloneTask struct {
+	dst, src *SchemaNode
+	ns       string
+	follow   bool
+}
+
+// cloneCopy is a struct copy that clone makes once every node is written. def
+// is the fullname of the definition that dst holds in place of a reference, or
+// "" where dst is a second slot of a node.
+type cloneCopy struct {
+	dst, src *SchemaNode
+	def      string
+}
+
+// cloneSliceKey is a Fields or Branches slice as clone meets it: its first
+// element, its length, and the scope and follow its elements are copied with.
+type cloneSliceKey[T any] struct {
+	first  *T
+	n      int
+	ns     string
+	follow bool
+}
+
+// clone copies n's tree. Where follows returns a definition for a reference,
+// we write the definition in place of the reference. We write each node once
+// per key that cloneKey gives it, and each Fields or Branches slice once per
+// cloneSliceKey, so two owners of one slice share its copy. A reference gets a
+// struct copy of its definition's copy, and a second slot holding a node gets
+// a struct copy of the node's copy. We work from a list rather than recursing,
+// so no tree deepens the stack. We carry the hidden Root stamps, as an
+// extraction does.
 //
 // We clear follow for a definition-shaped body sitting at a stray key,
 // matching stampNameRefs: the parser binds no names there, so nothing in it is
 // a reference. We still copy such a body, we just do not read it for names.
-func (x *expander) copy(n *SchemaNode, ns string, depth int, follow bool) SchemaNode {
-	if t := x.follows(n, ns, depth, follow); t != nil {
-		return x.copy(t, "", depth, true)
+func (x *expander) clone(n *SchemaNode) *SchemaNode {
+	// sizeOf met each node once per key, and the first pass met each node
+	// once, so the larger count is close to the number of copies, and one
+	// allocation holds the list for most trees.
+	hint := max(len(x.nodeSizes), len(x.seen))
+	x.nodes = make(map[expandKey]*SchemaNode, hint)
+	x.work = make([]cloneTask, 0, min(hint, 64))
+	root := x.pointer(n, "", true)
+	for len(x.work) > 0 {
+		t := x.work[len(x.work)-1]
+		x.work = x.work[:len(x.work)-1]
+		x.place(t)
 	}
-	out := *n // struct copy; carries the hidden Root stamps, as an extraction does
-	out.Aliases = slices.Clone(n.Aliases)
-	out.Symbols = slices.Clone(n.Symbols)
-	out.Props = maps.Clone(n.Props)
-	// Depth stops the descent, not just the follow: a tree this deep is past
-	// what [SchemaNode.Schema] accepts anyway, and the alternative is the stack.
-	if depth > maxSchemaJSONDepth {
-		return out
+	// A struct copy whose source is filled by another struct copy must run
+	// after that one. A node's own struct copy is queued when the node gets
+	// its key, before any struct copy reads from it, so running x.copies in
+	// order reads only written sources.
+	for _, c := range x.copies {
+		*c.dst = *c.src
+		if l, ok := x.lifts[c.def]; ok {
+			c.dst.LogicalType, c.dst.Precision, c.dst.Scale = l.logical, l.precision, l.scale
+		}
 	}
-	child := nsForChildren(n, ns)
+	return root
+}
+
+// scope returns the scope and follow that key a copy. Without expansion, or
+// below a node that follows nothing, a copy is the same in every scope.
+func (x *expander) scope(ns string, follow bool) (string, bool) {
+	if !x.expand || !follow {
+		return "", false
+	}
+	return ns, true
+}
+
+// cloneKey returns the key of n's copy. A named type's children read only its
+// own namespace, so a definition's copy is the same in every scope, and every
+// reference reaches it with scope "" and follow set. Elsewhere the scope
+// matters: an unstamped bare name binds against it, so one node under records
+// in two namespaces can bind differently under each.
+func (x *expander) cloneKey(n *SchemaNode, ns string, follow bool) expandKey {
+	ns, follow = x.scope(ns, follow)
+	if isNamedKind(n.Type) && (n.Name != "" || !nodeCarriesOnlyType(n)) {
+		ns = ""
+	}
+	return expandKey{n, ns, follow}
+}
+
+// pointer returns the copy of n for a pointer: Items, Values, the root, or the
+// definition a reference follows. When n has no copy yet, we make one and
+// queue it to be written.
+func (x *expander) pointer(n *SchemaNode, ns string, follow bool) *SchemaNode {
+	k := x.cloneKey(n, ns, follow)
+	if home := x.nodes[k]; home != nil {
+		return home
+	}
+	dst := new(SchemaNode)
+	x.nodes[k] = dst
+	if t := x.follows(n, k.ns, k.follow); t != nil {
+		def := x.pointer(t, "", true)
+		x.copies = append(x.copies, cloneCopy{dst, def, nodeFullname(t)})
+	} else {
+		x.work = append(x.work, cloneTask{dst, n, k.ns, k.follow})
+	}
+	return dst
+}
+
+// place writes the copy of t.src at t.dst, or queues a struct copy there of
+// the copy t.src has already. We place a slot when we take it from the list,
+// so we meet nodes in the order a parse defines them, and a definition gets
+// its copy before a reference to it asks for one.
+func (x *expander) place(t cloneTask) {
+	k := x.cloneKey(t.src, t.ns, t.follow)
+	switch home := x.nodes[k]; {
+	case home == t.dst: // pointer queued t, and t.src follows nothing
+	case home != nil:
+		x.copies = append(x.copies, cloneCopy{dst: t.dst, src: home})
+		return
+	default:
+		x.nodes[k] = t.dst
+		if d := x.follows(t.src, k.ns, k.follow); d != nil {
+			def := x.pointer(d, "", true)
+			x.copies = append(x.copies, cloneCopy{t.dst, def, nodeFullname(d)})
+			return
+		}
+	}
+	n, dst := t.src, t.dst
+	*dst = *n
+	dst.Aliases = slices.Clone(n.Aliases)
+	dst.Symbols = slices.Clone(n.Symbols)
+	dst.Props = maps.Clone(n.Props)
+	child := nsForChildren(n, k.ns)
 	if n.Items != nil {
-		items := x.copy(n.Items, child, depth+1, follow && n.Type == "array")
-		out.Items = &items
+		dst.Items = x.pointer(n.Items, child, k.follow && n.Type == "array")
 	}
 	if n.Values != nil {
-		values := x.copy(n.Values, child, depth+1, follow && n.Type == "map")
-		out.Values = &values
+		dst.Values = x.pointer(n.Values, child, k.follow && n.Type == "map")
 	}
-	if len(n.Fields) > 0 {
-		out.Fields = slices.Clone(n.Fields)
-		follow := follow && isRecordKind(n.Type)
-		for i := range out.Fields {
-			f, in := &out.Fields[i], &n.Fields[i].Type
-			f.Aliases = slices.Clone(n.Fields[i].Aliases)
-			f.Props = maps.Clone(n.Fields[i].Props)
-			f.Type = x.copy(in, child, depth+1, follow)
-			x.dropFieldLiftOntoCopy(f, in, child, depth+1, follow)
-		}
+	dst.Fields = x.cloneFields(n.Fields, child, k.follow && isRecordKind(n.Type))
+	dst.Branches = x.cloneBranches(n.Branches, child, k.follow && n.Type == "union")
+}
+
+// cloneFields returns the copy of `in` and queues its types, which we copy in
+// scope ns with follow.
+func (x *expander) cloneFields(in []SchemaField, ns string, follow bool) []SchemaField {
+	if len(in) == 0 {
+		return in[:0:0]
 	}
-	if len(n.Branches) > 0 {
-		out.Branches = slices.Clone(n.Branches)
-		for i := range out.Branches {
-			// Branches stay followable on every kind: no JSON key routes a
-			// stray there, so only genuine union parsing populates them.
-			out.Branches[i] = x.copy(&n.Branches[i], child, depth+1, follow)
+	ns, follow = x.scope(ns, follow)
+	k := cloneSliceKey[SchemaField]{&in[0], len(in), ns, follow}
+	if out, ok := x.fields[k]; ok {
+		return out
+	}
+	out := slices.Clone(in)
+	if x.fields == nil {
+		x.fields = map[cloneSliceKey[SchemaField]][]SchemaField{}
+	}
+	x.fields[k] = out
+	for i := len(out) - 1; i >= 0; i-- {
+		f := &out[i]
+		f.Aliases = slices.Clone(f.Aliases)
+		f.Props = maps.Clone(f.Props)
+		x.dropFieldLift(f, &in[i].Type, ns, follow)
+		if follow {
+			x.liftOnto(&in[i])
 		}
+		x.work = append(x.work, cloneTask{&f.Type, &in[i].Type, ns, follow})
 	}
 	return out
 }
 
-// dropFieldLiftOntoCopy deletes the field-level logicalType, precision, and
-// scale from f's Props when the lift targets a definition that copy wrote in
-// place of a reference. The lift targets the field's type, or its first
-// non-null union branch, and never a reference, so the keys did nothing
-// beside the reference, and a parse would lift them onto the definition. in
-// is f's type before the copy, and ns, depth, and follow are what copy took
-// for in.
-func (x *expander) dropFieldLiftOntoCopy(f *SchemaField, in *SchemaNode, ns string, depth int, follow bool) {
-	branch, ok := fieldLiftBranch(f)
+// cloneBranches returns the copy of `in` and queues its nodes, which we copy in
+// scope ns with follow.
+func (x *expander) cloneBranches(in []SchemaNode, ns string, follow bool) []SchemaNode {
+	if len(in) == 0 {
+		return in[:0:0]
+	}
+	ns, follow = x.scope(ns, follow)
+	k := cloneSliceKey[SchemaNode]{&in[0], len(in), ns, follow}
+	if out, ok := x.branches[k]; ok {
+		return out
+	}
+	out := make([]SchemaNode, len(in))
+	if x.branches == nil {
+		x.branches = map[cloneSliceKey[SchemaNode]][]SchemaNode{}
+	}
+	x.branches[k] = out
+	for i := len(out) - 1; i >= 0; i-- {
+		x.work = append(x.work, cloneTask{&out[i], &in[i], ns, follow})
+	}
+	return out
+}
+
+// dropFieldLift deletes the field-level logicalType, precision, and scale from
+// f's Props when the lift targets a definition that clone writes in place of a
+// reference. The lift targets the field's type, or its first non-null union
+// branch, and never a reference, so the keys did nothing beside the reference,
+// and a parse would lift them onto the definition. `in` is f's type in n's
+// tree, and ns and follow are what clone copies it with. The copy is not
+// written yet, so we read the types it will have from `in`.
+func (x *expander) dropFieldLift(f *SchemaField, in *SchemaNode, ns string, follow bool) {
+	if l, _ := f.Props["logicalType"].(string); l == "" {
+		return
+	}
+	typeOf := func(n *SchemaNode) string {
+		if t := x.follows(n, ns, follow); t != nil {
+			return t.Type
+		}
+		return n.Type
+	}
+	view := SchemaField{Props: f.Props, Type: SchemaNode{Type: typeOf(in)}}
+	if view.Type.Type == "union" && in.Branches != nil {
+		view.Type.Branches = make([]SchemaNode, len(in.Branches))
+		for i := range in.Branches {
+			view.Type.Branches[i].Type = typeOf(&in.Branches[i])
+		}
+	}
+	branch, ok := fieldLiftBranch(&view)
 	if !ok || branch >= len(in.Branches) {
 		return
 	}
 	at := in
 	if branch >= 0 {
-		at, depth = &in.Branches[branch], depth+1
+		at = &in.Branches[branch]
 	}
-	if x.follows(at, ns, depth, follow) != nil {
+	if x.follows(at, ns, follow) != nil {
 		delete(f.Props, "logicalType")
 		delete(f.Props, "precision")
 		delete(f.Props, "scale")
+	}
+}
+
+// liftOnto records the LogicalType, Precision, and Scale that f's logicalType
+// lifts onto a named type's definition in f's type, where that is the
+// definition references expand to. clone writes them on each copy of the
+// definition that replaces a reference, which has no such field beside it.
+func (x *expander) liftOnto(f *SchemaField) {
+	branch, ok := fieldLiftBranch(f)
+	if !ok || branch >= len(f.Type.Branches) {
+		return
+	}
+	at := &f.Type
+	if branch >= 0 {
+		at = &f.Type.Branches[branch]
+	}
+	if !isNamedKind(at.Type) || x.table[nodeFullname(at)] != at {
+		return
+	}
+	if l, p, s, ok := liftOnNode(f.Props, at); ok {
+		if x.lifts == nil {
+			x.lifts = make(map[string]cloneLift)
+		}
+		x.lifts[nodeFullname(at)] = cloneLift{l, p, s}
 	}
 }
 

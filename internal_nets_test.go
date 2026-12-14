@@ -8102,12 +8102,69 @@ func BenchmarkSchemaNodeSchema(b *testing.B) {
 	}
 }
 
+// BenchmarkExpandReferences runs ExpandReferences over trees from Root with no
+// reference (superhero), with one (inner), and with many (refs200, a doubling
+// chain, and a chain of definitions that each name the previous one). It also
+// runs over a reference extracted from Root, over an array chain past the
+// depth bound, over records nested 100 deep whose innermost one references
+// each of them, directly or through records beside them, and over the
+// countedShapes at 40 levels. written is the copy's node count.
+// refs200-then-schema also runs Schema on refs200's copy.
 func BenchmarkExpandReferences(b *testing.B) {
-	root := mustParse(b, benchRefsSchema).Root()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		root.ExpandReferences()
+	chain := func(levels int) string {
+		var sb strings.Builder
+		sb.WriteString(`{"type":"record","name":"Top","fields":[{"name":"f0","type":{"type":"record","name":"R0","fields":[{"name":"v","type":"int"}]}}`)
+		for i := 1; i < levels; i++ {
+			fmt.Fprintf(&sb, `,{"name":"f%d","type":{"type":"record","name":"R%d","fields":[{"name":"p","type":"R%d"}]}}`, i, i, i-1)
+		}
+		sb.WriteString(`]}`)
+		return sb.String()
 	}
+	deep := &SchemaNode{Type: "int"}
+	for range 4200 {
+		deep = &SchemaNode{Type: "array", Items: deep}
+	}
+	refs := mustParse(b, benchRefsSchema).Root()
+	shapes := []struct {
+		name string
+		n    *SchemaNode
+	}{
+		{"refs200", refs},
+		{"inner", mustParse(b, benchInnerSchema).Root()},
+		{"superhero", mustParse(b, benchSuperheroSchema).Root()},
+		{"doubling16", mustParse(b, expandDoublingSchema(16)).Root()},
+		{"doubling20", mustParse(b, expandDoublingSchema(20)).Root()},
+		{"chain700", mustParse(b, chain(700)).Root()},
+		{"arraychain4200", deep},
+		{"stamped", &refs.Fields[1].Type},
+		{"nested100", nestedRecursion(100, nestedShape{})},
+		{"nested100-beside", nestedRecursion(100, nestedShape{via: true})},
+	}
+	for _, sh := range countedShapes {
+		shapes = append(shapes, struct {
+			name string
+			n    *SchemaNode
+		}{"counted-" + sh.name + "40", sh.build(40)})
+	}
+	for _, sh := range shapes {
+		b.Run(sh.name, func(b *testing.B) {
+			written := len(genReach(sh.n.ExpandReferences()))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				sh.n.ExpandReferences()
+			}
+			b.ReportMetric(float64(written), "written")
+		})
+	}
+	b.Run("refs200-then-schema", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := refs.ExpandReferences().Schema(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func BenchmarkMapEncode(b *testing.B) {

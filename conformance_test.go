@@ -3969,6 +3969,60 @@ func TestMatrix_SchemaNodeCycleDetection(t *testing.T) {
 			t.Errorf("round-trip canonical mismatch:\n  orig:    %s\n  rt:      %s", c1, c2)
 		}
 	})
+	t.Run("unnamed_root_cycle_through_named_record_closes_on_it", func(t *testing.T) {
+		// The unnamed array at the root is met again under record X, so the
+		// walk enters it again, and meeting X again emits a reference to X.
+		arr := &avro.SchemaNode{Type: "array"}
+		arr.Items = &avro.SchemaNode{Type: "record", Name: "X", Fields: []avro.SchemaField{
+			{Name: "t", Type: avro.SchemaNode{Type: "map", Values: arr}}}}
+		s, err := arr.Schema()
+		if err != nil {
+			t.Fatalf("a cycle through X must close with a reference to it, got: %v", err)
+		}
+		want, err := avro.Parse(`{"type":"array","items":{"type":"record","name":"X","fields":[{"name":"t","type":{"type":"map","values":{"type":"array","items":"X"}}}]}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(s.Canonical()), string(want.Canonical()); got != want {
+			t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+		}
+	})
+	t.Run("unnamed_field_cycle_through_named_record_closes_on_it", func(t *testing.T) {
+		// The unnamed array in Outer's Fields is met again under record X,
+		// through an Items pointer to the field's Type.
+		build := func() *avro.SchemaNode {
+			outer := &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{{Name: "t", Type: avro.SchemaNode{Type: "array"}}}}
+			x := &avro.SchemaNode{Type: "record", Name: "X", Fields: []avro.SchemaField{{Name: "back", Type: avro.SchemaNode{Type: "array", Items: &outer.Fields[0].Type}}}}
+			outer.Fields[0].Type.Items = x
+			return outer
+		}
+		const want = `{"fields":[{"name":"t","type":{"items":{"fields":[{"name":"back","type":{"items":{"items":"X","type":"array"},"type":"array"}}],"name":"X","type":"record"},"type":"array"}}],"name":"Outer","type":"record"}`
+		for _, w := range []struct {
+			name string
+			run  func(*avro.SchemaNode) (*avro.Schema, error)
+			wrap string
+		}{
+			{"Schema", func(n *avro.SchemaNode) (*avro.Schema, error) { return n.Schema() }, "@"},
+			{"SchemaFor", func(n *avro.SchemaNode) (*avro.Schema, error) {
+				return avro.SchemaFor[cycleNetHolder](avro.CustomType{GoType: reflect.TypeFor[cycleNetValue](), Schema: n})
+			}, `{"type":"record","name":"cycleNetHolder","fields":[{"name":"M","type":@}]}`},
+		} {
+			t.Run(w.name, func(t *testing.T) {
+				s, err := w.run(build())
+				if err != nil {
+					t.Fatalf("a cycle through X must close with a reference to it, got: %v", err)
+				}
+				ws, err := avro.Parse(strings.Replace(w.wrap, "@", want, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := string(s.Canonical()), string(ws.Canonical()); got != want {
+					t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+				}
+			})
+		}
+	})
+	t.Run("generative", schemaNodeCycleNet)
 }
 
 // cycleNetValue and cycleNetHolder give SchemaFor a field whose CustomType
@@ -3984,6 +4038,43 @@ type cycleNetHolder struct{ M cycleNetValue }
 // N, and an unnamed one is an array or map. edge picks the pointer that closes
 // the cycle, and site picks whether the node with that pointer is in the target
 // or in a union branch below it.
+func cycleNetTarget(named bool, edge, site string) (avro.SchemaNode, func(at, to *avro.SchemaNode), string) {
+	kind, closerJSON := "array", `{"type":"array","items":"N"}`
+	if edge == "values" {
+		kind, closerJSON = "map", `{"type":"map","values":"N"}`
+	}
+	closer := avro.SchemaNode{Type: kind}
+	if site == "branch" {
+		closer = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, {Type: kind}}}
+		closerJSON = `["null",` + closerJSON + `]`
+	}
+	n, find := closer, func(at *avro.SchemaNode) *avro.SchemaNode { return at }
+	switch {
+	case named:
+		n = avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{
+			{Name: "v", Type: avro.SchemaNode{Type: "int"}}, {Name: "c", Type: closer}}}
+		find = func(at *avro.SchemaNode) *avro.SchemaNode { return &at.Fields[1].Type }
+	case site == "branch":
+		n = avro.SchemaNode{Type: kind, Items: &closer}
+		find = func(at *avro.SchemaNode) *avro.SchemaNode { return at.Items }
+		if edge == "values" {
+			n = avro.SchemaNode{Type: kind, Values: &closer}
+			find = func(at *avro.SchemaNode) *avro.SchemaNode { return at.Values }
+		}
+	}
+	wire := func(at, to *avro.SchemaNode) {
+		c := find(at)
+		if site == "branch" {
+			c = &c.Branches[1]
+		}
+		if edge == "items" {
+			c.Items = to
+		} else {
+			c.Values = to
+		}
+	}
+	return n, wire, `{"type":"record","name":"N","fields":[{"name":"v","type":"int"},{"name":"c","type":` + closerJSON + `}]}`
+}
 
 // cycleNetCycles reports whether a walk from root reaches at and a walk from
 // at's children reaches at again, by index over Fields and Branches and
@@ -4020,6 +4111,266 @@ func cycleNetCycles(root, at *avro.SchemaNode) bool {
 		children = append(children, &at.Branches[i])
 	}
 	return reaches([]*avro.SchemaNode{root}) && reaches(children)
+}
+
+// cycleNetExpand runs ExpandReferences on n, where a cycle expands nothing, and
+// checks the copy against n: the same Schema result, and no node of n's in it.
+// With sameShape, the copy also has n's shape, one node for each node of n's.
+func cycleNetExpand(t *testing.T, n *avro.SchemaNode, sameShape bool) (*avro.Schema, error) {
+	e := n.ExpandReferences()
+	check := avro.ExpandSharesNoNodeForTest
+	if sameShape {
+		check = avro.ExpandSameShapeForTest
+	}
+	if err := check(n, e); err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.Schema()
+	ns, nerr := n.Schema()
+	if fmt.Sprint(err) != fmt.Sprint(nerr) || err == nil && s.String() != ns.String() {
+		t.Errorf("the copy's Schema differs from the tree's:\n  copy: %v %v\n  tree: %v %v", s, err, ns, nerr)
+	}
+	return s, err
+}
+
+// schemaNodeCycleNet crosses where a back edge's target lives, how the cycle
+// closes, and whether the target is named, over each exported walker that
+// converts a hand-built tree. The other subtests of
+// TestMatrix_SchemaNodeCycleDetection point every back edge at a node behind
+// a pointer. A node inside a Fields slice is where a walk that copies a field
+// sees another address than the one the back edge carries, and a named cycle
+// there once failed as a conflicting definition. A position can also hold a
+// value copy of the target while the cycle closes on the original, which is
+// what storing a recursive node in a field does, or the first of three
+// targets built alike, each closing the cycle on the next. The walk then
+// meets several nodes for one definition, and with a named target, that
+// failed the same way.
+func schemaNodeCycleNet(t *testing.T) {
+	outer := func(fields ...avro.SchemaField) *avro.SchemaNode {
+		return &avro.SchemaNode{Type: "record", Name: "Outer", Fields: append(
+			[]avro.SchemaField{{Name: "a", Type: avro.SchemaNode{Type: "int"}}}, fields...)}
+	}
+	const outerJSON = `{"type":"record","name":"Outer","fields":[{"name":"a","type":"int"},{"name":"t","type":@}]}`
+	// Each position places the target and returns the tree to walk, a pointer
+	// to the target where it lives in that tree, and the expected JSON around
+	// the target's own, at the @.
+	positions := []struct {
+		name  string
+		build func(avro.SchemaNode) (root, at *avro.SchemaNode)
+		wrap  string
+	}{
+		{"root", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			return &tg, &tg
+		}, "@"},
+		{"field", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: tg})
+			return o, &o.Fields[1].Type
+		}, outerJSON},
+		{"nested_field", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "record", Name: "M",
+				Fields: []avro.SchemaField{{Name: "t", Type: tg}}}})
+			return o, &o.Fields[1].Type.Fields[0].Type
+		}, strings.Replace(outerJSON, "@", `{"type":"record","name":"M","fields":[{"name":"t","type":@}]}`, 1)},
+		{"branch", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "union",
+				Branches: []avro.SchemaNode{{Type: "null"}, tg}}})
+			return o, &o.Fields[1].Type.Branches[1]
+		}, strings.Replace(outerJSON, "@", `["null",@]`, 1)},
+		{"items", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "array", Items: &tg}})
+			return o, o.Fields[1].Type.Items
+		}, strings.Replace(outerJSON, "@", `{"type":"array","items":@}`, 1)},
+		{"values", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "map", Values: &tg}})
+			return o, o.Fields[1].Type.Values
+		}, strings.Replace(outerJSON, "@", `{"type":"map","values":@}`, 1)},
+	}
+	walkers := []struct {
+		name string
+		run  func(*testing.T, *avro.SchemaNode) (*avro.Schema, error)
+		wrap string // the expected JSON the walker builds around the tree's own, at the @
+	}{
+		{"Schema", func(_ *testing.T, n *avro.SchemaNode) (*avro.Schema, error) { return n.Schema() }, "@"},
+		{"SchemaFor", func(_ *testing.T, n *avro.SchemaNode) (*avro.Schema, error) {
+			return avro.SchemaFor[cycleNetHolder](avro.CustomType{GoType: reflect.TypeFor[cycleNetValue](), Schema: n})
+		}, `{"type":"record","name":"cycleNetHolder","fields":[{"name":"M","type":@}]}`},
+		{"ExpandReferences", func(t *testing.T, n *avro.SchemaNode) (*avro.Schema, error) {
+			return cycleNetExpand(t, n, true)
+		}, "@"},
+	}
+	// check walks a cycle that closes on the named type def, or on none when
+	// def is "".
+	check := func(t *testing.T, run func(*testing.T, *avro.SchemaNode) (*avro.Schema, error), root, at *avro.SchemaNode, def, want string) {
+		if !cycleNetCycles(root, at) {
+			t.Fatal("setup: the tree we walk has no cycle through the target")
+		}
+		s, err := run(t, root)
+		if def == "" {
+			if err == nil || !strings.Contains(err.Error(), "cyclic") {
+				t.Fatalf("a cycle with no named type on it must fail as cyclic, got err %v", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("a cycle through %s must close with a reference to it, got: %v", def, err)
+		}
+		ws, err := avro.Parse(want)
+		if err != nil {
+			t.Fatalf("expected schema does not parse: %v\n%s", err, want)
+		}
+		if got, want := string(s.Canonical()), string(ws.Canonical()); got != want {
+			t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+		}
+		// Without the expectation: def is defined once, and every other
+		// occurrence is a reference.
+		if c := strings.Count(s.String(), `"name":"`+def+`"`); c != 1 {
+			t.Errorf("%s is defined %d times, want 1: %s", def, c, s.String())
+		}
+	}
+	for _, w := range walkers {
+		for _, pos := range positions {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"items", "values"} {
+					for _, site := range []string{"direct", "branch"} {
+						for _, form := range []string{"", "copy", "ring"} {
+							name := fmt.Sprintf("%s/%s/named=%v/%s/%s", w.name, pos.name, named, edge, site)
+							if form != "" {
+								name = fmt.Sprintf("%s/%s/%s/named=%v/%s/%s", w.name, form, pos.name, named, edge, site)
+							}
+							t.Run(name, func(t *testing.T) {
+								target, wire, targetJSON := cycleNetTarget(named, edge, site)
+								var root, at *avro.SchemaNode
+								switch form {
+								case "copy":
+									at = &target
+									wire(at, at)
+									root, _ = pos.build(target)
+								case "ring":
+									root, at = pos.build(target)
+									t2, _, _ := cycleNetTarget(named, edge, site)
+									t3, _, _ := cycleNetTarget(named, edge, site)
+									wire(at, &t2)
+									wire(&t2, &t3)
+									wire(&t3, at)
+								default:
+									root, at = pos.build(target)
+									wire(at, at)
+								}
+								want := strings.Replace(w.wrap, "@", strings.Replace(pos.wrap, "@", targetJSON, 1), 1)
+								def := "" // an unnamed target's cycle has no named type on it
+								if named {
+									def = "N"
+								}
+								check(t, w.run, root, at, def, want)
+							})
+						}
+					}
+				}
+			}
+		}
+		// A Fields or Branches slice that holds its own owner closes a cycle
+		// with no pointer at all. The target lives in that slice, so the walk
+		// starts at the target, at a node sharing the slice, at a node sharing
+		// a reslice of it, or at an Items pointer into it.
+		for _, pos := range []string{"root", "shared", "resliced", "items"} {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"fields", "branches"} {
+					name := fmt.Sprintf("%s/slice/%s/named=%v/%s", w.name, pos, named, edge)
+					t.Run(name, func(t *testing.T) {
+						root, at, wrap, targetJSON, def := cycleNetSliceTarget(named, edge, pos)
+						want := strings.Replace(w.wrap, "@", strings.Replace(wrap, "@", targetJSON, 1), 1)
+						run := w.run
+						if w.name == "ExpandReferences" && pos != "shared" {
+							// The walk meets the target first as the root,
+							// behind an Items pointer, or in a reslice, and
+							// then in its own slice, so the copy can hold
+							// two copies of it. Schema reads them as one.
+							run = func(t *testing.T, n *avro.SchemaNode) (*avro.Schema, error) { return cycleNetExpand(t, n, false) }
+						}
+						check(t, run, root, at, def, want)
+					})
+				}
+			}
+		}
+		// A value copy of a slice's target in each position, the cycle still
+		// closing on the target in its slice.
+		for _, pos := range positions {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"fields", "branches"} {
+					name := fmt.Sprintf("%s/slice/copy/%s/named=%v/%s", w.name, pos.name, named, edge)
+					t.Run(name, func(t *testing.T) {
+						_, at, _, targetJSON, def := cycleNetSliceTarget(named, edge, "root")
+						root, _ := pos.build(*at)
+						want := strings.Replace(w.wrap, "@", strings.Replace(pos.wrap, "@", targetJSON, 1), 1)
+						check(t, w.run, root, at, def, want)
+					})
+				}
+			}
+		}
+	}
+}
+
+// cycleNetSliceTarget builds a cycle that a Fields or Branches slice closes by
+// holding the target, its own owner or an owner's ancestor, and places the walk
+// at pos. It returns the tree to walk, the target, the expected JSON around
+// the target's own at the @, the target's JSON, and the named type the cycle
+// closes on, or "" when no named type is on it. The unnamed target in a Fields
+// slice is an array on a cycle through record X, so the cycle closes on X.
+func cycleNetSliceTarget(named bool, edge, pos string) (root, at *avro.SchemaNode, wrap, targetJSON, def string) {
+	const outerJSON = `{"type":"record","name":"Outer","fields":[{"name":"a","type":"int"},{"name":"t","type":@}]}`
+	var shared, resliced *avro.SchemaNode // the nodes at pos "shared" and "resliced"
+	var reslicedWrap string
+	if edge == "fields" {
+		fs := make([]avro.SchemaField, 2)
+		fs[0] = avro.SchemaField{Name: "a", Type: avro.SchemaNode{Type: "int"}}
+		if named {
+			fs[1] = avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "record", Name: "N", Fields: fs}}
+		} else {
+			fs[1] = avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "array",
+				Items: &avro.SchemaNode{Type: "record", Name: "X", Fields: fs}}}
+		}
+		at = &fs[1].Type
+		shared = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: fs}
+		resliced = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: fs[1:]}
+		reslicedWrap = `{"type":"record","name":"Outer","fields":[{"name":"t","type":@}]}`
+		wrap = outerJSON
+		targetJSON, def = `{"type":"record","name":"N","fields":[{"name":"a","type":"int"},{"name":"t","type":"N"}]}`, "N"
+		if !named {
+			targetJSON, def = `{"type":"array","items":{"type":"record","name":"X","fields":[{"name":"a","type":"int"},{"name":"t","type":{"type":"array","items":"X"}}]}}`, "X"
+		}
+	} else {
+		bs := make([]avro.SchemaNode, 2)
+		bs[0] = avro.SchemaNode{Type: "null"}
+		u := avro.SchemaNode{Type: "union", Branches: bs}
+		if named {
+			bs[1] = avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{
+				{Name: "v", Type: avro.SchemaNode{Type: "int"}}, {Name: "c", Type: u}}}
+		} else {
+			bs[1] = avro.SchemaNode{Type: "array", Items: &u}
+		}
+		at = &bs[1]
+		shared = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+			{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: u}}}
+		resliced = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+			{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: avro.SchemaNode{Type: "union", Branches: bs[1:]}}}}
+		reslicedWrap = strings.Replace(outerJSON, "@", `[@]`, 1)
+		wrap = strings.Replace(outerJSON, "@", `["null",@]`, 1)
+		targetJSON = `{"type":"record","name":"N","fields":[{"name":"v","type":"int"},{"name":"c","type":["null","N"]}]}`
+		if named {
+			def = "N"
+		}
+	}
+	switch pos {
+	case "root":
+		return at, at, "@", targetJSON, def
+	case "shared":
+		return shared, at, wrap, targetJSON, def
+	case "resliced":
+		return resliced, at, reslicedWrap, targetJSON, def
+	}
+	root = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+		{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: avro.SchemaNode{Type: "array", Items: at}}}}
+	return root, at, strings.Replace(outerJSON, "@", `{"type":"array","items":@}`, 1), targetJSON, def
 }
 
 // TestMatrix_LogicalSoftDropRoundTrip pins the encode/decode

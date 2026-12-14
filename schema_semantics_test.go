@@ -5599,10 +5599,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 	// writes h as a reference. G is in the null namespace, in its own
 	// Namespace "c.d" over Props "z.w", or in "c.d" only from its Props. A
 	// namespace that Props supply acts as the node's namespace: it scopes the
-	// node's children and is part of every fullname Schema writes. The same
-	// schema written as text is the oracle. A Props namespace that is not a
-	// string supplies nothing: Schema writes it rather than the null
-	// namespace's "" escape, and the parse rejects it.
+	// node's children and is part of every fullname Schema writes, as does one
+	// of another Go type that marshals as a string. The same schema written as
+	// text is the oracle. A Props namespace that marshals as anything else
+	// supplies nothing: Schema writes it rather than the null namespace's ""
+	// escape, and the parse rejects it.
+	type ownString string
 	for _, parent := range []struct {
 		label, ns string // ns is the namespace R ends up in
 		node      avro.SchemaNode
@@ -5621,7 +5623,7 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 			{"record", `"type":"record","fields":[{"name":"x","type":"int"}]`,
 				avro.SchemaNode{Type: "record", Name: "G", Fields: []avro.SchemaField{{Name: "x", Type: avro.SchemaNode{Type: "int"}}}}, []byte{0x00}},
 		} {
-			for _, cns := range []string{"null", "field", "props", "props-nonstring"} {
+			for _, cns := range []string{"null", "field", "props", "props-bytes", "props-own-string", "props-nan", "props-nonstring"} {
 				t.Run(fmt.Sprintf("hand-built-scope/%s/%s/%s", parent.label, child.label, cns), func(t *testing.T) {
 					g, ns, full := child.node, "", "G"
 					switch cns {
@@ -5630,6 +5632,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 						g.Props = map[string]any{"namespace": "z.w"} // the field wins
 					case "props":
 						g.Props, ns, full = map[string]any{"namespace": "c.d"}, "c.d", "c.d.G"
+					case "props-bytes":
+						g.Props, ns, full = map[string]any{"namespace": []byte("c.d")}, "c.d", "c.d.G"
+					case "props-own-string":
+						g.Props, ns, full = map[string]any{"namespace": ownString("c.d")}, "c.d", "c.d.G"
+					case "props-nan":
+						g.Props, ns, full = map[string]any{"namespace": math.NaN()}, "NaN", "NaN.G"
 					case "props-nonstring":
 						g.Props = map[string]any{"namespace": int64(5)}
 					}
@@ -5811,7 +5819,9 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 	// it or beside ["null", type], and referenced at field b. Root().Schema()
 	// and Root().ExpandReferences().Schema() must build and decode as the
 	// original. ExpandReferences writes the definition at b too, with what
-	// Root reports at a, so the two copies are one definition.
+	// Root reports at a, so the two copies are one definition. A tree built by
+	// hand holds the logicalType on the field alone, and its copy carries
+	// what the lift gives the definition.
 	for _, def := range []struct {
 		label, typ string
 		wire       []byte
@@ -5841,10 +5851,16 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 						t.Fatalf("Decode: %v", err)
 					}
 					root := s.Root()
+					hand := s.Root()
+					at := &hand.Fields[0].Type
+					if union {
+						at = &at.Branches[1]
+					}
+					at.LogicalType, at.Precision, at.Scale = "", 0, 0
 					for _, p := range []struct {
 						label string
 						n     *avro.SchemaNode
-					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}} {
+					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}, {"hand-built", hand}, {"hand-built ExpandReferences", hand.ExpandReferences()}} {
 						ps, err := p.n.Schema()
 						if err != nil {
 							t.Errorf("%s().Schema(): %v", p.label, err)
@@ -12620,9 +12636,9 @@ var capNotABound = map[string]string{
 	// examined, since entering a node costs its child count.
 	"maxMinBytesWork": "a walk allowance that loosens a derived bound, not a bound on accepted input — nothing is refused for exceeding it",
 	// ExpandReferences is a metadata-API transform, not a reader: it takes a
-	// tree the parser already accepted and decides how much of it to copy. Over
-	// the ceiling it returns the same tree unexpanded, so no input is refused
-	// and no producer has anything to comply with.
+	// tree and decides how much of it to expand. Over the ceiling it returns an
+	// unexpanded copy of the tree, so no input is refused and no producer has
+	// anything to comply with.
 	"maxExpandedNodes": "a ceiling on how large a copy ExpandReferences will build, not a bound on accepted input — over it the tree comes back unexpanded rather than rejected",
 }
 
