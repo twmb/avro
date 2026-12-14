@@ -5574,6 +5574,7 @@ var cvSlots = []struct {
 // TestMatrix_CallerValueDomainAcrossStructures crosses the hostile value domain
 // with every structure the caller-node matrix builds.
 func TestMatrix_CallerValueDomainAcrossStructures(t *testing.T) {
+	t.Parallel()
 	structures := callerNodeStructures()
 	if len(structures) < 3 {
 		t.Fatalf("only %d structures; this cross is meaningless without the splice shapes", len(structures))
@@ -9548,6 +9549,7 @@ func TestInvariant_EveryUnionTagTierHasAWideShape(t *testing.T) {
 // every parse entry point. The tag tables are built during the parse, so a
 // tier that cannot hold this many branches surfaces as the parse refusing it.
 func TestDoSBattery_C10a_UnionTagBreadth(t *testing.T) {
+	t.Parallel()
 	for _, s := range breadthTierShapes {
 		union := s.build(breadthN)
 		schema := `{"type":"record","name":"Top","fields":[{"name":"f","type":` + union + `}]}`
@@ -9800,6 +9802,7 @@ func TestRegression_BreadthFieldShapesReachTheResolvedPath(t *testing.T) {
 // TestDoSBattery_C10b_FieldLookupBreadth drives every lookup path through
 // every entry point that reaches the lookup.
 func TestDoSBattery_C10b_FieldLookupBreadth(t *testing.T) {
+	t.Parallel()
 	for _, s := range breadthFieldShapes {
 		w, err := Parse(s.writer(breadthN))
 		if err != nil {
@@ -9838,6 +9841,7 @@ func TestDoSBattery_C10b_FieldLookupBreadth(t *testing.T) {
 // width the caller picked. Each cell checks the surface's own answer at that
 // width, not just that it returned.
 func TestDoSBattery_C10c_WideRecordSurfaces(t *testing.T) {
+	t.Parallel()
 	text := breadthLongFields("f", nil, false)(breadthN)
 	s := mustParse(t, text)
 	val := make(map[string]any, breadthN)
@@ -10164,6 +10168,7 @@ func TestInvariant_EveryBreadthSiblingKindIsCelled(t *testing.T) {
 // sibling kind. The record column above is one row of this cross. The rows
 // that did not exist are where both of the per-value lookups hid.
 func TestDoSBattery_C10d_SiblingKindSurfaces(t *testing.T) {
+	t.Parallel()
 	for _, kind := range breadthSiblingKinds {
 		t.Run(kind.field, func(t *testing.T) {
 			text := kind.schema(breadthN)
@@ -12716,6 +12721,7 @@ func buildViaNodeSchema(node *SchemaNode) error {
 }
 
 func TestMatrix_WalkBudgetChargesEveryEmissionRoute(t *testing.T) {
+	t.Parallel()
 	surfaces := []struct {
 		name  string
 		build func(*SchemaNode) error
@@ -13687,6 +13693,7 @@ type treeVReader struct {
 }
 
 func TestDepthUniformityOracle(t *testing.T) {
+	t.Parallel()
 	shapes := []shapeProbe{
 		{
 			name:             "linked-list",

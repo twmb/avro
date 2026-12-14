@@ -1845,6 +1845,7 @@ func standInCases() []standInCase {
 // The DoS half runs on every cell too: a bound that stopped false-rejecting by
 // disappearing would pass the accept half alone.
 func TestMatrix_MinBytesStandInNeverOverReports(t *testing.T) {
+	t.Parallel()
 	for _, c := range standInCases() {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := Parse(c.src)

@@ -5098,6 +5098,7 @@ func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 // Root().Schema() must rebuild the same metadata and the same codec, and the
 // field's type node, converted alone, must decode like the field.
 func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
+	t.Parallel()
 	type under struct {
 		label string
 		bare  string                    // the type as a bare JSON value
@@ -12449,6 +12450,7 @@ func objOf(d string) string {
 
 // TestMatrix_CapProducerCompliance drives cap x carrier x nesting x wire.
 func TestMatrix_CapProducerCompliance(t *testing.T) {
+	t.Parallel()
 	var driven, unruled int
 	for _, row := range capRows() {
 		if row.applicability == capUnruled {

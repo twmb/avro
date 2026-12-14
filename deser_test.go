@@ -9525,6 +9525,7 @@ func typedPackageFiles(t *testing.T) (*token.FileSet, []*ast.File, *types.Packag
 // It reds in both directions: a new site that feeds a decode some other buffer
 // fails here, and a row whose site has vanished fails too.
 func TestInvariant_ForeignBufferDecodeSitesAreRowed(t *testing.T) {
+	t.Parallel()
 	fset, files, pkg, info := typedPackageFiles(t)
 	sigOf := func(name string) *types.Signature {
 		o := pkg.Scope().Lookup(name)

@@ -316,6 +316,7 @@ var decodeSites = []decodeSite{
 // about. The site axis is the one the mechanism turns on. We prove a single
 // decoder serving six callers on the callers, not on itself.
 func TestMatrix_SchemaJSONDecodeCallSiteParity(t *testing.T) {
+	t.Parallel()
 	classSeen := map[string]int{}
 	siteSeen := map[string]int{}
 	for _, cell := range decodeCorpus {
@@ -1262,6 +1263,7 @@ func TestExpandReferencesNil(t *testing.T) {
 // write each node once per scope it is copied in, so the occurrences of one
 // definition share its body.
 func TestMatrix_ExpandReferencesCopy(t *testing.T) {
+	t.Parallel()
 	// Each input node is copied in one scope, so the copy holds one node for
 	// each node of the input, and every occurrence of a record holds the one
 	// Fields slice of its definition's copy.

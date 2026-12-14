@@ -2384,6 +2384,7 @@ func TestDecodeJSONTaggedUnionTypedInterfaceTarget(t *testing.T) {
 // documents as ambiguous. The hand-written union tests reach few of these
 // shapes, and none at depth.
 func TestGenerative_UnionObjectLookAhead(t *testing.T) {
+	t.Parallel()
 	const recP = `{"type":"record","name":"P","fields":[
 		{"name":"P","type":["null","P"],"default":null},
 		{"name":"array","type":["null",{"type":"array","items":"P"}],"default":null},

@@ -11832,6 +11832,7 @@ func TestParity_ResolveMatrix(t *testing.T) {
 // Some pairs take an incompatible step, and those check only that the two
 // verdicts agree.
 func TestGenerative_ResolvePairs(t *testing.T) {
+	t.Parallel()
 	seeds := 3000
 	if testing.Short() {
 		seeds = 300
@@ -17733,6 +17734,7 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 // decode-time ones. Each subtest also confirms a short input stays
 // informative.
 func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
+	t.Parallel()
 	const maxErrLen = 4096
 	const huge1MiB = 1 << 20
 
@@ -17938,6 +17940,7 @@ func (mapOrderKey) MarshalText() ([]byte, error) { return nil, errors.New("no te
 // error names the first by index or key, on every run. A test that checks an
 // input once passes by chance, so each row repeats its input.
 func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
+	t.Parallel()
 	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
 	// Two Props values that Schema refuses for different reasons, under keys
 	// a and b, and the same two inside one map value.
@@ -20634,6 +20637,7 @@ func twosComplementRef(u *big.Int, n int) []byte {
 }
 
 func TestDecimalRoundTripMatrix(t *testing.T) {
+	t.Parallel()
 	schemas := []struct {
 		name      string
 		json      string
@@ -25481,6 +25485,7 @@ func TestRegression_UnionNonCustomReuseInPlaceUnchanged(t *testing.T) {
 // through Resolve, which promotes each number, and want gives the promoted
 // value.
 func TestDecodeNumbersIntoAnyKeepTheirValues(t *testing.T) {
+	t.Parallel()
 	const items = 1008
 	ms := func(i int) any { return time.Duration(1000+i) * time.Millisecond }
 	for _, tc := range []struct {

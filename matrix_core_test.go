@@ -861,6 +861,7 @@ func TestMatrix_ArrayRecordRules(t *testing.T) {
 // Two-level composition: a representative outer set around every (fragment ×
 // inner context) pair, exploding the nesting combinations.
 func TestMatrix_TwoLevelComposition(t *testing.T) {
+	t.Parallel()
 	frags := matFrags()
 	ctxs := matCtxs()
 	outers := map[string]bool{
@@ -1275,6 +1276,7 @@ func gNaNCell(t *testing.T, schemaJSON string, top bool, mv gval, vin any) {
 // core battery (runCore: binary/JSON/resolved/rebuild/SOE/stream/append), the
 // independent wire oracle, and the metadata-API agreement.
 func TestMatrix_Generative(t *testing.T) {
+	t.Parallel()
 	ctxs := matCtxs()
 	for _, gt := range gtypes() {
 		for _, cx := range ctxs {
@@ -1602,6 +1604,7 @@ func TestMatrix_GenerativeTyped(t *testing.T) {
 // ===========================================================================
 
 func TestMatrix_CustomResurrectedLogicalInContext(t *testing.T) {
+	t.Parallel()
 	ctxs := []struct {
 		label  string
 		schema func(inner string) string
@@ -4194,6 +4197,7 @@ func TestDifferentialAcceptance(t *testing.T) {
 // re-inherit the enclosing one wherever it is spliced. Neuter that
 // normalization and 36 of these 144 cells fail.
 func TestMatrix_CacheSelfContainedNamespaces(t *testing.T) {
+	t.Parallel()
 	type kind struct {
 		name string
 		def  func(name, nsAttr string) string
@@ -4866,6 +4870,7 @@ func mpEmitInheritedWrapper(leafFull, kind string) string {
 }
 
 func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
+	t.Parallel()
 	topos := []string{"single", "chain2", "chain3", "diamond", "wide3", "diamond_chain", "nested_before", "repeat2", "repeat_chain"}
 	regimes := []string{"null", "ns", "mixed"}
 	positions := []string{"field", "array", "map", "union"}
@@ -5328,6 +5333,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 //
 // Each seed replays: the case's subtest name is its seed.
 func TestGenerative_SchemaCacheSequences(t *testing.T) {
+	t.Parallel()
 	const cases = 3000
 	var checked, valued, rebuilt, kept int
 	for seed := range uint64(cases) {
@@ -7478,6 +7484,7 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
+	t.Parallel()
 	// The fixed carrier is sized to hold the widest unscaled value here, so
 	// every magnitude rides both carriers and the axis stays crossed. Only a
 	// row that tests the size sets its own.
@@ -10631,6 +10638,7 @@ func hostileDecodeJSON(t *testing.T, s *avro.Schema, schemaJSON string, j []byte
 }
 
 func TestMatrix_HostileTruncationAndCorruption(t *testing.T) {
+	t.Parallel()
 	frags := matFrags()
 	ctxs := matCtxs()
 	for _, fr := range frags {
@@ -14033,6 +14041,7 @@ func parityInside(x any) any {
 // expected values; this test crosses the schemas, Go inputs, and positions and
 // checks the paths against each other.
 func TestMatrix_RoundTripParity(t *testing.T) {
+	t.Parallel()
 	ct := parityCustom()
 	ts := time.Date(2024, 6, 15, 12, 34, 56, 123_456_789, time.UTC)
 	i64, s1 := int64(7), "x"
@@ -15727,6 +15736,7 @@ func TestRegression_ArrayNullUnionPointerElementReuseAcrossDecodePaths(t *testin
 // ---------------------------------------------------------------------------
 
 func TestMatrix_SelfReadableAtScale(t *testing.T) {
+	t.Parallel()
 	zeroByteItem := func(label string) (string, any) {
 		switch label {
 		case "null":
@@ -17172,6 +17182,7 @@ func sgValue(r *rand.Rand, sh sgShape) (reflect.Value, map[string]any) {
 // fast and slow fields, embeds a struct, orders Go fields apart from the
 // schema, or fills omitzero defaults.
 func TestGenerative_StructShapes(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(1, 2))
 	kinds := sgKinds()
 	for range 1000 {

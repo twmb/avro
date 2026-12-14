@@ -1326,6 +1326,7 @@ func blankGoComments(src []byte) string {
 // claims means the registry describes code that no longer exists. Every
 // driver keyed to it is then guarding nothing.
 func TestCensus_NoUnregisteredAnswerers(t *testing.T) {
+	t.Parallel()
 	files := censusSourceFiles(t)
 	for _, q := range censusRegistry {
 		if len(q.tells) == 0 {
@@ -5279,6 +5280,7 @@ func raceAnswerers(t *testing.T, files []string) map[string]bool {
 // one keyed on GOMAXPROCS or an environment variable, one behind a build tag of
 // its own, or a cell that does not assert a time.
 func TestInvariant_EveryRaceRelaxationIsRowed(t *testing.T) {
+	t.Parallel()
 	files := moduleTestFiles(t)
 	answerers := raceAnswerers(t, files)
 

@@ -1575,6 +1575,7 @@ func TestRegression_SchemaForLeavesCallerSchemaStorageUnmutated(t *testing.T) {
 // nodes axis (emitted node count), and the unnamed-cycle detection. A modest
 // schema stays well under every budget, the success control.
 func TestMatrix_SchemaForCustomSchemaBudgetAxes(t *testing.T) {
+	t.Parallel()
 	build := func(node *SchemaNode) error {
 		ct := CustomType{GoType: reflect.TypeFor[scopePinMoney](), Schema: node}
 		_, err := SchemaFor[scopePinOneField](ct)
@@ -2731,6 +2732,7 @@ func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
 func shapePreservesFaithful(_ rtShape) bool { return true }
 
 func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
+	t.Parallel()
 	leaves := rtLeaves()
 	shapes := rtShapes()
 	tags := rtTags()
@@ -6004,6 +6006,7 @@ func intRecord(names []string) string {
 // ---- the net ---------------------------------------------------------------
 
 func TestGenerative_EmbedShapeWalkerAgreement(t *testing.T) {
+	t.Parallel()
 	shapes := genStructuralShapes()
 	var checkedWinners, checkedAmbig, roundTripped, fieldByNameChecks int
 	var nilEmbedRoundTrips int
