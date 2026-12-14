@@ -2413,6 +2413,195 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 			t.Fatalf("reusing a named sub-node (deduped to a ref) should build, got %v", err)
 		}
 	})
+
+	// Each walk counts its own work over countedShapes.
+	t.Run("counted", func(t *testing.T) {
+		for _, sh := range countedShapes {
+			t.Run(sh.name, func(t *testing.T) {
+				// expandCalls runs ExpandReferences' passes and returns their
+				// call count, after checking that collectTreeNames met
+				// each node once.
+				expandCalls := func(n *SchemaNode) int {
+					x := &expander{table: map[string]*SchemaNode{}, cyclic: map[string]bool{},
+						onPath: map[string]bool{}, done: map[string]bool{}, sizes: map[string]int{}}
+					seen := map[*SchemaNode]bool{}
+					collectTreeNames(n, seen, x.table)
+					if len(seen) != len(genReach(n)) {
+						t.Errorf("collectTreeNames met %d nodes of %d", len(seen), len(genReach(n)))
+					}
+					x.markCycles(n)
+					if x.sizeOf(n, "", 0) <= maxExpandedNodes {
+						t.Fatalf("the 2^depth expansion fits the ceiling; this cell measures nothing")
+					}
+					return x.calls
+				}
+				// Depth 20 first: a walk that went once per path finishes it,
+				// slowly, and fails here rather than hanging on depth 40.
+				small := sh.build(20)
+				cs := expandCalls(small)
+				if cs > 16*len(genReach(small)) {
+					t.Fatalf("ExpandReferences passes: %d calls over %d nodes at depth 20", cs, len(genReach(small)))
+				}
+				// Twice the depth is twice the nodes, so twice the work; a walk
+				// that went once per path would do 2^20 times the work.
+				large := sh.build(40)
+				if cl := expandCalls(large); cl > 3*cs || cl > 16*len(genReach(large)) {
+					t.Errorf("ExpandReferences passes: %d calls at depth 20 and %d at depth 40 over %d nodes", cs, cl, len(genReach(large)))
+				}
+
+				// Nothing expands, so the copy is the tree again, node for
+				// node, with none of the tree's nodes.
+				if err := expandSameShape(large, large.ExpandReferences()); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+	})
+
+	// A cycle that no name cuts, through Items, Values, or a Fields slice
+	// that holds its own owner, beside a reference so that the passes run:
+	// the passes stop where they meet a node again on its own path, so each
+	// cycle costs a few calls, not an unroll to the depth bound.
+	t.Run("counted-cycles", func(t *testing.T) {
+		loops := map[string]func(*SchemaNode){
+			"items":  func(n *SchemaNode) { *n = SchemaNode{Type: "array"}; n.Items = n },
+			"values": func(n *SchemaNode) { *n = SchemaNode{Type: "map"}; n.Values = n },
+			"fields": func(n *SchemaNode) {
+				fs := make([]SchemaField, 1)
+				*n = SchemaNode{Type: "record", Fields: fs}
+				fs[0] = SchemaField{Name: "self", Type: *n}
+			},
+		}
+		for name, loop := range loops {
+			for _, k := range []int{1, 100} {
+				top := &SchemaNode{Type: "record", Name: "Top", Fields: make([]SchemaField, k+2)}
+				for i := range k {
+					top.Fields[i].Name = fmt.Sprintf("f%d", i)
+					loop(&top.Fields[i].Type)
+				}
+				top.Fields[k] = SchemaField{Name: "d", Type: SchemaNode{Type: "fixed", Name: "D", Size: 1}}
+				top.Fields[k+1] = SchemaField{Name: "r", Type: SchemaNode{Type: "D"}}
+				if x := newExpander(top); x.expand || x.calls > 16*(k+3) {
+					t.Errorf("%s: %d cycles: %d calls, expand %v", name, k, x.calls, x.expand)
+				}
+			}
+		}
+	})
+
+	// Records nested k deep whose innermost one references each of them,
+	// directly or through records beside the nesting: each reference leads
+	// to a second walk of a definition whose first walk is on the stack. The
+	// recursive walk walked the nesting a second time for each one, which
+	// cost k^2/2 calls and nested past the depth bound at 90 levels, so the
+	// walk stopped marking and nothing expanded. At 3,900 levels the walks
+	// still cost a few calls per node.
+	t.Run("counted-nested-recursion", func(t *testing.T) {
+		for _, sh := range nestedRecursionShapes {
+			for _, k := range []int{100, 3900} {
+				top := nestedRecursion(k, sh)
+				x := newExpander(top)
+				if bound := 8 * len(x.seen); x.calls > bound {
+					t.Errorf("%s at %d levels: %d calls over %d nodes, bound %d", sh.name, k, x.calls, len(x.seen), bound)
+				}
+				if sh.after == nil && len(x.cyclic) != k {
+					t.Errorf("%s at %d levels: marked %d names, want %d", sh.name, k, len(x.cyclic), k)
+				}
+				if k == 100 {
+					if diff, within := genCyclesDiffer(top, 1<<16); diff != "" || !within {
+						t.Errorf("%s at %d levels: %s; the recursive walk within its limit: %v", sh.name, k, diff, within)
+					}
+				}
+				if sh.via || sh.after != nil {
+					continue
+				}
+				// The innermost record's reference to E closes no cycle, so
+				// it expands.
+				e := top.ExpandReferences()
+				leaf := &e.Fields[1].Type
+				for range k {
+					leaf = &leaf.Fields[0].Type
+				}
+				if got := leaf.Fields[len(leaf.Fields)-1].Type; got.Type != "enum" {
+					t.Errorf("%s at %d levels: the reference to E came back as %q, want the enum", sh.name, k, got.Type)
+				}
+			}
+		}
+		// A struct copy of the innermost record from the Root of a parsed
+		// nesting, whose references bind to definitions outside it.
+		s, err := nestedRecursion(900, nestedShape{via: true}).Schema()
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := &s.Root().Fields[1].Type
+		for range 900 {
+			leaf = &leaf.Fields[0].Type
+		}
+		sub := *leaf
+		if x := newExpander(&sub); x.calls > 8*len(x.seen)+8*900 {
+			t.Errorf("extracted innermost record: %d calls over %d nodes", x.calls, len(x.seen))
+		}
+	})
+
+	// Records that hold two copies of a record X, the first naming the next
+	// record down and the second defining it, so only a repeat defines each
+	// record. Schema's walk finds every such record in one pass.
+	t.Run("counted-defined-in-repeats", func(t *testing.T) {
+		for _, k := range []int{40, 320} {
+			n := SchemaNode{Type: "record", Name: fmt.Sprintf("D%d", k)}
+			for i := k - 1; i >= 0; i-- {
+				xi := func(typ SchemaNode) SchemaNode {
+					return SchemaNode{Type: "record", Name: fmt.Sprintf("X%d", i), Fields: []SchemaField{{Name: "f", Type: typ}}}
+				}
+				n = SchemaNode{Type: "record", Name: fmt.Sprintf("D%d", i), Fields: []SchemaField{{Name: "a", Type: xi(SchemaNode{Type: n.Name})}, {Name: "b", Type: xi(n)}}}
+			}
+			d, b := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}, newWalkBudget()
+			n.toJSONDedup(d, &b)
+			if nodes, charged := len(genReach(&n)), maxSchemaJSONNodes-b.nodes; d.err != nil || charged > 8*nodes {
+				t.Errorf("%d levels: charged %d nodes for %d, err %v", k, charged, nodes, d.err)
+			}
+		}
+	})
+
+	// Records nested k deep around a chain of c nodes, each of which the tree
+	// holds in several places, whose end references each record. A second
+	// walk of a record goes down the chain again, which costs k*c steps, and
+	// the ceiling bounds that product: a chain of 400 is over it, counted
+	// once per path, so no walk starts.
+	t.Run("nested-around-shared", func(t *testing.T) {
+		build := func(k, c int) *SchemaNode {
+			end := &SchemaNode{Type: "union"}
+			for i := range k {
+				end.Branches = append(end.Branches, SchemaNode{Type: fmt.Sprintf("A%d", i)})
+			}
+			top := &SchemaNode{Type: "record", Name: "Top"}
+			field := func(typ SchemaNode) {
+				top.Fields = append(top.Fields, SchemaField{Name: fmt.Sprintf("f%d", len(top.Fields)), Type: typ})
+			}
+			link := end
+			for i := range c {
+				field(SchemaNode{Type: "array", Items: link})
+				link = &SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "array", Items: link}, {Type: fmt.Sprintf("Y%d", i)}}}
+			}
+			n := SchemaNode{Type: "array", Items: link}
+			for i := k - 1; i >= 0; i-- {
+				n = SchemaNode{Type: "record", Name: fmt.Sprintf("A%d", i), Fields: []SchemaField{{Name: "n", Type: n}}}
+			}
+			field(n)
+			for i := range c {
+				field(SchemaNode{Type: "record", Name: fmt.Sprintf("Y%d", i), Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "A0"}}}})
+			}
+			return top
+		}
+		if diff, within := genCyclesDiffer(build(12, 12), 1<<16); diff != "" || !within {
+			t.Errorf("%s; the recursive walk within its limit: %v", diff, within)
+		}
+		for _, c := range []struct{ k, chain, steps int }{{3900, 60, 3 * 3900 * 60}, {3000, 400, 0}} {
+			x := newExpander(build(c.k, c.chain))
+			if bound := 8*len(x.seen) + c.steps; x.calls > bound {
+				t.Errorf("%d records around a chain of %d: %d calls over %d nodes, bound %d", c.k, c.chain, x.calls, len(x.seen), bound)
+			}
+		}
+	})
 }
 
 // nestedShape is an order and route of nestedRecursion.
@@ -4631,8 +4820,12 @@ func TestInvariant_NameRefSpliceCoversEverySchemaNodeField(t *testing.T) {
 		// Blocking means rendering as-written. The re-parse must then
 		// judge the hybrid. A named error is the honest outcome, and a
 		// silent success that dropped the field is what this rules
-		// out.
+		// out. ExpandReferences follows the stamp only where the splice
+		// does, so it converts to the same result.
 		s, err := n.Schema()
+		if es, eerr := n.ExpandReferences().Schema(); genCanon(es, eerr) != genCanon(s, err) {
+			t.Errorf("field %s blocks the splice, but ExpandReferences().Schema() gives %s where Schema gives %s", f.Name, genOutcome(es, eerr), genOutcome(s, err))
+		}
 		if err != nil {
 			continue // loud, which is the contract
 		}

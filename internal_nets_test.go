@@ -5102,6 +5102,8 @@ type raceRelaxation struct {
 var raceRelaxations = []raceRelaxation{
 	{file: "internal_nets_test.go", sites: 3, kind: "authority",
 		why: "the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
+	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
+		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
 }
 
 // raceConstrained reports whether src carries a build constraint mentioning
