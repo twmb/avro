@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -8438,6 +8439,195 @@ func TestGenerative_OCFWriterOptions(t *testing.T) {
 				}
 				mustClose(t, aw)
 				check("appended file", mf.data, datums)
+			}
+		})
+	}
+}
+
+//////////////////
+// DEFLATE POOL //
+//////////////////
+
+func TestDeflateCodecPoolLevels(t *testing.T) {
+	payload1 := bytes.Repeat([]byte("avro-deflate-pool-first-payload-"), 128)
+	payload2 := bytes.Repeat([]byte("different-second-payload-1234567"), 96)
+
+	for level := flate.HuffmanOnly; level <= flate.BestCompression; level++ {
+		c := DeflateCodec(level)
+		c1, err := c.Compress(payload1)
+		if err != nil {
+			t.Fatalf("level %d Compress(1): %v", level, err)
+		}
+		c1Copy := bytes.Clone(c1)
+
+		c2, err := c.Compress(payload2)
+		if err != nil {
+			t.Fatalf("level %d Compress(2): %v", level, err)
+		}
+		if !bytes.Equal(c1, c1Copy) {
+			t.Fatalf("level %d Compress(2) aliased Compress(1) output", level)
+		}
+
+		d1, err := c.Decompress(c1)
+		if err != nil {
+			t.Fatalf("level %d Decompress(1): %v", level, err)
+		}
+		if !bytes.Equal(d1, payload1) {
+			t.Fatalf("level %d round-trip 1 mismatch", level)
+		}
+
+		d2, err := c.Decompress(c2)
+		if err != nil {
+			t.Fatalf("level %d Decompress(2): %v", level, err)
+		}
+		if !bytes.Equal(d2, payload2) {
+			t.Fatalf("level %d round-trip 2 mismatch", level)
+		}
+		if !bytes.Equal(d1, payload1) {
+			t.Fatalf("level %d Decompress(2) aliased Decompress(1) output", level)
+		}
+	}
+
+	for _, level := range []int{flate.HuffmanOnly - 1, flate.BestCompression + 1, -99, 99} {
+		_, wantErr := flate.NewWriter(io.Discard, level)
+		_, gotErr := DeflateCodec(level).Compress(payload1)
+		if gotErr == nil {
+			t.Fatalf("level %d: expected error, got nil", level)
+		}
+		if gotErr.Error() != wantErr.Error() {
+			t.Fatalf("level %d: got %q, want %q", level, gotErr, wantErr)
+		}
+	}
+}
+
+func TestDeflateCodecPoolConcurrent(t *testing.T) {
+	const (
+		goroutines = 8
+		iters      = 32
+	)
+	codec := DeflateCodec(flate.DefaultCompression).(deflateCodec)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, goroutines)
+	for g := range goroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			type item struct {
+				raw, comp, decomp []byte
+			}
+			saved := make([]item, 0, iters)
+			for i := range iters {
+				raw := bytes.Repeat(fmt.Appendf(nil, "g=%d,i=%d,payload;", g, i), 32+i)
+				comp, err := codec.Compress(raw)
+				if err != nil {
+					errs <- fmt.Errorf("g=%d i=%d Compress: %w", g, i, err)
+					return
+				}
+				decomp, err := codec.DecompressBounded(comp, int64(len(raw)))
+				if err != nil {
+					errs <- fmt.Errorf("g=%d i=%d DecompressBounded: %w", g, i, err)
+					return
+				}
+				if !bytes.Equal(decomp, raw) {
+					errs <- fmt.Errorf("g=%d i=%d round-trip mismatch", g, i)
+					return
+				}
+				saved = append(saved, item{raw: raw, comp: comp, decomp: decomp})
+			}
+			for i, it := range saved {
+				if !bytes.Equal(it.decomp, it.raw) {
+					errs <- fmt.Errorf("g=%d i=%d decompressed slice aliased", g, i)
+					return
+				}
+				recheck, err := codec.Decompress(it.comp)
+				if err != nil || !bytes.Equal(recheck, it.raw) {
+					errs <- fmt.Errorf("g=%d i=%d compressed slice aliased: %v", g, i, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func TestDeflateCodecPoolBoundedRecovery(t *testing.T) {
+	codec := DeflateCodec(flate.DefaultCompression).(deflateCodec)
+
+	want := bytes.Repeat([]byte("valid-after-error-"), 64)
+	comp, err := codec.Compress(want)
+	if err != nil {
+		t.Fatalf("Compress valid: %v", err)
+	}
+	assertValid := func(after string) {
+		t.Helper()
+		got, err := codec.DecompressBounded(comp, int64(len(want)))
+		if err != nil {
+			t.Fatalf("DecompressBounded after %s: %v", after, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("DecompressBounded after %s returned wrong bytes", after)
+		}
+	}
+
+	if _, err := codec.DecompressBounded(deflateBomb(64<<10), 1024); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("expected limit error, got %v", err)
+	}
+	assertValid("bomb")
+
+	if _, err := codec.DecompressBounded(comp[:len(comp)/2], int64(len(want))); err == nil {
+		t.Fatal("expected error for truncated deflate data")
+	}
+	assertValid("truncated")
+
+	if _, err := codec.DecompressBounded([]byte{0xff, 0xff, 0xff}, 1024); err == nil {
+		t.Fatal("expected error for corrupt deflate data")
+	}
+	assertValid("corrupt")
+}
+
+func BenchmarkDeflateCodec(b *testing.B) {
+	codec := DeflateCodec(flate.DefaultCompression).(deflateCodec)
+	for _, size := range []int{4 << 10, 64 << 10} {
+		name := fmt.Sprintf("%dKiB", size>>10)
+		pattern := []byte(`{"id":12345,"name":"alice","region":"us-east-1","active":true,"score":98.5}` + "\n")
+		payload := make([]byte, size)
+		for off := 0; off < len(payload); off += copy(payload[off:], pattern) {
+		}
+		compressed, err := codec.Compress(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run("Compress/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, err := codec.Compress(payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("Decompress/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, err := codec.Decompress(compressed); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("DecompressBounded/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, err := codec.DecompressBounded(compressed, int64(len(payload))); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

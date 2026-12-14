@@ -1489,18 +1489,57 @@ type deflateCodec struct {
 	level int
 }
 
+var (
+	deflateWriterPools [flate.BestCompression - flate.HuffmanOnly + 1]sync.Pool
+	deflateReaderPool  sync.Pool
+)
+
+type flateReadResetter interface {
+	io.ReadCloser
+	flate.Resetter
+}
+
+type pooledFlateReader struct {
+	br bytes.Reader
+	r  flateReadResetter
+	lr io.LimitedReader
+}
+
 func (deflateCodec) Name() string { return "deflate" }
 func (deflateCodec) Close() error { return nil }
 
 func (c deflateCodec) Compress(src []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	w, err := flate.NewWriter(&buf, c.level)
-	if err != nil {
+	var pool *sync.Pool
+	if c.level >= flate.HuffmanOnly && c.level <= flate.BestCompression {
+		pool = &deflateWriterPools[c.level-flate.HuffmanOnly]
+	}
+
+	var w *flate.Writer
+	if pool != nil {
+		if v := pool.Get(); v != nil {
+			w = v.(*flate.Writer)
+			w.Reset(&buf)
+		}
+	}
+	if w == nil {
+		var err error
+		w, err = flate.NewWriter(&buf, c.level)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := w.Write(src); err != nil {
 		return nil, err
 	}
-	// bytes.Buffer.Write never errors, so neither will flate's Write/Close.
-	w.Write(src)
-	w.Close()
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	if pool != nil {
+		// Detach &buf before returning w to the pool so the pool cannot retain the output slice.
+		w.Reset(io.Discard)
+		pool.Put(w)
+	}
 	return buf.Bytes(), nil
 }
 
@@ -1509,13 +1548,29 @@ func (c deflateCodec) Decompress(src []byte) ([]byte, error) {
 }
 
 func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
-	r := flate.NewReader(bytes.NewReader(src))
-	defer r.Close()
+	var p *pooledFlateReader
+	if v := deflateReaderPool.Get(); v != nil {
+		p = v.(*pooledFlateReader)
+		p.br.Reset(src)
+		if err := p.r.Reset(&p.br, nil); err != nil {
+			p.r = flate.NewReader(&p.br).(flateReadResetter)
+		}
+	} else {
+		p = &pooledFlateReader{}
+		p.br.Reset(src)
+		p.r = flate.NewReader(&p.br).(flateReadResetter)
+	}
+	defer func() {
+		_ = p.r.Close()
+		// Clear the input slice reference before returning p to the pool.
+		p.br.Reset(nil)
+		deflateReaderPool.Put(p)
+	}()
 	if max <= 0 {
 		// flate.NewReader streams without a header length, so io.ReadAll grows
 		// unbounded: a deflate "zip bomb" decompresses to arbitrary size. Only
 		// the trusted writer path (and an explicit "no limit") reaches here.
-		return io.ReadAll(r)
+		return io.ReadAll(p.r)
 	}
 	// Read at most max+1 bytes: if the stream yields more, it exceeds the limit
 	// and we reject without materializing the whole bomb. We guard the +1
@@ -1526,7 +1581,8 @@ func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	if limit < math.MaxInt64 {
 		limit++
 	}
-	out, err := io.ReadAll(io.LimitReader(r, limit))
+	p.lr = io.LimitedReader{R: p.r, N: limit}
+	out, err := io.ReadAll(&p.lr)
 	if err != nil {
 		return nil, err
 	}
