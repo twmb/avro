@@ -5719,12 +5719,12 @@ func TestMatrix_SingleObjectHeaderLazy(t *testing.T) {
 				if _, err := res.DecodeSingleObject(wire, &out); err != nil {
 					t.Fatalf("resolved DecodeSingleObject(writer wire): %v", err)
 				}
-				// And so must reader-fingerprinted wire, since a resolved
-				// schema accepts its own header too.
+				// And so must reader-fingerprinted wire, with the reader's
+				// bytes, since a resolved schema accepts its own header too.
 				readerHdr := soeOracle(r)
-				readerWire := append(append([]byte{}, readerHdr[:]...), wire[10:]...)
-				if _, err := res.DecodeSingleObject(readerWire, &out); err != nil {
-					t.Fatalf("resolved DecodeSingleObject(reader header): %v", err)
+				readerWire := avrotest.MustAppendEncode(t, r, append([]byte{}, readerHdr[:]...), map[string]any{"only": sh.val})
+				if rest, err := res.DecodeSingleObject(readerWire, &out); err != nil || len(rest) != 0 {
+					t.Fatalf("resolved DecodeSingleObject(reader header): %d bytes left, err %v", len(rest), err)
 				}
 				// A third schema's header must still be rejected: laziness
 				// must not turn the writer slot into "accept anything".
@@ -13640,12 +13640,15 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 // both wires, with and without TaggedUnions. The two decodes must fail the
 // same, leave the same value, and reuse the same containers, after one decode
 // and after two in a row, and a resolved decode that fails at its first byte
-// leaves the target as it was. The pairs are a schema resolved against
-// itself, a reader union around the writer's type, and a reader record with a
-// field the writer lacks, which run the record, map, and union decoders of
-// resolve.go. TestMatrix_UsedTargetParity covers the plain decoders, and
+// leaves the target as it was. The pairs are a reader record with a field the
+// writer lacks, a reader record that drops a writer field and renames another
+// through an alias, and a reader union around the writer's type, which run the
+// record, map, and union decoders of resolve.go. Two more pairs pass the
+// result of an earlier Resolve as the reader or as the writer.
+// TestMatrix_UsedTargetParity covers the plain decoders, and
 // TestParity_ResolveMatrix checks resolution into new targets.
 func TestMatrix_ResolvedTargetParity(t *testing.T) {
+	t.Parallel() // the slowest two tests run beside each other
 	ct := parityCustom()
 	positions := parityPositions()
 	// One old value of each kind. TestMatrix_UsedTargetParity crosses all of
@@ -13669,6 +13672,8 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 	rec := func(s string, extra string) string {
 		return `{"type":"record","name":"RW","fields":[{"name":"f","type":` + s + `}` + extra + `]}`
 	}
+	const added = `,{"name":"g","type":["null","long"],"default":null}`
+	inF := func(v any) any { return map[string]any{"f": v} }
 	type wire struct {
 		bin, js []byte
 	}
@@ -13676,17 +13681,41 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 	fail := func(format string, args ...any) { failures = append(failures, fmt.Sprintf(format, args...)) }
 	try := func(f func() error) error { return parityTry(fail, f) }
 	for _, sc := range parityCases() {
-		pairs := []struct{ name, writer, reader string }{
-			{"added field", rec(sc.text, ""), rec(sc.text, `,{"name":"g","type":["null","long"],"default":null}`)},
+		// wrap makes a value of sc the writer's value, and nil leaves it.
+		// resolved names the argument we pass to Resolve as the result of an
+		// earlier Resolve, from a writer with one more field than it.
+		type pair struct {
+			name, writer, reader string
+			wrap                 func(any) any
+			resolved             string
+		}
+		pairs := []pair{
+			{"added field", rec(sc.text, ""), rec(sc.text, added), inF, ""},
+			{"dropped and renamed field",
+				`{"type":"record","name":"RW","fields":[{"name":"d","type":"string"},{"name":"e","type":` + sc.text + `}]}`,
+				`{"type":"record","name":"RW","fields":[{"name":"f","aliases":["e"],"type":` + sc.text + `}]}`,
+				func(v any) any { return map[string]any{"d": "dropped", "e": v} }, ""},
+			{"resolved reader", rec(sc.text, ""), rec(sc.text, ""), inF, "reader"},
+			{"resolved writer", rec(sc.text, ""), rec(sc.text, added), inF, "writer"},
 		}
 		if !strings.HasPrefix(sc.text, "[") && sc.text != `"null"` {
-			pairs = append(pairs, struct{ name, writer, reader string }{"reader union", sc.text, `["null",` + sc.text + `]`})
+			pairs = append(pairs, pair{"reader union", sc.text, `["null",` + sc.text + `]`, nil, ""})
 		}
 		for _, pr := range pairs {
 			for _, pos := range positions {
 				w := avro.MustParse(pos.schema(pr.writer), ct)
 				r := avro.MustParse(pos.schema(pr.reader), ct)
-				res, err := avro.Resolve(w, r)
+				wArg, rArg := w, r
+				earlier := func(s *avro.Schema) *avro.Schema {
+					return avrotest.MustResolve(t, avro.MustParse(pos.schema(rec(sc.text, `,{"name":"h","type":"long"}`)), ct), s)
+				}
+				switch pr.resolved {
+				case "writer":
+					wArg = earlier(w)
+				case "reader":
+					rArg = earlier(r)
+				}
+				res, err := avro.Resolve(wArg, rArg)
 				if err != nil {
 					fail("%s | %s | %s: Resolve: %v", pr.name, pos.name, sc.name, err)
 					continue
@@ -13698,13 +13727,11 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 				top := avro.MustParse(pr.writer, ct)
 				for _, v := range sc.vals {
 					var in wire
-					if pr.name != "added field" {
+					if pr.wrap == nil {
 						zeroByte = append(zeroByte, len(avrotest.MustAppendEncode(t, top, nil, v, avro.TaggedUnions())) == 0)
 					} else {
 						zeroByte = append(zeroByte, false)
-					}
-					if pr.name == "added field" {
-						v = map[string]any{"f": v}
+						v = pr.wrap(v)
 					}
 					in.bin = avrotest.MustAppendEncode(t, w, nil, pos.wrap(v), avro.TaggedUnions())
 					in.js = avrotest.MustAppendEncodeJSON(t, w, nil, pos.wrap(v), avro.TaggedUnions())
@@ -13733,6 +13760,13 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 						})
 					}
 					for _, old := range olds {
+						// Once Resolve replaces the resolved argument, the
+						// pair decodes through the decoders of a pair above,
+						// so a new target is enough to tell which schema
+						// Resolve used.
+						if pr.resolved != "" && old.name != "nil" {
+							continue
+						}
 						for _, json := range []bool{false, true} {
 							cell := fmt.Sprintf("%s | %s | %s | %s | old %s | json=%v", option.name, pr.name, pos.name, sc.name, old.name, json)
 							// run decodes ins[first] if first >= 0, and then

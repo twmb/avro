@@ -17,9 +17,13 @@ import (
 // removal (skip), renaming (aliases), reordering, and type promotion. Encoding
 // with the returned schema uses the reader's format.
 //
+// Either argument can be a schema returned by an earlier Resolve. Such a
+// schema encodes with its reader schema, so we use that reader schema in its
+// place, as the writer or as the reader.
+//
 // We run [CheckCompatibility] first and return any incompatibility as a
 // [*CompatibilityError]. If the check passes and the two canonical forms are
-// identical, you get reader back as-is. The check runs first because the
+// identical, you get the reader back as-is. The check runs first because the
 // parsing canonical form strips logicalType, precision, and scale, so two
 // schemas with equal canonical forms can still be incompatible (a decimal
 // precision/scale mismatch, for example), and such a pair would otherwise
@@ -29,6 +33,12 @@ import (
 // source-then-destination convention and Java's GenericDatumReader. The Avro
 // spec text and hamba/avro put reader first.
 func Resolve(writer, reader *Schema) (*Schema, error) {
+	if writer.resolveReader != nil {
+		writer = writer.resolveReader
+	}
+	if reader.resolveReader != nil {
+		reader = reader.resolveReader
+	}
 	if err := CheckCompatibility(writer, reader); err != nil {
 		return nil, err
 	}
@@ -54,6 +64,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 		customBaked: reader.customBaked,
 	}
 	s.resolveWriter = writer
+	s.resolveReader = reader
 	// decodeJSONResolved turns writer-shaped JSON into writer binary before
 	// the resolving decode. A writer carrying its own CustomType decoders
 	// would run them during that transform and then fail to re-encode the
@@ -61,21 +72,22 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	// trip; the reader's custom types still apply in the final decode. We key
 	// on customBaked rather than len(writer.custom): a cache-parsed writer
 	// whose customs match only inherited subtrees has an empty overlay while
-	// the inherited ser/deser still carry the conversions.
-	s.resolveWriterRaw = writer
+	// the inherited ser/deser still carry the conversions. We parse it on
+	// first use, since a SchemaCache writer's text may not parse on its own,
+	// and a binary decode never needs the view.
 	if writer.customBaked {
-		raw, err := Parse(writer.full, internalReparseNames)
-		if err != nil {
-			return nil, &causeError{"avro: building custom-free writer view for resolved JSON decode", err}
-		}
-		s.resolveWriterRaw = raw
+		s.resolveWriterRaw = sync.OnceValues(func() (*Schema, error) {
+			raw, err := Parse(writer.full, internalReparseNames)
+			if err != nil {
+				return nil, &causeError{"avro: building custom-free writer view for resolved JSON decode", err}
+			}
+			return raw, nil
+		})
 	}
 	// s.soe needs no assignment: the header is a function of the canonical
 	// form, which is the reader's, so s hashes the reader's header on first
-	// use. The writer's header is reached through s.resolveWriter, which
-	// DecodeSingleObject asks (acceptsWriterSOE). The payload after either
-	// fingerprint must be writer-shaped, since s.deser consumes writer bytes;
-	// use the reader schema directly for reader-shaped data.
+	// use. DecodeSingleObject decodes a message with that header through
+	// s.resolveReader, and a message with the writer's header through s.
 	return s, nil
 }
 

@@ -8151,7 +8151,9 @@ func TestSOEFieldIsReadOnlyThroughAccessor(t *testing.T) {
 // fingerprint plus the reader's and an unrelated schema's. Acceptance must be
 // exactly {its own writer, the reader}. Dropping the field, or pointing it at
 // the reader, or at another writer, or accepting unconditionally, each changes
-// a verdict here.
+// a verdict here. A message with the writer's fingerprint has the writer's
+// bytes, and a message with the reader's fingerprint has the reader's bytes,
+// so an accepted message must decode to its value with nothing left over.
 //
 // We compute the expected set from the schemas themselves rather than writing
 // it down, so no cell can agree with a hardcoded byte string that has rotted.
@@ -8211,28 +8213,31 @@ func TestMatrix_ResolvedSingleObjectWriterAcceptance(t *testing.T) {
 	for _, name := range names {
 		writer := writers[name]
 		resolved := mustResolve(t, writer, reader)
-		// The payload after the header must be writer-shaped whichever
-		// accepted fingerprint precedes it, since the resolving decoder
-		// consumes writer bytes.
 		body, err := writer.AppendEncode(nil, values[name])
 		if err != nil {
 			t.Fatalf("%s: encode: %v", name, err)
+		}
+		readerBody, err := reader.AppendEncode(nil, map[string]any{"a": values[name]["a"]})
+		if err != nil {
+			t.Fatalf("%s: reader encode: %v", name, err)
 		}
 
 		for _, presented := range append(append([]string{}, names...), "reader", "unrelated") {
 			t.Run(name+"/presents-"+presented, func(t *testing.T) {
 				src := writers[presented]
+				payload := body
 				switch presented {
 				case "reader":
 					src = reader
+					payload = readerBody
 				case "unrelated":
 					src = unrelated
 				}
 				wantAccept := presented == name || presented == "reader"
 
-				wire := append(append([]byte{}, src.soeHeader()[:]...), body...)
+				wire := append(append([]byte{}, src.soeHeader()[:]...), payload...)
 				var got map[string]any
-				_, err := resolved.DecodeSingleObject(wire, &got)
+				rest, err := resolved.DecodeSingleObject(wire, &got)
 				switch {
 				case wantAccept && err != nil:
 					t.Fatalf("resolved-from-%s refused the %s fingerprint: %v", name, presented, err)
@@ -8245,8 +8250,8 @@ func TestMatrix_ResolvedSingleObjectWriterAcceptance(t *testing.T) {
 					t.Fatalf("resolved-from-%s refused the %s fingerprint, but not at the header: %v", name, presented, err)
 				}
 				if wantAccept {
-					if got["a"] != values[name]["a"] {
-						t.Fatalf("decoded a=%v, want %v", got["a"], values[name]["a"])
+					if len(got) != 1 || got["a"] != values[name]["a"] || len(rest) != 0 {
+						t.Fatalf("decoded %v with %d bytes left, want a=%v with none left", got, len(rest), values[name]["a"])
 					}
 				}
 			})

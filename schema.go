@@ -40,16 +40,24 @@ type Schema struct {
 
 	// resolveWriter is the writer schema, set by Resolve when the writer and
 	// reader differ. DecodeJSON uses it to apply writer-to-reader resolution
-	// to writer-shaped JSON, and DecodeSingleObject uses it to accept wire
-	// bearing the writer's fingerprint. nil means not resolved.
+	// to writer-shaped JSON, and DecodeSingleObject uses it to accept a
+	// message with the writer's fingerprint. nil means not resolved.
 	resolveWriter *Schema
+
+	// resolveReader is the reader schema, set by Resolve with resolveWriter.
+	// This schema encodes what resolveReader encodes and decodes what
+	// resolveWriter encodes. Resolve replaces a resolved argument with its
+	// resolveReader, and DecodeSingleObject decodes a message with the
+	// reader's fingerprint through it.
+	resolveReader *Schema
 
 	// resolveWriterRaw is a custom-free view of the writer, used only by
 	// decodeJSONResolved to round-trip writer JSON into writer binary. That
 	// intermediate must hold raw Avro-native values: a writer CustomType's
 	// Decode would produce Go-domain values the re-encode cannot invert.
-	// Equal to resolveWriter when the writer has no custom types.
-	resolveWriterRaw *Schema
+	// nil when the writer has no custom types, and decodeJSONResolved then
+	// uses resolveWriter.
+	resolveWriterRaw func() (*Schema, error)
 
 	// Per-schema custom type overlay. Keyed by *schemaNode so we do not
 	// mutate the shared node: different schemas parsed with different

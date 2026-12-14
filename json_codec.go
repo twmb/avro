@@ -292,7 +292,14 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 // so reusing the binary resolver keeps the code small and correct by
 // construction.
 func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) error {
-	w := s.resolveWriterRaw
+	w := s.resolveWriter
+	if s.resolveWriterRaw != nil {
+		raw, err := s.resolveWriterRaw()
+		if err != nil {
+			return err
+		}
+		w = raw
+	}
 	// The custom-free writer view: this is a wire-shape transform, so the
 	// intermediate must hold raw Avro-native values; the reader's customs
 	// and your opts apply only in the final resolving s.Decode. TaggedUnions
