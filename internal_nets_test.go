@@ -4077,8 +4077,7 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	// array<null>: zero-byte elements, so the buffer-relative bound is vacuous
 	// and the absolute cap maxZeroByteItems applies (pre-add form, overflow
-	// safe). Extreme: TestRegression_DecodeArrayOfNullLargeCount/_Capped,
-	// TestRegression_ArrayZeroByteProducerCompliance.
+	// safe). Extreme: TestRegression_DecodeArrayOfNullCappedAtLimit.
 	arrNull := MustParse(`{"type":"array","items":"null"}`)
 	arrNullWire := append(hugeBlockCount(), 0x00)
 	wantReject(t, "Decode/array<null>-huge-count(any)", func() error {
@@ -4091,6 +4090,167 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		_, err := arrNull.Decode(arrNullWire, &got)
 		return err
 	})
+
+	// Encode holds an array of zero-byte items to the same cap, and must
+	// reject an over-cap array before it encodes any item. A slice of a
+	// zero-size Go type uses no memory at any length, so hugeZero items cost
+	// nothing to build, and a pass over them does not end within the budget.
+	// The rows cover the reflect array encoder (top level, a Go array, a
+	// struct by value, a fixed item) and the unsafe one for a struct by
+	// pointer. A slice of pointers needs memory per item, so its row has nil
+	// items instead: the cap error, not the nil-item error, shows that no
+	// item was encoded.
+	type zeroRec struct{}
+	type withRecs struct {
+		A []zeroRec `avro:"a"`
+	}
+	type withRecPtrs struct {
+		A []*zeroRec `avro:"a"`
+	}
+	type withFixeds struct {
+		A [][0]byte `avro:"a"`
+	}
+	type withForward struct {
+		A []zeroRec `avro:"a"`
+		E zeroRec   `avro:"e"`
+	}
+	const hugeZero = min(1<<40, math.MaxInt>>1)
+	const zeroRecSchema = `{"type":"record","name":"E","fields":[]}`
+	arrZeroRec := MustParse(`{"type":"array","items":` + zeroRecSchema + `}`)
+	inZeroRec := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":` + zeroRecSchema + `}}]}`)
+	inZeroFixed := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":{"type":"fixed","name":"Z","size":0}}}]}`)
+	// The items are a forward reference, whose minimum finalize computes
+	// after the array is built.
+	inForward := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":"E"}},{"name":"e","type":` + zeroRecSchema + `}]}`)
+	// The forward reference is a field of the item.
+	inForwardItem := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":{"type":"record","name":"I","fields":[{"name":"e","type":"E"}]}}},{"name":"e","type":` + zeroRecSchema + `}]}`)
+	type forwardItem struct {
+		E zeroRec `avro:"e"`
+	}
+	type withForwardItem struct {
+		A []forwardItem `avro:"a"`
+		E zeroRec       `avro:"e"`
+	}
+	for _, c := range []struct {
+		name string
+		s    *Schema
+		v    func() any
+	}{
+		{"top-slice", arrZeroRec, func() any { return make([]zeroRec, hugeZero) }},
+		{"top-array", arrZeroRec, func() any { return [hugeZero]zeroRec{} }},
+		{"field-by-value", inZeroRec, func() any { return withRecs{A: make([]zeroRec, hugeZero)} }},
+		{"field-by-pointer", inZeroRec, func() any { return &withRecs{A: make([]zeroRec, hugeZero)} }},
+		{"fixed-field-by-pointer", inZeroFixed, func() any { return &withFixeds{A: make([][0]byte, hugeZero)} }},
+		{"forward-field-by-value", inForward, func() any { return withForward{A: make([]zeroRec, hugeZero)} }},
+		{"forward-field-by-pointer", inForward, func() any { return &withForward{A: make([]zeroRec, hugeZero)} }},
+		{"forward-item-field-by-value", inForwardItem, func() any { return withForwardItem{A: make([]forwardItem, hugeZero)} }},
+		{"forward-item-field-by-pointer", inForwardItem, func() any { return &withForwardItem{A: make([]forwardItem, hugeZero)} }},
+		{"pointer-field-by-pointer", inZeroRec, func() any {
+			return &withRecPtrs{A: make([]*zeroRec, maxZeroByteItems+1)}
+		}},
+	} {
+		name := "Encode/array-of-zero-byte-items/" + c.name
+		err, ok := dosRun(t, name, func() error {
+			_, err := c.s.Encode(c.v())
+			return err
+		})
+		if ok && (err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds")) {
+			t.Errorf("%s: got %v, want the zero-byte item cap error", name, err)
+		}
+	}
+
+	// A Go slice of zero-size items takes no memory at any length, while
+	// EncodeJSON writes bytes per item, so EncodeJSON must return the cap
+	// error before it writes an item. The items of the first slice fail to
+	// encode, so any other error means an item came first. Only after that
+	// is a huge slice safe to hand it.
+	arrEmpty := MustParse(`{"type":"array","items":{"type":"record","name":"E","fields":[]}}`)
+	if _, err := arrEmpty.EncodeJSON(make([][0]int, maxZeroByteItems+1)); err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds") {
+		t.Errorf("EncodeJSON/array<empty-record>-over-cap: got %v, want the zero-byte cap error before any item", err)
+	} else {
+		wantReject(t, "EncodeJSON/array<empty-record>-huge-slice", func() error {
+			_, err := arrEmpty.EncodeJSON(make([]struct{}, hugeZero))
+			return err
+		})
+	}
+	// Each item schema with an empty binary form, and the nearest that has
+	// none: Encode refuses one item past the cap exactly where the binary form
+	// is empty. Every item of an []any takes memory, so EncodeJSON writes any
+	// count, and DecodeJSON reads the count back.
+	for _, item := range []struct {
+		schema string
+		val    any
+		empty  bool
+	}{
+		{`"null"`, nil, true},
+		{`{"type":"fixed","name":"F0","size":0}`, []byte{}, true},
+		{`{"type":"record","name":"Z","fields":[{"name":"a","type":"null"},{"name":"b","type":{"type":"record","name":"E","fields":[]}}]}`, map[string]any{"a": nil, "b": map[string]any{}}, true},
+		{`{"type":"record","name":"N","fields":[{"name":"a","type":"null"},{"name":"i","type":"int"}]}`, map[string]any{"a": nil, "i": int32(1)}, false},
+		{`{"type":"record","name":"NR","fields":[{"name":"a","type":"null"},{"name":"b","type":{"type":"record","name":"I","fields":[{"name":"i","type":"int"}]}}]}`, map[string]any{"a": nil, "b": map[string]any{"i": int32(1)}}, false},
+		{`{"type":"fixed","name":"F1","size":1}`, []byte{0}, false},
+		{`["null"]`, nil, false},
+	} {
+		s := MustParse(`{"type":"array","items":` + item.schema + `}`)
+		for _, n := range []int{maxZeroByteItems, maxZeroByteItems + 1} {
+			vals := slices.Repeat([]any{item.val}, n)
+			if _, err := s.Encode(vals); (err != nil) != (item.empty && n > maxZeroByteItems) {
+				t.Errorf("Encode/array<%s> of %d: got %v", item.schema, n, err)
+			}
+			js, err := s.EncodeJSON(vals)
+			if err != nil {
+				t.Errorf("EncodeJSON/array<%s> of %d: %v", item.schema, n, err)
+				continue
+			}
+			var got []any
+			if err := s.DecodeJSON(js, &got); err != nil || len(got) != n {
+				t.Errorf("DecodeJSON/array<%s> of %d: got %d items, %v", item.schema, n, len(got), err)
+			}
+		}
+	}
+
+	// A record R that holds an array of R, before or after its other field, and
+	// behind a union, a map, or another record. R always costs a byte, so an
+	// array past the cap encodes, and decodes to as many items.
+	type recur struct {
+		Kids []recur `avro:"kids"`
+		X    int32   `avro:"x"`
+	}
+	const over = maxZeroByteItems + 1
+	kidsFirst := MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}},{"name":"x","type":"int"}]}`)
+	leaf := map[string]any{"kids": []any{}, "x": int32(1)}
+	for _, c := range []struct {
+		name string
+		s    *Schema
+		v    any
+	}{
+		{"kids-first", kidsFirst, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-first-struct", kidsFirst, &recur{Kids: make([]recur, over)}},
+		{"kids-last", MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-only", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": []any{}}}, over)}},
+		{"in-a-union", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":["null",{"type":"array","items":"R"}]}]}`),
+			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": nil}}, over)}},
+		{"in-a-map", MustParse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"R"}}}]}`),
+			map[string]any{"m": map[string]any{"k": slices.Repeat([]any{map[string]any{"m": map[string]any{}}}, over)}}},
+		{"in-a-record", MustParse(`{"type":"record","name":"R","fields":[{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}}]}`),
+			map[string]any{"s": map[string]any{"kids": slices.Repeat([]any{map[string]any{"s": map[string]any{"kids": []any{}}}}, over)}}},
+	} {
+		wire, err := c.s.Encode(c.v)
+		if err != nil {
+			t.Errorf("recursive array, %s: Encode of %d items: %v", c.name, over, err)
+			continue
+		}
+		var got any
+		if _, err := c.s.Decode(wire, &got); err != nil || strings.Count(fmt.Sprint(got), "map[") < over {
+			t.Errorf("recursive array, %s: Decode of %d items: %v", c.name, over, err)
+		}
+		if js, err := c.s.EncodeJSON(c.v); err != nil {
+			t.Errorf("recursive array, %s: EncodeJSON of %d items: %v", c.name, over, err)
+		} else if err := c.s.DecodeJSON(js, &got); err != nil {
+			t.Errorf("recursive array, %s: DecodeJSON of %d items: %v", c.name, over, err)
+		}
+	}
 
 	// The overflow extremes: a second block whose count would wrap the
 	// accumulated total past int64, on the fixed-array, slice, and skip
@@ -4131,8 +4291,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	})
 
 	// array<int>: minItemBytes=1, so checkArrayBlockBounds rejects any count
-	// past the remaining buffer (overflow-safe division form). Extreme:
-	// TestRegression_DeserArraySliceBlockCountOverflow and siblings.
+	// past the remaining buffer (overflow-safe division form).
 	arrInt := MustParse(`{"type":"array","items":"int"}`)
 	arrIntWire := append(hugeBlockCount(), 0x02, 0x00)
 	for _, tgt := range []struct {
@@ -4196,8 +4355,8 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	// negatives with no maximum; fastavro 1.12.2 is laxer still and parses
 	// even a negative size, observed). deserFixed.deser calls needLen before
 	// make([]byte, size), so a 2e9-size fixed against an empty wire rejects
-	// without allocating. Sibling parse-time alloc bounds:
-	// TestRegression_DecimalFixedSizeCapacityNoOverflow, _FixedLogicalProbeSizeBounded.
+	// without allocating. Sibling parse-time alloc bound:
+	// TestRegression_FixedLogicalProbeSizeBounded.
 	fixedHuge := MustParse(`{"type":"fixed","name":"F","size":2000000000}`)
 	wantReject(t, "Decode/fixed-huge-size-short-wire", func() error {
 		var v []byte

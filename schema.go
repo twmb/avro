@@ -135,6 +135,10 @@ type schemaNode struct {
 	props    map[string]any // extra schema properties (for CustomType callbacks)
 	fieldIdx map[string]int // record field name to index; built at parse time
 
+	// zeroByteItems is set on an array whose items encode to no bytes. Then
+	// EncodeJSON, as Encode does, refuses a huge slice of zero-size Go values.
+	zeroByteItems bool
+
 	// tags is a union's name-to-branch lookup and symbolIdx is an enum's
 	// symbol-to-ordinal lookup. Both live here, beside fieldIdx, rather than on
 	// the serializer, because a per-value question has to be answerable from
@@ -931,8 +935,9 @@ type fieldMeta struct {
 	iface deserIfaceFn
 	// minBytes is the minimum wire bytes required to encode one value
 	// of this type. Set on the items' fieldMeta when an array is built;
-	// used by the unsafe array deser to bound block counts. 0 means
-	// items can be zero-byte (array<null>, array<EmptyRecord>).
+	// used by the unsafe array deser to bound block counts, and by the
+	// unsafe array ser to refuse too many zero-byte items. 0 means items
+	// can be zero-byte (array<null>, array<EmptyRecord>).
 	minBytes int
 }
 
@@ -962,6 +967,13 @@ type recordFieldFixup struct {
 	// props are the extra keys of a wrapped reference, which only this
 	// field's custom types get.
 	props map[string]any
+}
+
+// minFixup sets an array's item minimum once every type is built, where the
+// item has a forward reference inside it, so its minimum was unknown.
+type minFixup struct {
+	node *schemaNode // the item
+	set  func(int)
 }
 
 // containerFixup patches an array or map container whose element type
@@ -1055,6 +1067,7 @@ type builder struct {
 	mfixups         []metaFixup
 	fieldFixups     []recordFieldFixup
 	containerFixups []containerFixup
+	minFixups       []minFixup // arrays whose item minimum waits for a forward reference
 	defaultFixups   []defaultFixup
 
 	meta        fieldMeta
@@ -1152,6 +1165,7 @@ func (b *builder) unnest(nest *builder) {
 	b.mfixups = append(b.mfixups, nest.mfixups...)
 	b.fieldFixups = append(b.fieldFixups, nest.fieldFixups...)
 	b.containerFixups = append(b.containerFixups, nest.containerFixups...)
+	b.minFixups = append(b.minFixups, nest.minFixups...)
 	b.defaultFixups = append(b.defaultFixups, nest.defaultFixups...)
 	if len(nest.custom) > 0 {
 		if b.custom == nil {
@@ -1505,6 +1519,9 @@ func (b *builder) finalize() error {
 		*m.deserItem = customWrappedDeser(w, nt.node.deser)
 		m.setMinBytes(mbw.minBytesOf(nt.node))
 		*m.nodeChild = b.siteNodeWith(nt.node, w)
+	}
+	for _, m := range b.minFixups {
+		m.set(mbw.minBytesOf(m.node))
 	}
 	// Phase 2: deferred field defaults, in two passes. encodeDefault fills
 	// an absent nested record field from its resolved f.defaultVal, so we
@@ -2816,6 +2833,12 @@ func (b *builder) buildRecord(o *aobject) error {
 	}
 	b.building[nd] = struct{}{}
 	defer delete(b.building, nd)
+	// An array inside this record can ask for the record's minimum while the
+	// record has only some of its fields. The record costs at least that
+	// array's one byte, which is what minBytes answers for a node on its path,
+	// and minBytes remembers no answer that comes from there.
+	b.minBytes.path[nd] = true
+	defer delete(b.minBytes.path, nd)
 
 	names := make([]string, 0, len(o.Fields))
 	seenFields := make(map[string]bool, len(o.Fields))
@@ -3042,13 +3065,14 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	// does. Record fields stay correct via the o.Fields slice alias; only
 	// the Items/Values pointers need the sync.
 	canonObj.Items = &af.canon
-	sa := &serArray{serItem: af.ser}
-	// One computation feeding both wire-side slots. They are the same
-	// question asked by the safe and the unsafe array reader, and asking
-	// it separately is how they came to hold different answers. Only
-	// da's was patched by the forward-ref fixup below.
+	// One computation feeds every slot that needs the item minimum. The
+	// array readers, safe and unsafe, bound block counts with it, and the
+	// array writers, safe and unsafe, ask whether it is 0. Computing it
+	// separately is how the two readers came to hold different answers.
+	// The forward-ref fixup below patches every slot.
 	itemMin := b.minBytes.minBytesOf(af.node)
-	da := &deserArray{deserItem: af.deser, minItemBytes: itemMin, items: af.node}
+	sa := &serArray{serItem: af.ser}
+	da := &deserArray{deserItem: af.deser, items: af.node}
 	// The same gate as the unsafe []*record field (tryCompileFieldDeser): a
 	// forward reference is not wired yet, and a custom type wraps deserItem.
 	if !isFwdRef && !af.meta.hasCustomType && af.meta.deserRecord != nil {
@@ -3082,7 +3106,6 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	b.deser = da.deser
 	inner := new(fieldMeta)
 	*inner = af.meta
-	inner.minBytes = itemMin
 	b.meta = fieldMeta{avroType: "array", inner: inner}
 	da.itemMeta = inner
 	arrayNode := &schemaNode{
@@ -3093,19 +3116,26 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 		deser:       b.deser,
 	}
 	b.node = arrayNode
+	// Every slot: da backs the safe array decode, sa the safe array encode,
+	// inner.minBytes the unsafe paths, and arrayNode EncodeJSON.
+	setMin := func(n int) {
+		da.minItemBytes, inner.minBytes = n, n
+		sa.zeroByteItems, arrayNode.zeroByteItems = n == 0, n == 0
+	}
+	setMin(itemMin)
+	if itemMin == minBytesUnknown && !isFwdRef {
+		// The item reaches a forward reference, so finalize asks again.
+		b.minFixups = append(b.minFixups, minFixup{af.node, setMin})
+	}
 	if isFwdRef {
 		// finalize() wires the fwd-ref's resolved node. We capture
-		// pointers to all four wire-side slots that depend on the
+		// pointers to every wire-side slot that depends on the
 		// resolved type so the fixup can patch them once
 		// b.named[fwdRefName] becomes available.
 		b.containerFixups = append(b.containerFixups, containerFixup{
-			serItem:   &sa.serItem,
-			deserItem: &da.deserItem,
-			// Both slots: da backs the safe array path, inner.minBytes
-			// the unsafe one. Patching one left the other holding the
-			// build-time answer, computed while this child was still an
-			// unwired forward reference.
-			setMinBytes: func(n int) { da.minItemBytes = n; inner.minBytes = n },
+			serItem:     &sa.serItem,
+			deserItem:   &da.deserItem,
+			setMinBytes: setMin,
 			nodeChild:   &arrayNode.items,
 			name:        fwdRefName,
 			parentName:  parentName,

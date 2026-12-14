@@ -12122,7 +12122,8 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 //     then Decode on that same wire must, and no more. It is deliberately NOT
 //     "the cap rejects on every wire": maxZeroByteItems is binary-only,
 //     because JSON text cannot amplify. Demanding uniform rejection would
-//     encode a false invariant and fail a correct implementation.
+//     encode a false invariant and fail a correct implementation. EncodeJSON
+//     applies it only to a Go slice of zero-size elements, which can amplify.
 //   - A cap added later lands with no row and fails until someone classifies it
 //     (TestInvariant_EveryCapIsClassified). Without that the table is a snapshot
 //     of today's caps and the next one repeats the last four rounds.
