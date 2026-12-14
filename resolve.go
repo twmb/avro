@@ -17,9 +17,13 @@ import (
 // removal (skip), renaming (aliases), reordering, and type promotion. Encoding
 // with the returned schema uses the reader's format.
 //
+// Either argument can be a schema returned by an earlier Resolve. Such a
+// schema encodes with its reader schema, so we use that reader schema in its
+// place, as the writer or as the reader.
+//
 // We run [CheckCompatibility] first and return any incompatibility as a
 // [*CompatibilityError]. If the check passes and the two canonical forms are
-// identical, you get reader back as-is. The check runs first because the
+// identical, you get the reader back as-is. The check runs first because the
 // parsing canonical form strips logicalType, precision, and scale, so two
 // schemas with equal canonical forms can still be incompatible (a decimal
 // precision/scale mismatch, for example), and such a pair would otherwise
@@ -29,6 +33,12 @@ import (
 // source-then-destination convention and Java's GenericDatumReader. The Avro
 // spec text and hamba/avro put reader first.
 func Resolve(writer, reader *Schema) (*Schema, error) {
+	if writer.resolveReader != nil {
+		writer = writer.resolveReader
+	}
+	if reader.resolveReader != nil {
+		reader = reader.resolveReader
+	}
 	if err := CheckCompatibility(writer, reader); err != nil {
 		return nil, err
 	}
@@ -53,7 +63,9 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 		custom:      reader.custom,
 		customBaked: reader.customBaked,
 	}
+	s.danglingText = reader.danglingText
 	s.resolveWriter = writer
+	s.resolveReader = reader
 	// decodeJSONResolved turns writer-shaped JSON into writer binary before
 	// the resolving decode. A writer carrying its own CustomType decoders
 	// would run them during that transform and then fail to re-encode the
@@ -61,21 +73,22 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	// trip; the reader's custom types still apply in the final decode. We key
 	// on customBaked rather than len(writer.custom): a cache-parsed writer
 	// whose customs match only inherited subtrees has an empty overlay while
-	// the inherited ser/deser still carry the conversions.
-	s.resolveWriterRaw = writer
+	// the inherited ser/deser still carry the conversions. We parse it on
+	// first use, since a SchemaCache writer's text may not parse on its own,
+	// and a binary decode never needs the view.
 	if writer.customBaked {
-		raw, err := Parse(writer.full, internalReparseNames)
-		if err != nil {
-			return nil, &causeError{"avro: building custom-free writer view for resolved JSON decode", err}
-		}
-		s.resolveWriterRaw = raw
+		s.resolveWriterRaw = sync.OnceValues(func() (*Schema, error) {
+			raw, err := Parse(writer.full, internalReparseNames)
+			if err != nil {
+				return nil, &causeError{"avro: building custom-free writer view for resolved JSON decode", err}
+			}
+			return raw, nil
+		})
 	}
 	// s.soe needs no assignment: the header is a function of the canonical
 	// form, which is the reader's, so s hashes the reader's header on first
-	// use. The writer's header is reached through s.resolveWriter, which
-	// DecodeSingleObject asks (acceptsWriterSOE). The payload after either
-	// fingerprint must be writer-shaped, since s.deser consumes writer bytes;
-	// use the reader schema directly for reader-shaped data.
+	// use. DecodeSingleObject decodes a message with that header through
+	// s.resolveReader, and a message with the writer's header through s.
 	return s, nil
 }
 
@@ -935,7 +948,7 @@ func (s *defaultChargeSink) merge(won *defaultChargeSink) {
 }
 
 func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
-	return encodeDefaultDepth(dst, val, node, 0, nil)
+	return encodeDefaultDepth(dst, val, node, 0, nil, false)
 }
 
 // encodeDefaultCharged is encodeDefault for the one caller that installs the
@@ -943,7 +956,14 @@ func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
 // the payload nests and the producer-compliance verdict for it.
 func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error) {
 	var sink defaultChargeSink
-	b, err := encodeDefaultDepth(nil, val, node, 0, &sink)
+	b, err := encodeDefaultDepth(nil, val, node, 0, &sink, false)
+	if err != nil || sink.err != nil {
+		// Which key of a map fails first, or gets the verdict, depends on
+		// map order, so we encode again in key order and report what that
+		// order meets.
+		sink = defaultChargeSink{}
+		b, err = encodeDefaultDepth(nil, val, node, 0, &sink, true)
+	}
 	return b, sink.nest, sink.err, err
 }
 
@@ -952,8 +972,8 @@ func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error)
 // with no finite encoding, because a required field recurses into its own
 // type (record R{ R self = {} }), would otherwise recurse forever; the wire
 // codec's maxDepth turns that into an errTooDeep parse error, and a finite
-// default nests far below it.
-func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink) ([]byte, error) {
+// default nests far below it. `sorted` has a map encode in key order.
+func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink, sorted bool) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
 	}
@@ -1049,7 +1069,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		dst = appendVarlong(dst, int64(len(arr)))
 		bodyStart := len(dst)
 		for _, item := range arr {
-			dst, err = encodeDefaultDepth(dst, item, node.items, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, item, node.items, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1068,10 +1088,10 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 			return appendVarlong(dst, 0), nil
 		}
 		dst = appendVarlong(dst, int64(len(m)))
-		for k, v := range m {
+		for k, v := range mapEntries(m, sorted) {
 			dst = appendVarlong(dst, int64(len(k)))
 			dst = append(dst, k...)
-			dst, err = encodeDefaultDepth(dst, v, node.values, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, v, node.values, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1091,7 +1111,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 				}
 				fval = f.defaultVal
 			}
-			dst, err = encodeDefaultDepth(dst, fval, f.node, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, fval, f.node, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1118,7 +1138,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 			// not that the branch rejects the value, can never move the
 			// branch index.
 			var attemptSink defaultChargeSink
-			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink); err == nil {
+			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink, sorted); err == nil {
 				sink.merge(&attemptSink)
 				return encoded, nil
 			}

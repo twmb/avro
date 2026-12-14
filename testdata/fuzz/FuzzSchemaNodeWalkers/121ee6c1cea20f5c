@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('\t')
+uint64(37)
+[]byte("0\xff\x84x0\x87\xaf0x\x9611 0\x9d\xe600\xef")

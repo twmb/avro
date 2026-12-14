@@ -4658,66 +4658,55 @@ func TestRegression_TimestampMillisMicrosUnsafeOverflow(t *testing.T) {
 // n*10+d can wrap mod 2^64 to a value still ≥ prev. The 20-digit family
 // 2049638230412172402d (d ∈ 0..9) probes that boundary. Java's
 // JsonParser.getLongValue throws InputCoercionException; goavro's ParseInt rejects.
+// A mantissa past int64 with a fraction or exponent can still be an int64, and
+// must parse as one.
 func TestMatrix_DecodeJSONLongOverflowGap(t *testing.T) {
-	t.Run("bare long exceeding MaxInt64", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`20496382304121724020`), &got); err == nil {
-			t.Errorf("expected overflow error; got value=%d", got)
-		}
-	})
-	t.Run("long inside record", func(t *testing.T) {
-		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`)
-		type rec struct {
-			X int64 `avro:"x"`
-		}
-		var r rec
-		if err := s.DecodeJSON([]byte(`{"x":20496382304121724020}`), &r); err == nil {
-			t.Errorf("expected overflow error; got X=%d", r.X)
-		}
-	})
-	t.Run("negative below MinInt64", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`-20496382304121724020`), &got); err == nil {
-			t.Errorf("expected overflow error; got value=%d", got)
-		}
-	})
-	// MaxInt64 / MinInt64 themselves must still parse exactly.
-	t.Run("MaxInt64 boundary", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`9223372036854775807`), &got); err != nil {
-			t.Fatalf("MaxInt64 should parse: %v", err)
-		}
-		if got != 9223372036854775807 {
-			t.Errorf("got %d, want MaxInt64", got)
-		}
-	})
-	t.Run("MinInt64 boundary", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`-9223372036854775808`), &got); err != nil {
-			t.Fatalf("MinInt64 should parse: %v", err)
-		}
-		if got != -9223372036854775808 {
-			t.Errorf("got %d, want MinInt64", got)
-		}
-	})
-	t.Run("MaxInt64 + 1 rejected", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`9223372036854775808`), &got); err == nil {
-			t.Errorf("MaxInt64+1 should be rejected; got %d", got)
-		}
-	})
-	t.Run("MinInt64 - 1 rejected", func(t *testing.T) {
-		s := MustParse(`"long"`)
-		var got int64
-		if err := s.DecodeJSON([]byte(`-9223372036854775809`), &got); err == nil {
-			t.Errorf("MinInt64-1 should be rejected; got %d", got)
-		}
-	})
+	long := MustParse(`"long"`)
+	rec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`)
+	type recT struct {
+		X int64 `avro:"x"`
+	}
+	for _, tc := range []struct {
+		name    string
+		lit     string
+		want    int64
+		wantErr bool
+	}{
+		{"long exceeding MaxInt64", `20496382304121724020`, 0, true},
+		{"negative below MinInt64", `-20496382304121724020`, 0, true},
+		{"MaxInt64 boundary", `9223372036854775807`, math.MaxInt64, false},
+		{"MinInt64 boundary", `-9223372036854775808`, math.MinInt64, false},
+		{"MaxInt64 + 1 rejected", `9223372036854775808`, 0, true},
+		{"MinInt64 - 1 rejected", `-9223372036854775809`, 0, true},
+		{"20-digit mantissa, exponent", `10000000000000000000e-1`, 1e18, false},
+		{"21-digit mantissa, exponent", `100000000000000000000e-2`, 1e18, false},
+		{"20-digit mantissa, fraction and exponent", `10000000000000000000.0e-1`, 1e18, false},
+		{"20-digit mantissa, fraction", `10000000000000000000.0`, 0, true},
+		{"MaxInt64 from 20-digit mantissa", `92233720368547758070e-1`, math.MaxInt64, false},
+		{"MinInt64 from 20-digit mantissa", `-92233720368547758080e-1`, math.MinInt64, false},
+		{"MaxInt64 + 1 from 20-digit mantissa", `92233720368547758080e-1`, 0, true},
+		{"non-integral from 20-digit mantissa", `10000000000000000001e-1`, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(path string, got int64, err error) {
+				t.Helper()
+				switch {
+				case tc.wantErr && err == nil:
+					t.Errorf("%s: expected an error; got %d", path, got)
+				case !tc.wantErr && err != nil:
+					t.Errorf("%s: %v", path, err)
+				case !tc.wantErr && got != tc.want:
+					t.Errorf("%s: got %d, want %d", path, got, tc.want)
+				}
+			}
+			var got int64
+			err := long.DecodeJSON([]byte(tc.lit), &got)
+			check("long", got, err)
+			var r recT
+			err = rec.DecodeJSON([]byte(`{"x":`+tc.lit+`}`), &r)
+			check("record", r.X, err)
+		})
+	}
 }
 
 // TestRegression_DecodeJSONCustomDecoderConcurrentRace locks in that
@@ -9536,6 +9525,7 @@ func typedPackageFiles(t *testing.T) (*token.FileSet, []*ast.File, *types.Packag
 // It reds in both directions: a new site that feeds a decode some other buffer
 // fails here, and a row whose site has vanished fails too.
 func TestInvariant_ForeignBufferDecodeSitesAreRowed(t *testing.T) {
+	t.Parallel()
 	fset, files, pkg, info := typedPackageFiles(t)
 	sigOf := func(name string) *types.Signature {
 		o := pkg.Scope().Lookup(name)

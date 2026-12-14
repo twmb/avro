@@ -2,6 +2,7 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -83,6 +84,18 @@ func TestSchemaForTypeAliasErrors(t *testing.T) {
 		}
 		if _, err := SchemaFor[R](); err == nil {
 			t.Fatal("expected error: nullable array of int has no named type")
+		}
+	})
+
+	// No field defines the top record, so a field can only reference it.
+	t.Run("top record self-reference", func(t *testing.T) {
+		type R struct {
+			Next *R `avro:"next,type-alias=old_r"`
+		}
+		_, err := SchemaFor[R](WithNamespace("b"))
+		want := `avro: field "next": type-alias on field "next" has no effect: the field references type "b.R"; put the type-alias on the field that defines the type (the top record takes no type-alias from a field)`
+		if err == nil || err.Error() != want {
+			t.Fatalf("got %v, want %s", err, want)
 		}
 	})
 }
@@ -251,6 +264,36 @@ func TestSchemaForWithName(t *testing.T) {
 	writer := mustParse(t, `{"type":"record","name":"User","namespace":"com.example","fields":[{"name":"name","type":"string"}]}`)
 	if err := CheckCompatibility(writer, s); err != nil {
 		t.Fatalf("schemas should be compatible: %v", err)
+	}
+
+	// String writes WithNamespace's namespace on records, and a Hash inherits
+	// the namespace of the record around it. A CustomType's null-namespace type
+	// inherits a dotted name's namespace, and keeps the null one under
+	// WithNamespace.
+	type Hash [4]byte
+	type In struct {
+		H Hash `avro:"h"`
+	}
+	type Cust struct{}
+	type Top struct {
+		A In   `avro:"a"`
+		B In   `avro:"b"`
+		H Hash `avro:"h"`
+		C Cust `avro:"c"`
+	}
+	ct := CustomType{GoType: reflect.TypeFor[Cust](), Schema: &SchemaNode{Type: "fixed", Name: "C", Size: 2}}
+	for _, c := range []struct {
+		want string
+		opts []SchemaOpt
+	}{
+		{`{"fields":[{"name":"a","type":{"fields":[{"name":"h","type":{"name":"Hash","size":4,"type":"fixed"}}],"name":"In","type":"record"}},{"name":"b","type":"In"},{"name":"h","type":"Hash"},{"name":"c","type":{"name":"C","size":2,"type":"fixed"}}],"name":"Top","type":"record"}`, nil},
+		{`{"fields":[{"name":"a","type":{"fields":[{"name":"h","type":{"name":"Hash","size":4,"type":"fixed"}}],"name":"In","namespace":"n","type":"record"}},{"name":"b","type":"n.In"},{"name":"h","type":"n.Hash"},{"name":"c","type":{"name":"C","namespace":"","size":2,"type":"fixed"}}],"name":"Top","namespace":"n","type":"record"}`, []SchemaOpt{WithNamespace("n")}},
+		{`{"fields":[{"name":"a","type":{"fields":[{"name":"h","type":{"name":"Hash","size":4,"type":"fixed"}}],"name":"In","type":"record"}},{"name":"b","type":"d.In"},{"name":"h","type":"d.Hash"},{"name":"c","type":{"name":"C","size":2,"type":"fixed"}}],"name":"d.T","type":"record"}`, []SchemaOpt{WithName("d.T")}},
+		{`{"fields":[{"name":"a","type":{"fields":[{"name":"h","type":{"name":"Hash","size":4,"type":"fixed"}}],"name":"In","namespace":"n","type":"record"}},{"name":"b","type":"n.In"},{"name":"h","type":"n.Hash"},{"name":"c","type":{"name":"C","namespace":"","size":2,"type":"fixed"}}],"name":"d.T","type":"record"}`, []SchemaOpt{WithName("d.T"), WithNamespace("n")}},
+	} {
+		if got := mustSchemaFor[Top](t, append(c.opts, ct)...).String(); got != c.want {
+			t.Errorf("got  %s\nwant %s", got, c.want)
+		}
 	}
 }
 
@@ -428,6 +471,42 @@ func TestSchemaForErrors(t *testing.T) {
 		} {
 			if c.err == nil || c.err.Error() != c.want {
 				t.Errorf("got %v, want %s", c.err, c.want)
+			}
+		}
+	})
+
+	// A generic type's name, such as "rtBox[int32]", is no valid Avro name.
+	// WithName names the top type, and a CustomType a nested one; a generic
+	// struct we flatten needs no name, and WithLaxNames decides on one itself.
+	t.Run("generic types", func(t *testing.T) {
+		type nested struct{ A rtBox[int32] }
+		type nestedPkg struct{ A rtBox[rtRecord] }
+		type nestedFixed struct{ A rtBoxFixed[int] }
+		type embedded struct {
+			rtBox[int32]
+		}
+		box := CustomType{GoType: reflect.TypeFor[rtBox[int32]](), Schema: &SchemaNode{Type: "record", Name: "Box",
+			Fields: []SchemaField{{Name: "V", Type: SchemaNode{Type: "int"}}}}}
+		errOf := func(_ *Schema, err error) error { return err }
+		for _, c := range []struct {
+			err  error
+			want string
+		}{
+			{errOf(SchemaFor[rtBox[int32]]()), "avro: SchemaFor: the generic type avro.rtBox[int32] has no valid Avro name; name the record with WithName"},
+			{errOf(SchemaFor[nested]()), `avro: field "A": the generic type avro.rtBox[int32] has no valid Avro name; register a CustomType with a Schema for it`},
+			{errOf(SchemaFor[nestedPkg]()), `avro: field "A": the generic type avro.rtBox[github.com/twmb/avro.rtRecord] has no valid Avro name; register a CustomType with a Schema for it`},
+			{errOf(SchemaFor[nestedFixed]()), `avro: field "A": the generic type avro.rtBoxFixed[int] has no valid Avro name; register a CustomType with a Schema for it`},
+			{errOf(SchemaFor[rtBox[int32]](WithName("Box"))), ""},
+			{errOf(SchemaFor[rtBoxList[int32]](WithName("List"))), ""},
+			{errOf(SchemaFor[nested](box)), ""},
+			{errOf(SchemaFor[embedded]()), ""},
+			{errOf(SchemaFor[rtBox[int32]](WithLaxNames(nil))), ""},
+			{errOf(SchemaFor[nested](WithLaxNames(nil))), ""},
+			{errOf(SchemaFor[nestedFixed](WithLaxNames(nil))), ""},
+			{errOf(SchemaFor[nested](WithLaxNames(JavaNaming))), `invalid record field: invalid record name "rtBox[int32]": ` + JavaNaming("rtBox[int32]").Error()},
+		} {
+			if c.want == "" && c.err != nil || c.want != "" && (c.err == nil || c.err.Error() != c.want) {
+				t.Errorf("got %v, want %q", c.err, c.want)
 			}
 		}
 	})
@@ -1240,7 +1319,7 @@ func TestMatrix_CyclicGoTypeBoundedAtEveryEntryPoint(t *testing.T) {
 			fields := []reflect.StructField{{Name: "F", Type: ft, Tag: `avro:"f"`}}
 			st := reflect.StructOf(fields)
 			seen := make(map[reflect.Type]seenForm)
-			_, err := inferRecord(st, "Top", "", seen, nil, make(appliedTypeAliases))
+			_, err := inferRecord(st, "Top", schemaOpts{}, seen, nil, make(appliedTypeAliases), nil)
 			return err
 		}},
 		{"custom-decode", false, func(ft reflect.Type) error {
@@ -1366,19 +1445,26 @@ func TestSchemaForRecursiveStructStillBuilds(t *testing.T) {
 		Val  int32       `avro:"val"`
 		Next *LinkedNode `avro:"next"`
 	}
-	s, err := SchemaFor[LinkedNode]()
-	if err != nil {
-		t.Fatalf("recursive struct must build: %v", err)
-	}
-	in := &LinkedNode{Val: 1, Next: &LinkedNode{Val: 2}}
-	b, err := s.Encode(in)
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-	var got LinkedNode
-	mustDecode(t, s, b, &got)
-	if got.Val != 1 || got.Next == nil || got.Next.Val != 2 {
-		t.Fatalf("round-trip mismatch: %+v", got)
+	for _, opts := range [][]SchemaOpt{
+		nil,
+		{WithNamespace("c")},
+		{WithName("a.B")},
+		{WithName("a.B"), WithNamespace("c")},
+	} {
+		s, err := SchemaFor[LinkedNode](opts...)
+		if err != nil {
+			t.Fatalf("recursive struct must build with %v: %v", opts, err)
+		}
+		in := &LinkedNode{Val: 1, Next: &LinkedNode{Val: 2}}
+		b, err := s.Encode(in)
+		if err != nil {
+			t.Fatalf("encode: %v", err)
+		}
+		var got LinkedNode
+		mustDecode(t, s, b, &got)
+		if got.Val != 1 || got.Next == nil || got.Next.Val != 2 {
+			t.Fatalf("round-trip mismatch: %+v", got)
+		}
 	}
 }
 
@@ -1489,6 +1575,7 @@ func TestRegression_SchemaForLeavesCallerSchemaStorageUnmutated(t *testing.T) {
 // nodes axis (emitted node count), and the unnamed-cycle detection. A modest
 // schema stays well under every budget, the success control.
 func TestMatrix_SchemaForCustomSchemaBudgetAxes(t *testing.T) {
+	t.Parallel()
 	build := func(node *SchemaNode) error {
 		ct := CustomType{GoType: reflect.TypeFor[scopePinMoney](), Schema: node}
 		_, err := SchemaFor[scopePinOneField](ct)
@@ -1872,58 +1959,125 @@ func TestMatrix_SchemaForStrayStructuralKey(t *testing.T) {
 	}
 }
 
+// Go types for TestMatrix_TypeAliasAliasOwnership: a record, a fixed, and a
+// record whose own field references it with a type-alias.
+type (
+	aliasRec struct{ A int32 }
+	aliasFix [2]byte
+
+	aliasNode struct {
+		V    int32
+		Next *aliasNode `avro:"next,type-alias=Extra"`
+	}
+	aliasNodeOther struct {
+		V    int32
+		Next *aliasNodeOther `avro:"next,type-alias=Other"`
+	}
+)
+
 // TestMatrix_TypeAliasAliasOwnership drives a type-alias'd field through every
 // named kind whose CustomType.Schema carries caller []string inputs (type
-// aliases; enum symbols; record field aliases), at both build scopes. The
-// harness plants a sentinel past the length of every such slice, so any append
-// we make into caller-owned backing memory, rather than into our own copy,
-// fails the cell. The composed type must still carry the declared aliases plus
-// the tag alias.
+// aliases; enum symbols; record field aliases), and through a Go struct, a Go
+// [N]byte, and avro.Duration, at each build scope. The type occurs on one
+// field, on two fields with the tag on both, on the first, or on the second,
+// with different tags on the two, or as a tagged reference from inside
+// itself. The harness plants a sentinel past the length of every caller
+// slice, so any append we make into caller-owned backing memory, rather than
+// into our own copy, fails the cell. The composed type must carry the
+// declared aliases plus the tag alias, once. A tag on a later field only is
+// an error, as are two different tags.
 func TestMatrix_TypeAliasAliasOwnership(t *testing.T) {
-	for _, kind := range []string{"fixed", "enum", "record"} {
-		for _, ns := range []string{"", "b"} {
-			name := kind
-			if ns != "" {
-				name += "/ns"
+	primary := reflect.TypeFor[scopeMatrixPrimary]()
+	occurrences := []string{"one", "both", "first", "second", "conflict", "self", "self-untagged", "self-conflict"}
+	for _, kind := range []string{"fixed", "enum", "record", "go-struct", "go-fixed", "duration"} {
+		for _, sc := range scopeAxis() {
+			for _, occ := range occurrences {
+				if strings.HasPrefix(occ, "self") && kind != "go-struct" {
+					continue
+				}
+				t.Run(kind+"/"+sc.label+"/"+occ, func(t *testing.T) {
+					var customs []CustomType
+					var declared []string
+					typ := primary
+					var short string
+					switch kind {
+					case "fixed":
+						declared, short = []string{"OldF"}, "FX"
+						customs = []CustomType{{GoType: primary, Schema: &SchemaNode{Type: "fixed", Name: short, Size: 2,
+							Aliases: []string{"OldF"}}}}
+					case "enum":
+						declared, short = []string{"OldE"}, "EN"
+						customs = []CustomType{{GoType: primary, Schema: &SchemaNode{Type: "enum", Name: short, Symbols: []string{"A"},
+							Aliases: []string{"OldE"}}}}
+					case "record":
+						declared, short = []string{"OldR"}, "RC"
+						customs = []CustomType{{GoType: primary, Schema: &SchemaNode{Type: "record", Name: short,
+							Aliases: []string{"OldR"},
+							Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "int"},
+								Aliases: []string{"olda"}}}}}}
+					case "go-struct":
+						typ, short = reflect.TypeFor[aliasRec](), "aliasRec"
+					case "go-fixed":
+						typ, short = reflect.TypeFor[aliasFix](), "aliasFix"
+					case "duration":
+						typ, short = avroDurationType, "duration"
+					}
+					// A null-namespace type cannot occur twice under
+					// WithNamespace, so a custom on two fields there takes one.
+					if len(customs) > 0 && occ != "one" && sc.ns != "" {
+						customs[0].Schema.Namespace = "q"
+					}
+					tagged := func(name, alias string) reflect.StructField {
+						return reflect.StructField{Name: name, Type: typ, Tag: reflect.StructTag(`avro:",type-alias=` + alias + `"`)}
+					}
+					plain := reflect.StructField{Name: "F2", Type: typ}
+					var fields []reflect.StructField
+					var wantErr string
+					switch occ {
+					case "one":
+						fields = []reflect.StructField{tagged("F1", "Extra")}
+					case "both":
+						fields = []reflect.StructField{tagged("F1", "Extra"), tagged("F2", "Extra")}
+					case "first":
+						fields = []reflect.StructField{tagged("F1", "Extra"), plain}
+					case "second":
+						plain.Name = "F1"
+						fields = []reflect.StructField{plain, tagged("F2", "Extra")}
+						wantErr = `type-alias on field "F2" has no effect`
+					case "conflict":
+						fields = []reflect.StructField{tagged("F1", "Extra"), tagged("F2", "Other")}
+						wantErr = `type-alias on field "F2" conflicts`
+					case "self":
+						short = "aliasNode"
+						fields = []reflect.StructField{{Name: "F1", Type: reflect.TypeFor[*aliasNode](), Tag: `avro:",type-alias=Extra"`}}
+					case "self-untagged":
+						fields = []reflect.StructField{{Name: "F1", Type: reflect.TypeFor[*aliasNode]()}}
+						full := "aliasNode"
+						if sc.inner() != "" {
+							full = sc.inner() + "." + full
+						}
+						wantErr = `type-alias on field "next" has no effect: the field references type "` + full +
+							`"; put the type-alias on the field that defines the type (the top record takes no type-alias from a field)`
+					case "self-conflict":
+						fields = []reflect.StructField{{Name: "F1", Type: reflect.TypeFor[*aliasNodeOther](), Tag: `avro:",type-alias=Extra"`}}
+						wantErr = `type-alias on field "next" conflicts`
+					}
+					s, err := schemaForScopeCell(t, fields, sc.ns, customs, sc.opts()...)
+					if wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), wantErr) {
+							t.Fatalf("got error %v, want %q", err, wantErr)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatalf("build failed: %v", err)
+					}
+					want := append(declared, "Extra")
+					if got := findNodeAliases(*s.Root(), short); !reflect.DeepEqual(got, want) {
+						t.Errorf("composed aliases = %#v, want %v: %s", got, want, s)
+					}
+				})
 			}
-			t.Run(name, func(t *testing.T) {
-				var node *SchemaNode
-				var declared string
-				switch kind {
-				case "fixed":
-					declared = "OldF"
-					node = &SchemaNode{Type: "fixed", Name: "FX", Size: 2,
-						Aliases: []string{declared}}
-				case "enum":
-					declared = "OldE"
-					node = &SchemaNode{Type: "enum", Name: "EN", Symbols: []string{"A"},
-						Aliases: []string{declared}}
-				case "record":
-					declared = "OldR"
-					node = &SchemaNode{Type: "record", Name: "RC",
-						Aliases: []string{declared},
-						Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "int"},
-							Aliases: []string{"olda"}}}}
-				}
-				customs := []CustomType{{GoType: reflect.TypeFor[scopeMatrixPrimary](), Schema: node}}
-				fields := []reflect.StructField{{
-					Name: "F1",
-					Type: reflect.TypeFor[scopeMatrixPrimary](),
-					Tag:  `avro:",type-alias=Extra"`,
-				}}
-				s, err := schemaForScopeCell(t, fields, ns, customs)
-				if err != nil {
-					t.Fatalf("build failed: %v", err)
-				}
-				var root map[string]any
-				if err := json.Unmarshal([]byte(s.String()), &root); err != nil {
-					t.Fatalf("composed text: %v", err)
-				}
-				typ := root["fields"].([]any)[0].(map[string]any)["type"].(map[string]any)
-				if got := typ["aliases"]; !reflect.DeepEqual(got, []any{declared, "Extra"}) {
-					t.Errorf("composed aliases = %#v, want [%s Extra]", got, declared)
-				}
-			})
 		}
 	}
 }
@@ -1962,6 +2116,14 @@ func TestMatrix_TypeAliasAliasOwnership(t *testing.T) {
 //	          both, over string / []byte / non-string(struct) base kinds
 //	logical : one whose required underlying matches the leaf (date-on-int,
 //	          uuid-on-[16]byte) and one whose underlying is wrong (uuid-on-int)
+//
+// For the tags none, name, type-alias, uuid, and default, it also crosses a
+// layout axis (one field; two fields of the type with the tag; two with the
+// tag on the first only) with an options axis (WithNamespace, a dotted
+// WithName, both). Leaves include CustomTypes with hooks, and names we never
+// make from a Go type. A schema that builds must also name each named type as
+// we infer it, and re-parse from its String to the same canonical form, and
+// two fields must build if each builds alone.
 //
 // Reconciliation, not duplication. We reuse schemaForType (the reflect.Type
 // replica of SchemaFor, pinned byte-identical by
@@ -2049,12 +2211,93 @@ type rtLinked struct {
 	Next *rtLinked `avro:"next"`
 }
 
+// Names we never make from a Go type: a generic struct, whose name has
+// brackets and package paths; a [N]byte named after a primitive, which only a
+// namespace makes a valid fixed name; and two distinct Go types of one name,
+// each the twin of the other.
+type (
+	rtBox[T any]      struct{ V T }
+	rtBoxList[T any]  struct{ Next *rtBoxList[T] }
+	rtBoxFixed[T any] [4]byte
+)
+
+var rtPrimNamedFixed = func() reflect.Type {
+	type bytes [4]byte
+	return reflect.TypeFor[bytes]()
+}()
+
+type (
+	rtSameRec struct {
+		A int32 `avro:"a"`
+	}
+	rtSameFix [4]byte
+)
+
+var (
+	rtSameRecTwin = func() reflect.Type {
+		type rtSameRec struct {
+			A int32 `avro:"a"`
+		}
+		return reflect.TypeFor[rtSameRec]()
+	}()
+	rtSameFixTwin = func() reflect.Type {
+		type rtSameFix [4]byte
+		return reflect.TypeFor[rtSameFix]()
+	}()
+)
+
+// The CustomType leaves: a NewCustomType to a long, a fixed in the null
+// namespace, and a record in namespace "q", each with hooks. A logical type
+// keeps each CustomType on its own nodes.
+type (
+	rtCustomPrim   struct{ V int64 }
+	rtCustomFixed  struct{ V [2]byte }
+	rtCustomRecord struct{ V int32 }
+)
+
+func rtCustomPrimType() CustomType {
+	return NewCustomType("rt-prim",
+		func(v rtCustomPrim, _ *SchemaNode) (int64, error) { return v.V, nil },
+		func(v int64, _ *SchemaNode) (rtCustomPrim, error) { return rtCustomPrim{v}, nil })
+}
+
+func rtCustomFixedType() CustomType {
+	return CustomType{
+		GoType:      reflect.TypeFor[rtCustomFixed](),
+		AvroType:    "fixed",
+		LogicalType: "rt-fix",
+		Schema:      &SchemaNode{Type: "fixed", Name: "RTF", Size: 2, LogicalType: "rt-fix"},
+		Encode:      func(v any, _ *SchemaNode) (any, error) { b := v.(rtCustomFixed).V; return b[:], nil },
+		Decode:      func(v any, _ *SchemaNode) (any, error) { return rtCustomFixed{[2]byte(v.([]byte))}, nil },
+	}
+}
+
+func rtCustomRecordType() CustomType {
+	return CustomType{
+		GoType:      reflect.TypeFor[rtCustomRecord](),
+		AvroType:    "record",
+		LogicalType: "rt-rec",
+		Schema: &SchemaNode{Type: "record", Name: "RTR", Namespace: "q", LogicalType: "rt-rec",
+			Fields: []SchemaField{{Name: "n", Type: SchemaNode{Type: "int"}}}},
+		Encode: func(v any, _ *SchemaNode) (any, error) { return map[string]any{"n": v.(rtCustomRecord).V}, nil },
+		Decode: func(v any, _ *SchemaNode) (any, error) { return rtCustomRecord{v.(map[string]any)["n"].(int32)}, nil },
+	}
+}
+
 // ---- leaf specs ------------------------------------------------------------
 
+// rtLeaf is one leaf type. twin, when set, is the type of the second field in
+// a two-field layout; otherwise the second field has the leaf's type too.
+// customs are the CustomTypes the leaf needs, and nullNS reports that one of
+// them defines a null-namespace type, which two fields cannot share under a
+// namespace.
 type rtLeaf struct {
 	typ      reflect.Type
 	label    string
 	faithful bool // round-trip preserves the value under reflect.DeepEqual
+	twin     reflect.Type
+	customs  []CustomType
+	nullNS   bool
 }
 
 func rtLeaves() []rtLeaf {
@@ -2115,6 +2358,15 @@ func rtLeaves() []rtLeaf {
 		leaf(reflect.TypeFor[rtLinked](), false),
 		// an interface leaf -> unsupported -> clean reject on every shape.
 		leaf(reflect.TypeFor[any](), false),
+		// names we never make from a Go type
+		leaf(reflect.TypeFor[rtBox[int32]](), false),
+		leaf(rtPrimNamedFixed, true),
+		{typ: reflect.TypeFor[rtSameRec](), label: "rtSameRec+twin", faithful: true, twin: rtSameRecTwin},
+		{typ: reflect.TypeFor[rtSameFix](), label: "rtSameFix+twin", faithful: true, twin: rtSameFixTwin},
+		// CustomType leaves
+		{typ: reflect.TypeFor[rtCustomPrim](), label: "custom-prim", faithful: true, customs: []CustomType{rtCustomPrimType()}},
+		{typ: reflect.TypeFor[rtCustomFixed](), label: "custom-null-fixed", faithful: true, customs: []CustomType{rtCustomFixedType()}, nullNS: true},
+		{typ: reflect.TypeFor[rtCustomRecord](), label: "custom-q-record", faithful: true, customs: []CustomType{rtCustomRecordType()}},
 	}
 }
 
@@ -2201,15 +2453,64 @@ func rtTags() []rtTag {
 
 type rtDivergence struct {
 	label  string
-	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-faithful"
+	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-faithful" | "fullname" | "reparse" | "verdict"
 	detail string
+}
+
+// rtOptsAxis is the options axis. WithName is always set, since a StructOf
+// type has no name.
+func rtOptsAxis() []scopeOpt {
+	return []scopeOpt{
+		{"none", "", "RT"},
+		{"ns", "b", "RT"},
+		{"dotted", "", "a.RT"},
+		{"dotted+ns", "b", "a.RT"},
+	}
+}
+
+func rtSchemaOpts(o scopeOpt, customs []CustomType) []SchemaOpt {
+	opts := o.opts()
+	for _, ct := range customs {
+		opts = append(opts, ct)
+	}
+	return opts
+}
+
+// rtLayouts is the layout axis: one field F; F and G with the same tag; F
+// with the tag and G without one.
+var rtLayouts = []string{"one", "both", "first"}
+
+// rtFields returns the cell's fields for a layout. G has type twin and the
+// Avro name "g" where F's tag names "f".
+func rtFields(ft, twin reflect.Type, tag, layout string) []reflect.StructField {
+	fields := []reflect.StructField{{Name: "F", Type: ft, Tag: reflect.StructTag(tag)}}
+	switch layout {
+	case "both":
+		gtag := strings.Replace(tag, `avro:"f`, `avro:"g`, 1)
+		fields = append(fields, reflect.StructField{Name: "G", Type: twin, Tag: reflect.StructTag(gtag)})
+	case "first":
+		fields = append(fields, reflect.StructField{Name: "G", Type: twin})
+	}
+	return fields
+}
+
+// rtCell is one generated struct and the options SchemaFor builds it with.
+type rtCell struct {
+	label    string
+	fields   []reflect.StructField
+	opts     scopeOpt
+	customs  []CustomType
+	faithful bool
 }
 
 // rtRunCell applies the round-trip-or-clean-reject oracle to one cell. It never
 // fails the test directly. It returns at most one divergence, so the caller can
 // tally the whole landscape and report it together. Otherwise a single broken
-// axis would spam thousands of Fatalf lines.
-func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) (built bool, div *rtDivergence) {
+// axis would spam thousands of Fatalf lines. A schema that builds must also
+// name each type as rtCheckNames expects, and re-parse from its String to the
+// same canonical form.
+func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
+	label := c.label
 	defer func() {
 		if r := recover(); r != nil {
 			built = false
@@ -2217,8 +2518,8 @@ func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) 
 		}
 	}()
 
-	st := reflect.StructOf([]reflect.StructField{{Name: "F", Type: fieldType, Tag: reflect.StructTag(tag)}})
-	s, err := schemaForType(st, WithName("RT"))
+	st := reflect.StructOf(c.fields)
+	s, err := schemaForType(st, rtSchemaOpts(c.opts, c.customs)...)
 	if err != nil {
 		// (b) clean reject: a non-empty error and (via recover) no panic.
 		if strings.TrimSpace(err.Error()) == "" {
@@ -2226,10 +2527,18 @@ func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) 
 		}
 		return false, nil
 	}
+	if err := rtCheckNames(s, st, c.opts, c.customs); err != nil {
+		return true, &rtDivergence{label, "fullname", fmt.Sprintf("%v\n schema=%s", err, s)}
+	}
+	if p, err := Parse(s.String()); err != nil || !bytes.Equal(p.Canonical(), s.Canonical()) {
+		return true, &rtDivergence{label, "reparse", fmt.Sprintf("err=%v\n schema=%s", err, s)}
+	}
 
 	// (a) build accepted -> Encode of a value of this exact type must accept.
 	ptr := reflect.New(st)
-	ptr.Elem().Field(0).Set(sampleValue(fieldType))
+	for i, f := range c.fields {
+		ptr.Elem().Field(i).Set(sampleValue(f.Type))
+	}
 	wire, encErr := s.Encode(ptr.Interface())
 	if encErr != nil {
 		return true, &rtDivergence{label, "encode-rejects",
@@ -2247,9 +2556,9 @@ func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) 
 		return true, &rtDivergence{label, "typed-decode",
 			fmt.Sprintf("schema=%s\n decErr=%v", s, decErr)}
 	}
-	if faithful {
-		got := dst.Elem().Field(0).Interface()
-		want := ptr.Elem().Field(0).Interface()
+	if c.faithful {
+		got := dst.Elem().Interface()
+		want := ptr.Elem().Interface()
 		if !reflect.DeepEqual(got, want) {
 			return true, &rtDivergence{label, "faithful",
 				fmt.Sprintf("got=%#v want=%#v\n schema=%s", got, want, s)}
@@ -2276,15 +2585,142 @@ func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) 
 		return true, &rtDivergence{label, "json-typed-decode",
 			fmt.Sprintf("schema=%s\n json=%s\n jsonDecErr=%v", s, jwire, decErr)}
 	}
-	if faithful {
-		got := jdst.Elem().Field(0).Interface()
-		want := ptr.Elem().Field(0).Interface()
+	if c.faithful {
+		got := jdst.Elem().Interface()
+		want := ptr.Elem().Interface()
 		if !reflect.DeepEqual(got, want) {
 			return true, &rtDivergence{label, "json-faithful",
 				fmt.Sprintf("got=%#v want=%#v\n json=%s\n schema=%s", got, want, jwire, s)}
 		}
 	}
 	return true, nil
+}
+
+// rtCheckNames walks the parsed tree beside the Go fields, and checks that
+// each struct, [N]byte, and avro.Duration has a node of the kind we infer
+// for it, with its name in the namespace the options give it: WithNamespace's
+// for a struct, and the one the record around it passes down for the others. A
+// repeated [N]byte has its first name. A CustomType's GoType has the kind its
+// Schema declares, with the fullname that o gives it.
+func rtCheckNames(s *Schema, st reflect.Type, o scopeOpt, customs []CustomType) error {
+	if top := o.top(); s.node.kind != "record" || s.node.name != top {
+		return fmt.Errorf("top is %s %q, want record %q", s.node.kind, s.node.name, top)
+	}
+	w := rtNameWalk{o: o, ns: namespaceOf(o.top()), customs: customs, seen: make(map[*schemaNode]bool), fixed: make(map[reflect.Type]string)}
+	for i := range st.NumField() {
+		f := st.Field(i)
+		if strings.Contains(string(f.Tag), "inline") {
+			return nil // the fields are F's own
+		}
+		if i >= len(s.node.fields) {
+			return fmt.Errorf("field %s has no node", f.Name)
+		}
+		if err := w.check(f.Type, strings.Contains(string(f.Tag), ",uuid"), s.node.fields[i].node); err != nil {
+			return fmt.Errorf("field %s: %w", f.Name, err)
+		}
+	}
+	return nil
+}
+
+type rtNameWalk struct {
+	o       scopeOpt
+	ns      string // what the record around the node passes down
+	customs []CustomType
+	seen    map[*schemaNode]bool
+	fixed   map[reflect.Type]string // the name a [N]byte has in its last form
+}
+
+func (w *rtNameWalk) expect(n *schemaNode, kind, full string) error {
+	if n.kind != kind || n.name != full {
+		return fmt.Errorf("the node is %s %q, want %s %q", n.kind, n.name, kind, full)
+	}
+	return nil
+}
+
+// check checks the node n of Go type t. uuid reports a uuid tag, which reaches
+// t through pointers only.
+func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
+	if t.Kind() == reflect.Pointer {
+		// A pointer chain collapses to one ["null", T] union.
+		if n.kind != "union" {
+			return fmt.Errorf("%s has a node of kind %s, want a union", t, n.kind)
+		}
+		for t.Kind() == reflect.Pointer {
+			t = t.Elem()
+		}
+		n = n.branches[len(n.branches)-1]
+	}
+	for _, ct := range w.customs {
+		if ct.GoType != t {
+			continue
+		}
+		if ct.Schema == nil {
+			if n.kind != ct.AvroType {
+				return fmt.Errorf("%s has a node of kind %s, want %s", t, n.kind, ct.AvroType)
+			}
+			return nil
+		}
+		full := ct.Schema.Name
+		if ct.Schema.Namespace != "" && !strings.Contains(full, ".") {
+			full = ct.Schema.Namespace + "." + full
+		}
+		return w.expect(n, ct.Schema.Type, w.o.custom(full))
+	}
+	switch {
+	case t == avroDurationType:
+		return w.expect(n, "fixed", avroFullName(w.ns, "duration"))
+	case t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8:
+		name := t.Name()
+		switch {
+		case uuid && t.Len() == 16:
+			name = "uuid"
+		case name == "":
+			name = fmt.Sprintf("fixed_%d", t.Len())
+		}
+		if unqualified(w.fixed[t]) != name {
+			w.fixed[t] = avroFullName(w.ns, name)
+		}
+		return w.expect(n, "fixed", w.fixed[t])
+	case t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8:
+		return nil
+	case t.Kind() == reflect.Slice || t.Kind() == reflect.Array:
+		if n.kind != "array" {
+			return fmt.Errorf("%s has a node of kind %s, want an array", t, n.kind)
+		}
+		return w.check(t.Elem(), false, n.items)
+	case t.Kind() == reflect.Map:
+		if n.kind != "map" {
+			return fmt.Errorf("%s has a node of kind %s, want a map", t, n.kind)
+		}
+		return w.check(t.Elem(), false, n.values)
+	case t.Kind() == reflect.Struct && t != timeType && t != bigRatValueType &&
+		!implementsTextMarshaler(t) && !implementsTextUnmarshaler(t):
+		if err := w.expect(n, "record", avroFullName(cmp.Or(w.o.ns, w.ns), t.Name())); err != nil {
+			return err
+		}
+		if w.seen[n] {
+			return nil
+		}
+		w.seen[n] = true
+		defer func(ns string) { w.ns = ns }(w.ns)
+		w.ns = namespaceOf(n.name)
+		for i := range t.NumField() {
+			f := t.Field(i)
+			tag := f.Tag.Get("avro")
+			name, _, _ := strings.Cut(tag, ",")
+			if name == "" {
+				name = f.Name
+			}
+			idx, ok := n.fieldIdx[name]
+			if !ok {
+				return fmt.Errorf("%s has no field %q", n.name, name)
+			}
+			if err := w.check(f.Type, strings.Contains(tag, ",uuid"), n.fields[idx].node); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // shapePreservesFaithful reports whether wrapping a faithful leaf in this shape
@@ -2296,6 +2732,7 @@ func rtRunCell(label string, fieldType reflect.Type, tag string, faithful bool) 
 func shapePreservesFaithful(_ rtShape) bool { return true }
 
 func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
+	t.Parallel()
 	leaves := rtLeaves()
 	shapes := rtShapes()
 	tags := rtTags()
@@ -2306,25 +2743,58 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 		byKind                                 = map[string]int{}
 	)
 
+	// The layout and options axes cross only the tags that two fields of one
+	// type, or a namespace, can change the outcome of.
+	axisTags := map[string]bool{"none": true, "name": true, "type-alias": true, "uuid": true, "default": true}
+	buildsAlone := func(ft reflect.Type, tag string, o scopeOpt, customs []CustomType) bool {
+		st := reflect.StructOf([]reflect.StructField{{Name: "F", Type: ft, Tag: reflect.StructTag(tag)}})
+		_, err := schemaForType(st, rtSchemaOpts(o, customs)...)
+		return err == nil
+	}
 	for _, lf := range leaves {
 		for _, sh := range shapes {
 			ft := sh.wrap(lf.typ)
+			twin := ft
+			if lf.twin != nil {
+				twin = sh.wrap(lf.twin)
+			}
 			faithful := lf.faithful && shapePreservesFaithful(sh)
 			for _, tg := range tags {
-				cells++
-				label := fmt.Sprintf("leaf=%s shape=%s tag=%s", lf.label, sh.label, tg.label)
-				built, div := rtRunCell(label, ft, tg.tag, faithful)
-				if built {
-					builds++
-					if faithful {
-						faithfulChecks++
+				for _, o := range rtOptsAxis() {
+					for _, layout := range rtLayouts {
+						if (o.label != "none" || layout != "one") && !axisTags[tg.label] {
+							continue
+						}
+						cells++
+						label := fmt.Sprintf("leaf=%s shape=%s tag=%s opts=%s layout=%s", lf.label, sh.label, tg.label, o.label, layout)
+						built, div := rtRunCell(rtCell{label, rtFields(ft, twin, tg.tag, layout), o, lf.customs, faithful})
+						// A second field builds as it builds alone, except that
+						// two fields cannot share a null-namespace type under
+						// WithNamespace.
+						if div == nil && layout != "one" {
+							gtag := ""
+							if layout == "both" {
+								gtag = tg.tag
+							}
+							want := buildsAlone(ft, tg.tag, o, lf.customs) && buildsAlone(twin, gtag, o, lf.customs) &&
+								!(lf.nullNS && o.ns != "")
+							if built != want {
+								div = &rtDivergence{label, "verdict", fmt.Sprintf("built=%v, but each field alone builds=%v", built, want)}
+							}
+						}
+						if built {
+							builds++
+							if faithful {
+								faithfulChecks++
+							}
+						} else {
+							rejects++
+						}
+						if div != nil {
+							byKind[div.kind]++
+							divs = append(divs, *div)
+						}
 					}
-				} else {
-					rejects++
-				}
-				if div != nil {
-					byKind[div.kind]++
-					divs = append(divs, *div)
 				}
 			}
 		}
@@ -2987,9 +3457,8 @@ func TestRegression_SkipDirectiveGuardIsSchemaForScoped(t *testing.T) {
 // ---------- matrix_schemafor_exactcase_test.go ----------
 
 // TestMatrix_SchemaForReservedKeyExactCase pins that our composition walkers
-// (resolveNameScope, pinCustomSchemaScope, dedupNamedTypes,
-// normalizeSchemaScope) read reserved attribute keys the way the Parse they
-// feed does: by exact lowercase name only. A Props key differing from a
+// (pinCustomSchemaScope and dedupNamedTypes) read reserved attribute keys the
+// way the Parse they feed does: by exact lowercase name only. A Props key differing from a
 // reserved name only by letter case is an ordinary custom property. So the
 // walkers must neither key, descend, nor inject through it, and it must
 // survive composition verbatim.
@@ -3515,7 +3984,8 @@ type (
 // the tree they are given, so the boundary copy in renderCustomSchemaTree is
 // what keeps those writes off the caller's maps. The comparison runs whether
 // or not the build errors. extra carries SchemaOpts beyond the customs through
-// to the final Parse.
+// to the final Parse, and a WithName in extra names the record in place of
+// "Top", as in SchemaFor.
 func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace string, customs []CustomType, extra ...SchemaOpt) (*Schema, error) {
 	t.Helper()
 	// Every []string reachable from a cell's SchemaNode gets one sentinel element
@@ -3543,13 +4013,20 @@ func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace st
 			}
 		}
 	}()
+	name := "Top"
+	for _, o := range extra {
+		if n, ok := o.(withName); ok {
+			name = string(n)
+		}
+	}
 	st := reflect.StructOf(fields)
 	seen := make(map[reflect.Type]seenForm)
-	s, err := inferRecord(st, "Top", namespace, seen, customs, make(appliedTypeAliases))
+	o := schemaOpts{namespace: namespace, standIns: newStandIns()}
+	s, err := inferRecord(st, name, o, seen, customs, make(appliedTypeAliases), nil)
 	if err != nil {
 		return nil, err
 	}
-	s, err = dedupNamedTypes(s, make(map[string]string), "")
+	s, err = dedupNamedTypes(s, o.standIns)
 	if err != nil {
 		return nil, err
 	}
@@ -3863,6 +4340,60 @@ func assertScopeFullnames(t *testing.T, s *Schema, want []string) {
 	}
 }
 
+// scopeOpt is one build scope: WithNamespace's value, and WithName's, whose
+// dotted name's namespace the record's fields inherit. The record is "Top"
+// without WithName.
+type scopeOpt struct{ label, ns, name string }
+
+func scopeAxis() []scopeOpt {
+	return []scopeOpt{
+		{`ns=""`, "", ""},
+		{`ns="b"`, "b", ""},
+		{"WithName a.Top", "", "a.Top"},
+	}
+}
+
+func (s scopeOpt) opts() []SchemaOpt {
+	var opts []SchemaOpt
+	if s.name != "" {
+		opts = append(opts, WithName(s.name))
+	}
+	if s.ns != "" {
+		opts = append(opts, WithNamespace(s.ns))
+	}
+	return opts
+}
+
+// top returns the record's fullname.
+func (s scopeOpt) top() string {
+	name := s.name
+	if name == "" {
+		name = "Top"
+	}
+	if strings.Contains(name, ".") || s.ns == "" {
+		return name
+	}
+	return s.ns + "." + name
+}
+
+// custom returns the fullname that a CustomType's type full takes: a
+// null-namespace type keeps the null namespace under WithNamespace, and under
+// a dotted WithName alone it inherits the name's.
+func (s scopeOpt) custom(full string) string {
+	if s.ns != "" {
+		return full
+	}
+	return avroFullName(s.inner(), full)
+}
+
+// inner returns the namespace the types we infer for the fields take.
+func (s scopeOpt) inner() string {
+	if i := strings.LastIndex(s.name, "."); i >= 0 && s.ns == "" {
+		return s.name[:i]
+	}
+	return s.ns
+}
+
 func scopeCellFields(occurrences int, goType reflect.Type) []reflect.StructField {
 	fields := []reflect.StructField{{Name: "F1", Type: goType}}
 	if occurrences == 2 {
@@ -3886,21 +4417,21 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 	for _, spelling := range []string{"split", "dotted", "nullns"} {
 		for _, ks := range kindShapes {
 			for _, occurrences := range []int{1, 2} {
-				for _, ns := range []string{"", "b"} {
-					name := fmt.Sprintf("%s/%s_%s/occ%d/ns=%q", spelling, ks.kind, ks.shape, occurrences, ns)
+				for _, sc := range scopeAxis() {
+					name := fmt.Sprintf("%s/%s_%s/occ%d/%s", spelling, ks.kind, ks.shape, occurrences, sc.label)
 					t.Run(name, func(t *testing.T) {
 						node, fullnames := buildScopeCustomNode(t, spelling, ks.kind, ks.shape)
 						ct := CustomType{GoType: primary, Schema: node}
-						s, err := schemaForScopeCell(t, scopeCellFields(occurrences, primary), ns, []CustomType{ct})
+						s, err := schemaForScopeCell(t, scopeCellFields(occurrences, primary), sc.ns, []CustomType{ct}, sc.opts()...)
 
 						// The one unrepresentable combination: a null-namespace
-						// type recurring inside a namespaced scope has no reference
+						// type recurring under WithNamespace has no reference
 						// spelling.
-						if spelling == "nullns" && occurrences == 2 && ns != "" {
+						if spelling == "nullns" && occurrences == 2 && sc.ns != "" {
 							if err == nil {
 								t.Fatalf("null-namespace type recurring under WithNamespace must error; got schema %s", s.String())
 							}
-							want := fmt.Sprintf("the null-namespace type %q recurs inside namespace %q", fullnames[0], ns)
+							want := fmt.Sprintf("the null-namespace type %q recurs inside namespace %q", fullnames[0], sc.ns)
 							if !strings.Contains(err.Error(), want) {
 								t.Fatalf("error %q does not name the corner (%q)", err, want)
 							}
@@ -3912,11 +4443,11 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 						if _, err := Parse(s.String()); err != nil {
 							t.Fatalf("output does not re-parse: %v", err)
 						}
-						top := "Top"
-						if ns != "" {
-							top = ns + ".Top"
+						want := []string{sc.top()}
+						for _, full := range fullnames {
+							want = append(want, sc.custom(full))
 						}
-						assertScopeFullnames(t, s, append([]string{top}, fullnames...))
+						assertScopeFullnames(t, s, want)
 					})
 				}
 			}
@@ -4014,6 +4545,202 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 		_, err := schemaForScopeCell(t, fields, "b", customs)
 		if err == nil || !strings.Contains(err.Error(), `the null-namespace type "X" recurs inside namespace "b"`) {
 			t.Fatalf("decoy cell must hit the corner error, got: %v", err)
+		}
+	})
+
+	// A custom R whose x binds b.N on its own, beside a custom with the
+	// null-namespace enum N before it: x keeps b.N. A custom T whose x binds
+	// its own null-namespace N, beside a custom with b.N before it: a bare
+	// "N" would bind b.N, so we refuse. x is the name alone, or an object with
+	// a doc beside the name.
+	t.Run("corner/shadowed_reference", func(t *testing.T) {
+		fields := []reflect.StructField{{Name: "F1", Type: primary}, {Name: "F2", Type: partner}}
+		for _, refN := range []SchemaNode{{Type: "N"}, {Type: "N", Doc: "usage"}} {
+			r := &SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{
+				{Name: "x", Type: refN}, {Name: "n", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 1}}}}
+			rs, err := r.Schema()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Schema writes x as written.
+			if x := rs.Root().Fields[0].Type.Type; x != "N" {
+				t.Errorf("Schema wrote x as %q, want N", x)
+			}
+			for _, r := range []*SchemaNode{r, rs.Root()} {
+				s, err := schemaForScopeCell(t, fields, "", []CustomType{
+					{GoType: primary, Schema: &SchemaNode{Type: "enum", Name: "N", Symbols: []string{"A"}}},
+					{GoType: partner, Schema: r}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if x := s.node.fields[1].node.fields[0].node; x.name != "b.N" {
+					t.Errorf("x binds %s %q, want the fixed b.N: %s", x.kind, x.name, s)
+				}
+			}
+			tr := &SchemaNode{Type: "record", Name: "T", Namespace: "b", Fields: []SchemaField{
+				{Name: "e", Type: SchemaNode{Type: "enum", Name: "N", Symbols: []string{"A"}}}, {Name: "x", Type: refN}}}
+			_, err = schemaForScopeCell(t, fields, "", []CustomType{
+				{GoType: primary, Schema: &SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 1}}}}},
+				{GoType: partner, Schema: tr}})
+			if err == nil || !strings.Contains(err.Error(), `the null-namespace type "N" recurs inside namespace "b"`) {
+				t.Errorf("x with doc %q: want the null-namespace error, got %v", refN.Doc, err)
+			}
+			// The same with T first, so no N is defined yet at x.
+			_, err = schemaForScopeCell(t, fields, "", []CustomType{
+				{GoType: primary, Schema: &SchemaNode{Type: "record", Name: "T", Namespace: "b", Fields: []SchemaField{
+					{Name: "x", Type: refN}, {Name: "e", Type: SchemaNode{Type: "enum", Name: "N", Symbols: []string{"A"}}}}}},
+				{GoType: partner, Schema: &SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 1}}}}}})
+			if err == nil || !strings.Contains(err.Error(), `the null-namespace type "N" recurs inside namespace "b"`) {
+				t.Errorf("T first, x with doc %q: want the null-namespace error, got %v", refN.Doc, err)
+			}
+		}
+
+		// x binds b.N beside a null-namespace N at a stray key, which defines
+		// nothing, and y binds a.N beside b.a.N, since a dotted name is a
+		// fullname.
+		for _, c := range []struct {
+			name, ref, want string
+			beside          SchemaNode
+		}{
+			{"stray", "N", "b.N", SchemaNode{Type: "int", Fields: []SchemaField{{Name: "y", Type: SchemaNode{Type: "fixed", Name: "N", Size: 2}}}}},
+			{"dotted", "a.N", "a.N", SchemaNode{Type: "record", Name: "Y", Fields: []SchemaField{
+				{Name: "a", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "a", Size: 2}},
+				{Name: "ba", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "b.a", Size: 3}}}}},
+		} {
+			s, err := schemaForScopeCell(t, fields, "", []CustomType{
+				{GoType: primary, Schema: &SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 1}}}}},
+				{GoType: partner, Schema: &SchemaNode{Type: "record", Name: "S", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: c.ref}}, {Name: "s", Type: c.beside}}}}})
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			} else if x := s.node.fields[1].node.fields[0].node; x.name != c.want {
+				t.Errorf("%s: x binds %s %q, want %s: %s", c.name, x.kind, x.name, c.want, s)
+			}
+		}
+
+		// The primitive bytes before the one reference to a.bytes, whose
+		// definition only the second copy of X holds, stays bytes: we write
+		// a.bytes at that reference.
+		x := func(f SchemaNode) SchemaNode {
+			return SchemaNode{Type: "record", Name: "X", Namespace: "a", Fields: []SchemaField{{Name: "f", Type: f}}}
+		}
+		s, err := schemaForScopeCell(t, fields, "", []CustomType{
+			{GoType: primary, Schema: &SchemaNode{Type: "record", Name: "P", Namespace: "a", Fields: []SchemaField{
+				{Name: "v", Type: SchemaNode{Type: "bytes"}}, {Name: "x", Type: x(SchemaNode{Type: "a.bytes"})}}}},
+			{GoType: partner, Schema: &SchemaNode{Type: "record", Name: "Q", Namespace: "a", Fields: []SchemaField{
+				{Name: "x", Type: x(SchemaNode{Type: "fixed", Name: "bytes", Namespace: "a", Size: 2})}}}}})
+		if err != nil {
+			t.Errorf("bytes before a.bytes: %v", err)
+		} else if v := s.node.fields[0].node.fields[0].node; v.kind != "bytes" {
+			t.Errorf("v became %s %q, want bytes: %s", v.kind, v.name, s)
+		}
+	})
+
+	// A Go byte array or an avro.Duration on two fields under a namespace,
+	// beside a custom that defines a null-namespace fixed of the same short
+	// name: the second field references the fixed that the first field
+	// defined, and a type-alias on both fields reaches that fixed. A Go type
+	// named after a primitive is the same, beside a custom of another name,
+	// since a null-namespace fixed cannot take a primitive's name. So is a type
+	// under a dotted WithName alone, where the custom's fixed inherits the same
+	// namespace. The first field is the record's own, or a field of a record
+	// defined before the second.
+	t.Run("corner/repeated_fixed", func(t *testing.T) {
+		type Hash [4]byte
+		type bytes [4]byte
+		type holdHash struct{ H Hash }
+		type holdUUID struct {
+			H [16]byte `avro:"h,uuid"`
+		}
+		type holdBytes struct{ H bytes }
+		type holdDuration struct{ H Duration }
+		scopes := []scopeOpt{
+			{`ns="b"`, "b", ""},
+			{"WithName a.Top", "", "a.Top"},
+			{`WithName a.Top ns="c"`, "c", "a.Top"},
+		}
+		for _, c := range []struct {
+			short, custom string
+			typ, holder   reflect.Type
+			tag           string
+		}{
+			{"Hash", "Hash", reflect.TypeFor[Hash](), reflect.TypeFor[holdHash](), ""},
+			{"uuid", "uuid", reflect.TypeFor[[16]byte](), reflect.TypeFor[holdUUID](), ",uuid"},
+			{"bytes", "Other", reflect.TypeFor[bytes](), reflect.TypeFor[holdBytes](), ""},
+			{"duration", "duration", avroDurationType, reflect.TypeFor[holdDuration](), ""},
+		} {
+			for _, sc := range scopes {
+				for _, order := range []string{"flat", "nested", "flat,type-alias=Old"} {
+					_, alias, _ := strings.Cut(order, "flat")
+					first := reflect.StructField{Name: "A", Type: c.typ, Tag: reflect.StructTag(`avro:"a` + c.tag + alias + `"`)}
+					custom := c.custom
+					if sc.ns == "" {
+						custom = "Other"
+					}
+					// A fixed takes the namespace of the record around it,
+					// and a repeat references it, where an avro.Duration
+					// defines the type again.
+					nsA, nsB := namespaceOf(sc.top()), namespaceOf(sc.top())
+					if order == "nested" {
+						nsA = sc.inner()
+						if c.typ != avroDurationType {
+							nsB = nsA
+						}
+					}
+					want := []string{sc.top(), nsA + "." + c.short, sc.custom(custom)}
+					if nsB != nsA {
+						want = append(want, nsB+"."+c.short)
+					}
+					if order == "nested" {
+						first = reflect.StructField{Name: "I", Type: c.holder}
+						want = append(want, sc.inner()+"."+c.holder.Name())
+					}
+					fields := []reflect.StructField{
+						first,
+						{Name: "B", Type: c.typ, Tag: reflect.StructTag(`avro:"b` + c.tag + alias + `"`)},
+						{Name: "C", Type: primary},
+					}
+					s, err := schemaForScopeCell(t, fields, sc.ns, []CustomType{
+						{GoType: primary, Schema: &SchemaNode{Type: "fixed", Name: custom, Size: 8}}}, sc.opts()...)
+					if err != nil {
+						t.Errorf("%s %s %s: %v", c.short, sc.label, order, err)
+						continue
+					}
+					assertScopeFullnames(t, s, want)
+					if b := s.node.fields[1].node; b.name != nsB+"."+c.short || b.kind != "fixed" {
+						t.Errorf("%s: b binds %s %q, want the fixed %s.%s: %s", sc.label, b.kind, b.name, nsB, c.short, s)
+					}
+					if got := findNodeAliases(*s.Root(), c.short); alias != "" && !reflect.DeepEqual(got, []string{"Old"}) {
+						t.Errorf("%s %s: alias not applied: %#v", c.short, sc.label, got)
+					}
+				}
+			}
+		}
+	})
+
+	// A reserved key whose value is the wrong JSON type is an error, on one
+	// field and on two, in each scope.
+	t.Run("corner/badly_typed_key", func(t *testing.T) {
+		for _, c := range []struct{ key, want string }{
+			{"namespace", `"namespace" must be a JSON string`},
+			{"aliases", `"aliases" must be a JSON array`},
+			{"default", "enum default 5 is not a string"},
+			{"order", `"order" must be a JSON string`},
+		} {
+			for _, sc := range scopeAxis() {
+				for _, occurrences := range []int{1, 2} {
+					node := &SchemaNode{Type: "enum", Name: "E", Symbols: []string{"A"}, Props: map[string]any{c.key: 5}}
+					if c.key != "namespace" {
+						node.Namespace = "q" // so that two fields can share it
+					}
+					if c.key == "order" {
+						node = &SchemaNode{Type: "record", Name: "E", Namespace: "q", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: "int"}, Props: node.Props}}}
+					}
+					s, err := schemaForScopeCell(t, scopeCellFields(occurrences, primary), sc.ns, []CustomType{{GoType: primary, Schema: node}}, sc.opts()...)
+					if err == nil || !strings.Contains(err.Error(), c.want) {
+						t.Errorf("%s on %d fields, %s: got %v, %v, want %q", c.key, occurrences, sc.label, s, err, c.want)
+					}
+				}
+			}
 		}
 	})
 
@@ -4933,6 +5660,8 @@ func schemaForType(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 			o.namespace = string(v)
 		case withName:
 			o.name = string(v)
+		case parseOptLax:
+			o.lax = true
 		case CustomType:
 			customTypes = append(customTypes, v)
 		}
@@ -4946,16 +5675,20 @@ func schemaForType(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	name := o.name
 	if name == "" {
 		name = t.Name()
+		if isGenericName(name) && !o.lax {
+			return nil, fmt.Errorf("avro: SchemaFor: the generic type %s has no valid Avro name; name the record with WithName", t)
+		}
 	}
 	if name == "" {
 		name = "GenRec"
 	}
 	seen := make(map[reflect.Type]seenForm)
-	s, err := inferRecord(t, name, o.namespace, seen, customTypes, make(appliedTypeAliases))
+	o.standIns = newStandIns()
+	s, err := inferRecord(t, name, o, seen, customTypes, make(appliedTypeAliases), nil)
 	if err != nil {
 		return nil, err
 	}
-	s, err = dedupNamedTypes(s, make(map[string]string), "")
+	s, err = dedupNamedTypes(s, o.standIns)
 	if err != nil {
 		return nil, err
 	}
@@ -5273,6 +6006,7 @@ func intRecord(names []string) string {
 // ---- the net ---------------------------------------------------------------
 
 func TestGenerative_EmbedShapeWalkerAgreement(t *testing.T) {
+	t.Parallel()
 	shapes := genStructuralShapes()
 	var checkedWinners, checkedAmbig, roundTripped, fieldByNameChecks int
 	var nilEmbedRoundTrips int
@@ -5941,8 +6675,10 @@ func sortedKeys(m map[string][]int) []string {
 }
 
 // TestGenerative_SchemaForReplicaParity pins schemaForType byte-identical to the
-// real generic SchemaFor on named anchors, so the generator's schema builder
-// cannot drift from the entry point under test.
+// real generic SchemaFor on named anchors under each option the generator
+// sets, so the generator's schema builder cannot drift from the entry point
+// under test. The anchor references itself and holds every named kind we
+// infer, so it must build; a generic top type must fail the same way.
 func TestGenerative_SchemaForReplicaParity(t *testing.T) {
 	type Inner struct {
 		P int32  `avro:"p"`
@@ -5955,17 +6691,38 @@ func TestGenerative_SchemaForReplicaParity(t *testing.T) {
 		D []int64           `avro:"d"`
 		E map[string]string `avro:"e"`
 		F *int32            `avro:"f"`
+		G *Anchor           `avro:"g"`
+		H [4]byte           `avro:"h"`
+		I Duration          `avro:"i"`
+		J rtCustomFixed     `avro:"j"`
+		K rtCustomRecord    `avro:"k"`
 	}
-	real, err := SchemaFor[Anchor]()
-	if err != nil {
-		t.Fatalf("real SchemaFor: %v", err)
-	}
-	rep, err := schemaForType(reflect.TypeFor[Anchor]())
-	if err != nil {
-		t.Fatalf("replica: %v", err)
-	}
-	if real.String() != rep.String() {
-		t.Fatalf("replica drift:\n real=%s\n repl=%s", real.String(), rep.String())
+	for _, o := range []scopeOpt{
+		{"none", "", ""},
+		{"ns", "b", ""},
+		{"dotted", "", "a.RT"},
+		{"dotted+ns", "b", "a.RT"},
+	} {
+		opts := append(o.opts(), rtCustomFixedType(), rtCustomRecordType())
+		for _, c := range []struct {
+			name string
+			real func(...SchemaOpt) (*Schema, error)
+			typ  reflect.Type
+		}{
+			{"anchor", SchemaFor[Anchor], reflect.TypeFor[Anchor]()},
+			{"generic", SchemaFor[rtBox[int32]], reflect.TypeFor[rtBox[int32]]()},
+		} {
+			real, rerr := c.real(opts...)
+			rep, perr := schemaForType(c.typ, opts...)
+			switch {
+			case c.name == "anchor" && rerr != nil:
+				t.Errorf("%s/%s: real SchemaFor: %v", c.name, o.label, rerr)
+			case fmt.Sprint(rerr) != fmt.Sprint(perr):
+				t.Errorf("%s/%s: replica error drift:\n real=%v\n repl=%v", c.name, o.label, rerr, perr)
+			case rerr == nil && real.String() != rep.String():
+				t.Errorf("%s/%s: replica drift:\n real=%s\n repl=%s", c.name, o.label, real, rep)
+			}
+		}
 	}
 }
 

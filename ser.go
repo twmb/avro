@@ -1380,6 +1380,10 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 
 type serArray struct {
 	serItem serfn
+	// zeroByteItems is whether the item schema's minimum is 0 bytes, which
+	// means every item encodes to zero bytes. ser reads it to reject an
+	// array over maxZeroByteItems before it encodes any item.
+	zeroByteItems bool
 }
 
 // arrayZeroByteEncodeCompliance holds every array encoder to the decoder's
@@ -1387,6 +1391,10 @@ type serArray struct {
 // bytes, and the decoder rejects a cumulative count above the cap, so a
 // larger array would be a wire we cannot read back. Non-zero-byte items grow
 // the buffer, so this fires only for zero-byte element types.
+//
+// An encoder whose item schema has a minimum of 0 bytes also calls it before
+// the item loop. A slice of a zero-size Go type uses no memory at any length,
+// so a loop over its items before the check would be unbounded work.
 func arrayZeroByteEncodeCompliance(emptyBody bool, n int) error {
 	if emptyBody && n > maxZeroByteItems {
 		return &SemanticError{AvroType: "array", Err: fmt.Errorf(
@@ -1402,6 +1410,9 @@ func (s *serArray) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	dst, v, l, err := serArrayPreamble(dst, v)
 	if err != nil || l == 0 {
 		return dst, err
+	}
+	if err := arrayZeroByteEncodeCompliance(s.zeroByteItems, l); err != nil {
+		return nil, err
 	}
 	bodyStart := len(dst)
 	for i := range l {
@@ -1729,8 +1740,8 @@ func (s *serMap) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	}
 	keyType := v.Type().Key()
 	// Reused addressable Values; see appendMapPrimitive. valV is addressable
-	// where iter.Value() is not, so a struct-valued map reaches serRecord's
-	// unsafe fast path, byte-identical to reflect and simply faster.
+	// where iter.Value() is not, so a struct-valued map takes serRecord's
+	// unsafe fast path.
 	keyV := reflect.New(keyType).Elem()
 	valV := reflect.New(v.Type().Elem()).Elem()
 	iter := v.MapRange()
@@ -2697,20 +2708,7 @@ func appendBigIntBytes(dst []byte, i *big.Int) []byte {
 // least significant first with no leading zero word, as big.Int.Bits returns
 // it.
 func appendTwosComplement(dst []byte, mag []big.Word, neg bool) []byte {
-	// The magnitude needs its bit length and the sign one more bit. The
-	// exception is -2^k, whose two's complement is the sign bit over k zeros.
-	bitLen, pow2 := 0, false
-	if top := len(mag) - 1; top >= 0 {
-		bitLen = top*bits.UintSize + bits.Len(uint(mag[top]))
-		pow2 = mag[top]&(mag[top]-1) == 0
-		for _, w := range mag[:top] {
-			pow2 = pow2 && w == 0
-		}
-	}
-	if neg && pow2 {
-		bitLen--
-	}
-	n := bitLen/8 + 1
+	n := twosComplementLen(mag, neg)
 	// The magnitude, most significant byte first. A byte past the last word
 	// is zero.
 	const wordBytes = bits.UintSize / 8
@@ -2735,6 +2733,25 @@ func appendTwosComplement(dst []byte, mag []big.Word, neg bool) []byte {
 		}
 	}
 	return dst
+}
+
+// twosComplementLen returns how many bytes appendTwosComplement writes for
+// the same arguments.
+func twosComplementLen(mag []big.Word, neg bool) int {
+	// The magnitude needs its bit length and the sign one more bit. The
+	// exception is -2^k, whose two's complement is the sign bit over k zeros.
+	bitLen, pow2 := 0, false
+	if top := len(mag) - 1; top >= 0 {
+		bitLen = top*bits.UintSize + bits.Len(uint(mag[top]))
+		pow2 = mag[top]&(mag[top]-1) == 0
+		for _, w := range mag[:top] {
+			pow2 = pow2 && w == 0
+		}
+	}
+	if neg && pow2 {
+		bitLen--
+	}
+	return bitLen/8 + 1
 }
 
 // serFixedUUIDReflect serializes a fixed(16) UUID. We take a [16]byte (raw), a

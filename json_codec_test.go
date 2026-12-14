@@ -3,11 +3,15 @@ package avro
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -2369,4 +2373,315 @@ func TestDecodeJSONTaggedUnionTypedInterfaceTarget(t *testing.T) {
 			t.Fatalf("got %#v, want bare %v", got, want)
 		}
 	})
+}
+
+// TestGenerative_UnionObjectLookAhead decodes random documents for a recursive
+// record whose field names are the branch names of the unions around it, in
+// the bare and tagged forms, with the keys in random order, and with and
+// without a leading element that makes decodeUnionObject look ahead.
+// DecodeJSON must give what Decode gives for the same value, except for a
+// bare one-key object whose key names a branch of its union, which DecodeJSON
+// documents as ambiguous. The hand-written union tests reach few of these
+// shapes, and none at depth.
+func TestGenerative_UnionObjectLookAhead(t *testing.T) {
+	t.Parallel()
+	const recP = `{"type":"record","name":"P","fields":[
+		{"name":"P","type":["null","P"],"default":null},
+		{"name":"array","type":["null",{"type":"array","items":"P"}],"default":null},
+		{"name":"map","type":["null",{"type":"map","values":"P"}],"default":null},
+		{"name":"long","type":["null","long"],"default":null}]}`
+	type PS struct {
+		P     *PS            `avro:"P"`
+		Array *[]PS          `avro:"array"`
+		Map   *map[string]PS `avro:"map"`
+		Long  *int64         `avro:"long"`
+	}
+	top := MustParse(`{"type":"array","items":["null","long",` + recP + `,{"type":"array","items":"P"}]}`)
+	topRec := MustParse(`{"type":"array","items":` + recP + `}`)
+	r := rand.New(rand.NewPCG(1, 2))
+
+	// doc is a value: tv, with each union value in its envelope for Encode,
+	// and its bare and tagged JSON.
+	type doc struct {
+		tv           any
+		bare, tagged string
+		collide      bool   // a bare one-key object in it names a branch of its union
+		oneKey       string // the only key of this object, or ""
+	}
+	// object joins the members of a JSON object, and notes its only key.
+	object := func(keys []string, docs []doc) doc {
+		var bare, tagged []string
+		m := map[string]any{}
+		d := doc{}
+		for i, k := range keys {
+			m[k] = docs[i].tv
+			bare = append(bare, strconv.Quote(k)+":"+docs[i].bare)
+			tagged = append(tagged, strconv.Quote(k)+":"+docs[i].tagged)
+			d.collide = d.collide || docs[i].collide
+		}
+		if len(keys) == 1 {
+			d.oneKey = keys[0]
+		}
+		d.tv, d.bare, d.tagged = m, "{"+strings.Join(bare, ",")+"}", "{"+strings.Join(tagged, ",")+"}"
+		return d
+	}
+	var gen func(depth int, kind string) doc
+	// union is a value of ["null", kind].
+	union := func(depth int, kind string) doc {
+		if depth <= 0 || r.IntN(3) == 0 {
+			return doc{bare: "null", tagged: "null"}
+		}
+		d := gen(depth, kind)
+		d.collide = d.collide || d.oneKey == kind
+		d.tv, d.tagged = map[string]any{kind: d.tv}, "{"+strconv.Quote(kind)+":"+d.tagged+"}"
+		return d
+	}
+	gen = func(depth int, kind string) doc {
+		switch kind {
+		case "long":
+			n := int64(r.IntN(2000) - 1000)
+			return doc{tv: n, bare: strconv.FormatInt(n, 10), tagged: strconv.FormatInt(n, 10)}
+		case "array":
+			var items []any
+			var bare, tagged []string
+			d := doc{}
+			for range r.IntN(3) {
+				p := gen(depth-1, "P")
+				items = append(items, p.tv)
+				bare, tagged = append(bare, p.bare), append(tagged, p.tagged)
+				d.collide = d.collide || p.collide
+			}
+			d.tv, d.bare, d.tagged = items, "["+strings.Join(bare, ",")+"]", "["+strings.Join(tagged, ",")+"]"
+			return d
+		case "map":
+			var keys []string
+			var docs []doc
+			for range r.IntN(3) {
+				k := []string{"P", "map", "array", "long", "null", "k"}[r.IntN(6)]
+				if !slices.Contains(keys, k) {
+					keys, docs = append(keys, k), append(docs, gen(depth-1, "P"))
+				}
+			}
+			return object(keys, docs)
+		}
+		// A record, with its fields in random order.
+		var keys []string
+		var docs []doc
+		for _, i := range r.Perm(4) {
+			if k := []string{"P", "array", "map", "long"}[i]; r.IntN(4) != 0 {
+				keys, docs = append(keys, k), append(docs, union(depth, k))
+			}
+		}
+		return object(keys, docs)
+	}
+	// trigger makes the decode of each element after it look ahead.
+	trigger := doc{
+		tv:   map[string]any{"P": map[string]any{"P": map[string]any{"P": map[string]any{}}, "long": map[string]any{"long": int64(5)}}},
+		bare: `{"P":{},"long":5}`,
+	}
+
+	for i := range 3000 {
+		kind := []string{"P", "array", "long"}[r.IntN(3)]
+		x := gen(4, kind)
+		x.collide = x.collide || x.oneKey == "P" || x.oneKey == "array" || x.oneKey == "long"
+		xt := "{" + strconv.Quote(kind) + ":" + x.tagged + "}"
+		for _, lead := range []bool{false, true} {
+			vals := []any{map[string]any{kind: x.tv}}
+			bare, tagged := "["+x.bare+"]", "["+xt+"]"
+			if lead {
+				vals = append([]any{trigger.tv}, vals...)
+				bare, tagged = "["+trigger.bare+","+x.bare+"]", "["+trigger.bare+","+xt+"]"
+			}
+			var want any
+			if _, err := top.Decode(mustEncode(t, top, vals), &want); err != nil {
+				t.Fatalf("case %d: Decode: %v", i, err)
+			}
+			for _, js := range []string{tagged, bare} {
+				if js == bare && x.collide {
+					continue
+				}
+				var got any
+				if err := top.DecodeJSON([]byte(js), &got); err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("case %d: DecodeJSON of %s: %v, err %v; Decode gives %v", i, js, got, err, want)
+				}
+			}
+			// A struct target.
+			if kind != "P" || x.collide {
+				continue
+			}
+			vals, bare = []any{x.tv}, "["+x.bare+"]"
+			if lead {
+				vals, bare = []any{trigger.tv.(map[string]any)["P"], x.tv}, "["+trigger.bare+","+x.bare+"]"
+			}
+			var want2, got2 []PS
+			_, berr := topRec.Decode(mustEncode(t, topRec, vals), &want2)
+			jerr := topRec.DecodeJSON([]byte(bare), &got2)
+			if berr != nil || jerr != nil || !reflect.DeepEqual(got2, want2) {
+				t.Fatalf("case %d: into []PS, Decode err %v, DecodeJSON of %s err %v, or the values differ", i, berr, bare, jerr)
+			}
+		}
+	}
+}
+
+// BenchmarkDecodeJSONSkippedField decodes a document into a struct that lacks
+// its field x. We check x against its schema, and build no value to do so
+// except for a big-decimal written as a string.
+func BenchmarkDecodeJSONSkippedField(b *testing.B) {
+	const rec = `{"type":"record","name":"In","fields":[{"name":"a","type":"string"},{"name":"b","type":["null","long"],"default":null},{"name":"c","type":{"type":"array","items":"double"}}]}`
+	for _, c := range []struct{ name, typ, val string }{
+		{"boolean", `"boolean"`, `true`},
+		{"long", `"long"`, `123456789012`},
+		{"double", `"double"`, `2.5`},
+		{"NaN", `"double"`, `"NaN"`},
+		{"string", `"string"`, `"some text"`},
+		{"string-escapes", `"string"`, `"tab \t and é"`},
+		{"enum", `{"type":"enum","name":"E","symbols":["A","B"]}`, `"B"`},
+		{"bytes", `"bytes"`, `"\u0001ÿ"`},
+		{"fixed", `{"type":"fixed","name":"F","size":2}`, `"ab"`},
+		{"decimal", `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, `"\u0001\u0002"`},
+		{"uuid", `{"type":"string","logicalType":"uuid"}`, `"550e8400-e29b-41d4-a716-446655440000"`},
+		{"timestamp", `{"type":"long","logicalType":"timestamp-micros"}`, `1700000000000000`},
+		{"time", `{"type":"long","logicalType":"time-micros"}`, `1700000000`},
+		{"array", `{"type":"array","items":"string"}`, `["a","b","c","d","e"]`},
+		{"map", `{"type":"map","values":"long"}`, `{"a":100000,"b":200000,"c":3}`},
+		{"record", rec, `{"a":"x","b":{"long":12345678},"c":[1,2,3]}`},
+		{"record-default", rec, `{"a":"x","c":[]}`},
+		{"records", `{"type":"array","items":` + rec + `}`, `[{"a":"x","c":[1]},{"a":"y","b":null,"c":[2,3]},{"a":"z","b":4,"c":[]}]`},
+		{"union-bare", `["null","string","long"]`, `"text"`},
+		{"union-tagged", `["null","string","long"]`, `{"long":123456789}`},
+		{"union-record", `["null",` + rec + `]`, `{"In":{"a":"x","c":[1]}}`},
+	} {
+		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":` + c.typ + `}]}`)
+		doc := []byte(`{"k":7,"x":` + c.val + `}`)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var p struct {
+					K int64 `avro:"k"`
+				}
+				if err := s.DecodeJSON(doc, &p, SkipUnknown()); err != nil || p.K != 7 {
+					b.Fatalf("%s: got %v, %v", doc, p, err)
+				}
+			}
+		})
+	}
+}
+
+// TestGenerative_BareDecimalFits checks what bareDecimalFits reads off a
+// number's digits against the unscaled value itself, over random numbers,
+// scales, and sizes. A number it accepts must have an unscaled value that the
+// binary form carries, and one it does not accept has an unscaled value that is
+// an error, or is within a byte of the limit.
+func TestGenerative_BareDecimalFits(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 7))
+	digits := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = "0001234599"[rng.IntN(10)]
+		}
+		return string(b)
+	}
+	accepted, near := 0, 0
+	for i := range 20_000 {
+		big := i%40 == 0 // up to the limits, where the powers take long to compute
+		lit := []string{"", "-"}[rng.IntN(2)]
+		if whole := strings.TrimLeft(digits(1+rng.IntN(12)), "0"); whole == "" {
+			lit += "0"
+		} else {
+			lit += whole
+		}
+		if rng.IntN(2) == 0 {
+			lit += "." + digits(1+rng.IntN(8))
+		}
+		exp, scale := rng.IntN(41)-20, rng.IntN(24)
+		if big {
+			exp, scale = rng.IntN(2*decimalScaleLimit+40)-decimalScaleLimit-20, rng.IntN(decimalScaleLimit+1)
+			if rng.IntN(4) == 0 { // about the limit on an exponent
+				exp = (decimalScaleLimit + rng.IntN(60) - 30) * (1 - 2*rng.IntN(2))
+			}
+		}
+		if rng.IntN(3) > 0 {
+			lit += fmt.Sprintf("e%d", exp)
+		}
+		node := &schemaNode{kind: "bytes", logical: "decimal", scale: scale}
+		switch rng.IntN(3) {
+		case 0:
+			node.logical, node.scale = "big-decimal", 0
+		case 1:
+			node.kind, node.size = "fixed", rng.IntN(20)
+			if big {
+				node.size = rng.IntN(maxDecimalUnscaledBytes + 100)
+			}
+		}
+		fits := bareDecimalFits(lit, node)
+		r, ok, err := boundedRatFromString(lit)
+		if err != nil || !ok {
+			if fits {
+				t.Fatalf("%s fits %s(%d) %s, and does not parse: %v", lit, node.kind, node.size, node.logical, err)
+			}
+			continue
+		}
+		scale = node.scale
+		if node.logical == "big-decimal" {
+			if scale, ok = finiteScale(r); !ok {
+				t.Fatalf("%s has no finite scale", lit)
+			}
+		}
+		unscaled, err := bareDecimalUnscaled(r, scale, node)
+		switch {
+		case fits && err != nil:
+			t.Fatalf("%s fits %s(%d) %s scale %d, and its unscaled value does not: %v", lit, node.kind, node.size, node.logical, node.scale, err)
+		case fits:
+			accepted++
+		case err == nil:
+			limit := maxDecimalUnscaledBytes
+			if node.kind == "fixed" {
+				limit = node.size
+			}
+			if n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0); n < limit-1-limit/10_000 {
+				t.Fatalf("%s does not fit %s(%d) %s scale %d, and its unscaled value takes %d bytes", lit, node.kind, node.size, node.logical, node.scale, n)
+			}
+			near++
+		}
+	}
+	if accepted < 5000 || near == 0 {
+		t.Errorf("%d numbers accepted and %d near a limit; the check barely ran", accepted, near)
+	}
+}
+
+// TestDecodeJSONSkippedFieldCustomType: a custom type never runs for a field
+// your struct lacks, as in Decode, and a CustomType without a Decode, which
+// makes a decimal its raw bytes, still rejects a decimal written as a number.
+func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
+	const dec = `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`
+	schema := `{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":` + dec + `}]}`
+	type partial struct {
+		K int64 `avro:"k"`
+	}
+	ran := 0
+	s := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes", Decode: func(any, *SchemaNode) (any, error) {
+		ran++
+		return nil, errors.New("ran")
+	}})
+	var p partial
+	if err := s.DecodeJSON([]byte(`{"x":"\u0001","k":7}`), &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
+		t.Errorf("DecodeJSON: got %v, %v, with %d custom decodes", p, err, ran)
+	}
+	p = partial{}
+	if _, err := s.Decode([]byte{14, 2, 1}, &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
+		t.Errorf("Decode: got %v, %v, with %d custom decodes", p, err, ran)
+	}
+
+	raw := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes"})
+	for _, c := range []struct {
+		val string
+		ok  bool
+	}{{`"\u0001"`, true}, {`1.5`, false}} {
+		doc := []byte(`{"k":7,"x":` + c.val + `}`)
+		var full any
+		ferr, perr := raw.DecodeJSON(doc, &full), raw.DecodeJSON(doc, new(partial), SkipUnknown())
+		if (ferr == nil) != c.ok || (perr == nil) != c.ok {
+			t.Errorf("%s: into an any: %v; into a struct without x: %v; want both to succeed: %v", doc, ferr, perr, c.ok)
+		}
+	}
 }

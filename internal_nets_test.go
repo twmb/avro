@@ -182,6 +182,7 @@ var censusRegistry = []censusQuestion{
 			{pattern: `+ "." +`, files: []string{
 				"schema_for.go", // SchemaFor composition
 				"schema.go",     // resolveScope, the one definition-side join; the logical key join is not this question
+				"ocf/ocf.go",    // addDefinitions, over a tree from Root, which holds the resolved namespace
 				// Not answerers: an error field-path join, not a schema name.
 				"compat.go",
 				"errors.go",
@@ -208,7 +209,6 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit, through mapKeyName", file: "schema_node.go"},
 			{repr: "caller `any` tree, fixup walk", site: "applyJSONFixupKind, through mapKeyName", file: "schema_node.go"},
-			{repr: "caller `any` tree, SchemaFor canonicalize walk", site: "canonicalizeTreeValue, through mapKeyName", file: "schema_for.go"},
 			{
 				repr: "caller `any` tree, which maps to rewrite", site: "canonicalStringKeyMap", file: "schema_node.go",
 				note: "different-by-design: this predicate asks a NARROWER question, 'is this a map we rewrite into map[string]any', which is true only for the string KIND. A non-string-kind key's name comes from its MarshalText or integer formatting under both encoding/json implementations, so those maps stay marshal-opaque and are never rewritten; mapKeyName still charges their keys.",
@@ -230,7 +230,6 @@ var censusRegistry = []censusQuestion{
 			}},
 			{pattern: `mapKeyName(`, files: []string{
 				"schema_node.go", // the definition, the budget walk, the fixup walk
-				"schema_for.go",  // the SchemaFor canonicalize walk
 			}},
 		},
 	},
@@ -256,15 +255,10 @@ var censusRegistry = []censusQuestion{
 				repr: "caller `any` tree, canonicalization", site: "canonicalByteSliceKind / sliceElemMarshalPositionDependent", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's marshal is INDISTINGUISHABLE from its canonical twin's, so the tree can be rewritten without changing the emission. Mirrors newSliceEncoder's byte-slice rule and json's addressability rule respectively.",
 			},
-			{
-				repr: "SchemaFor pre-Parse tree", site: "deepCopyJSONTree's slice arm", file: "schema_for.go",
-				note: "different-by-design: the same canonicalization question on the tree SchemaFor composes. It consults the same jsonMarshalerType/textMarshalerType reflect vars rather than re-deriving the rule.",
-			},
 		},
 		tells: []censusTell{
 			{pattern: `jsonMarshalerType`, files: []string{
 				"schema_node.go",
-				"schema_for.go",
 			}},
 			{pattern: `json.Marshaler`, files: []string{
 				"schema_node.go",
@@ -424,8 +418,8 @@ var censusRegistry = []censusQuestion{
 				note: "same form-vs-answer split for the RECORD half: the build arms and the parse grammar spell the record kinds literally where a switch cannot call isRecordKind.",
 			},
 			{
-				repr: "reference expansion, three passes", site: "isRecordKind (markCycles / sizeOf / copy)", file: "schema_node.go",
-				note: "ExpandReferences walks the tree three times — cycles, then sizes, then the copy — and each asks the shared predicate rather than spelling the kinds. The three must agree exactly: a pass that descended a kind the others did not would size a tree it never builds, or build one it never sized.",
+				repr: "reference expansion, four passes", site: "isRecordKind (list / collectLocalNames / sizeOfFollow / place)", file: "schema_node.go",
+				note: "ExpandReferences walks the tree four times: names, with those a stamp brings in from outside the tree, then cycles (list), then sizes, then the copy (place). Each pass asks the shared predicate rather than spelling the kinds. The passes must agree: a pass that descended a kind the others did not would size a tree it never builds, or build one it never sized.",
 			},
 		},
 		tells: []censusTell{
@@ -434,7 +428,7 @@ var censusRegistry = []censusQuestion{
 				"schema_node.go", "schema_parse.go", "schema_walk.go", "schema.go",
 			}},
 			{pattern: `isRecordKind`, files: []string{
-				"schema_canonical.go", "schema_for.go", "schema_node.go",
+				"schema_canonical.go", "schema_node.go",
 				"schema_parse.go", "schema_walk.go",
 			}},
 			// branchIsNamedKind is the *schemaNode twin of isNamedKind: by the
@@ -450,6 +444,7 @@ var censusRegistry = []censusQuestion{
 			}},
 			{pattern: `"record", "error"`, files: []string{
 				"schema_parse.go", "schema.go",
+				"ocf/ocf.go", // sameLogicalTypes, outside the package that has isRecordKind
 			}},
 			// Rejected tell: `== "record"` also matches the recursion question
 			// (json_decode.go's `kind == "record" || kind == "array" || kind
@@ -1331,6 +1326,7 @@ func blankGoComments(src []byte) string {
 // claims means the registry describes code that no longer exists. Every
 // driver keyed to it is then guarding nothing.
 func TestCensus_NoUnregisteredAnswerers(t *testing.T) {
+	t.Parallel()
 	files := censusSourceFiles(t)
 	for _, q := range censusRegistry {
 		if len(q.tells) == 0 {
@@ -3853,6 +3849,26 @@ func wantTerminate(t *testing.T, name string, fn func() error) {
 	dosRun(t, name, fn)
 }
 
+// selfResolvePair returns a writer and a reader whose resolution decodes the
+// schema's binary wire through resolved decoders. Resolve returns the reader
+// itself for two copies of one schema, so the writer has the schema as the
+// field f of a record, and the reader adds the field zz with a default. A
+// one-field record encodes as its field, so the resolution reads the schema's
+// wire as it is.
+func selfResolvePair(schemaJSON string) (writer, reader string) {
+	rec := func(extra string) string {
+		return `{"type":"record","name":"SelfResolveWrap","fields":[{"name":"f","type":` + schemaJSON + `}` + extra + `]}`
+	}
+	return rec(""), rec(`,{"name":"zz","type":["null","long"],"default":null}`)
+}
+
+// mustSelfResolve parses the pair selfResolvePair returns and resolves it.
+func mustSelfResolve(tb testing.TB, schemaJSON string) *Schema {
+	tb.Helper()
+	w, r := selfResolvePair(schemaJSON)
+	return mustResolve(tb, mustParse(tb, w), mustParse(tb, r))
+}
+
 // dosMaxErrLen bounds an error string built from a 1 MiB hostile input. The
 // content-truncating helpers cap user fragments at 40/80 chars, so even a
 // message stitching several of them plus structural framing stays far below
@@ -3942,8 +3958,9 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 		_, err := s.Decode(wire, &n)
 		return err
 	})
-	// Resolved-decode path carries its own depth bump (resolve.go:400).
-	resolved := mustResolve(t, s, s)
+	// Resolved-decode path carries its own depth bump
+	// (resolvedRecord.buildDeser).
+	resolved := mustSelfResolve(t, recursiveNodeSchema)
 	wantRejectIs(t, "Decode/resolved/recursive-wire", errTooDeep, func() error {
 		var n any
 		_, err := resolved.Decode(wire, &n)
@@ -4077,8 +4094,7 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	// array<null>: zero-byte elements, so the buffer-relative bound is vacuous
 	// and the absolute cap maxZeroByteItems applies (pre-add form, overflow
-	// safe). Extreme: TestRegression_DecodeArrayOfNullLargeCount/_Capped,
-	// TestRegression_ArrayZeroByteProducerCompliance.
+	// safe). Extreme: TestRegression_DecodeArrayOfNullCappedAtLimit.
 	arrNull := MustParse(`{"type":"array","items":"null"}`)
 	arrNullWire := append(hugeBlockCount(), 0x00)
 	wantReject(t, "Decode/array<null>-huge-count(any)", func() error {
@@ -4091,6 +4107,167 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		_, err := arrNull.Decode(arrNullWire, &got)
 		return err
 	})
+
+	// Encode holds an array of zero-byte items to the same cap, and must
+	// reject an over-cap array before it encodes any item. A slice of a
+	// zero-size Go type uses no memory at any length, so hugeZero items cost
+	// nothing to build, and a pass over them does not end within the budget.
+	// The rows cover the reflect array encoder (top level, a Go array, a
+	// struct by value, a fixed item) and the unsafe one for a struct by
+	// pointer. A slice of pointers needs memory per item, so its row has nil
+	// items instead: the cap error, not the nil-item error, shows that no
+	// item was encoded.
+	type zeroRec struct{}
+	type withRecs struct {
+		A []zeroRec `avro:"a"`
+	}
+	type withRecPtrs struct {
+		A []*zeroRec `avro:"a"`
+	}
+	type withFixeds struct {
+		A [][0]byte `avro:"a"`
+	}
+	type withForward struct {
+		A []zeroRec `avro:"a"`
+		E zeroRec   `avro:"e"`
+	}
+	const hugeZero = min(1<<40, math.MaxInt>>1)
+	const zeroRecSchema = `{"type":"record","name":"E","fields":[]}`
+	arrZeroRec := MustParse(`{"type":"array","items":` + zeroRecSchema + `}`)
+	inZeroRec := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":` + zeroRecSchema + `}}]}`)
+	inZeroFixed := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":{"type":"fixed","name":"Z","size":0}}}]}`)
+	// The items are a forward reference, whose minimum finalize computes
+	// after the array is built.
+	inForward := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":"E"}},{"name":"e","type":` + zeroRecSchema + `}]}`)
+	// The forward reference is a field of the item.
+	inForwardItem := MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":{"type":"array","items":{"type":"record","name":"I","fields":[{"name":"e","type":"E"}]}}},{"name":"e","type":` + zeroRecSchema + `}]}`)
+	type forwardItem struct {
+		E zeroRec `avro:"e"`
+	}
+	type withForwardItem struct {
+		A []forwardItem `avro:"a"`
+		E zeroRec       `avro:"e"`
+	}
+	for _, c := range []struct {
+		name string
+		s    *Schema
+		v    func() any
+	}{
+		{"top-slice", arrZeroRec, func() any { return make([]zeroRec, hugeZero) }},
+		{"top-array", arrZeroRec, func() any { return [hugeZero]zeroRec{} }},
+		{"field-by-value", inZeroRec, func() any { return withRecs{A: make([]zeroRec, hugeZero)} }},
+		{"field-by-pointer", inZeroRec, func() any { return &withRecs{A: make([]zeroRec, hugeZero)} }},
+		{"fixed-field-by-pointer", inZeroFixed, func() any { return &withFixeds{A: make([][0]byte, hugeZero)} }},
+		{"forward-field-by-value", inForward, func() any { return withForward{A: make([]zeroRec, hugeZero)} }},
+		{"forward-field-by-pointer", inForward, func() any { return &withForward{A: make([]zeroRec, hugeZero)} }},
+		{"forward-item-field-by-value", inForwardItem, func() any { return withForwardItem{A: make([]forwardItem, hugeZero)} }},
+		{"forward-item-field-by-pointer", inForwardItem, func() any { return &withForwardItem{A: make([]forwardItem, hugeZero)} }},
+		{"pointer-field-by-pointer", inZeroRec, func() any {
+			return &withRecPtrs{A: make([]*zeroRec, maxZeroByteItems+1)}
+		}},
+	} {
+		name := "Encode/array-of-zero-byte-items/" + c.name
+		err, ok := dosRun(t, name, func() error {
+			_, err := c.s.Encode(c.v())
+			return err
+		})
+		if ok && (err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds")) {
+			t.Errorf("%s: got %v, want the zero-byte item cap error", name, err)
+		}
+	}
+
+	// A Go slice of zero-size items takes no memory at any length, while
+	// EncodeJSON writes bytes per item, so EncodeJSON must return the cap
+	// error before it writes an item. The items of the first slice fail to
+	// encode, so any other error means an item came first. Only after that
+	// is a huge slice safe to hand it.
+	arrEmpty := MustParse(`{"type":"array","items":{"type":"record","name":"E","fields":[]}}`)
+	if _, err := arrEmpty.EncodeJSON(make([][0]int, maxZeroByteItems+1)); err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds") {
+		t.Errorf("EncodeJSON/array<empty-record>-over-cap: got %v, want the zero-byte cap error before any item", err)
+	} else {
+		wantReject(t, "EncodeJSON/array<empty-record>-huge-slice", func() error {
+			_, err := arrEmpty.EncodeJSON(make([]struct{}, hugeZero))
+			return err
+		})
+	}
+	// Each item schema with an empty binary form, and the nearest that has
+	// none: Encode refuses one item past the cap exactly where the binary form
+	// is empty. Every item of an []any takes memory, so EncodeJSON writes any
+	// count, and DecodeJSON reads the count back.
+	for _, item := range []struct {
+		schema string
+		val    any
+		empty  bool
+	}{
+		{`"null"`, nil, true},
+		{`{"type":"fixed","name":"F0","size":0}`, []byte{}, true},
+		{`{"type":"record","name":"Z","fields":[{"name":"a","type":"null"},{"name":"b","type":{"type":"record","name":"E","fields":[]}}]}`, map[string]any{"a": nil, "b": map[string]any{}}, true},
+		{`{"type":"record","name":"N","fields":[{"name":"a","type":"null"},{"name":"i","type":"int"}]}`, map[string]any{"a": nil, "i": int32(1)}, false},
+		{`{"type":"record","name":"NR","fields":[{"name":"a","type":"null"},{"name":"b","type":{"type":"record","name":"I","fields":[{"name":"i","type":"int"}]}}]}`, map[string]any{"a": nil, "b": map[string]any{"i": int32(1)}}, false},
+		{`{"type":"fixed","name":"F1","size":1}`, []byte{0}, false},
+		{`["null"]`, nil, false},
+	} {
+		s := MustParse(`{"type":"array","items":` + item.schema + `}`)
+		for _, n := range []int{maxZeroByteItems, maxZeroByteItems + 1} {
+			vals := slices.Repeat([]any{item.val}, n)
+			if _, err := s.Encode(vals); (err != nil) != (item.empty && n > maxZeroByteItems) {
+				t.Errorf("Encode/array<%s> of %d: got %v", item.schema, n, err)
+			}
+			js, err := s.EncodeJSON(vals)
+			if err != nil {
+				t.Errorf("EncodeJSON/array<%s> of %d: %v", item.schema, n, err)
+				continue
+			}
+			var got []any
+			if err := s.DecodeJSON(js, &got); err != nil || len(got) != n {
+				t.Errorf("DecodeJSON/array<%s> of %d: got %d items, %v", item.schema, n, len(got), err)
+			}
+		}
+	}
+
+	// A record R that holds an array of R, before or after its other field, and
+	// behind a union, a map, or another record. R always costs a byte, so an
+	// array past the cap encodes, and decodes to as many items.
+	type recur struct {
+		Kids []recur `avro:"kids"`
+		X    int32   `avro:"x"`
+	}
+	const over = maxZeroByteItems + 1
+	kidsFirst := MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}},{"name":"x","type":"int"}]}`)
+	leaf := map[string]any{"kids": []any{}, "x": int32(1)}
+	for _, c := range []struct {
+		name string
+		s    *Schema
+		v    any
+	}{
+		{"kids-first", kidsFirst, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-first-struct", kidsFirst, &recur{Kids: make([]recur, over)}},
+		{"kids-last", MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-only", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": []any{}}}, over)}},
+		{"in-a-union", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":["null",{"type":"array","items":"R"}]}]}`),
+			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": nil}}, over)}},
+		{"in-a-map", MustParse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"R"}}}]}`),
+			map[string]any{"m": map[string]any{"k": slices.Repeat([]any{map[string]any{"m": map[string]any{}}}, over)}}},
+		{"in-a-record", MustParse(`{"type":"record","name":"R","fields":[{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}}]}`),
+			map[string]any{"s": map[string]any{"kids": slices.Repeat([]any{map[string]any{"s": map[string]any{"kids": []any{}}}}, over)}}},
+	} {
+		wire, err := c.s.Encode(c.v)
+		if err != nil {
+			t.Errorf("recursive array, %s: Encode of %d items: %v", c.name, over, err)
+			continue
+		}
+		var got any
+		if _, err := c.s.Decode(wire, &got); err != nil || strings.Count(fmt.Sprint(got), "map[") < over {
+			t.Errorf("recursive array, %s: Decode of %d items: %v", c.name, over, err)
+		}
+		if js, err := c.s.EncodeJSON(c.v); err != nil {
+			t.Errorf("recursive array, %s: EncodeJSON of %d items: %v", c.name, over, err)
+		} else if err := c.s.DecodeJSON(js, &got); err != nil {
+			t.Errorf("recursive array, %s: DecodeJSON of %d items: %v", c.name, over, err)
+		}
+	}
 
 	// The overflow extremes: a second block whose count would wrap the
 	// accumulated total past int64, on the fixed-array, slice, and skip
@@ -4131,8 +4308,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	})
 
 	// array<int>: minItemBytes=1, so checkArrayBlockBounds rejects any count
-	// past the remaining buffer (overflow-safe division form). Extreme:
-	// TestRegression_DeserArraySliceBlockCountOverflow and siblings.
+	// past the remaining buffer (overflow-safe division form).
 	arrInt := MustParse(`{"type":"array","items":"int"}`)
 	arrIntWire := append(hugeBlockCount(), 0x02, 0x00)
 	for _, tgt := range []struct {
@@ -4196,8 +4372,8 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	// negatives with no maximum; fastavro 1.12.2 is laxer still and parses
 	// even a negative size, observed). deserFixed.deser calls needLen before
 	// make([]byte, size), so a 2e9-size fixed against an empty wire rejects
-	// without allocating. Sibling parse-time alloc bounds:
-	// TestRegression_DecimalFixedSizeCapacityNoOverflow, _FixedLogicalProbeSizeBounded.
+	// without allocating. Sibling parse-time alloc bound:
+	// TestRegression_FixedLogicalProbeSizeBounded.
 	fixedHuge := MustParse(`{"type":"fixed","name":"F","size":2000000000}`)
 	wantReject(t, "Decode/fixed-huge-size-short-wire", func() error {
 		var v []byte
@@ -4216,7 +4392,7 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	// Decimal unscaled value on the wire: bounded by maxDecimalUnscaledBytes
 	// before the big.Int materialization / base conversion. Extreme:
 	// TestMatrix_DecimalUnscaledLengthDoS, TestCoverage_RatFromBytesHostileScale.
-	bytesDec := MustParse(`{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`)
+	bytesDec := MustParse(`{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`)
 	hostileUnscaled := avroBytesField(bytes.Repeat([]byte{0x55}, 1<<20)) // ~1 MiB unscaled
 	for _, tgt := range []struct {
 		name string
@@ -4237,6 +4413,24 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	wantTerminate(t, "DecodeJSON/double-megabyte-digits", func() error {
 		var v float64
 		return MustParse(`"double"`).DecodeJSON([]byte(hostile1MiB), &v)
+	})
+
+	// Many short JSON numbers against the largest scale a schema can declare,
+	// and a skipped field of big-decimals whose scales all differ: the digits
+	// show that each number fits, so we compute and keep no power of ten.
+	maxScale := MustParse(fmt.Sprintf(`{"type":"array","items":{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%[1]d}}`, decimalScaleLimit))
+	wantTerminate(t, "DecodeJSON/short-numbers-at-the-largest-scale", func() error {
+		var v any
+		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
+	})
+	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
+	scales := []byte(`{"x":[1`)
+	for i := len(pow10Cache); i < decimalScaleLimit; i++ {
+		scales = fmt.Appendf(scales, ",1e-%d", i)
+	}
+	scales = append(scales, "]}"...)
+	wantTerminate(t, "DecodeJSON/skipped-big-decimals-of-many-scales", func() error {
+		return bigDec.DecodeJSON(scales, new(struct{}), SkipUnknown())
 	})
 
 	// Encode of a megabyte json.Number against numeric/decimal schemas:
@@ -4371,6 +4565,42 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 		return nil
 	})
 
+	// A cache keeps the definition of each named type, and nested definitions
+	// share storage, so a wide record inside many others costs its size once.
+	nested := `"int"`
+	for i := range 2000 {
+		nested += fmt.Sprintf(`},{"name":"w%d","type":"int"`, i)
+	}
+	nested = `{"type":"record","name":"W","fields":[{"name":"w","type":` + nested + `}]}`
+	for i := range 300 {
+		nested = fmt.Sprintf(`{"type":"record","name":"N%d","fields":[{"name":"f","type":%s}]}`, i, nested)
+	}
+	parse := allocatedBytes(func() { MustParse(nested) })
+	if cached := allocatedBytes(func() {
+		var c SchemaCache
+		if _, err := c.Parse(nested); err != nil {
+			t.Fatal(err)
+		}
+	}); cached > 3*parse {
+		t.Errorf("SchemaCache.Parse allocated %d bytes for nested definitions, where Parse allocated %d", cached, parse)
+	}
+
+	// Schema walks a failing tree again in sorted key order, and prints each
+	// map key once to sort, not once for each comparison.
+	loop := []any{nil}
+	loop[0] = loop
+	wide := map[string]any{"loop": loop}
+	for i := range 100_000 {
+		wide[strconv.Itoa(i)] = nil
+	}
+	if b := allocatedBytes(func() {
+		if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": wide}}).Schema(); err == nil {
+			t.Error("Schema accepted a slice that holds itself")
+		}
+	}); b > 40<<20 {
+		t.Errorf("a failing Schema allocated %d bytes to sort 100,001 map keys", b)
+	}
+
 	// The shared-reference DAG axis, driven at two depths so the cells can tell
 	// a bound from a cost merely linear in it. Without a memo this is 2^depth,
 	// so the pair is an 8192x separation, and a flat result is the bound
@@ -4406,8 +4636,9 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 			}
 		})
 		wantEveryMagnitudeTerminates(t, cell, "Resolve/shared-node-"+form.name, func(d int) func() error {
-			ds := MustParse(form.build(d))
-			return func() error { _, err := Resolve(ds, ds); return err }
+			w, r := selfResolvePair(form.build(d))
+			ws, rs := MustParse(w), MustParse(r)
+			return func() error { _, err := Resolve(ws, rs); return err }
 		})
 		// The writer field is dropped, which compiles a skip: a separate
 		// derivation of the same per-element bound.
@@ -4813,8 +5044,10 @@ func TestDoSBattery_C11_SchemaDeclaredMagnitude(t *testing.T) {
 		})
 		// Resolution derives the same bounds a second and third time: once
 		// for the resolved reader tree, once for the skip of a dropped field.
+		selfW, selfR := selfResolvePair(maxIntSchema(sh.schema))
+		sw, sr := mustParse(t, selfW), mustParse(t, selfR)
 		wantTerminate(t, "Resolve/"+sh.name, func() error {
-			_, err := Resolve(s, s)
+			_, err := Resolve(sw, sr)
 			return err
 		})
 		wantTerminate(t, "CheckCompatibility/"+sh.name, func() error {
@@ -4950,6 +5183,8 @@ type raceRelaxation struct {
 var raceRelaxations = []raceRelaxation{
 	{file: "internal_nets_test.go", sites: 3, kind: "authority",
 		why: "the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
+	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
+		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
 }
 
 // raceConstrained reports whether src carries a build constraint mentioning
@@ -5045,6 +5280,7 @@ func raceAnswerers(t *testing.T, files []string) map[string]bool {
 // one keyed on GOMAXPROCS or an environment variable, one behind a build tag of
 // its own, or a cell that does not assert a time.
 func TestInvariant_EveryRaceRelaxationIsRowed(t *testing.T) {
+	t.Parallel()
 	files := moduleTestFiles(t)
 	answerers := raceAnswerers(t, files)
 
@@ -5359,6 +5595,64 @@ func init() {
 				]}}
 			]}}
 		]}`,
+
+		// 32-38: evolved forms of the schemas above, so FuzzResolveBroad
+		// resolves pairs through aliases, enum defaults, namespaces, and
+		// explicit field defaults.
+		// 32: R (14) with a promoted field, a field renamed through an
+		// alias, two dropped fields, and a defaulted new field.
+		`{"type":"record","name":"R","fields":[
+			{"name":"a","type":"long"},
+			{"name":"bb","aliases":["b"],"type":"string"},
+			{"name":"e","type":"string","default":"x"}
+		]}`,
+		// 33: R (14) under a namespace, matched through a bare alias.
+		`{"type":"record","name":"R2","namespace":"ns","aliases":["R"],"fields":[
+			{"name":"a","type":"int"},
+			{"name":"z","type":["null","string"],"default":null}
+		]}`,
+		// 34: E (8) reordered, without C, with a default for it.
+		`{"type":"enum","name":"E","symbols":["B","A","D"],"default":"D"}`,
+		// 35: E (8) renamed into a namespace through a bare alias.
+		`{"type":"enum","name":"ns.E2","aliases":["E"],"symbols":["A","B"],"default":"A"}`,
+		// 36: N (28) without b and c, with a default of every kind.
+		`{"type":"record","name":"N","fields":[
+			{"name":"a","type":"int"},
+			{"name":"d1","type":"double","default":1.5},
+			{"name":"d2","type":{"type":"array","items":"int"},"default":[1,2]},
+			{"name":"d3","type":{"type":"map","values":"string"},"default":{"k":"v"}},
+			{"name":"d4","type":["string","null"],"default":"s"},
+			{"name":"d5","type":{"type":"fixed","name":"F5","size":2},"default":"\u0001\u0002"},
+			{"name":"d6","type":{"type":"enum","name":"E6","symbols":["X","Y"]},"default":"Y"},
+			{"name":"d7","type":"bytes","default":"\u00ff"},
+			{"name":"d8","type":{"type":"record","name":"In8","fields":[{"name":"x","type":"int","default":3}]},"default":{}}
+		]}`,
+		// 37: Outer (15) with Inner renamed through an alias, promoted
+		// fields, a dropped field, and a defaulted new field.
+		`{"type":"record","name":"Outer","fields":[
+			{"name":"inner","type":{"type":"record","name":"Inner2","aliases":["Inner"],"fields":[
+				{"name":"x","type":"double"},
+				{"name":"w","type":"string","default":"d"}
+			]}},
+			{"name":"z","type":"double"}
+		]}`,
+		// 38: the general union (13) reordered and widened.
+		`["boolean","string","long","null","double"]`,
+		// 39-49: the logical types 16 and 27 do not have
+		`{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`,
+		`{"type":"fixed","name":"FD","size":8,"logicalType":"decimal","precision":18,"scale":3}`,
+		`{"type":"bytes","logicalType":"big-decimal"}`,
+		`{"type":"fixed","name":"Dur","size":12,"logicalType":"duration"}`,
+		`{"type":"int","logicalType":"time-millis"}`,
+		`{"type":"long","logicalType":"time-micros"}`,
+		`{"type":"long","logicalType":"timestamp-micros"}`,
+		`{"type":"long","logicalType":"timestamp-nanos"}`,
+		`{"type":"long","logicalType":"local-timestamp-millis"}`,
+		`{"type":"long","logicalType":"local-timestamp-micros"}`,
+		`{"type":"long","logicalType":"local-timestamp-nanos"}`,
+		// 50: a union with container branches, whose bare forms are not
+		// ambiguous
+		`["null",{"type":"array","items":"long"},{"type":"record","name":"UR","fields":[{"name":"x","type":"int"}]}]`,
 	}
 	for _, s := range schemas {
 		fuzzSchemas = append(fuzzSchemas, MustParse(s))
@@ -5375,12 +5669,23 @@ func fuzzSeed(s *Schema, v any) []byte {
 	return b
 }
 
-// fuzzEqual is like reflect.DeepEqual but treats NaN == NaN as true,
-// recursing into maps, slices, and arrays.
+// fuzzEqual is like reflect.DeepEqual but treats two NaNs with the same bits
+// as equal, recursing into maps, slices, and arrays. A NaN's payload, and
+// whether it is signaling, is wire data, so a NaN that changes its bits in a
+// round trip is a mismatch.
 func fuzzEqual(a, b any) bool {
 	va := reflect.ValueOf(a)
 	vb := reflect.ValueOf(b)
 	return fuzzDeepEqual(va, vb)
+}
+
+// fuzzFloat32Bits returns the bits of the float32-kind v. Float widens a
+// float32 NaN to a float64 and can set its quiet bit, so we read the bits of
+// a copy instead.
+func fuzzFloat32Bits(v reflect.Value) uint32 {
+	tmp := reflect.New(v.Type())
+	tmp.Elem().Set(v)
+	return *(*uint32)(tmp.UnsafePointer())
 }
 
 func fuzzDeepEqual(a, b reflect.Value) bool {
@@ -5397,7 +5702,10 @@ func fuzzDeepEqual(a, b reflect.Value) bool {
 	case reflect.Float32, reflect.Float64:
 		af, bf := a.Float(), b.Float()
 		if math.IsNaN(af) && math.IsNaN(bf) {
-			return true
+			if a.Kind() == reflect.Float32 {
+				return fuzzFloat32Bits(a) == fuzzFloat32Bits(b)
+			}
+			return math.Float64bits(af) == math.Float64bits(bf)
 		}
 		return af == bf
 	case reflect.Map:
@@ -5645,6 +5953,11 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 		{3, fuzzSeed(fuzzSchemas[3], int64(99))},
 		{4, fuzzSeed(fuzzSchemas[4], float32(1.5))},
 		{5, fuzzSeed(fuzzSchemas[5], float64(2.5))},
+		// Signaling NaNs with payloads, whose bits must survive the round
+		// trip.
+		{4, fuzzSeed(fuzzSchemas[4], math.Float32frombits(0x7f800001))},
+		{5, fuzzSeed(fuzzSchemas[5], math.Float64frombits(0x7ff0000000000001))},
+		{19, fuzzSeed(fuzzSchemas[19], []float32{math.Float32frombits(0xff800123)})},
 		{6, fuzzSeed(fuzzSchemas[6], []byte("abc"))},
 		{7, fuzzSeed(fuzzSchemas[7], "hello")},
 		{8, fuzzSeed(fuzzSchemas[8], "B")},
@@ -5704,9 +6017,10 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 			return
 		}
 
+		// Every value Decode puts in an any must encode again.
 		encoded, err := s.Encode(v1)
 		if err != nil {
-			return // some decoded-into-any types can't re-encode (null, fixed)
+			t.Fatalf("re-encode of decoded value failed: %v\n  v1: %#v", err, v1)
 		}
 
 		var v2 any
@@ -5849,8 +6163,39 @@ func FuzzSingleObject(f *testing.F) {
 	})
 }
 
+// checkDiscard reads doc as s with discardValue, as DecodeJSON reads a field
+// your struct lacks, and compares that with a decode into a new any without
+// custom types: the same error or none, at the same offset, with nothing left
+// on the slab.
+func checkDiscard(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
+	t.Helper()
+	if s.resolveWriter != nil {
+		return
+	}
+	cfg := parseOpts(opts)
+	read := func(with func(ctx *jsonDecoder) error) (string, int, *slab) {
+		ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, rejectKeys: cfg.rejectKeys,
+			slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, skipUnknown: true}}
+		return fmt.Sprint(with(ctx)), ctx.scanner.pos, ctx.slab
+	}
+	want, wantPos, _ := read(func(ctx *jsonDecoder) error {
+		ctx.slab.bypassCustom = true
+		var v any
+		return ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node)
+	})
+	got, pos, sl := read(func(ctx *jsonDecoder) error { return ctx.discardValue(s.node) })
+	if got != want || pos != wantPos {
+		t.Errorf("schema %s, JSON %q:\n  discarded: %s at %d\n  into any:  %s at %d", s, doc, got, pos, want, wantPos)
+	}
+	if sl.sink != nil || sl.depth != 0 || sl.bypassCustom {
+		t.Errorf("schema %s, JSON %q: the slab keeps sink %v, depth %d, bypassCustom %v", s, doc, sl.sink, sl.depth, sl.bypassCustom)
+	}
+}
+
 // FuzzDecodeJSON feeds random JSON strings into the streaming JSON decoder.
-// It exercises the byte scanner, schema-guided parsing, and error paths.
+// It exercises the byte scanner, schema-guided parsing, and error paths. A
+// short input also goes to checkDiscard, with every schema, cut short at each
+// byte, and with each byte replaced.
 func FuzzDecodeJSON(f *testing.F) {
 	seeds := []struct {
 		idx   uint8
@@ -5891,6 +6236,11 @@ func FuzzDecodeJSON(f *testing.F) {
 		{14, `{"a":"wrong"}`}, {14, `{}`},
 		{10, `"notarray"`},
 		{11, `"notmap"`},
+		// A long past what a time-micros holds, and a code point past a byte.
+		{3, `9223372036854775807`}, {6, `"\u0100"`},
+		// The largest unscaled decimal, and one byte more.
+		{39, `"` + strings.Repeat("a", maxDecimalUnscaledBytes) + `"`},
+		{39, `"` + strings.Repeat("a", maxDecimalUnscaledBytes+1) + `"`},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.input)
@@ -5900,6 +6250,20 @@ func FuzzDecodeJSON(f *testing.F) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
 		var v any
 		s.DecodeJSON([]byte(input), &v)
+		checkDiscard(t, s, []byte(input), RejectUnknownKeys())
+		if len(input) > 80 {
+			return
+		}
+		for _, s := range fuzzSchemas {
+			checkDiscard(t, s, []byte(input))
+			checkDiscard(t, s, []byte(input), TaggedUnions())
+		}
+		for i := range len(input) {
+			checkDiscard(t, s, []byte(input[:i]))
+			for _, c := range `"\\{[]},:nt0.-x` + "\xff\x01" {
+				checkDiscard(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
+			}
+		}
 	})
 }
 
@@ -5921,6 +6285,14 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		{12, `{"string":"test"}`},
 		{12, `null`},
 		{14, `{"a":1,"b":"x","c":true,"d":3.14}`},
+		{16, `{"ts":1700000000000,"d":19700,"id":"550e8400-e29b-41d4-a716-446655440000"}`},
+		{39, `"\u0001â@"`}, {39, `1234.56`}, {39, `1.234`}, {39, `123456789012`},
+		{40, `"\u0000\u0000\u0000\u0000\u0000\u0000\u0004Ò"`}, {40, `-1.5`}, {40, `1e20`},
+		{41, `"\u0002d\n"`}, {41, `0.00100`},
+		{42, `"\u0001\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0003\u0000\u0000\u0000"`},
+		{43, `-5`}, {44, `100000000000`}, {45, `1700000000000000`}, {46, `-1`},
+		{47, `0`}, {48, `1700000000000000`}, {49, `9223372036854775807`},
+		{50, `null`}, {50, `{"array":[1,2]}`}, {50, `{"x":4}`}, {50, `{"UR":{"x":1}}`}, {50, `[3]`},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.input)
@@ -5928,6 +6300,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, idx uint8, input string) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
+		checkDiscard(t, s, []byte(input))
 		// Decode tolerates non-canonical-but-valid input (any boolean
 		// byte, bare unions, whole-number floats, etc.). Invalid input
 		// is skipped via the return below. Re-encoding produces canonical
@@ -5936,6 +6309,27 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		var v1 any
 		if err := s.DecodeJSON([]byte(input), &v1); err != nil {
 			return
+		}
+		// The binary form carries what DecodeJSON returns, except a decimal
+		// past its precision, which only Encode rejects.
+		bin, err := s.Encode(v1)
+		switch {
+		case err != nil && strings.Contains(err.Error(), "exceeds schema precision"):
+		case err != nil:
+			t.Fatalf("Encode of what DecodeJSON returned: %v\n  input: %s\n  v1: %#v", err, input, v1)
+		default:
+			var v3 any
+			if _, err := s.Decode(bin, &v3); err != nil {
+				t.Fatalf("Decode of Encode: %v\n  input: %s", err, input)
+			}
+			same := fuzzEqual(v1, v3)
+			if r1, ok := v1.(*big.Rat); ok {
+				r3, ok := v3.(*big.Rat)
+				same = ok && r1.Cmp(r3) == 0
+			}
+			if !same {
+				t.Fatalf("Decode of Encode is not what DecodeJSON returned:\n  v1: %#v\n  v3: %#v\n  input: %s", v1, v3, input)
+			}
 		}
 		encoded1, err := s.EncodeJSON(v1)
 		if err != nil {
@@ -5978,6 +6372,11 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		{13, fuzzSeed(fuzzSchemas[13], true)},
 		{13, fuzzSeed(fuzzSchemas[13], (*int)(nil))},
 		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": 1.5})},
+		// testdata/fuzz entry ecc264c087bc4a4f, index 55, was found when
+		// fuzzSchemas had 32 entries, so it targets map<boolean>. A longer
+		// list moves that index, so we name the schema here.
+		{23, []byte("\x02\x0200\x012\x00X\x00")},
+		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": math.Float64frombits(0x7ff0000000000001)})},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.data)
@@ -5992,7 +6391,7 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		}
 		encoded1, err := s.Encode(tagged1)
 		if err != nil {
-			return
+			t.Fatalf("encode of decoded tagged value failed: %v\n  tagged1: %#v", err, tagged1)
 		}
 		// Canonical idempotence: re-decoding the encoded bytes and
 		// re-encoding must produce the same bytes. Comparing to the
@@ -6581,12 +6980,22 @@ func FuzzEncodeHostile(f *testing.F) {
 // pairs every fuzzSchemas entry with every other entry to surface
 // resolution edge cases (alias mismatches, recursive cycle handling,
 // promote chain panics).
+//
+// A value the resolution decodes must encode under the reader and decode
+// back to itself. When the writer decodes the same bytes, both decodes
+// consume the same bytes. When the writer's JSON for its value decodes back
+// to that value, the resolved DecodeJSON of that JSON gives the value the
+// resolved Decode gave.
 func FuzzResolveBroad(f *testing.F) {
 	for i := range fuzzSchemas {
 		for j := range fuzzSchemas {
 			f.Add(uint8(i), uint8(j), []byte{})
 			f.Add(uint8(i), uint8(j), []byte{0})
 			f.Add(uint8(i), uint8(j), []byte{2, 84})
+			// Zero bytes decode under every schema here, records
+			// included: zero numbers, empty strings and containers,
+			// and the first branch of each union.
+			f.Add(uint8(i), uint8(j), make([]byte, 64))
 		}
 	}
 	f.Fuzz(func(t *testing.T, wIdx, rIdx uint8, data []byte) {
@@ -6596,11 +7005,54 @@ func FuzzResolveBroad(f *testing.F) {
 		if err != nil {
 			return
 		}
-		var v any
-		res.Decode(data, &v)
 		// Vary target shape too.
 		var v2 interface{ Foo() }
 		res.Decode(data, &v2)
+		var v any
+		rest, err := res.Decode(data, &v)
+		if err != nil {
+			return
+		}
+		rb, err := r.Encode(v)
+		if err != nil {
+			t.Fatalf("the reader cannot encode what the resolution decoded: %v\nvalue: %#v", err, v)
+		}
+		var back any
+		if _, err := r.Decode(rb, &back); err != nil || !fuzzEqual(back, v) {
+			t.Fatalf("the reader's round trip changed the resolved value: err=%v\n got: %#v\nwant: %#v", err, back, v)
+		}
+		var wv any
+		wrest, err := w.Decode(data, &wv)
+		if err != nil {
+			return
+		}
+		if len(wrest) != len(rest) {
+			t.Fatalf("the writer consumed %d bytes, the resolution %d", len(data)-len(wrest), len(data)-len(rest))
+		}
+		js, err := w.EncodeJSON(wv, TaggedUnions())
+		if err != nil {
+			return
+		}
+		var wj any
+		if err := w.DecodeJSON(js, &wj); err != nil || !fuzzEqual(wj, wv) {
+			return // the writer's JSON does not carry this value
+		}
+		// The JSON carries the writer's value, whose binary form can differ
+		// from data's (a decimal 0 written as empty bytes comes back as one
+		// zero byte), so the resolved DecodeJSON matches the resolved decode
+		// of that value's binary form.
+		wb, err := w.Encode(wj)
+		if err != nil {
+			return
+		}
+		var want any
+		if _, err := res.Decode(wb, &want); err != nil {
+			t.Fatalf("the resolution cannot decode the writer's binary of its JSON value: %v", err)
+		}
+		var vj any
+		if err := res.DecodeJSON(js, &vj); err != nil || !fuzzEqual(vj, want) {
+			t.Fatalf("the resolved DecodeJSON differs from Decode: err=%v\nJSON: %s\n got: %#v\nwant: %#v", err, js, vj, want)
+		}
 	})
 }
 
@@ -6805,7 +7257,11 @@ func FuzzDepthBounds(f *testing.F) {
 	// cost to every iteration without exercising anything the first iteration
 	// didn't: the per-exec-cost class that starves fuzz workers into missing
 	// the coordinator's -fuzztime shutdown deadline.
-	resolvedSame := mustResolve(f, rs, rs)
+	resolvedSame := mustSelfResolve(f, recursiveSchema)
+	type selfResolved struct {
+		F  node   `avro:"f"`
+		ZZ *int64 `avro:"zz"`
+	}
 	rdrSchema := mustParse(f, `{"type":"record","name":"Node","fields":[{"name":"value","type":"int"}]}`)
 	resolvedDrop := mustResolve(f, rs, rdrSchema)
 	arrSchema := mustParse(f, `{"type":"array","items":"int"}`)
@@ -6849,13 +7305,13 @@ func FuzzDepthBounds(f *testing.F) {
 			var n node
 			rs.Decode(src, &n)
 		case 1:
-			// Deeply nested binary into resolved decode (writer == reader).
+			// Deeply nested binary into a resolved decode of the same Node.
 			var src []byte
 			for range int(nesting) {
 				src = append(src, 0, 0x02)
 			}
 			src = append(src, 0)
-			var n node
+			var n selfResolved
 			resolvedSame.Decode(src, &n)
 		case 2:
 			// Deeply nested binary skipped via resolve (reader drops "next").
@@ -7694,8 +8150,9 @@ func FuzzDecodeUnionObjectDeep(f *testing.F) {
 // FuzzNumberCarriers fuzzes the json.Number / *big.Rat / *big.Int / *big.Float
 // carrier surface across primitive Avro types, reachable via setFloatValue's
 // jsonNumberType branch, setDecimalRat, and the big-decimal payload path. The
-// seeds are adversarial numeric strings ("1e1000", "NaN", forty nines) and the
-// assertion is no panic on encode or decode.
+// seeds are adversarial numeric strings ("1e1000", "NaN", forty nines). The
+// assertions are no panic on encode or decode, and that DecodeJSON of a JSON
+// number agrees with Encode of the same json.Number.
 //
 // safeForBigNum reports whether s is small enough to hand to the stdlib
 // big.Rat.SetString / big.ParseFloat parsers without risking a multi-minute or
@@ -7724,8 +8181,23 @@ func FuzzNumberCarriers(f *testing.F) {
 	intS := MustParse(`"int"`)
 	decimalS := MustParse(`{"type":"bytes","logicalType":"decimal","precision":20,"scale":4}`)
 	bigDecimalS := MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
+	fixedDecimalS := MustParse(`{"type":"fixed","name":"F","size":2,"logicalType":"decimal","precision":4,"scale":2}`)
 
-	schemas := []*Schema{floatS, doubleS, longS, intS, decimalS, bigDecimalS}
+	schemas := []*Schema{floatS, doubleS, longS, intS, decimalS, bigDecimalS, fixedDecimalS}
+
+	// DecodeJSON of a number must accept what Encode of the json.Number
+	// accepts, and decode the same value. DecodeJSON checks no decimal
+	// precision, as Decode does not, so a decimal encodes through a bytes
+	// decimal of the same scale whose precision no literal safeForBigNum
+	// passes reaches. On a fixed, the unscaled value must also fit the size.
+	type oracle struct {
+		s    *Schema
+		size int
+	}
+	oracles := map[*Schema]oracle{
+		decimalS:      {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":4}`, decimalScaleLimit)), 0},
+		fixedDecimalS: {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":2}`, decimalScaleLimit)), 2},
+	}
 
 	for sIdx := range schemas {
 		f.Add(uint8(sIdx), "1")
@@ -7740,6 +8212,13 @@ func FuzzNumberCarriers(f *testing.F) {
 		f.Add(uint8(sIdx), strings.Repeat("9", 40))
 		f.Add(uint8(sIdx), "0."+strings.Repeat("0", 100)+"1")
 		f.Add(uint8(sIdx), "")
+		f.Add(uint8(sIdx), "10000000000000000000e-1")
+		f.Add(uint8(sIdx), "1.23456")
+		// The edges of fixedDecimalS's size.
+		f.Add(uint8(sIdx), "327.67")
+		f.Add(uint8(sIdx), "327.68")
+		f.Add(uint8(sIdx), "-327.68")
+		f.Add(uint8(sIdx), "-327.69")
 	}
 
 	f.Fuzz(func(t *testing.T, schemaIdx uint8, numStr string) {
@@ -7758,6 +8237,37 @@ func FuzzNumberCarriers(f *testing.F) {
 		// harness (a 13-byte input could otherwise hang the whole run).
 		if !safeForBigNum(numStr) {
 			return
+		}
+		if isJSONNumber(numStr) {
+			o, ok := oracles[s]
+			if !ok {
+				o.s = s
+			}
+			wire, encErr := o.s.Encode(json.Number(numStr))
+			if encErr == nil && o.size > 0 {
+				if n, _ := binary.Varint(wire); n > int64(o.size) {
+					encErr = fmt.Errorf("unscaled value of %d bytes exceeds fixed size %d", n, o.size)
+				}
+			}
+			var got any
+			decErr := s.DecodeJSON([]byte(numStr), &got)
+			if (encErr == nil) != (decErr == nil) {
+				t.Fatalf("%s: Encode(json.Number) err %v, DecodeJSON err %v", numStr, encErr, decErr)
+			}
+			if encErr == nil {
+				var want any
+				if _, err := o.s.Decode(wire, &want); err != nil {
+					t.Fatalf("%s: Decode of Encode(json.Number): %v", numStr, err)
+				}
+				same := fuzzEqual(got, want)
+				if gr, ok := got.(*big.Rat); ok {
+					wr, ok := want.(*big.Rat)
+					same = ok && gr.Cmp(wr) == 0
+				}
+				if !same {
+					t.Fatalf("%s: DecodeJSON %#v, Decode of Encode(json.Number) %#v", numStr, got, want)
+				}
+			}
 		}
 		r := new(big.Rat)
 		if _, ok := r.SetString(numStr); ok {
@@ -7869,6 +8379,148 @@ func BenchmarkParseSchema(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			mustParse(b, benchSuperheroSchema)
+		}
+	})
+}
+
+// benchInnerSchema is a 20-field record with logical types, a union, an
+// enum, a fixed, defaults, and a reference to its own enum.
+const benchInnerSchema = `{"type":"record","name":"Inner","namespace":"com.example","fields":[
+	{"name":"f0","type":"int"},
+	{"name":"f1","type":"long","default":0},
+	{"name":"f2","type":"string","doc":"a string"},
+	{"name":"f3","type":["null","string"],"default":null},
+	{"name":"f4","type":"double"},
+	{"name":"f5","type":{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}},
+	{"name":"f6","type":{"type":"int","logicalType":"date"}},
+	{"name":"f7","type":{"type":"long","logicalType":"timestamp-millis"}},
+	{"name":"f8","type":{"type":"array","items":"string"}},
+	{"name":"f9","type":{"type":"map","values":"long"}},
+	{"name":"f10","type":{"type":"enum","name":"Color","symbols":["RED","GREEN","BLUE"]}},
+	{"name":"f11","type":{"type":"fixed","name":"Hash","size":16}},
+	{"name":"f12","type":"boolean"},
+	{"name":"f13","type":"float"},
+	{"name":"f14","type":"bytes"},
+	{"name":"f15","type":["null","long"],"default":null},
+	{"name":"f16","type":"string","aliases":["old16"]},
+	{"name":"f17","type":"int","default":7},
+	{"name":"f18","type":{"type":"string","logicalType":"uuid"}},
+	{"name":"f19","type":"Color"}
+]}`
+
+// benchRefsSchema is a record with 200 fields of type Inner: the first field
+// defines Inner and the other 199 reference it by name.
+var benchRefsSchema = func() string {
+	var sb strings.Builder
+	sb.WriteString(`{"type":"record","name":"Outer","namespace":"com.example","fields":[`)
+	sb.WriteString(`{"name":"r0","type":` + benchInnerSchema + `}`)
+	for i := 1; i < 200; i++ {
+		fmt.Fprintf(&sb, `,{"name":"r%d","type":"Inner"}`, i)
+	}
+	sb.WriteString(`]}`)
+	return sb.String()
+}()
+
+func BenchmarkRoot(b *testing.B) {
+	for _, bc := range []struct{ name, schema string }{
+		{"Complex", benchSuperheroSchema},
+		{"Inner", benchInnerSchema},
+		{"Refs", benchRefsSchema},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			s := mustParse(b, bc.schema)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				s.Root()
+			}
+		})
+	}
+}
+
+func BenchmarkSchemaNodeSchema(b *testing.B) {
+	refs := mustParse(b, benchRefsSchema).Root()
+	for _, bc := range []struct {
+		name string
+		n    *SchemaNode
+	}{
+		// Ref converts a reference to Inner extracted from a Root tree, so
+		// the conversion emits the definition the stamp points at.
+		{"Ref", &refs.Fields[1].Type},
+		{"Record", mustParse(b, benchInnerSchema).Root()},
+		{"Refs", refs},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := bc.n.Schema(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkExpandReferences runs ExpandReferences over trees from Root with no
+// reference (superhero), with one (inner), and with many (refs200, a doubling
+// chain, and a chain of definitions that each name the previous one). It also
+// runs over a reference extracted from Root, over an array chain past the
+// depth bound, over records nested 100 deep whose innermost one references
+// each of them, directly or through records beside them, and over the
+// countedShapes at 40 levels. written is the copy's node count.
+// refs200-then-schema also runs Schema on refs200's copy.
+func BenchmarkExpandReferences(b *testing.B) {
+	chain := func(levels int) string {
+		var sb strings.Builder
+		sb.WriteString(`{"type":"record","name":"Top","fields":[{"name":"f0","type":{"type":"record","name":"R0","fields":[{"name":"v","type":"int"}]}}`)
+		for i := 1; i < levels; i++ {
+			fmt.Fprintf(&sb, `,{"name":"f%d","type":{"type":"record","name":"R%d","fields":[{"name":"p","type":"R%d"}]}}`, i, i, i-1)
+		}
+		sb.WriteString(`]}`)
+		return sb.String()
+	}
+	deep := &SchemaNode{Type: "int"}
+	for range 4200 {
+		deep = &SchemaNode{Type: "array", Items: deep}
+	}
+	refs := mustParse(b, benchRefsSchema).Root()
+	shapes := []struct {
+		name string
+		n    *SchemaNode
+	}{
+		{"refs200", refs},
+		{"inner", mustParse(b, benchInnerSchema).Root()},
+		{"superhero", mustParse(b, benchSuperheroSchema).Root()},
+		{"doubling16", mustParse(b, expandDoublingSchema(16)).Root()},
+		{"doubling20", mustParse(b, expandDoublingSchema(20)).Root()},
+		{"chain700", mustParse(b, chain(700)).Root()},
+		{"arraychain4200", deep},
+		{"stamped", &refs.Fields[1].Type},
+		{"nested100", nestedRecursion(100, nestedShape{})},
+		{"nested100-beside", nestedRecursion(100, nestedShape{via: true})},
+	}
+	for _, sh := range countedShapes {
+		shapes = append(shapes, struct {
+			name string
+			n    *SchemaNode
+		}{"counted-" + sh.name + "40", sh.build(40)})
+	}
+	for _, sh := range shapes {
+		b.Run(sh.name, func(b *testing.B) {
+			written := len(genReach(sh.n.ExpandReferences()))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				sh.n.ExpandReferences()
+			}
+			b.ReportMetric(float64(written), "written")
+		})
+	}
+	b.Run("refs200-then-schema", func(b *testing.B) {
+		b.ReportAllocs()
+		for range b.N {
+			if _, err := refs.ExpandReferences().Schema(); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

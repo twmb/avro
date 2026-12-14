@@ -195,10 +195,9 @@ func tryTextUnmarshal(v reflect.Value, b []byte) (bool, error) {
 }
 
 // textOutFor returns v's text-out methods, preferring TextAppender
-// (alloc-free) over TextMarshaler. We check both the value method set and,
-// on an addressable value, the pointer method set, so a pointer-receiver
-// method on an addressable struct field is reachable, as tryTextUnmarshal
-// does for the other direction.
+// (alloc-free) over TextMarshaler. We check both the value method set and the
+// pointer method set, so a pointer-receiver method is reachable, as
+// tryTextUnmarshal does for the other direction.
 //
 // Every encode site tries text-out before the reflect.String and enum arms,
 // so this runs on every plain string and enum encode. The type check up front
@@ -217,6 +216,19 @@ func textOutFor(v reflect.Value) (encoding.TextAppender, encoding.TextMarshaler)
 		}
 		if m, ok := i.(encoding.TextMarshaler); ok {
 			marshaler = m
+		}
+		// A value in an interface, a map, or a struct passed by value is not
+		// addressable. We copy it into an addressable temp when *T adds a
+		// method we would use, so Encode(v) and Encode(&v) agree, as
+		// valueIsZero does for IsZero. Every caller prefers the appender, so
+		// a marshaler from *T matters only when we have no appender.
+		if !v.CanAddr() && appender == nil {
+			pt := reflect.PointerTo(v.Type())
+			if pt.Implements(textAppenderType) || (marshaler == nil && pt.Implements(textMarshalerType)) {
+				box := reflect.New(v.Type())
+				box.Elem().Set(v)
+				v = box.Elem()
+			}
 		}
 	}
 	if (appender == nil || marshaler == nil) && v.CanAddr() {

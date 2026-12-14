@@ -1845,6 +1845,7 @@ func standInCases() []standInCase {
 // The DoS half runs on every cell too: a bound that stopped false-rejecting by
 // disappearing would pass the accept half alone.
 func TestMatrix_MinBytesStandInNeverOverReports(t *testing.T) {
+	t.Parallel()
 	for _, c := range standInCases() {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := Parse(c.src)
@@ -2168,6 +2169,12 @@ var magnitudeSites = []magnitudeSite{
 		where: "schema.go::maxDecimalDigits", count: 3, verdict: magSaturated,
 		reason: "`8*size - 1` and the float scale that follows. Asks the shared accessor rather than clamping to a " +
 			"ceiling of its own; magnitudeWidestMultiplier is this site's factor and is what the ceiling is chosen against",
+	},
+	{
+		where: "json_decode.go::bareDecimalFits", count: 6, verdict: magBoundedHere,
+		reason: "the scale is at most decimalScaleLimit, 1<<14, as validateLogical requires, or the number's own " +
+			"exponent, which the function has just bounded by the same limit. With a literal of at most maxRatInputLen " +
+			"digits, 1<<17, the sum is below 1<<18, and times 3322 it fits a 32-bit int",
 	},
 	{
 		where: "json_decode.go::jsonDecodeAppliesLogical", count: 1, verdict: magBoundedHere,

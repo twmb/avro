@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -3969,6 +3970,408 @@ func TestMatrix_SchemaNodeCycleDetection(t *testing.T) {
 			t.Errorf("round-trip canonical mismatch:\n  orig:    %s\n  rt:      %s", c1, c2)
 		}
 	})
+	t.Run("unnamed_root_cycle_through_named_record_closes_on_it", func(t *testing.T) {
+		// The unnamed array at the root is met again under record X, so the
+		// walk enters it again, and meeting X again emits a reference to X.
+		arr := &avro.SchemaNode{Type: "array"}
+		arr.Items = &avro.SchemaNode{Type: "record", Name: "X", Fields: []avro.SchemaField{
+			{Name: "t", Type: avro.SchemaNode{Type: "map", Values: arr}}}}
+		s, err := arr.Schema()
+		if err != nil {
+			t.Fatalf("a cycle through X must close with a reference to it, got: %v", err)
+		}
+		want, err := avro.Parse(`{"type":"array","items":{"type":"record","name":"X","fields":[{"name":"t","type":{"type":"map","values":{"type":"array","items":"X"}}}]}}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, want := string(s.Canonical()), string(want.Canonical()); got != want {
+			t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+		}
+	})
+	t.Run("unnamed_field_cycle_through_named_record_closes_on_it", func(t *testing.T) {
+		// The unnamed array in Outer's Fields is met again under record X,
+		// through an Items pointer to the field's Type.
+		build := func() *avro.SchemaNode {
+			outer := &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{{Name: "t", Type: avro.SchemaNode{Type: "array"}}}}
+			x := &avro.SchemaNode{Type: "record", Name: "X", Fields: []avro.SchemaField{{Name: "back", Type: avro.SchemaNode{Type: "array", Items: &outer.Fields[0].Type}}}}
+			outer.Fields[0].Type.Items = x
+			return outer
+		}
+		const want = `{"fields":[{"name":"t","type":{"items":{"fields":[{"name":"back","type":{"items":{"items":"X","type":"array"},"type":"array"}}],"name":"X","type":"record"},"type":"array"}}],"name":"Outer","type":"record"}`
+		for _, w := range []struct {
+			name string
+			run  func(*avro.SchemaNode) (*avro.Schema, error)
+			wrap string
+		}{
+			{"Schema", func(n *avro.SchemaNode) (*avro.Schema, error) { return n.Schema() }, "@"},
+			{"SchemaFor", func(n *avro.SchemaNode) (*avro.Schema, error) {
+				return avro.SchemaFor[cycleNetHolder](avro.CustomType{GoType: reflect.TypeFor[cycleNetValue](), Schema: n})
+			}, `{"type":"record","name":"cycleNetHolder","fields":[{"name":"M","type":@}]}`},
+		} {
+			t.Run(w.name, func(t *testing.T) {
+				s, err := w.run(build())
+				if err != nil {
+					t.Fatalf("a cycle through X must close with a reference to it, got: %v", err)
+				}
+				ws, err := avro.Parse(strings.Replace(w.wrap, "@", want, 1))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := string(s.Canonical()), string(ws.Canonical()); got != want {
+					t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+				}
+			})
+		}
+	})
+	t.Run("generative", schemaNodeCycleNet)
+}
+
+// cycleNetValue and cycleNetHolder give SchemaFor a field whose CustomType
+// supplies the hand-built tree under test.
+type cycleNetValue struct{ V int64 }
+
+type cycleNetHolder struct{ M cycleNetValue }
+
+// cycleNetTarget returns the node that an Items or Values back edge points to,
+// with the edge not yet set; a function `wire`; and the JSON a named target
+// emits, the edge written as a reference. `wire(at, to)` points the edge inside
+// `at`, the target as placed in its tree, at `to`. A named target is a record
+// N, and an unnamed one is an array or map. edge picks the pointer that closes
+// the cycle, and site picks whether the node with that pointer is in the target
+// or in a union branch below it.
+func cycleNetTarget(named bool, edge, site string) (avro.SchemaNode, func(at, to *avro.SchemaNode), string) {
+	kind, closerJSON := "array", `{"type":"array","items":"N"}`
+	if edge == "values" {
+		kind, closerJSON = "map", `{"type":"map","values":"N"}`
+	}
+	closer := avro.SchemaNode{Type: kind}
+	if site == "branch" {
+		closer = avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, {Type: kind}}}
+		closerJSON = `["null",` + closerJSON + `]`
+	}
+	n, find := closer, func(at *avro.SchemaNode) *avro.SchemaNode { return at }
+	switch {
+	case named:
+		n = avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{
+			{Name: "v", Type: avro.SchemaNode{Type: "int"}}, {Name: "c", Type: closer}}}
+		find = func(at *avro.SchemaNode) *avro.SchemaNode { return &at.Fields[1].Type }
+	case site == "branch":
+		n = avro.SchemaNode{Type: kind, Items: &closer}
+		find = func(at *avro.SchemaNode) *avro.SchemaNode { return at.Items }
+		if edge == "values" {
+			n = avro.SchemaNode{Type: kind, Values: &closer}
+			find = func(at *avro.SchemaNode) *avro.SchemaNode { return at.Values }
+		}
+	}
+	wire := func(at, to *avro.SchemaNode) {
+		c := find(at)
+		if site == "branch" {
+			c = &c.Branches[1]
+		}
+		if edge == "items" {
+			c.Items = to
+		} else {
+			c.Values = to
+		}
+	}
+	return n, wire, `{"type":"record","name":"N","fields":[{"name":"v","type":"int"},{"name":"c","type":` + closerJSON + `}]}`
+}
+
+// cycleNetCycles reports whether a walk from root reaches at and a walk from
+// at's children reaches at again, by index over Fields and Branches and
+// through Items and Values, so a cell's setup cannot leave the cycle out of
+// the tree it walks.
+func cycleNetCycles(root, at *avro.SchemaNode) bool {
+	reaches := func(from []*avro.SchemaNode) bool {
+		seen := map[*avro.SchemaNode]bool{}
+		for len(from) > 0 {
+			n := from[len(from)-1]
+			from = from[:len(from)-1]
+			if n == at {
+				return true
+			}
+			if n == nil || seen[n] {
+				continue
+			}
+			seen[n] = true
+			from = append(from, n.Items, n.Values)
+			for i := range n.Fields {
+				from = append(from, &n.Fields[i].Type)
+			}
+			for i := range n.Branches {
+				from = append(from, &n.Branches[i])
+			}
+		}
+		return false
+	}
+	children := []*avro.SchemaNode{at.Items, at.Values}
+	for i := range at.Fields {
+		children = append(children, &at.Fields[i].Type)
+	}
+	for i := range at.Branches {
+		children = append(children, &at.Branches[i])
+	}
+	return reaches([]*avro.SchemaNode{root}) && reaches(children)
+}
+
+// cycleNetExpand runs ExpandReferences on n, where a cycle expands nothing, and
+// checks the copy against n: the same Schema result, and no node of n's in it.
+// With sameShape, the copy also has n's shape, one node for each node of n's.
+func cycleNetExpand(t *testing.T, n *avro.SchemaNode, sameShape bool) (*avro.Schema, error) {
+	e := n.ExpandReferences()
+	check := avro.ExpandSharesNoNodeForTest
+	if sameShape {
+		check = avro.ExpandSameShapeForTest
+	}
+	if err := check(n, e); err != nil {
+		t.Fatal(err)
+	}
+	s, err := e.Schema()
+	ns, nerr := n.Schema()
+	if fmt.Sprint(err) != fmt.Sprint(nerr) || err == nil && s.String() != ns.String() {
+		t.Errorf("the copy's Schema differs from the tree's:\n  copy: %v %v\n  tree: %v %v", s, err, ns, nerr)
+	}
+	return s, err
+}
+
+// schemaNodeCycleNet crosses where a back edge's target lives, how the cycle
+// closes, and whether the target is named, over each exported walker that
+// converts a hand-built tree. The other subtests of
+// TestMatrix_SchemaNodeCycleDetection point every back edge at a node behind
+// a pointer. A node inside a Fields slice is where a walk that copies a field
+// sees another address than the one the back edge carries, and a named cycle
+// there once failed as a conflicting definition. A position can also hold a
+// value copy of the target while the cycle closes on the original, which is
+// what storing a recursive node in a field does, or the first of three
+// targets built alike, each closing the cycle on the next. The walk then
+// meets several nodes for one definition, and with a named target, that
+// failed the same way.
+func schemaNodeCycleNet(t *testing.T) {
+	outer := func(fields ...avro.SchemaField) *avro.SchemaNode {
+		return &avro.SchemaNode{Type: "record", Name: "Outer", Fields: append(
+			[]avro.SchemaField{{Name: "a", Type: avro.SchemaNode{Type: "int"}}}, fields...)}
+	}
+	const outerJSON = `{"type":"record","name":"Outer","fields":[{"name":"a","type":"int"},{"name":"t","type":@}]}`
+	// Each position places the target and returns the tree to walk, a pointer
+	// to the target where it lives in that tree, and the expected JSON around
+	// the target's own, at the @.
+	positions := []struct {
+		name  string
+		build func(avro.SchemaNode) (root, at *avro.SchemaNode)
+		wrap  string
+	}{
+		{"root", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			return &tg, &tg
+		}, "@"},
+		{"field", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: tg})
+			return o, &o.Fields[1].Type
+		}, outerJSON},
+		{"nested_field", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "record", Name: "M",
+				Fields: []avro.SchemaField{{Name: "t", Type: tg}}}})
+			return o, &o.Fields[1].Type.Fields[0].Type
+		}, strings.Replace(outerJSON, "@", `{"type":"record","name":"M","fields":[{"name":"t","type":@}]}`, 1)},
+		{"branch", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "union",
+				Branches: []avro.SchemaNode{{Type: "null"}, tg}}})
+			return o, &o.Fields[1].Type.Branches[1]
+		}, strings.Replace(outerJSON, "@", `["null",@]`, 1)},
+		{"items", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "array", Items: &tg}})
+			return o, o.Fields[1].Type.Items
+		}, strings.Replace(outerJSON, "@", `{"type":"array","items":@}`, 1)},
+		{"values", func(tg avro.SchemaNode) (*avro.SchemaNode, *avro.SchemaNode) {
+			o := outer(avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "map", Values: &tg}})
+			return o, o.Fields[1].Type.Values
+		}, strings.Replace(outerJSON, "@", `{"type":"map","values":@}`, 1)},
+	}
+	walkers := []struct {
+		name string
+		run  func(*testing.T, *avro.SchemaNode) (*avro.Schema, error)
+		wrap string // the expected JSON the walker builds around the tree's own, at the @
+	}{
+		{"Schema", func(_ *testing.T, n *avro.SchemaNode) (*avro.Schema, error) { return n.Schema() }, "@"},
+		{"SchemaFor", func(_ *testing.T, n *avro.SchemaNode) (*avro.Schema, error) {
+			return avro.SchemaFor[cycleNetHolder](avro.CustomType{GoType: reflect.TypeFor[cycleNetValue](), Schema: n})
+		}, `{"type":"record","name":"cycleNetHolder","fields":[{"name":"M","type":@}]}`},
+		{"ExpandReferences", func(t *testing.T, n *avro.SchemaNode) (*avro.Schema, error) {
+			return cycleNetExpand(t, n, true)
+		}, "@"},
+	}
+	// check walks a cycle that closes on the named type def, or on none when
+	// def is "".
+	check := func(t *testing.T, run func(*testing.T, *avro.SchemaNode) (*avro.Schema, error), root, at *avro.SchemaNode, def, want string) {
+		if !cycleNetCycles(root, at) {
+			t.Fatal("setup: the tree we walk has no cycle through the target")
+		}
+		s, err := run(t, root)
+		if def == "" {
+			if err == nil || !strings.Contains(err.Error(), "cyclic") {
+				t.Fatalf("a cycle with no named type on it must fail as cyclic, got err %v", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("a cycle through %s must close with a reference to it, got: %v", def, err)
+		}
+		ws, err := avro.Parse(want)
+		if err != nil {
+			t.Fatalf("expected schema does not parse: %v\n%s", err, want)
+		}
+		if got, want := string(s.Canonical()), string(ws.Canonical()); got != want {
+			t.Errorf("canonical form:\n  got:  %s\n  want: %s", got, want)
+		}
+		// Without the expectation: def is defined once, and every other
+		// occurrence is a reference.
+		if c := strings.Count(s.String(), `"name":"`+def+`"`); c != 1 {
+			t.Errorf("%s is defined %d times, want 1: %s", def, c, s.String())
+		}
+	}
+	for _, w := range walkers {
+		for _, pos := range positions {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"items", "values"} {
+					for _, site := range []string{"direct", "branch"} {
+						for _, form := range []string{"", "copy", "ring"} {
+							name := fmt.Sprintf("%s/%s/named=%v/%s/%s", w.name, pos.name, named, edge, site)
+							if form != "" {
+								name = fmt.Sprintf("%s/%s/%s/named=%v/%s/%s", w.name, form, pos.name, named, edge, site)
+							}
+							t.Run(name, func(t *testing.T) {
+								target, wire, targetJSON := cycleNetTarget(named, edge, site)
+								var root, at *avro.SchemaNode
+								switch form {
+								case "copy":
+									at = &target
+									wire(at, at)
+									root, _ = pos.build(target)
+								case "ring":
+									root, at = pos.build(target)
+									t2, _, _ := cycleNetTarget(named, edge, site)
+									t3, _, _ := cycleNetTarget(named, edge, site)
+									wire(at, &t2)
+									wire(&t2, &t3)
+									wire(&t3, at)
+								default:
+									root, at = pos.build(target)
+									wire(at, at)
+								}
+								want := strings.Replace(w.wrap, "@", strings.Replace(pos.wrap, "@", targetJSON, 1), 1)
+								def := "" // an unnamed target's cycle has no named type on it
+								if named {
+									def = "N"
+								}
+								check(t, w.run, root, at, def, want)
+							})
+						}
+					}
+				}
+			}
+		}
+		// A Fields or Branches slice that holds its own owner closes a cycle
+		// with no pointer at all. The target lives in that slice, so the walk
+		// starts at the target, at a node sharing the slice, at a node sharing
+		// a reslice of it, or at an Items pointer into it.
+		for _, pos := range []string{"root", "shared", "resliced", "items"} {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"fields", "branches"} {
+					name := fmt.Sprintf("%s/slice/%s/named=%v/%s", w.name, pos, named, edge)
+					t.Run(name, func(t *testing.T) {
+						root, at, wrap, targetJSON, def := cycleNetSliceTarget(named, edge, pos)
+						want := strings.Replace(w.wrap, "@", strings.Replace(wrap, "@", targetJSON, 1), 1)
+						run := w.run
+						if w.name == "ExpandReferences" && pos != "shared" {
+							// The walk meets the target first as the root,
+							// behind an Items pointer, or in a reslice, and
+							// then in its own slice, so the copy can hold
+							// two copies of it. Schema reads them as one.
+							run = func(t *testing.T, n *avro.SchemaNode) (*avro.Schema, error) { return cycleNetExpand(t, n, false) }
+						}
+						check(t, run, root, at, def, want)
+					})
+				}
+			}
+		}
+		// A value copy of a slice's target in each position, the cycle still
+		// closing on the target in its slice.
+		for _, pos := range positions {
+			for _, named := range []bool{true, false} {
+				for _, edge := range []string{"fields", "branches"} {
+					name := fmt.Sprintf("%s/slice/copy/%s/named=%v/%s", w.name, pos.name, named, edge)
+					t.Run(name, func(t *testing.T) {
+						_, at, _, targetJSON, def := cycleNetSliceTarget(named, edge, "root")
+						root, _ := pos.build(*at)
+						want := strings.Replace(w.wrap, "@", strings.Replace(pos.wrap, "@", targetJSON, 1), 1)
+						check(t, w.run, root, at, def, want)
+					})
+				}
+			}
+		}
+	}
+}
+
+// cycleNetSliceTarget builds a cycle that a Fields or Branches slice closes by
+// holding the target, its own owner or an owner's ancestor, and places the walk
+// at pos. It returns the tree to walk, the target, the expected JSON around
+// the target's own at the @, the target's JSON, and the named type the cycle
+// closes on, or "" when no named type is on it. The unnamed target in a Fields
+// slice is an array on a cycle through record X, so the cycle closes on X.
+func cycleNetSliceTarget(named bool, edge, pos string) (root, at *avro.SchemaNode, wrap, targetJSON, def string) {
+	const outerJSON = `{"type":"record","name":"Outer","fields":[{"name":"a","type":"int"},{"name":"t","type":@}]}`
+	var shared, resliced *avro.SchemaNode // the nodes at pos "shared" and "resliced"
+	var reslicedWrap string
+	if edge == "fields" {
+		fs := make([]avro.SchemaField, 2)
+		fs[0] = avro.SchemaField{Name: "a", Type: avro.SchemaNode{Type: "int"}}
+		if named {
+			fs[1] = avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "record", Name: "N", Fields: fs}}
+		} else {
+			fs[1] = avro.SchemaField{Name: "t", Type: avro.SchemaNode{Type: "array",
+				Items: &avro.SchemaNode{Type: "record", Name: "X", Fields: fs}}}
+		}
+		at = &fs[1].Type
+		shared = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: fs}
+		resliced = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: fs[1:]}
+		reslicedWrap = `{"type":"record","name":"Outer","fields":[{"name":"t","type":@}]}`
+		wrap = outerJSON
+		targetJSON, def = `{"type":"record","name":"N","fields":[{"name":"a","type":"int"},{"name":"t","type":"N"}]}`, "N"
+		if !named {
+			targetJSON, def = `{"type":"array","items":{"type":"record","name":"X","fields":[{"name":"a","type":"int"},{"name":"t","type":{"type":"array","items":"X"}}]}}`, "X"
+		}
+	} else {
+		bs := make([]avro.SchemaNode, 2)
+		bs[0] = avro.SchemaNode{Type: "null"}
+		u := avro.SchemaNode{Type: "union", Branches: bs}
+		if named {
+			bs[1] = avro.SchemaNode{Type: "record", Name: "N", Fields: []avro.SchemaField{
+				{Name: "v", Type: avro.SchemaNode{Type: "int"}}, {Name: "c", Type: u}}}
+		} else {
+			bs[1] = avro.SchemaNode{Type: "array", Items: &u}
+		}
+		at = &bs[1]
+		shared = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+			{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: u}}}
+		resliced = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+			{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: avro.SchemaNode{Type: "union", Branches: bs[1:]}}}}
+		reslicedWrap = strings.Replace(outerJSON, "@", `[@]`, 1)
+		wrap = strings.Replace(outerJSON, "@", `["null",@]`, 1)
+		targetJSON = `{"type":"record","name":"N","fields":[{"name":"v","type":"int"},{"name":"c","type":["null","N"]}]}`
+		if named {
+			def = "N"
+		}
+	}
+	switch pos {
+	case "root":
+		return at, at, "@", targetJSON, def
+	case "shared":
+		return shared, at, wrap, targetJSON, def
+	case "resliced":
+		return resliced, at, reslicedWrap, targetJSON, def
+	}
+	root = &avro.SchemaNode{Type: "record", Name: "Outer", Fields: []avro.SchemaField{
+		{Name: "a", Type: avro.SchemaNode{Type: "int"}}, {Name: "t", Type: avro.SchemaNode{Type: "array", Items: at}}}}
+	return root, at, strings.Replace(outerJSON, "@", `{"type":"array","items":@}`, 1), targetJSON, def
 }
 
 // TestMatrix_LogicalSoftDropRoundTrip pins the encode/decode
@@ -7990,17 +8393,17 @@ func TestParity_RuntimeRejectionMatrix(t *testing.T) {
 }
 
 // TestRegression_FiniteScaleCPUBound locks the boundary of the scale
-// derivation in finiteScale: scale 65536 is exactly the documented cap,
+// derivation in finiteScale: scale 16384 is exactly the documented cap,
 // so a terminating decimal at that scale must accept, not be wrongly
-// rejected. The value is 1/10^65536, six wire bytes naming a ~152K-digit
+// rejected. The value is 1/10^16384, a few wire bytes naming a 16385-digit
 // denominator. That is why the derivation is one exponentiation and a
 // compare rather than a divide-by-5-per-factor loop.
 func TestRegression_FiniteScaleCPUBound(t *testing.T) {
-	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(65536), nil)
+	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(16384), nil)
 	r := new(big.Rat).SetFrac(big.NewInt(1), denom)
 	s := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
 	if _, err := s.AppendEncode(nil, r); err != nil {
-		t.Fatalf("1/10^65536 (scale 65536, == cap) should encode: %v", err)
+		t.Fatalf("1/10^16384 (scale 16384, == cap) should encode: %v", err)
 	}
 }
 
@@ -8014,7 +8417,7 @@ func TestRegression_FiniteScaleCPUBound(t *testing.T) {
 func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
 
-	for _, scale := range []int64{1, 2, 8, 1000, 50000, 56448, 60000, 65535, 65536} {
+	for _, scale := range []int64{1, 2, 8, 1000, 12500, 14112, 15000, 16383, 16384} {
 		r := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(scale), nil))
 		buf, err := s.AppendEncode(nil, r)
 		if err != nil {
@@ -8030,9 +8433,9 @@ func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 	}
 
 	// Just past the cap must reject.
-	over := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(65537), nil))
+	over := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(16385), nil))
 	if _, err := s.AppendEncode(nil, over); err == nil {
-		t.Error("scale 65537 exceeds decimalScaleLimit but encode accepted it")
+		t.Error("scale 16385 exceeds decimalScaleLimit but encode accepted it")
 	}
 
 	// Non-terminating rationals (denominator has a prime factor other than
@@ -8043,16 +8446,16 @@ func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 		}
 	}
 
-	// Decode->re-encode parity for a 6-byte wire value at scale 60000
-	// (unscaled=1, scale=60000 == 10^-60000): the decoder accepts it, so
+	// Decode->re-encode parity for a 6-byte wire value at scale 15000
+	// (unscaled=1, scale=15000 == 10^-15000): the decoder accepts it, so
 	// the encoder must too.
-	wire := []byte{0x0A, 0x02, 0x01, 0xC0, 0xA9, 0x07}
+	wire := []byte{0x0A, 0x02, 0x01, 0xB0, 0xEA, 0x01}
 	var dec big.Rat
 	if _, err := s.Decode(wire, &dec); err != nil {
-		t.Fatalf("decode of scale-60000 big-decimal failed: %v", err)
+		t.Fatalf("decode of scale-15000 big-decimal failed: %v", err)
 	}
 	if _, err := s.AppendEncode(nil, &dec); err != nil {
-		t.Fatalf("re-encode of decoded scale-60000 value rejected (decode/encode asymmetry): %v", err)
+		t.Fatalf("re-encode of decoded scale-15000 value rejected (decode/encode asymmetry): %v", err)
 	}
 }
 
@@ -11407,6 +11810,847 @@ func TestParity_ResolveMatrix(t *testing.T) {
 				t.Errorf("mismatch:\n  got  %T %v\n  want %T %v", got, got, c.expect, c.expect)
 			}
 		})
+	}
+}
+
+// TestGenerative_ResolvePairs builds random writer schemas and derives a
+// reader from each by the evolution steps the spec allows: promotion, logical
+// types added or dropped, a reader union around a type or a writer union
+// narrowed to one type, enum symbols added, dropped with a default, or
+// reordered, fields added with a default, dropped, renamed through an alias,
+// or reordered, named types renamed through an alias, and a namespace change.
+// The oracle is an independent projection of each generated value: the
+// resolved decode of the writer's bytes must equal the reader's decode of the
+// projected value encoded with the reader.
+//
+// Each pair also checks that CheckCompatibility and Resolve agree; that used
+// targets decode alike through the resolution and the reader; that the
+// resolved DecodeJSON agrees with Decode; that both schemas rebuilt from
+// Root(), and each matched field's type extracted from Root(), resolve alike;
+// and that a resolved schema passed back to Resolve as either argument, or
+// decoding a single-object message, decodes as the reader it was built from.
+// Some pairs take an incompatible step, and those check only that the two
+// verdicts agree.
+func TestGenerative_ResolvePairs(t *testing.T) {
+	t.Parallel()
+	seeds := 3000
+	if testing.Short() {
+		seeds = 300
+	}
+	var n rpCounts
+	for seed := range seeds {
+		rpRunSeed(t, int64(seed), &n)
+		if n.failures > 20 {
+			t.FailNow()
+		}
+	}
+	// Each axis must run, or a generator change can collapse it unseen.
+	for name, c := range map[string]int{
+		"compatible pairs": n.pairs, "incompatible pairs": n.broken, "values": n.values,
+		"recursive pairs": n.recursive, "pairs with a union": n.unions, "extracted fields": n.extracted,
+	} {
+		if c < seeds/20 {
+			t.Errorf("only %d %s over %d seeds", c, name, seeds)
+		}
+	}
+}
+
+type rpCounts struct {
+	failures, pairs, broken, values, recursive, unions, extracted int
+}
+
+// rpType is a schema the generator builds and renders to JSON.
+type rpType struct {
+	kind, logical string
+	name, ns      string
+	aliases       []string
+	symbols       []string
+	enumDef       string
+	size          int
+	items         *rpType // array items or map values
+	branches      []*rpType
+	fields        []rpField
+}
+
+type rpField struct {
+	name    string
+	aliases []string
+	t       *rpType
+	defJSON string // "" means no default
+	defVal  any    // the default as the reader decodes it with TaggedUnions
+}
+
+func (t *rpType) full() string {
+	if t.ns == "" {
+		return t.name
+	}
+	return t.ns + "." + t.name
+}
+
+func (t *rpType) named() bool { return t.kind == "record" || t.kind == "enum" || t.kind == "fixed" }
+
+func rpQuote(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
+// json renders t, defining each named type where it is first used.
+func (t *rpType) json(defined map[*rpType]bool) string {
+	if t.named() {
+		if defined[t] {
+			return rpQuote(t.full())
+		}
+		defined[t] = true
+	}
+	switch t.kind {
+	case "array":
+		return `{"type":"array","items":` + t.items.json(defined) + `}`
+	case "map":
+		return `{"type":"map","values":` + t.items.json(defined) + `}`
+	case "union":
+		parts := make([]string, len(t.branches))
+		for i, b := range t.branches {
+			parts[i] = b.json(defined)
+		}
+		return "[" + strings.Join(parts, ",") + "]"
+	case "enum", "fixed", "record":
+	default:
+		if t.logical != "" {
+			return `{"type":` + rpQuote(t.kind) + `,"logicalType":` + rpQuote(t.logical) + `}`
+		}
+		return rpQuote(t.kind)
+	}
+	s := `{"type":` + rpQuote(t.kind) + `,"name":` + rpQuote(t.name) + `,"namespace":` + rpQuote(t.ns)
+	if len(t.aliases) > 0 {
+		s += `,"aliases":` + rpQuote(t.aliases)
+	}
+	switch t.kind {
+	case "enum":
+		s += `,"symbols":` + rpQuote(t.symbols)
+		if t.enumDef != "" {
+			s += `,"default":` + rpQuote(t.enumDef)
+		}
+	case "fixed":
+		s += `,"size":` + rpQuote(t.size)
+	case "record":
+		s += `,"fields":[`
+		for i, f := range t.fields {
+			if i > 0 {
+				s += ","
+			}
+			s += `{"name":` + rpQuote(f.name) + `,"type":` + f.t.json(defined)
+			if len(f.aliases) > 0 {
+				s += `,"aliases":` + rpQuote(f.aliases)
+			}
+			if f.defJSON != "" {
+				s += `,"default":` + f.defJSON
+			}
+			s += "}"
+		}
+		s += "]"
+	}
+	return s + "}"
+}
+
+type rpGen struct {
+	r    *rand.Rand
+	seq  int
+	done []*rpType // finished named types, which a later type can reference
+}
+
+func (g *rpGen) name(prefix string) string { g.seq++; return fmt.Sprint(prefix, g.seq) }
+
+var rpPrims = []string{"null", "boolean", "int", "long", "float", "double", "bytes", "string"}
+
+func (g *rpGen) leaf() *rpType {
+	t := &rpType{kind: rpPrims[g.r.Intn(len(rpPrims))]}
+	if g.r.Intn(6) == 0 {
+		t.logical = map[string]string{"int": "date", "long": "timestamp-millis"}[t.kind]
+	}
+	return t
+}
+
+func (g *rpGen) typ(depth int) *rpType {
+	if depth >= 3 {
+		return g.leaf()
+	}
+	if len(g.done) > 0 && g.r.Intn(6) == 0 {
+		return g.done[g.r.Intn(len(g.done))]
+	}
+	switch g.r.Intn(10) {
+	case 0, 1, 2:
+		return g.leaf()
+	case 3:
+		t := &rpType{kind: "enum", name: g.name("E"), ns: "w"}
+		for range 1 + g.r.Intn(4) {
+			t.symbols = append(t.symbols, g.name("S"))
+		}
+		g.done = append(g.done, t)
+		return t
+	case 4:
+		t := &rpType{kind: "fixed", name: g.name("X"), ns: "w", size: g.r.Intn(4)}
+		g.done = append(g.done, t)
+		return t
+	case 5:
+		return &rpType{kind: "array", items: g.typ(depth + 1)}
+	case 6:
+		return &rpType{kind: "map", items: g.typ(depth + 1)}
+	case 7:
+		// Distinct branch kinds keep the projection's choice of branch
+		// unambiguous.
+		u := &rpType{kind: "union"}
+		kinds := map[string]bool{}
+		for n := 1 + g.r.Intn(3); len(u.branches) < n; {
+			b := g.leaf()
+			if g.r.Intn(3) == 0 {
+				b = g.typ(depth + 1)
+			}
+			if b.kind != "union" && !kinds[b.kind] {
+				kinds[b.kind] = true
+				u.branches = append(u.branches, b)
+			}
+		}
+		return u
+	}
+	return g.record(depth)
+}
+
+func (g *rpGen) record(depth int) *rpType {
+	t := &rpType{kind: "record", name: g.name("R"), ns: "w"}
+	for range 1 + g.r.Intn(4) {
+		t.fields = append(t.fields, rpField{name: g.name("f"), t: g.typ(depth + 1)})
+	}
+	if g.r.Intn(4) == 0 {
+		// A reference to the record itself, behind a null branch.
+		self := &rpType{kind: "union", branches: []*rpType{{kind: "null"}, t}}
+		if g.r.Intn(2) == 0 {
+			self.branches[0], self.branches[1] = t, self.branches[0]
+		}
+		t.fields = slices.Insert(t.fields, g.r.Intn(len(t.fields)+1), rpField{name: g.name("self"), t: self})
+	}
+	g.done = append(g.done, t)
+	return t
+}
+
+// rpUnion is a generated union value: the branch index and its value.
+type rpUnion struct {
+	idx int
+	v   any
+}
+
+func (g *rpGen) val(t *rpType, depth int) any {
+	switch t.kind {
+	case "null":
+		return nil
+	case "boolean":
+		return g.r.Intn(2) == 0
+	case "int":
+		return int32(g.r.Intn(2000) - 1000)
+	case "long":
+		return int64(g.r.Intn(2000)-1000) + int64(g.r.Intn(2))<<40
+	case "float":
+		return float32(g.r.Intn(200)-100) / 4
+	case "double":
+		return float64(g.r.Intn(200)-100) / 8
+	case "bytes", "fixed":
+		b := make([]byte, t.size)
+		if t.kind == "bytes" {
+			b = make([]byte, g.r.Intn(4))
+		}
+		g.r.Read(b)
+		return b
+	case "string":
+		return strings.Repeat("s", g.r.Intn(4))
+	case "enum":
+		return t.symbols[g.r.Intn(len(t.symbols))]
+	case "array":
+		out := make([]any, g.r.Intn(3))
+		for i := range out {
+			out[i] = g.val(t.items, depth+1)
+		}
+		return out
+	case "map":
+		out := map[string]any{}
+		for i := range g.r.Intn(3) {
+			out[fmt.Sprint("k", i)] = g.val(t.items, depth+1)
+		}
+		return out
+	case "union":
+		i := g.r.Intn(len(t.branches))
+		if depth > 6 {
+			// A recursive record ends at its null branch.
+			for j, b := range t.branches {
+				if b.kind == "null" {
+					i = j
+				}
+			}
+		}
+		return rpUnion{i, g.val(t.branches[i], depth+1)}
+	case "record":
+		out := map[string]any{}
+		for _, f := range t.fields {
+			out[f.name] = g.val(f.t, depth+1)
+		}
+		return out
+	}
+	panic(t.kind)
+}
+
+func rpTag(t *rpType) string {
+	if t.named() {
+		return t.full()
+	}
+	return t.kind
+}
+
+var rpPromo = map[string][]string{
+	"int":    {"long", "float", "double"},
+	"long":   {"float", "double"},
+	"float":  {"double"},
+	"string": {"bytes"},
+	"bytes":  {"string"},
+}
+
+// rpMatch is the projection's choice of reader branch for a writer type: the
+// first branch of the same kind and name, or else the first branch the
+// writer's kind promotes to.
+func rpMatch(r, w *rpType) *rpType {
+	for _, b := range r.branches {
+		if b.kind == w.kind && (!w.named() || b.name == w.name || slices.Contains(b.aliases, w.full())) {
+			return b
+		}
+	}
+	for _, b := range r.branches {
+		if slices.Contains(rpPromo[w.kind], b.kind) {
+			return b
+		}
+	}
+	panic("no reader branch for " + w.kind)
+}
+
+// rpProject returns the reader's value for a writer's generated value, as
+// Encode takes it with TaggedUnions. With the writer as the reader, it
+// returns the writer's value.
+func rpProject(w, r *rpType, v any) any {
+	if w.kind == "union" && r.kind != "union" {
+		u := v.(rpUnion)
+		return rpProject(w.branches[u.idx], r, u.v)
+	}
+	if r.kind == "union" {
+		wb, wv := w, v
+		if w.kind == "union" {
+			u := v.(rpUnion)
+			wb, wv = w.branches[u.idx], u.v
+		}
+		rb := rpMatch(r, wb)
+		if rb.kind == "null" {
+			return nil
+		}
+		return map[string]any{rpTag(rb): rpProject(wb, rb, wv)}
+	}
+	switch r.kind {
+	case "array":
+		out := []any{}
+		for _, e := range v.([]any) {
+			out = append(out, rpProject(w.items, r.items, e))
+		}
+		return out
+	case "map":
+		out := map[string]any{}
+		for k, e := range v.(map[string]any) {
+			out[k] = rpProject(w.items, r.items, e)
+		}
+		return out
+	case "record":
+		out := map[string]any{}
+		for _, rf := range r.fields {
+			out[rf.name] = rf.defVal
+			for _, wf := range w.fields {
+				if wf.name == rf.name || slices.Contains(rf.aliases, wf.name) {
+					out[rf.name] = rpProject(wf.t, rf.t, v.(map[string]any)[wf.name])
+				}
+			}
+		}
+		return out
+	case "enum":
+		if s := v.(string); slices.Contains(r.symbols, s) {
+			return s
+		}
+		return r.enumDef
+	}
+	switch w.kind + ">" + r.kind {
+	case "int>long":
+		return int64(v.(int32))
+	case "int>float":
+		return float32(v.(int32))
+	case "int>double":
+		return float64(v.(int32))
+	case "long>float":
+		return float32(v.(int64))
+	case "long>double":
+		return float64(v.(int64))
+	case "float>double":
+		return float64(v.(float32))
+	case "string>bytes":
+		return []byte(v.(string))
+	case "bytes>string":
+		return string(v.([]byte))
+	}
+	return v
+}
+
+// rpMut derives a reader from a writer.
+type rpMut struct {
+	g      *rpGen
+	memo   map[*rpType]*rpType
+	ns     string // the reader's namespace
+	breakP int    // one in breakP chances takes an incompatible step; 0 for none
+	broken bool
+	unions bool // the writer or the reader has a union
+}
+
+func (m *rpMut) chance(n int) bool { return m.g.r.Intn(n) == 0 }
+
+// breakStep reports whether to take an incompatible step here.
+func (m *rpMut) breakStep() bool {
+	if m.breakP > 0 && m.chance(m.breakP) {
+		m.broken = true
+		return true
+	}
+	return false
+}
+
+func (m *rpMut) rename(t, w *rpType) {
+	if m.chance(4) {
+		t.name, t.aliases = w.name+"N", []string{w.full()}
+	}
+}
+
+func (m *rpMut) copy(w *rpType, inUnion bool) *rpType {
+	if c := m.memo[w]; c != nil {
+		return c
+	}
+	switch w.kind {
+	case "enum":
+		t := &rpType{kind: "enum", name: w.name, ns: m.ns, symbols: slices.Clone(w.symbols)}
+		m.memo[w] = t
+		if m.chance(3) {
+			t.symbols = append(t.symbols, m.g.name("S"))
+		}
+		if len(t.symbols) > 1 && m.chance(3) {
+			i := m.g.r.Intn(len(t.symbols))
+			t.symbols = slices.Delete(t.symbols, i, i+1)
+			if !m.breakStep() {
+				t.enumDef = t.symbols[m.g.r.Intn(len(t.symbols))]
+			}
+		}
+		m.g.r.Shuffle(len(t.symbols), func(i, j int) { t.symbols[i], t.symbols[j] = t.symbols[j], t.symbols[i] })
+		m.rename(t, w)
+		return t
+	case "fixed":
+		t := &rpType{kind: "fixed", name: w.name, ns: m.ns, size: w.size}
+		m.memo[w] = t
+		m.rename(t, w)
+		return t
+	case "array", "map":
+		return &rpType{kind: w.kind, items: m.copy(w.items, false)}
+	case "union":
+		m.unions = true
+		if k := rpWidest(w); !inUnion && k != "" && m.chance(4) {
+			return &rpType{kind: k}
+		}
+		t := &rpType{kind: "union"}
+		for _, b := range w.branches {
+			t.branches = append(t.branches, m.copy(b, true))
+		}
+		// Reader branch kinds must stay distinct: on a collision, every
+		// branch goes back to its writer kind.
+		seen := map[string]bool{}
+		dup := false
+		for _, b := range t.branches {
+			dup = dup || seen[b.kind]
+			seen[b.kind] = true
+		}
+		if dup {
+			clear(seen)
+			for i, b := range t.branches {
+				if b.kind != w.branches[i].kind {
+					t.branches[i] = &rpType{kind: w.branches[i].kind, logical: w.branches[i].logical}
+				}
+				seen[t.branches[i].kind] = true
+			}
+		}
+		for _, k := range rpPrims {
+			if !seen[k] && m.chance(6) {
+				t.branches = append(t.branches, &rpType{kind: k})
+				seen[k] = true
+			}
+		}
+		m.g.r.Shuffle(len(t.branches), func(i, j int) { t.branches[i], t.branches[j] = t.branches[j], t.branches[i] })
+		return t
+	case "record":
+		t := &rpType{kind: "record", name: w.name, ns: m.ns}
+		m.memo[w] = t
+		m.rename(t, w)
+		for _, f := range w.fields {
+			if m.chance(5) {
+				continue // the reader drops the field
+			}
+			nf := rpField{name: f.name, t: m.copy(f.t, false)}
+			if m.chance(5) {
+				nf.name, nf.aliases = f.name+"n", []string{f.name}
+			}
+			t.fields = append(t.fields, nf)
+		}
+		if m.chance(3) {
+			nf := m.defaultField()
+			if nf.t.kind != "union" && m.breakStep() {
+				nf.defJSON = ""
+			}
+			t.fields = slices.Insert(t.fields, m.g.r.Intn(len(t.fields)+1), nf)
+		}
+		m.g.r.Shuffle(len(t.fields), func(i, j int) { t.fields[i], t.fields[j] = t.fields[j], t.fields[i] })
+		return t
+	}
+	// A primitive.
+	t := &rpType{kind: w.kind, logical: w.logical}
+	if m.breakStep() {
+		for _, k := range rpPrims {
+			if k != w.kind && !slices.Contains(rpPromo[w.kind], k) {
+				t.kind, t.logical = k, ""
+				break
+			}
+		}
+		return t
+	}
+	if ps := rpPromo[w.kind]; len(ps) > 0 && m.chance(3) {
+		t.kind, t.logical = ps[m.g.r.Intn(len(ps))], ""
+	}
+	if m.chance(5) {
+		switch {
+		case t.logical != "":
+			t.logical = ""
+		case t.kind == "int":
+			t.logical = "date"
+		case t.kind == "long":
+			t.logical = "timestamp-micros"
+		}
+	}
+	if !inUnion && t.kind != "null" && m.chance(4) {
+		m.unions = true
+		u := &rpType{kind: "union", branches: []*rpType{{kind: "null"}, t}}
+		if t.kind != "string" && m.chance(2) {
+			u.branches = append(u.branches, &rpType{kind: "string"})
+		}
+		m.g.r.Shuffle(len(u.branches), func(i, j int) { u.branches[i], u.branches[j] = u.branches[j], u.branches[i] })
+		return u
+	}
+	return t
+}
+
+// rpWidest returns a kind every branch of a writer union resolves to, or "".
+func rpWidest(w *rpType) string {
+	if b := w.branches[0]; len(w.branches) == 1 && !b.named() && b.kind != "array" && b.kind != "map" {
+		return b.kind
+	}
+	num, str := true, true
+	for _, b := range w.branches {
+		num = num && slices.Contains([]string{"int", "long", "float", "double"}, b.kind)
+		str = str && (b.kind == "string" || b.kind == "bytes")
+	}
+	switch {
+	case num:
+		return "double"
+	case str:
+		return []string{"string", "bytes"}[len(w.branches)%2]
+	}
+	return ""
+}
+
+func (m *rpMut) defaultField() rpField {
+	name := m.g.name("d")
+	switch m.g.r.Intn(8) {
+	case 0:
+		return rpField{name: name, t: &rpType{kind: "int"}, defJSON: "7", defVal: int32(7)}
+	case 1:
+		return rpField{name: name, t: &rpType{kind: "string"}, defJSON: `"dd"`, defVal: "dd"}
+	case 2:
+		return rpField{name: name, t: &rpType{kind: "union", branches: []*rpType{{kind: "null"}, {kind: "long"}}}, defJSON: "null"}
+	case 3:
+		return rpField{name: name, t: &rpType{kind: "union", branches: []*rpType{{kind: "long"}, {kind: "null"}}}, defJSON: "5", defVal: map[string]any{"long": int64(5)}}
+	case 4:
+		return rpField{name: name, t: &rpType{kind: "array", items: &rpType{kind: "double"}}, defJSON: "[1.5,2]", defVal: []any{1.5, 2.0}}
+	case 5:
+		e := &rpType{kind: "enum", name: m.g.name("DE"), ns: m.ns, symbols: []string{"A", "B"}}
+		return rpField{name: name, t: e, defJSON: `"B"`, defVal: "B"}
+	case 6:
+		rec := &rpType{kind: "record", name: m.g.name("DR"), ns: m.ns, fields: []rpField{
+			{name: "x", t: &rpType{kind: "int"}, defJSON: "3"},
+			{name: "y", t: &rpType{kind: "string"}},
+		}}
+		return rpField{name: name, t: rec, defJSON: `{"y":"why"}`, defVal: map[string]any{"x": int32(3), "y": "why"}}
+	}
+	fx := &rpType{kind: "fixed", name: m.g.name("DF"), ns: m.ns, size: 2}
+	return rpField{name: name, t: fx, defJSON: `"ab"`, defVal: []byte("ab")}
+}
+
+func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
+	t.Helper()
+	g := &rpGen{r: rand.New(rand.NewSource(seed))}
+	w := g.record(0)
+	m := &rpMut{g: g, memo: map[*rpType]*rpType{}, ns: []string{"w", "rd"}[g.r.Intn(2)]}
+	if g.r.Intn(4) == 0 {
+		m.breakP = 6
+	}
+	r := m.copy(w, false)
+	wJSON, rJSON := w.json(map[*rpType]bool{}), r.json(map[*rpType]bool{})
+	fail := func(format string, args ...any) {
+		t.Helper()
+		n.failures++
+		t.Errorf("seed %d: %s\nwriter: %s\nreader: %s", seed, fmt.Sprintf(format, args...), wJSON, rJSON)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			fail("panic: %v", p)
+		}
+	}()
+	ws, err := avro.Parse(wJSON)
+	if err != nil {
+		fail("writer parse: %v", err)
+		return
+	}
+	rs, err := avro.Parse(rJSON)
+	if err != nil {
+		fail("reader parse: %v", err)
+		return
+	}
+	cerr := avro.CheckCompatibility(ws, rs)
+	res, rerr := avro.Resolve(ws, rs)
+	switch {
+	case (cerr == nil) != (rerr == nil):
+		fail("CheckCompatibility: %v, Resolve: %v", cerr, rerr)
+		return
+	case m.broken:
+		n.broken++
+		return
+	case cerr != nil:
+		fail("a pair compatible by construction was rejected: %v", cerr)
+		return
+	}
+	n.pairs++
+	if strings.Contains(wJSON, `"name":"self`) {
+		n.recursive++
+	}
+	if m.unions {
+		n.unions++
+	}
+
+	// Both schemas rebuilt from Root(), and each matched field's type
+	// extracted from Root(), resolve as the parsed schemas do.
+	wroot, rroot := ws.Root(), rs.Root()
+	wre, err1 := wroot.Schema()
+	rre, err2 := rroot.Schema()
+	if err1 != nil || err2 != nil {
+		fail("Root().Schema(): %v, %v", err1, err2)
+		return
+	}
+	rebuilt, err := avro.Resolve(wre, rre)
+	if err != nil {
+		fail("Resolve of the Root() rebuilds: %v", err)
+		return
+	}
+	type extracted struct {
+		wf, rf      *rpField
+		ws, rs, res *avro.Schema
+	}
+	var subs []extracted
+	for ri := range r.fields {
+		for wi := range w.fields {
+			rf, wf := &r.fields[ri], &w.fields[wi]
+			if wf.name != rf.name && !slices.Contains(rf.aliases, wf.name) {
+				continue
+			}
+			sw, err1 := wroot.Fields[wi].Type.Schema()
+			sr, err2 := rroot.Fields[ri].Type.Schema()
+			if err1 != nil || err2 != nil {
+				fail("field %s: Schema() of the extracted types: %v, %v", rf.name, err1, err2)
+				return
+			}
+			sres, err := avro.Resolve(sw, sr)
+			if err != nil {
+				fail("field %s: Resolve of the extracted types: %v", rf.name, err)
+				return
+			}
+			subs = append(subs, extracted{wf, rf, sw, sr, sres})
+			n.extracted++
+		}
+	}
+
+	// The resolution passed back to Resolve. As the reader, it reads the
+	// reader's bytes as the reader does. As the writer, it resolves into the
+	// reader with one more field as the reader does.
+	back, err := avro.Resolve(rs, res)
+	if err != nil {
+		fail("Resolve(reader, resolved): %v", err)
+		return
+	}
+	r.fields = append(r.fields, rpField{name: "zz", t: &rpType{kind: "union", branches: []*rpType{{kind: "null"}, {kind: "long"}}}, defJSON: "null"})
+	rzJSON := r.json(map[*rpType]bool{})
+	r.fields = r.fields[:len(r.fields)-1]
+	rz, err := avro.Parse(rzJSON)
+	if err != nil {
+		fail("reader with zz parse: %v", err)
+		return
+	}
+	viaRes, err1 := avro.Resolve(res, rz)
+	viaR, err2 := avro.Resolve(rs, rz)
+	if err1 != nil || err2 != nil {
+		fail("Resolve(resolved, reader with zz): %v; Resolve(reader, reader with zz): %v", err1, err2)
+		return
+	}
+
+	var lastW, lastR []byte
+	for range 4 {
+		v := g.val(w, 0)
+		wv, pv := rpProject(w, w, v), rpProject(w, r, v)
+		wb, err := ws.AppendEncode(nil, wv, avro.TaggedUnions())
+		if err != nil {
+			fail("writer encode: %v\nvalue: %#v", err, wv)
+			return
+		}
+		rb, err := rs.AppendEncode(nil, pv, avro.TaggedUnions())
+		if err != nil {
+			fail("reader encode of the projection: %v\nvalue: %#v", err, pv)
+			return
+		}
+		var got, want any // the decodes without TaggedUnions
+		for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}} {
+			var gotOpt, wantOpt, viaRebuilt any
+			rest, err := res.Decode(wb, &gotOpt, opts...)
+			if err != nil || len(rest) != 0 {
+				fail("resolved decode: %d bytes left, err %v", len(rest), err)
+				return
+			}
+			if _, err := rs.Decode(rb, &wantOpt, opts...); err != nil {
+				fail("reader decode: %v", err)
+				return
+			}
+			if !reflect.DeepEqual(gotOpt, wantOpt) {
+				fail("the resolved decode (%d opts) differs from the projection:\n got: %#v\nwant: %#v", len(opts), gotOpt, wantOpt)
+				return
+			}
+			if _, err := rebuilt.Decode(wb, &viaRebuilt, opts...); err != nil || !reflect.DeepEqual(viaRebuilt, gotOpt) {
+				fail("the Root() rebuilds resolve to %#v (%v), the parsed schemas to %#v", viaRebuilt, err, gotOpt)
+				return
+			}
+			for _, sb := range subs {
+				fv := v.(map[string]any)[sb.wf.name]
+				fb, err1 := sb.ws.AppendEncode(nil, rpProject(sb.wf.t, sb.wf.t, fv), avro.TaggedUnions())
+				pb, err2 := sb.rs.AppendEncode(nil, rpProject(sb.wf.t, sb.rf.t, fv), avro.TaggedUnions())
+				if err1 != nil || err2 != nil {
+					fail("field %s: encoding the extracted types: %v, %v", sb.rf.name, err1, err2)
+					return
+				}
+				var gs, wsv any
+				_, err1 = sb.res.Decode(fb, &gs, opts...)
+				_, err2 = sb.rs.Decode(pb, &wsv, opts...)
+				if err1 != nil || err2 != nil || !reflect.DeepEqual(gs, wsv) {
+					fail("field %s extracted: resolved %#v (%v), want %#v (%v)", sb.rf.name, gs, err1, wsv, err2)
+					return
+				}
+			}
+			if len(opts) == 0 {
+				got, want = gotOpt, wantOpt
+			}
+			n.values++
+		}
+
+		// A target from the previous value, decoded again.
+		prevW, prevR := lastW, lastR
+		lastW, lastR = wb, rb
+		for _, mk := range []func() any{
+			func() any { return new(avro.ArrayRecord) },
+			func() any { return new(map[string]any) },
+			func() any { return new(any) },
+		} {
+			for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}} {
+				gt, wt := mk(), mk()
+				var err1, err2 error
+				if prevW != nil {
+					_, err1 = res.Decode(prevW, gt, opts...)
+					_, err2 = rs.Decode(prevR, wt, opts...)
+				}
+				if err1 == nil && err2 == nil {
+					_, err1 = res.Decode(wb, gt, opts...)
+					_, err2 = rs.Decode(rb, wt, opts...)
+				}
+				if (err1 == nil) != (err2 == nil) || !reflect.DeepEqual(gt, wt) {
+					fail("a %T target (%d opts): resolved %#v (%v), reader %#v (%v)", gt, len(opts), gt, err1, wt, err2)
+					return
+				}
+			}
+		}
+
+		// The resolved DecodeJSON of the writer's JSON.
+		wj, err := ws.AppendEncodeJSON(nil, wv, avro.TaggedUnions())
+		if err != nil {
+			fail("writer JSON encode: %v", err)
+			return
+		}
+		var gj any
+		if err := res.DecodeJSON(wj, &gj); err != nil || !reflect.DeepEqual(gj, got) {
+			fail("the resolved DecodeJSON gives %#v (%v), Decode %#v\nJSON: %s", gj, err, got, wj)
+			return
+		}
+
+		// The resolution passed back, on both wires.
+		var gBack any
+		if _, err := back.Decode(rb, &gBack); err != nil || !reflect.DeepEqual(gBack, want) {
+			fail("Resolve(reader, resolved) decodes the reader's bytes to %#v (%v), want %#v", gBack, err, want)
+			return
+		}
+		rj, err := rs.AppendEncodeJSON(nil, pv, avro.TaggedUnions())
+		if err != nil {
+			fail("reader JSON encode: %v", err)
+			return
+		}
+		for _, viaJSON := range []bool{false, true} {
+			var a, b any
+			var err1, err2 error
+			if viaJSON {
+				err1, err2 = viaRes.DecodeJSON(rj, &a), viaR.DecodeJSON(rj, &b)
+			} else {
+				_, err1 = viaRes.Decode(rb, &a)
+				_, err2 = viaR.Decode(rb, &b)
+			}
+			if err1 != nil || err2 != nil || !reflect.DeepEqual(a, b) {
+				fail("Resolve(resolved, reader with zz) (JSON %v) gives %#v (%v), want %#v (%v)", viaJSON, a, err1, b, err2)
+				return
+			}
+		}
+
+		// A single-object message has its producer's fingerprint, and the
+		// resolution decodes both producers' messages.
+		for _, msg := range []struct {
+			producer string
+			s        *avro.Schema
+			v        any
+			want     any
+		}{{"the writer", ws, wv, got}, {"the reader", rs, pv, want}, {"the resolution", res, pv, want}} {
+			so, err := msg.s.AppendSingleObject(nil, msg.v, avro.TaggedUnions())
+			if err != nil {
+				fail("AppendSingleObject: %v", err)
+				return
+			}
+			var a any
+			if rest, err := res.DecodeSingleObject(so, &a); err != nil || len(rest) != 0 || !reflect.DeepEqual(a, msg.want) {
+				fail("the resolution decodes a single-object message of %s to %#v (%d bytes left, err %v), want %#v", msg.producer, a, len(rest), err, msg.want)
+				return
+			}
+		}
 	}
 }
 
@@ -16406,7 +17650,7 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 	t.Run("setDecimalRat overflow into typed float", func(t *testing.T) {
 		// Hostile big.Rat magnitude routed into a *float32 target overflows
 		// to ±Inf; setDecimalRat's overflow arm echoes r.RatString().
-		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":65535,"scale":0}`)
+		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":16383,"scale":0}`)
 		// 1000-digit positive integer is far past float32's exact range;
 		// big.Rat overflow to +Inf triggers the echo.
 		huge := big.NewInt(0)
@@ -16490,6 +17734,7 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 // decode-time ones. Each subtest also confirms a short input stays
 // informative.
 func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
+	t.Parallel()
 	const maxErrLen = 4096
 	const huge1MiB = 1 << 20
 
@@ -16685,6 +17930,82 @@ func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
 	})
 }
 
+// mapOrderKey is a map key whose MarshalText fails.
+type mapOrderKey struct{}
+
+func (mapOrderKey) MarshalText() ([]byte, error) { return nil, errors.New("no text") }
+
+// TestRegression_MapOrderDoesNotPickTheError pins the error at each site that
+// ranges over a map and stops at the first failure: with two failures, the
+// error names the first by index or key, on every run. A test that checks an
+// input once passes by chance, so each row repeats its input.
+func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
+	t.Parallel()
+	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
+	// Two Props values that Schema refuses for different reasons, under keys
+	// a and b, and the same two inside one map value.
+	bad := func() map[string]any {
+		return map[string]any{"a": map[mapOrderKey]string{{}: "x"}, "b": map[bool]string{true: "x"}}
+	}
+	schemaErr := func(n *avro.SchemaNode) func() error {
+		return func() error {
+			_, err := n.Schema()
+			return err
+		}
+	}
+	stamped := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"fixed","name":"D","size":1}},{"name":"r","type":"D"}]}`).Root().Fields[1].Type
+	stamped.Props = bad()
+	const badText = "avro: SchemaNode default/property value map key MarshalText: no text"
+	const sharedText = "avro: SchemaNode default/property value contains a map with two keys that share the JSON object name \"a\ufffd\""
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		want string
+	}{
+		// Two union branches name types nobody defines.
+		{"union-missing-branches", func() error {
+			_, err := avro.Parse(`["A","B"]`)
+			return err
+		}, `unknown type "A"`},
+		// Two map entries of a field default fail validation.
+		{"map-default-validation", func() error {
+			_, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"int"},"default":{"a":"x","b":true}}]}`)
+			return err
+		}, `record field "m": invalid default: map key "a": int default: expected number, got string`},
+		// Two map entries of a field default each carry an array the decoder
+		// would refuse, and Encode reports the first when it fills the field.
+		{"map-default-deferred-encode", func() error {
+			s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"null"}},"default":{"a":` + nulls(4097) + `,"b":` + nulls(4098) + `}}]}`)
+			if err != nil {
+				return err
+			}
+			_, err = s.Encode(map[string]any{})
+			return err
+		}, `avro: field m: array of 4097 zero-byte items exceeds the decoder's 4096-element limit`},
+		{"node-props", schemaErr(&avro.SchemaNode{Type: "int", Props: bad()}), badText},
+		{"field-props", schemaErr(&avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
+			{Name: "f", Type: avro.SchemaNode{Type: "int"}, Props: bad()}}}), badText},
+		{"splice-props", schemaErr(&stamped), badText},
+		{"props-value-map", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": bad()}}), badText},
+		// Two keys of invalid UTF-8 that share a name, before or after a key
+		// whose value fails.
+		{"props-value-map-shared-name-first", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": map[string]any{
+			"a\xfe": 1, "a\xff": 2, "b": map[mapOrderKey]string{{}: "x"}}}}), sharedText},
+		{"props-value-map-shared-name-last", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": map[string]any{
+			"a": map[mapOrderKey]string{{}: "x"}, "b\xfe": 1, "b\xff": 2}}}), badText},
+		// One Props value that Schema refuses, after one it builds.
+		{"node-props-second", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"a": "x", "b": map[mapOrderKey]string{{}: "x"}}}), badText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 200 {
+				if err := tc.run(); err == nil || err.Error() != tc.want {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // json.Number is a numeric carrier (RFC 8259). We reject it for stringy
 // schemas (string/bytes/fixed/enum) on the encode side regardless of
 // content, symmetric with the decode-side reject
@@ -16718,7 +18039,7 @@ func TestMatrix_JSONNumberStringySchemasRejectEncode(t *testing.T) {
 // 1 MiB unscaled value. decimalScaleLimit bounds the scale, not the
 // unscaled length, and the desers never see precision. Precision is
 // parse-capped at decimalScaleLimit, so a legitimate unscaled value needs
-// <= ~27 KiB, well under the 32 KiB maxDecimalUnscaledBytes cap. The cap must apply
+// <= ~6.6 KiB, well under the 32 KiB maxDecimalUnscaledBytes cap. The cap must apply
 // on every decode entry point (bytes/fixed/big-decimal, binary and JSON,
 // every target type). Java/fastavro/avro-rs store significand+scale and
 // never base-convert, so this defense is ours alone.
@@ -16731,9 +18052,9 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 		return avroBytesField(inner)
 	}
 
-	bytesDec := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`)
+	bytesDec := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`)
 	bigDec := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
-	fixedDec := avro.MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, cap+1))
+	fixedDec := avro.MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, cap+1))
 
 	// 0x55 has its sign bit clear -> a large positive magnitude (not -1).
 	hostileUnscaled := bytes.Repeat([]byte{0x55}, 1<<20) // ~1 MiB
@@ -16825,12 +18146,12 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 		return new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(8*n-9)))
 	}
 
-	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`
+	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	bigDec := `{"type":"bytes","logicalType":"big-decimal"}`
 
 	for _, n := range []int{cap - 1, cap, cap + 1} {
 		overCap := n > cap
-		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, n)
+		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, n)
 		for _, c := range []struct {
 			name   string
 			schema string
@@ -16936,7 +18257,7 @@ func TestMatrix_DecimalDefaultVerdictDefersToEncode(t *testing.T) {
 	}
 	schemaWith := func(n int) string {
 		return fmt.Sprintf(
-			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
 			cpLit(bytes.Repeat([]byte{0x01}, n)))
 	}
 
@@ -17031,7 +18352,7 @@ func TestRegression_ReaderSideDecimalDefaultFillRejectsAtDecode(t *testing.T) {
 	}
 	for _, n := range []int{cap, cap + 1} {
 		reader, err := avro.Parse(fmt.Sprintf(
-			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
 			cpLit(n)))
 		if err != nil {
 			t.Fatalf("n=%d: the reader schema must parse: %v", n, err)
@@ -17078,7 +18399,7 @@ func TestMatrix_UnionDefaultComplianceDoesNotMoveTheBranch(t *testing.T) {
 	nulls := func(n int) string {
 		return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]"
 	}
-	dec := `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`
+	dec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	arr := `{"type":"array","items":"null"}`
 
 	for _, c := range []struct {
@@ -19316,6 +20637,7 @@ func twosComplementRef(u *big.Int, n int) []byte {
 }
 
 func TestDecimalRoundTripMatrix(t *testing.T) {
+	t.Parallel()
 	schemas := []struct {
 		name      string
 		json      string
@@ -21765,49 +23087,115 @@ func TestMatrix_CustomPromotionHonorsLogicalSuppression(t *testing.T) {
 // the binary resolved decode as the oracle: resolved.DecodeJSON(writerJSON)
 // must equal resolved.Decode(writerBinary). Decoding against the bare reader
 // node instead errors on a writer-only enum symbol where binary produces the
-// reader default.
+// reader default. Each row decodes into an any, a string, and a []byte, and
+// the two decodes must agree on each.
 func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
+	const (
+		dec4     = `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`
+		dec6     = `{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`
+		fixedDec = `{"type":"fixed","name":"Fd","size":4,"logicalType":"decimal","precision":4,"scale":2}`
+		bigDec   = `{"type":"bytes","logicalType":"big-decimal"}`
+	)
 	cases := []struct {
 		name           string
 		writer, reader string
 		readerOpts     []avro.SchemaOpt
 		writerVal      any
+		// base, if set, writes writerVal in place of the writer: the
+		// writer's schema without its logical type, for a wire value the
+		// logical type's encoder does not write.
+		base string
+		// json, if set, is the writer's JSON in place of what EncodeJSON
+		// writes.
+		json string
 	}{
 		{
 			"enum-writer-symbol-to-reader-default",
 			`{"type":"enum","name":"E","symbols":["A","B","C"]}`,
 			`{"type":"enum","name":"E","symbols":["A","B"],"default":"A"}`,
-			nil, "C", // only in writer; resolution -> reader default "A"
+			nil, "C", "", "", // only in writer; resolution -> reader default "A"
 		},
 		{
 			"promotion-int-to-long",
-			`"int"`, `"long"`, nil, int32(5),
+			`"int"`, `"long"`, nil, int32(5), "", "",
 		},
 		{
 			"promotion-int-to-timestamp-logical",
-			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`, nil, int32(1700000000),
+			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`, nil, int32(1700000000), "", "",
 		},
 		{
 			"promotion-with-nocallback-custom-suppression",
 			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`,
-			[]avro.SchemaOpt{avro.CustomType{LogicalType: "timestamp-millis"}}, int32(1700000000),
+			[]avro.SchemaOpt{avro.CustomType{LogicalType: "timestamp-millis"}}, int32(1700000000), "", "",
 		},
 		{
 			"record-add-default-drop-writer-field-promote",
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"x","type":"int"}]}`,
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"long"},{"name":"c","type":"int","default":99}]}`,
-			nil, map[string]any{"a": int32(1), "x": int32(2)},
+			nil, map[string]any{"a": int32(1), "x": int32(2)}, "", "",
 		},
 		{
 			"record-field-rename-via-alias",
 			`{"type":"record","name":"R","fields":[{"name":"old","type":"int"}]}`,
 			`{"type":"record","name":"R","fields":[{"name":"new","type":"int","aliases":["old"]}]}`,
-			nil, map[string]any{"old": int32(7)},
+			nil, map[string]any{"old": int32(7)}, "", "",
 		},
 		{
 			"union-writer-branch-promote",
-			`["null","int"]`, `["null","long"]`, nil, int32(9),
+			`["null","int"]`, `["null","long"]`, nil, int32(9), "", "",
 		},
+		// Wire values that a decimal decodes from and encodes to differently.
+		{
+			"decimal-past-precision",
+			dec4, `["null",` + dec4 + `]`, nil, []byte{0x01, 0xE2, 0x40}, `"bytes"`, "",
+		},
+		{
+			"fixed-decimal-past-precision",
+			fixedDec, `["null",` + fixedDec + `]`, nil, []byte{0x00, 0x01, 0xE2, 0x40}, `{"type":"fixed","name":"Fd","size":4}`, "",
+		},
+		{
+			"decimal-not-shortest",
+			dec4, `["null",` + dec4 + `]`, nil, []byte{0x00, 0x01}, `"bytes"`, "",
+		},
+		{
+			"big-decimal-invalid",
+			bigDec, `["null",` + bigDec + `]`, nil, []byte{1, 100, 10}, `"bytes"`, "",
+		},
+		{
+			"big-decimal-trailing-zeros",
+			bigDec, `["null",` + bigDec + `]`, nil, []byte{2, 100, 10}, `"bytes"`, "",
+		},
+		{
+			"decimal-default-past-precision",
+			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"f","type":` + dec4 + `,"default":"\u0001â@"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"f","type":` + dec4 + `,"default":"\u0001â@"},{"name":"g","type":"int","default":3}]}`,
+			nil, map[string]any{"a": int32(1)}, "", `{"a":1}`,
+		},
+		// The bare number a decimal also decodes from.
+		{
+			"bare-decimal",
+			dec6, `["null",` + dec6 + `]`, nil, big.NewRat(123456, 100), "", `1234.56`,
+		},
+		{
+			"bare-fixed-decimal",
+			fixedDec, `["null",` + fixedDec + `]`, nil, big.NewRat(-1, 100), "", `-0.01`,
+		},
+		{
+			"bare-big-decimal",
+			bigDec, `["null",` + bigDec + `]`, nil, big.NewRat(1, 1000), "", `0.001`,
+		},
+		{
+			"bare-decimal-before-double",
+			`["null",` + dec6 + `,"double"]`, `["null",` + dec6 + `,"double","string"]`, nil, big.NewRat(123456, 100), "", `1234.56`,
+		},
+	}
+	targets := []struct {
+		name string
+		make func() any
+	}{
+		{"any", func() any { return new(any) }},
+		{"string", func() any { return new(string) }},
+		{"bytes", func() any { return new([]byte) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -21817,23 +23205,35 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Resolve: %v", err)
 			}
-			binWire, err := w.Encode(c.writerVal)
+			src := w
+			if c.base != "" {
+				src = avro.MustParse(c.base)
+			}
+			binWire, err := src.Encode(c.writerVal)
 			if err != nil {
 				t.Fatalf("writer Encode: %v", err)
 			}
-			jsonWire, err := w.EncodeJSON(c.writerVal)
-			if err != nil {
-				t.Fatalf("writer EncodeJSON: %v", err)
+			jsonWire := []byte(c.json)
+			if c.json == "" {
+				if jsonWire, err = src.EncodeJSON(c.writerVal); err != nil {
+					t.Fatalf("writer EncodeJSON: %v", err)
+				}
 			}
-			var binOut, jsonOut any
-			if _, err := resolved.Decode(binWire, &binOut); err != nil {
-				t.Fatalf("resolved.Decode (binary oracle): %v", err)
+			decoded := false
+			for _, tgt := range targets {
+				binOut, jsonOut := tgt.make(), tgt.make()
+				_, binErr := resolved.Decode(binWire, binOut)
+				jsonErr := resolved.DecodeJSON(jsonWire, jsonOut)
+				switch {
+				case (binErr == nil) != (jsonErr == nil):
+					t.Errorf("%s: binary err %v, JSON err %v", tgt.name, binErr, jsonErr)
+				case binErr == nil && !reflect.DeepEqual(binOut, jsonOut):
+					t.Errorf("%s: resolved JSON decode != binary decode:\n  binary=%#v\n  json  =%#v", tgt.name, binOut, jsonOut)
+				}
+				decoded = decoded || binErr == nil
 			}
-			if err := resolved.DecodeJSON(jsonWire, &jsonOut); err != nil {
-				t.Fatalf("resolved.DecodeJSON: %v", err)
-			}
-			if !reflect.DeepEqual(binOut, jsonOut) {
-				t.Errorf("resolved JSON decode != binary decode:\n  binary=%#v\n  json  =%#v", binOut, jsonOut)
+			if !decoded {
+				t.Fatalf("no target decodes the binary oracle")
 			}
 		})
 	}
@@ -24085,6 +25485,7 @@ func TestRegression_UnionNonCustomReuseInPlaceUnchanged(t *testing.T) {
 // through Resolve, which promotes each number, and want gives the promoted
 // value.
 func TestDecodeNumbersIntoAnyKeepTheirValues(t *testing.T) {
+	t.Parallel()
 	const items = 1008
 	ms := func(i int) any { return time.Duration(1000+i) * time.Millisecond }
 	for _, tc := range []struct {

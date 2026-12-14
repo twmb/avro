@@ -59,16 +59,23 @@ func validateSOEHeader(data []byte) error {
 //
 // For a schema returned by [Resolve], we also accept the writer's
 // fingerprint, since single-object bytes carry the fingerprint of the schema
-// that produced them.
+// that produced them. A message with the writer's fingerprint decodes through
+// the resolution, and a message with the reader's fingerprint decodes as the
+// reader schema decodes it.
 func (s *Schema) DecodeSingleObject(data []byte, v any, opts ...Opt) ([]byte, error) {
 	if err := validateSOEHeader(data); err != nil {
 		return nil, err
 	}
 	header := [10]byte(data[:10])
-	if header != *s.soeHeader() && !s.acceptsWriterSOE(header) {
+	d := s
+	if header == *s.soeHeader() {
+		if s.resolveReader != nil {
+			d = s.resolveReader
+		}
+	} else if !s.acceptsWriterSOE(header) {
 		return nil, errors.New("avro: single-object encoding fingerprint mismatch")
 	}
-	return s.Decode(data[10:], v, opts...)
+	return d.Decode(data[10:], v, opts...)
 }
 
 // acceptsWriterSOE reports whether header is the fingerprint of the writer

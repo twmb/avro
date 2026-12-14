@@ -389,7 +389,7 @@ func tryCompileFieldSer(f *serRecordField, goType reflect.Type) userfn {
 			}
 		case "record":
 			if inner.serRecord != nil {
-				return usArrayRecord(inner.serRecord, elemGoType)
+				return usArrayRecord(inner.serRecord, elemGoType, inner.minBytes == 0)
 			}
 		default:
 			innerFn := tryCompileFieldSer(&serRecordField{meta: inner}, elemGoType)
@@ -1477,7 +1477,8 @@ func udNullUnionRecord(rec *deserRecord, innerType reflect.Type, valIdx int, nul
 // per-array work.
 
 // usArrayRecord handles array ser for []T or []*T where items are records.
-func usArrayRecord(rec *serRecord, elemGoType reflect.Type) userfn {
+// zeroByteItems is serArray.zeroByteItems for the array.
+func usArrayRecord(rec *serRecord, elemGoType reflect.Type, zeroByteItems bool) userfn {
 	if elemGoType.Kind() == reflect.Pointer {
 		// Single-pointer elements only: usArrayPtrRecord peels one level
 		// inline and rec.ser peels a further maxIndirectDepth, so []**record
@@ -1485,7 +1486,7 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type) userfn {
 		if elemGoType.Elem().Kind() == reflect.Pointer {
 			return nil
 		}
-		return usArrayPtrRecord(rec, elemGoType.Elem())
+		return usArrayPtrRecord(rec, elemGoType.Elem(), zeroByteItems)
 	}
 	elemSize := elemGoType.Size()
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
@@ -1497,6 +1498,9 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type) userfn {
 		dst = appendVarlong(dst, int64(n))
 		if n == 0 {
 			return dst, nil
+		}
+		if err := arrayZeroByteEncodeCompliance(zeroByteItems, n); err != nil {
+			return nil, err
 		}
 		bodyStart := len(dst)
 		data := unsafe.Pointer(unsafe.SliceData(bs))
@@ -1521,7 +1525,7 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type) userfn {
 	}
 }
 
-func usArrayPtrRecord(rec *serRecord, innerType reflect.Type) userfn {
+func usArrayPtrRecord(rec *serRecord, innerType reflect.Type, zeroByteItems bool) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
 		if depth >= maxDepth {
 			return nil, errTooDeep
@@ -1531,6 +1535,9 @@ func usArrayPtrRecord(rec *serRecord, innerType reflect.Type) userfn {
 		dst = appendVarlong(dst, int64(n))
 		if n == 0 {
 			return dst, nil
+		}
+		if err := arrayZeroByteEncodeCompliance(zeroByteItems, n); err != nil {
+			return nil, err
 		}
 		bodyStart := len(dst)
 		fast := rec.fastFor(innerType)

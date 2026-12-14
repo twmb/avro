@@ -5098,6 +5098,7 @@ func TestMatrix_LogicalTypeValueTypes(t *testing.T) {
 // Root().Schema() must rebuild the same metadata and the same codec, and the
 // field's type node, converted alone, must decode like the field.
 func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
+	t.Parallel()
 	type under struct {
 		label string
 		bare  string                    // the type as a bare JSON value
@@ -5599,10 +5600,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 	// writes h as a reference. G is in the null namespace, in its own
 	// Namespace "c.d" over Props "z.w", or in "c.d" only from its Props. A
 	// namespace that Props supply acts as the node's namespace: it scopes the
-	// node's children and is part of every fullname Schema writes. The same
-	// schema written as text is the oracle. A Props namespace that is not a
-	// string supplies nothing: Schema writes it rather than the null
-	// namespace's "" escape, and the parse rejects it.
+	// node's children and is part of every fullname Schema writes, as does one
+	// of another Go type that marshals as a string. The same schema written as
+	// text is the oracle. A Props namespace that marshals as anything else
+	// supplies nothing: Schema writes it rather than the null namespace's ""
+	// escape, and the parse rejects it.
+	type ownString string
 	for _, parent := range []struct {
 		label, ns string // ns is the namespace R ends up in
 		node      avro.SchemaNode
@@ -5621,7 +5624,7 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 			{"record", `"type":"record","fields":[{"name":"x","type":"int"}]`,
 				avro.SchemaNode{Type: "record", Name: "G", Fields: []avro.SchemaField{{Name: "x", Type: avro.SchemaNode{Type: "int"}}}}, []byte{0x00}},
 		} {
-			for _, cns := range []string{"null", "field", "props", "props-nonstring"} {
+			for _, cns := range []string{"null", "field", "props", "props-bytes", "props-own-string", "props-nan", "props-nonstring"} {
 				t.Run(fmt.Sprintf("hand-built-scope/%s/%s/%s", parent.label, child.label, cns), func(t *testing.T) {
 					g, ns, full := child.node, "", "G"
 					switch cns {
@@ -5630,6 +5633,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 						g.Props = map[string]any{"namespace": "z.w"} // the field wins
 					case "props":
 						g.Props, ns, full = map[string]any{"namespace": "c.d"}, "c.d", "c.d.G"
+					case "props-bytes":
+						g.Props, ns, full = map[string]any{"namespace": []byte("c.d")}, "c.d", "c.d.G"
+					case "props-own-string":
+						g.Props, ns, full = map[string]any{"namespace": ownString("c.d")}, "c.d", "c.d.G"
+					case "props-nan":
+						g.Props, ns, full = map[string]any{"namespace": math.NaN()}, "NaN", "NaN.G"
 					case "props-nonstring":
 						g.Props = map[string]any{"namespace": int64(5)}
 					}
@@ -5811,7 +5820,9 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 	// it or beside ["null", type], and referenced at field b. Root().Schema()
 	// and Root().ExpandReferences().Schema() must build and decode as the
 	// original. ExpandReferences writes the definition at b too, with what
-	// Root reports at a, so the two copies are one definition.
+	// Root reports at a, so the two copies are one definition. A tree built by
+	// hand holds the logicalType on the field alone, and its copy carries
+	// what the lift gives the definition.
 	for _, def := range []struct {
 		label, typ string
 		wire       []byte
@@ -5841,10 +5852,16 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 						t.Fatalf("Decode: %v", err)
 					}
 					root := s.Root()
+					hand := s.Root()
+					at := &hand.Fields[0].Type
+					if union {
+						at = &at.Branches[1]
+					}
+					at.LogicalType, at.Precision, at.Scale = "", 0, 0
 					for _, p := range []struct {
 						label string
 						n     *avro.SchemaNode
-					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}} {
+					}{{"Root", root}, {"ExpandReferences", root.ExpandReferences()}, {"hand-built", hand}, {"hand-built ExpandReferences", hand.ExpandReferences()}} {
 						ps, err := p.n.Schema()
 						if err != nil {
 							t.Errorf("%s().Schema(): %v", p.label, err)
@@ -10791,6 +10808,10 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		F In `avro:"f"`
 		G In `avro:"g"`
 	}
+	// Partial lacks f, which SkipUnknown decodes into nothing.
+	type Partial struct {
+		K int64 `avro:"k"`
+	}
 	type target struct {
 		name string
 		new  func() any
@@ -10810,29 +10831,36 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		{"unknown object first", `{"zzz":{"a":1},"a":1}`, `{"a":1}`, true},
 	}
 	// Each placement puts the In document x in a schema, beside an In without
-	// unknown keys where the schema has more than one In.
+	// unknown keys where the schema has more than one In. opts go to every
+	// decode of the placement.
 	placements := []struct {
 		name, schema string
 		doc          func(x string) string
 		targets      []target
+		opts         []avro.Opt
 	}{
 		{"flat", in, func(x string) string { return x },
-			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}, nil},
 		{"nested", `{"type":"record","name":"Out","fields":[{"name":"f","type":` + in + `}]}`,
 			func(x string) string { return `{"f":` + x + `}` },
-			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}, nil},
 		{"diamond", `{"type":"record","name":"D","fields":[{"name":"f","type":` + in + `},{"name":"g","type":"In"}]}`,
 			func(x string) string { return `{"f":` + ok + `,"g":` + x + `}` },
-			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}, nil},
 		{"recursive", `{"type":"record","name":"Node","fields":[{"name":"v","type":` + in + `},{"name":"next","type":["null","Node"]}]}`,
 			func(x string) string { return `{"v":` + ok + `,"next":{"v":` + x + `,"next":null}}` },
-			[]target{anyT, mapT}},
+			[]target{anyT, mapT}, nil},
 		{"array", `{"type":"array","items":` + in + `}`,
-			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}},
+			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}, nil},
 		{"map value", `{"type":"map","values":` + in + `}`,
-			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}},
-		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}},
-		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}},
+			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}, nil},
+		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}, nil},
+		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}, nil},
+		// A struct without the field still decodes the field's value, so
+		// RejectUnknownKeys reaches the keys in it, as for an any.
+		{"field a struct lacks", `{"type":"record","name":"Out","fields":[{"name":"k","type":"long"},{"name":"f","type":` + in + `}]}`,
+			func(x string) string { return `{"k":1,"f":` + x + `}` },
+			[]target{anyT, {"partial struct", func() any { return new(Partial) }}}, []avro.Opt{avro.SkipUnknown()}},
 	}
 
 	realized := 0
@@ -10843,17 +10871,17 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 				t.Run(p.name+"/"+tg.name+"/"+k.name, func(t *testing.T) {
 					doc := []byte(p.doc(k.doc))
 					skipped, twin := tg.new(), tg.new()
-					if err := s.DecodeJSON(doc, skipped); err != nil {
+					if err := s.DecodeJSON(doc, skipped, p.opts...); err != nil {
 						t.Fatalf("without the option, %s: %v", doc, err)
 					}
-					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin); err != nil {
+					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin, p.opts...); err != nil {
 						t.Fatalf("twin of %s: %v", doc, err)
 					}
 					if !reflect.DeepEqual(skipped, twin) {
 						t.Fatalf("without the option, %s decoded as %#v, want its twin's %#v", doc, skipped, twin)
 					}
 					strict := tg.new()
-					err := s.DecodeJSON(doc, strict, avro.RejectUnknownKeys())
+					err := s.DecodeJSON(doc, strict, append(p.opts, avro.RejectUnknownKeys())...)
 					if k.unknown {
 						if err == nil || !strings.Contains(err.Error(), wantErr) {
 							t.Fatalf("with the option, %s returned %v, want an error containing %q", doc, err, wantErr)
@@ -10894,8 +10922,8 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		realized++
 	}
 
-	if realized != 82 {
-		t.Fatalf("realized %d cells, want 82", realized)
+	if realized != 92 {
+		t.Fatalf("realized %d cells, want 92", realized)
 	}
 }
 
@@ -12122,7 +12150,8 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 //     then Decode on that same wire must, and no more. It is deliberately NOT
 //     "the cap rejects on every wire": maxZeroByteItems is binary-only,
 //     because JSON text cannot amplify. Demanding uniform rejection would
-//     encode a false invariant and fail a correct implementation.
+//     encode a false invariant and fail a correct implementation. EncodeJSON
+//     applies it only to a Go slice of zero-size elements, which can amplify.
 //   - A cap added later lands with no row and fails until someone classifies it
 //     (TestInvariant_EveryCapIsClassified). Without that the table is a snapshot
 //     of today's caps and the next one repeats the last four rounds.
@@ -12194,7 +12223,7 @@ func capRows() []capRow {
 			applicability: capWireValue,
 			reason:        "bounds the unscaled byte length the decoder will base-convert; refuses wire content, so both carriers must comply",
 			driver: &capDriver{
-				inner:          `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`,
+				inner:          `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`,
 				overCapDefault: func() string { return codepointDefault(raw(unscaledCap + 1)) },
 				atCapDefault:   func() string { return codepointDefault(raw(unscaledCap)) },
 				overCapValue:   func() any { return raw(unscaledCap + 1) },
@@ -12421,6 +12450,7 @@ func objOf(d string) string {
 
 // TestMatrix_CapProducerCompliance drives cap x carrier x nesting x wire.
 func TestMatrix_CapProducerCompliance(t *testing.T) {
+	t.Parallel()
 	var driven, unruled int
 	for _, row := range capRows() {
 		if row.applicability == capUnruled {
@@ -12619,9 +12649,9 @@ var capNotABound = map[string]string{
 	// examined, since entering a node costs its child count.
 	"maxMinBytesWork": "a walk allowance that loosens a derived bound, not a bound on accepted input — nothing is refused for exceeding it",
 	// ExpandReferences is a metadata-API transform, not a reader: it takes a
-	// tree the parser already accepted and decides how much of it to copy. Over
-	// the ceiling it returns the same tree unexpanded, so no input is refused
-	// and no producer has anything to comply with.
+	// tree and decides how much of it to expand. Over the ceiling it returns an
+	// unexpanded copy of the tree, so no input is refused and no producer has
+	// anything to comply with.
 	"maxExpandedNodes": "a ceiling on how large a copy ExpandReferences will build, not a bound on accepted input — over it the tree comes back unexpanded rather than rejected",
 }
 
@@ -13147,6 +13177,26 @@ func TestMatrix_CanonicalForwardRefAmbiguousShortName(t *testing.T) {
 			`{"name":"a.R","type":"record","fields":[{"name":"f1","type":["null",` + aInnerBody + `]}` + tail,
 		},
 	}
+	// A bare "N" inside b, where the null namespace and b both define N:
+	// before b.N and after the null-namespace N, the parse binds N; before
+	// both, it binds b.N once it has read every definition.
+	nullN := `{"name":"q","type":{"type":"record","name":"Q","namespace":"","fields":[{"name":"u","type":{"type":"record","name":"N","fields":[{"name":"v","type":"int"}]}}]}}`
+	const canonQ = `{"name":"q","type":{"name":"Q","type":"record","fields":[{"name":"u","type":{"name":"N","type":"record","fields":[{"name":"v","type":"int"}]}}]}}`
+	const bN, canonBN = `{"name":"e","type":{"type":"enum","name":"N","symbols":["A"]}}`, `{"name":"e","type":{"name":"b.N","type":"enum","symbols":["A"]}}`
+	for _, pos := range []struct{ name, open, close string }{
+		{"field", "", ""}, {"array", `{"type":"array","items":`, "}"}, {"map", `{"type":"map","values":`, "}"}, {"union", `["null",`, "]"},
+	} {
+		ref := func(t string) string { return `{"name":"f1","type":` + pos.open + t + pos.close + `}` }
+		cases = append(cases, struct{ name, in, want string }{
+			"shadowed-after-null/" + pos.name,
+			`{"type":"record","name":"R","namespace":"b","fields":[` + nullN + `,` + ref(`"N"`) + `,` + bN + `]}`,
+			`{"name":"b.R","type":"record","fields":[` + canonQ + `,` + ref(`"N"`) + `,` + canonBN + `]}`,
+		}, struct{ name, in, want string }{
+			"shadowed-before-both/" + pos.name,
+			`{"type":"record","name":"R","namespace":"b","fields":[` + ref(`"N"`) + `,` + bN + `,` + nullN + `]}`,
+			`{"name":"b.R","type":"record","fields":[` + ref(`{"name":"b.N","type":"enum","symbols":["A"]}`) + `,{"name":"e","type":"b.N"},` + canonQ + `]}`,
+		})
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := avro.Parse(c.in)
@@ -13158,7 +13208,12 @@ func TestMatrix_CanonicalForwardRefAmbiguousShortName(t *testing.T) {
 				t.Fatalf("Canonical mismatch:\n got %s\nwant %s", got, c.want)
 			}
 			// Idempotency: re-parsing the canonical form and re-canonicalizing is
-			// a fixed point (the emitted fullnames re-resolve identically).
+			// a fixed point (the emitted fullnames re-resolve identically). The
+			// canonical form drops Q's empty namespace, as Java's does, so this
+			// check skips the re-parse for the shadowed rows.
+			if strings.HasPrefix(c.name, "shadowed") {
+				return
+			}
 			s2, err := avro.Parse(got)
 			if err != nil {
 				t.Fatalf("reparse canonical: %v", err)
@@ -15509,6 +15564,7 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 		ref    string
 		inline string
 		value  any
+		text   string // what String writes, if set: only Mid names its namespace
 	}{
 		{
 			name:   "inherited-ns-referenced-from-other-ns",
@@ -15530,6 +15586,7 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 			ref:    `{"type":"record","name":"Q","namespace":"other","fields":[{"name":"mid","type":"x.y.Mid"}]}`,
 			inline: `{"type":"record","name":"Q","namespace":"other","fields":[{"name":"mid","type":{"type":"record","name":"Mid","namespace":"x.y","fields":[{"name":"l","type":{"type":"record","name":"Leaf","namespace":"x.y","fields":[{"name":"z","type":"int"}]}}]}}]}`,
 			value:  map[string]any{"mid": map[string]any{"l": map[string]any{"z": int32(4)}}},
+			text:   `{"fields":[{"name":"mid","type":{"fields":[{"name":"l","type":{"fields":[{"name":"z","type":"int"}],"name":"Leaf","type":"record"}}],"name":"Mid","namespace":"x.y","type":"record"}}],"name":"Q","namespace":"other","type":"record"}`,
 		},
 		{
 			name:   "recursive-inherited-ns-into-other-ns",
@@ -15571,6 +15628,9 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 			}
 			if _, err := avro.Parse(string(viaCache.Canonical())); err != nil {
 				t.Errorf("Parse(cache.Canonical()) FAILS: %v\n  %s", err, viaCache.Canonical())
+			}
+			if tc.text != "" && viaCache.String() != tc.text {
+				t.Errorf("String:\n got:  %s\n want: %s", viaCache, tc.text)
 			}
 		})
 	}

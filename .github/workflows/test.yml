@@ -69,12 +69,11 @@ jobs:
   # runs either. Neither takes -race: the race detector does not support 386,
   # and the `test` job above already runs it.
   #
-  # s390x runs under QEMU's user-mode emulation, which is many times slower
-  # than native, and on a slow runner the whole package came within seconds
-  # of go test's ten-minute timeout. The s390x leg skips the slowest tests,
-  # which check cost bounds, depth limits, source censuses, and target reuse
-  # and which the 386 leg runs, and the wall-clock watchdogs (a walk must
-  # finish within seconds), which time out under emulation.
+  # s390x runs under QEMU's user-mode emulation, about twenty times slower
+  # than native, and is here for byte order. It runs the unit and regression
+  # tests with -short, and skips the matrices, generators, censuses, cost and
+  # DoS batteries, and the tests of schema handling, which read and write no
+  # bytes. The 386 leg runs every test.
   test-arch:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -86,8 +85,8 @@ jobs:
             flags: ""
           - arch: s390x
             flags: >-
-              -exec qemu-s390x
-              -skip '^(TestMatrix_(UsedTargetParity|ResolvedTargetParity|SchemaJSONDecodeCallSiteParity|SchemaNodeWalkBudgetBattery)|TestDepthUniformityOracle|TestInvariant_(MinBytesContainerCountBounded|SharedSchemaNodeWalkedOnce|EveryCostCellDrivesItsFactor|ForeignBufferDecodeSitesAreRowed|WideCyclicWalkReachesEveryEntryPoint|CyclicWalkCostIsBoundedByWork|MetadataSurfacesBoundedByWidth|EveryReachingPathBoundIsMeasured)|TestDoSBattery_C10(a_UnionTagBreadth|d_SiblingKindSurfaces)|TestGenerative_EmbedShapeWalkerAgreement|TestRegression_SchemaNodeDuplicateNamedDefinitionBounded)$'
+              -exec qemu-s390x -short
+              -skip '^(TestMatrix_|TestGenerative_|TestDoSBattery_|TestInvariant_|TestCensus_|TestDepth|Fuzz)|SchemaNode|SchemaFor|ExpandReferences|Canonical|SchemaCache|Root|Scope|Namespace|Alias|Compat'
     name: test (${{ matrix.arch }})
     env:
       GOARCH: ${{ matrix.arch }}

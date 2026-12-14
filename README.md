@@ -280,7 +280,8 @@ A named type that appears more than once is a full definition the first time
 and a bare name reference afterward. `SchemaNode.ExpandReferences()` returns a
 copy of the tree with every reference replaced by its definition, so you can
 walk the tree without resolving names yourself. Recursive types stay as
-references.
+references, and some trees come back unexpanded, such as one that would
+expand past a size bound; the method's doc lists the cases.
 
 `SchemaNode` can also be used to build schemas programmatically:
 
@@ -605,8 +606,9 @@ for {
 
 The reader's `Schema()` method returns the schema parsed from the file header,
 which you can pass as the writer schema to `Resolve`. Alternatively, pass
-`WithReaderSchema` and the reader resolves for you. `WithDecodeOpts` passes
-decode options such as `TaggedUnions()` through to each `Decode`.
+`WithReaderSchema` and the reader resolves for you; `Schema()` then returns
+that resolution. `WithDecodeOpts` passes decode options such as
+`TaggedUnions()` through to each `Decode`.
 
 ### Codecs
 

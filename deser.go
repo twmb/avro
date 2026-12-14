@@ -98,6 +98,10 @@ type slab struct {
 	// re-decode O(subtree). Skipping the chain is faithful because no
 	// custom matched in the subtree.
 	bypassCustom bool
+	// sink is the nil any that DecodeJSON reads a field into when your struct
+	// has no field for it; see discardValue. A pooled slab has it, so that the
+	// any is not an allocation per field.
+	sink any
 }
 
 // slabSize is the slab batch: short decoded strings and byte slices are
@@ -291,6 +295,7 @@ func (sl *slab) put() {
 	sl.alias = false
 	sl.customMatches = 0
 	sl.bypassCustom = false
+	sl.sink = nil
 	slabPool.Put(sl)
 }
 
@@ -1386,10 +1391,10 @@ func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
 }
 
 // decimalScaleLimit caps decimal/big-decimal scale and precision so a
-// hostile scale cannot drive a 10^scale allocation. 10^(1<<16) is a ~27 KB
+// hostile scale cannot drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB
 // big.Int. Java and avro-rs never eagerly evaluate 10^scale; we materialize
 // the magnitude at decode time, so the cap has to live here.
-const decimalScaleLimit = 1 << 16
+const decimalScaleLimit = 1 << 14
 
 // maxRatInputLen caps the byte length boundedRatFromString routes through
 // big.Rat.SetString, which is quadratic in the input. Legitimate decimal
@@ -1400,7 +1405,7 @@ const maxRatInputLen = 1 << 17 // 128 KiB
 // maxDecimalUnscaledBytes caps a decimal unscaled value on decode, the
 // orthogonal axis to decimalScaleLimit. Precision is parse-capped at
 // decimalScaleLimit, so a value within the declared precision needs at most
-// ~27 KiB. Past that, materializing the big.Int and base-converting is
+// ~6.6 KiB. Past that, materializing the big.Int and base-converting is
 // superlinear; Java, fastavro and avro-rs never base-convert.
 const maxDecimalUnscaledBytes = 32 << 10
 
