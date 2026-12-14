@@ -15503,8 +15503,8 @@ func unsafeArrayCases() []struct {
 // hand-written pins using a transforming method.
 //
 // This net uses transforming text methods (a "T:" / "A:" marker prefix), so
-// the wire is observably different. We sweep the precedence across {top,
-// field, array, map-value, struct-field} positions and both wires. The
+// the wire is observably different. We sweep the precedence across value and
+// pointer receivers, the positions in textPositions, and both wires. The
 // discriminators: decoding the wire as a plain string must show the marshaled
 // form, and decoding into the text type must round-trip through UnmarshalText.
 // ---------------------------------------------------------------------------
@@ -15529,6 +15529,33 @@ func (m markerAppend) AppendText(b []byte) ([]byte, error) {
 func (m *markerAppend) UnmarshalText(b []byte) error {
 	*m = markerAppend(bytes.TrimPrefix(b, []byte("A:")))
 	return nil
+}
+
+// markerMarshalPtr and markerAppendPtr have their text-out method on the
+// pointer receiver. A value in an interface, a map, or a struct passed by
+// value is not addressable, so these catch an encoder that calls the method
+// only where it can take the value's address.
+type markerMarshalPtr string
+
+func (m *markerMarshalPtr) MarshalText() ([]byte, error) { return []byte("T:" + string(*m)), nil }
+func (m *markerMarshalPtr) UnmarshalText(b []byte) error {
+	*m = markerMarshalPtr(strings.TrimPrefix(string(b), "T:"))
+	return nil
+}
+
+type markerAppendPtr string
+
+func (m *markerAppendPtr) AppendText(b []byte) ([]byte, error) {
+	return append(append(b, "A:"...), *m...), nil
+}
+func (m *markerAppendPtr) UnmarshalText(b []byte) error {
+	*m = markerAppendPtr(bytes.TrimPrefix(b, []byte("A:")))
+	return nil
+}
+
+// textOneField returns the struct type with one field F of type t, tagged f.
+func textOneField(t reflect.Type) reflect.Type {
+	return reflect.StructOf([]reflect.StructField{{Name: "F", Type: t, Tag: `avro:"f"`}})
 }
 
 // textPositions wrap a leaf value into a composed value at a position, with a
@@ -15574,6 +15601,85 @@ var textPositions = []struct {
 		func(d reflect.Value) reflect.Value {
 			return d.Elem().MapIndex(reflect.ValueOf("k"))
 		}},
+	// The positions below put the leaf in a typed container, or behind a
+	// pointer, so each one reaches the leaf as an addressable value or not
+	// through a different encoder path.
+	{"top-pointer", `"string"`,
+		func(leaf any) any {
+			p := reflect.New(reflect.TypeOf(leaf))
+			p.Elem().Set(reflect.ValueOf(leaf))
+			return p.Interface()
+		},
+		func() any { return new(string) },
+		func(d any) string { return *(d.(*string)) },
+		func(t reflect.Type) reflect.Value { return reflect.New(t) },
+		func(d reflect.Value) reflect.Value { return d.Elem() }},
+	{"field-by-value", `{"type":"record","name":"TIR","fields":[{"name":"f","type":"string"}]}`,
+		func(leaf any) any {
+			v := reflect.New(textOneField(reflect.TypeOf(leaf))).Elem()
+			v.Field(0).Set(reflect.ValueOf(leaf))
+			return v.Interface()
+		},
+		func() any { return &map[string]string{} },
+		func(d any) string { return (*(d.(*map[string]string)))["f"] },
+		func(t reflect.Type) reflect.Value { return reflect.New(textOneField(t)) },
+		func(d reflect.Value) reflect.Value { return d.Elem().Field(0) }},
+	{"record-from-map", `{"type":"record","name":"TIR","fields":[{"name":"f","type":"string"}]}`,
+		func(leaf any) any { return map[string]any{"f": leaf} },
+		func() any { return &map[string]string{} },
+		func(d any) string { return (*(d.(*map[string]string)))["f"] },
+		func(t reflect.Type) reflect.Value { return reflect.New(textOneField(t)) },
+		func(d reflect.Value) reflect.Value { return d.Elem().Field(0) }},
+	{"record-from-typed-map", `{"type":"record","name":"TIR","fields":[{"name":"f","type":"string"}]}`,
+		func(leaf any) any {
+			m := reflect.MakeMap(reflect.MapOf(reflect.TypeFor[string](), reflect.TypeOf(leaf)))
+			m.SetMapIndex(reflect.ValueOf("f"), reflect.ValueOf(leaf))
+			return m.Interface()
+		},
+		func() any { return &map[string]string{} },
+		func(d any) string { return (*(d.(*map[string]string)))["f"] },
+		func(t reflect.Type) reflect.Value { return reflect.New(textOneField(t)) },
+		func(d reflect.Value) reflect.Value { return d.Elem().Field(0) }},
+	{"typed-map-value", `{"type":"map","values":"string"}`,
+		func(leaf any) any {
+			m := reflect.MakeMap(reflect.MapOf(reflect.TypeFor[string](), reflect.TypeOf(leaf)))
+			m.SetMapIndex(reflect.ValueOf("k"), reflect.ValueOf(leaf))
+			return m.Interface()
+		},
+		func() any { return &map[string]string{} },
+		func(d any) string { return (*(d.(*map[string]string)))["k"] },
+		func(t reflect.Type) reflect.Value {
+			return reflect.New(reflect.MapOf(reflect.TypeFor[string](), t))
+		},
+		func(d reflect.Value) reflect.Value {
+			return d.Elem().MapIndex(reflect.ValueOf("k"))
+		}},
+	{"typed-slice-item", `{"type":"array","items":"string"}`,
+		func(leaf any) any {
+			s := reflect.MakeSlice(reflect.SliceOf(reflect.TypeOf(leaf)), 1, 1)
+			s.Index(0).Set(reflect.ValueOf(leaf))
+			return s.Interface()
+		},
+		func() any { return &[]string{} },
+		func(d any) string { return (*(d.(*[]string)))[0] },
+		func(t reflect.Type) reflect.Value { return reflect.New(reflect.SliceOf(t)) },
+		func(d reflect.Value) reflect.Value { return d.Elem().Index(0) }},
+	{"array-by-value-item", `{"type":"array","items":"string"}`,
+		func(leaf any) any {
+			a := reflect.New(reflect.ArrayOf(1, reflect.TypeOf(leaf))).Elem()
+			a.Index(0).Set(reflect.ValueOf(leaf))
+			return a.Interface()
+		},
+		func() any { return &[]string{} },
+		func(d any) string { return (*(d.(*[]string)))[0] },
+		func(t reflect.Type) reflect.Value { return reflect.New(reflect.SliceOf(t)) },
+		func(d reflect.Value) reflect.Value { return d.Elem().Index(0) }},
+	{"enum", `{"type":"enum","name":"TIE","symbols":["hello","T:hello","A:hello"]}`,
+		func(leaf any) any { return leaf },
+		func() any { return new(string) },
+		func(d any) string { return *(d.(*string)) },
+		func(t reflect.Type) reflect.Value { return reflect.New(t) },
+		func(d reflect.Value) reflect.Value { return d.Elem() }},
 }
 
 func TestMatrix_TextInterfacePrecedence(t *testing.T) {
@@ -15588,12 +15694,17 @@ func TestMatrix_TextInterfacePrecedence(t *testing.T) {
 			func() any { return markerMarshal("hello") }, "T:hello", "hello"},
 		{"AppendText", reflect.TypeFor[markerAppend](),
 			func() any { return markerAppend("hello") }, "A:hello", "hello"},
+		{"pointer-MarshalText", reflect.TypeFor[markerMarshalPtr](),
+			func() any { return markerMarshalPtr("hello") }, "T:hello", "hello"},
+		{"pointer-AppendText", reflect.TypeFor[markerAppendPtr](),
+			func() any { return markerAppendPtr("hello") }, "A:hello", "hello"},
 	}
 
 	for _, c := range cases {
 		for _, pos := range textPositions {
 			t.Run(c.label+"/"+pos.label, func(t *testing.T) {
-				s := avro.MustParse(pos.schema)
+				// Lax names admit the enum's marked symbols, such as "T:hello".
+				s := avro.MustParse(pos.schema, avro.WithLaxNames(nil))
 
 				// Build the source value at this position. For struct-field,
 				// pass a pointer so the addressable unsafe encode path is hit.
