@@ -984,7 +984,7 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 
 // bareDecimalFits reports whether the digits of the JSON number lit alone show
 // that bareDecimalUnscaled accepts it for node. An unscaled value can need a
-// power of ten of 27 KB for a number of a few bytes, and reading the digits
+// power of ten of 6.8 KB for a number of a few bytes, and reading the digits
 // avoids computing one for each number in a document. False means that we must
 // compute the unscaled value to know.
 func bareDecimalFits(lit string, node *schemaNode) bool {

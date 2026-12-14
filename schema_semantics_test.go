@@ -12222,7 +12222,7 @@ func capRows() []capRow {
 			applicability: capWireValue,
 			reason:        "bounds the unscaled byte length the decoder will base-convert; refuses wire content, so both carriers must comply",
 			driver: &capDriver{
-				inner:          `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`,
+				inner:          `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`,
 				overCapDefault: func() string { return codepointDefault(raw(unscaledCap + 1)) },
 				atCapDefault:   func() string { return codepointDefault(raw(unscaledCap)) },
 				overCapValue:   func() any { return raw(unscaledCap + 1) },

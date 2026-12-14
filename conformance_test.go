@@ -8393,17 +8393,17 @@ func TestParity_RuntimeRejectionMatrix(t *testing.T) {
 }
 
 // TestRegression_FiniteScaleCPUBound locks the boundary of the scale
-// derivation in finiteScale: scale 65536 is exactly the documented cap,
+// derivation in finiteScale: scale 16384 is exactly the documented cap,
 // so a terminating decimal at that scale must accept, not be wrongly
-// rejected. The value is 1/10^65536, six wire bytes naming a ~152K-digit
+// rejected. The value is 1/10^16384, a few wire bytes naming a 16385-digit
 // denominator. That is why the derivation is one exponentiation and a
 // compare rather than a divide-by-5-per-factor loop.
 func TestRegression_FiniteScaleCPUBound(t *testing.T) {
-	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(65536), nil)
+	denom := new(big.Int).Exp(big.NewInt(10), big.NewInt(16384), nil)
 	r := new(big.Rat).SetFrac(big.NewInt(1), denom)
 	s := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
 	if _, err := s.AppendEncode(nil, r); err != nil {
-		t.Fatalf("1/10^65536 (scale 65536, == cap) should encode: %v", err)
+		t.Fatalf("1/10^16384 (scale 16384, == cap) should encode: %v", err)
 	}
 }
 
@@ -8417,7 +8417,7 @@ func TestRegression_FiniteScaleCPUBound(t *testing.T) {
 func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
 
-	for _, scale := range []int64{1, 2, 8, 1000, 50000, 56448, 60000, 65535, 65536} {
+	for _, scale := range []int64{1, 2, 8, 1000, 12500, 14112, 15000, 16383, 16384} {
 		r := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(scale), nil))
 		buf, err := s.AppendEncode(nil, r)
 		if err != nil {
@@ -8433,9 +8433,9 @@ func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 	}
 
 	// Just past the cap must reject.
-	over := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(65537), nil))
+	over := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(16385), nil))
 	if _, err := s.AppendEncode(nil, over); err == nil {
-		t.Error("scale 65537 exceeds decimalScaleLimit but encode accepted it")
+		t.Error("scale 16385 exceeds decimalScaleLimit but encode accepted it")
 	}
 
 	// Non-terminating rationals (denominator has a prime factor other than
@@ -8446,16 +8446,16 @@ func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 		}
 	}
 
-	// Decode->re-encode parity for a 6-byte wire value at scale 60000
-	// (unscaled=1, scale=60000 == 10^-60000): the decoder accepts it, so
+	// Decode->re-encode parity for a 6-byte wire value at scale 15000
+	// (unscaled=1, scale=15000 == 10^-15000): the decoder accepts it, so
 	// the encoder must too.
-	wire := []byte{0x0A, 0x02, 0x01, 0xC0, 0xA9, 0x07}
+	wire := []byte{0x0A, 0x02, 0x01, 0xB0, 0xEA, 0x01}
 	var dec big.Rat
 	if _, err := s.Decode(wire, &dec); err != nil {
-		t.Fatalf("decode of scale-60000 big-decimal failed: %v", err)
+		t.Fatalf("decode of scale-15000 big-decimal failed: %v", err)
 	}
 	if _, err := s.AppendEncode(nil, &dec); err != nil {
-		t.Fatalf("re-encode of decoded scale-60000 value rejected (decode/encode asymmetry): %v", err)
+		t.Fatalf("re-encode of decoded scale-15000 value rejected (decode/encode asymmetry): %v", err)
 	}
 }
 
@@ -17649,7 +17649,7 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 	t.Run("setDecimalRat overflow into typed float", func(t *testing.T) {
 		// Hostile big.Rat magnitude routed into a *float32 target overflows
 		// to ±Inf; setDecimalRat's overflow arm echoes r.RatString().
-		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":65535,"scale":0}`)
+		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":16383,"scale":0}`)
 		// 1000-digit positive integer is far past float32's exact range;
 		// big.Rat overflow to +Inf triggers the echo.
 		huge := big.NewInt(0)
@@ -18036,7 +18036,7 @@ func TestMatrix_JSONNumberStringySchemasRejectEncode(t *testing.T) {
 // 1 MiB unscaled value. decimalScaleLimit bounds the scale, not the
 // unscaled length, and the desers never see precision. Precision is
 // parse-capped at decimalScaleLimit, so a legitimate unscaled value needs
-// <= ~27 KiB, well under the 32 KiB maxDecimalUnscaledBytes cap. The cap must apply
+// <= ~6.6 KiB, well under the 32 KiB maxDecimalUnscaledBytes cap. The cap must apply
 // on every decode entry point (bytes/fixed/big-decimal, binary and JSON,
 // every target type). Java/fastavro/avro-rs store significand+scale and
 // never base-convert, so this defense is ours alone.
@@ -18049,9 +18049,9 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 		return avroBytesField(inner)
 	}
 
-	bytesDec := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`)
+	bytesDec := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`)
 	bigDec := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
-	fixedDec := avro.MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, cap+1))
+	fixedDec := avro.MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, cap+1))
 
 	// 0x55 has its sign bit clear -> a large positive magnitude (not -1).
 	hostileUnscaled := bytes.Repeat([]byte{0x55}, 1<<20) // ~1 MiB
@@ -18143,12 +18143,12 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 		return new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(8*n-9)))
 	}
 
-	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`
+	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	bigDec := `{"type":"bytes","logicalType":"big-decimal"}`
 
 	for _, n := range []int{cap - 1, cap, cap + 1} {
 		overCap := n > cap
-		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, n)
+		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, n)
 		for _, c := range []struct {
 			name   string
 			schema string
@@ -18254,7 +18254,7 @@ func TestMatrix_DecimalDefaultVerdictDefersToEncode(t *testing.T) {
 	}
 	schemaWith := func(n int) string {
 		return fmt.Sprintf(
-			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
 			cpLit(bytes.Repeat([]byte{0x01}, n)))
 	}
 
@@ -18349,7 +18349,7 @@ func TestRegression_ReaderSideDecimalDefaultFillRejectsAtDecode(t *testing.T) {
 	}
 	for _, n := range []int{cap, cap + 1} {
 		reader, err := avro.Parse(fmt.Sprintf(
-			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0},"default":%s},{"name":"keep","type":"int"}]}`,
 			cpLit(n)))
 		if err != nil {
 			t.Fatalf("n=%d: the reader schema must parse: %v", n, err)
@@ -18396,7 +18396,7 @@ func TestMatrix_UnionDefaultComplianceDoesNotMoveTheBranch(t *testing.T) {
 	nulls := func(n int) string {
 		return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]"
 	}
-	dec := `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`
+	dec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	arr := `{"type":"array","items":"null"}`
 
 	for _, c := range []struct {

@@ -4391,7 +4391,7 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	// Decimal unscaled value on the wire: bounded by maxDecimalUnscaledBytes
 	// before the big.Int materialization / base conversion. Extreme:
 	// TestMatrix_DecimalUnscaledLengthDoS, TestCoverage_RatFromBytesHostileScale.
-	bytesDec := MustParse(`{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`)
+	bytesDec := MustParse(`{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`)
 	hostileUnscaled := avroBytesField(bytes.Repeat([]byte{0x55}, 1<<20)) // ~1 MiB unscaled
 	for _, tgt := range []struct {
 		name string
@@ -8193,8 +8193,8 @@ func FuzzNumberCarriers(f *testing.F) {
 		size int
 	}
 	oracles := map[*Schema]oracle{
-		decimalS:      {MustParse(`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":4}`), 0},
-		fixedDecimalS: {MustParse(`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":2}`), 2},
+		decimalS:      {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":4}`, decimalScaleLimit)), 0},
+		fixedDecimalS: {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":2}`, decimalScaleLimit)), 2},
 	}
 
 	for sIdx := range schemas {

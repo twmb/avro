@@ -7507,8 +7507,8 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"finer-than-scale", "1.234", 10, 2, 0, false},
 		{"wider-than-fixed", "1000", 2, 0, 1, false},
 		// The decoders take an unscaled value of 32768 bytes, and no more.
-		{"unscaled-at-limit", new(big.Int).Sub(unscaledLimit, one).String(), 1 << 16, 0, 32768, true},
-		{"unscaled-over-limit", unscaledLimit.String(), 1 << 16, 0, 32769, true},
+		{"unscaled-at-limit", new(big.Int).Sub(unscaledLimit, one).String(), 1 << 14, 0, 32768, true},
+		{"unscaled-over-limit", unscaledLimit.String(), 1 << 14, 0, 32769, true},
 	}
 	carriers := []struct {
 		name   string
@@ -7522,7 +7522,7 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		}, func(int) int { return 1000 }},
 		{"fixed", func(size, p, s int) string {
 			return fmt.Sprintf(`{"type":"fixed","name":"DM","size":%d,"logicalType":"decimal","precision":%d,"scale":%d}`, size, p, s)
-		}, func(size int) int { return min(int(float64(8*size-1)*math.Log10(2)), 1<<16) }},
+		}, func(size int) int { return min(int(float64(8*size-1)*math.Log10(2)), 1<<14) }},
 		{"big-decimal", func(int, int, int) string {
 			return `{"type":"bytes","logicalType":"big-decimal"}`
 		}, func(int) int { return 0 }},
@@ -11543,9 +11543,9 @@ func TestMatrix_DurationAndDecimalEdges(t *testing.T) {
 }
 
 // The decimalScaleLimit magnitude gate in boundedRatFromString must sit at
-// exactly ±65536 for string-form decimals whose exponent interacts with a
+// exactly ±16384 for string-form decimals whose exponent interacts with a
 // fractional part. For "1.5e<E>" the net magnitude is E-1 (one fractional
-// digit), so E=65537 is the last value the gate passes and E=65538 the
+// digit), so E=16385 is the last value the gate passes and E=16386 the
 // first it rejects (mirrored on the negative side). We tell the two sides
 // apart by which error fires, the gate's "magnitude exceeds" versus the
 // schema's downstream precision/scale rejection. A shifted boundary
@@ -11556,13 +11556,13 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`)
 	cases := []struct {
 		in           string
-		magnitudeErr bool // true: the ±65536 gate fires; false: it must NOT
+		magnitudeErr bool // true: the ±16384 gate fires; false: it must NOT
 		scaleErr     bool // the gate passes and the value is finer than scale 2
 	}{
-		{"1.5e65538", true, false},  // netExp 65537: one past the limit
-		{"1.5e65537", false, false}, // netExp 65536: at the limit, gate passes
-		{"1.5e-65536", true, false}, // netExp -65537: one past, negative side
-		{"1.5e-65535", false, true}, // netExp -65536: at the limit, negative side
+		{"1.5e16386", true, false},  // netExp 16385: one past the limit
+		{"1.5e16385", false, false}, // netExp 16384: at the limit, gate passes
+		{"1.5e-16384", true, false}, // netExp -16385: one past, negative side
+		{"1.5e-16383", false, true}, // netExp -16384: at the limit, negative side
 	}
 	for _, c := range cases {
 		t.Run(c.in, func(t *testing.T) {
@@ -15714,7 +15714,7 @@ func TestRegression_ArrayNullUnionPointerElementReuseAcrossDecodePaths(t *testin
 //
 // The combinatorial matrix sweeps shape at small scale. Every DoS cap lives at
 // large scale (maxZeroByteItems=4096, ocfMetadataSafetyLimit=1 MiB,
-// decimalScaleLimit=65536, errTooDeep=1000), so a small-value generator
+// decimalScaleLimit=16384, errTooDeep=1000), so a small-value generator
 // structurally never reaches one. That blind spot is where reader-side caps
 // with no producer-side compliance hide: an encoder that emits wire its own
 // decoder rejects.
@@ -15788,9 +15788,9 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 		)
 	}
 
-	// Decimal scale across decimalScaleLimit (65536): a *big.Rat whose
+	// Decimal scale across decimalScaleLimit (16384): a *big.Rat whose
 	// denominator forces a large scale.
-	for _, scale := range []int{65535, 65536, 65537} {
+	for _, scale := range []int{16383, 16384, 16385} {
 		gens = append(gens, gen{
 			label:  fmt.Sprintf("decimal@scale%d", scale),
 			schema: fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, scale+2, scale),
@@ -15900,9 +15900,9 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	}
 	var decCells []decCell
 	for _, n := range []int{unscaledCap - 1, unscaledCap, unscaledCap + 1} {
-		bytesDec := `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`
+		bytesDec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 		bigDec := `{"type":"bytes","logicalType":"big-decimal"}`
-		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, n)
+		fixedDec := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, n)
 		for _, c := range []struct {
 			carrier string
 			schema  string
@@ -15971,9 +15971,9 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 			label string
 			inner string
 		}{
-			{"bytes/decimal", `{"type":"bytes","logicalType":"decimal","precision":65536,"scale":0}`},
+			{"bytes/decimal", `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`},
 			{"bytes/big-decimal", `{"type":"bytes","logicalType":"big-decimal"}`},
-			{"fixed/decimal", fmt.Sprintf(`{"type":"fixed","name":"DF","size":%d,"logicalType":"decimal","precision":65536,"scale":0}`, n)},
+			{"fixed/decimal", fmt.Sprintf(`{"type":"fixed","name":"DF","size":%d,"logicalType":"decimal","precision":16384,"scale":0}`, n)},
 		} {
 			payload := rawOf(n)
 			if c.label == "bytes/big-decimal" {
