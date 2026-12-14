@@ -374,16 +374,22 @@ func matCtxs() []ctx {
 // more. The pad helper itself lives in matCtxs.
 
 // runCore runs the calibration-free six-step core plus the rebuild and
-// identity-resolve axes for one composed (schema, value).
+// resolved-decode axes for one composed (schema, value).
 func runCore(t *testing.T, schemaJSON string, vin any, opts ...avro.Opt) {
 	t.Helper()
 	s, err := avro.Parse(schemaJSON)
 	if err != nil {
 		t.Fatalf("Parse: %v\nschema: %s", err, schemaJSON)
 	}
+	// Encoding must leave vin as it was. The steps below compare a1 with
+	// what they decode, so they catch an encode that changes a1.
+	vinSnap := paritySnap(reflect.ValueOf(vin), 0)
 	w1, err := s.AppendEncode(nil, vin, opts...)
 	if err != nil {
 		t.Fatalf("binEnc(vin): %v\nschema: %s\nvin: %#v", err, schemaJSON, vin)
+	}
+	if after := paritySnap(reflect.ValueOf(vin), 0); after != vinSnap {
+		t.Fatalf("encoding changed vin:\nbefore: %s\nafter:  %s\nschema: %s", vinSnap, after, schemaJSON)
 	}
 	var a1 any
 	rest, err := s.Decode(w1, &a1, opts...)
@@ -498,16 +504,10 @@ func runCore(t *testing.T, schemaJSON string, vin any, opts ...avro.Opt) {
 		t.Fatalf("SOE round-trip differs: err=%v rest=%d\n a1=%#v\nsoe=%#v\nschema: %s", err, len(soeRest), a1, aSoe, schemaJSON)
 	}
 
-	// Identity resolution through separately parsed writer/reader.
-	sw := avro.MustParse(schemaJSON)
-	sr := avro.MustParse(schemaJSON)
-	res, err := avro.Resolve(sw, sr)
-	if err != nil {
-		t.Fatalf("identity Resolve: %v\nschema: %s", err, schemaJSON)
-	}
+	// The resolved decoders read the same wire to the same value.
 	var ar any
-	if _, err := res.Decode(w1, &ar, opts...); err != nil || !matEqual(ar, a1) {
-		t.Fatalf("identity-resolved decode differs: err=%v\n a1=%#v\n ar=%#v\nschema: %s", err, a1, ar, schemaJSON)
+	if _, err := realResolve(t, schemaJSON).Decode(w1, &ar, opts...); err != nil || !matEqual(ar, a1) {
+		t.Fatalf("resolved decode differs: err=%v\n a1=%#v\n ar=%#v\nschema: %s", err, a1, ar, schemaJSON)
 	}
 }
 
@@ -1347,6 +1347,12 @@ type gtval struct {
 func gtypedTypes() []gtyped {
 	rat := big.NewRat(123, 4)
 	ts := time.Date(2024, 6, 1, 12, 34, 56, 789000000, time.UTC)
+	// A date is the calendar date in the time's own location, and a timestamp
+	// is the instant. Each of these is 2024-01-01 where it is and another day
+	// in UTC.
+	west, east := time.FixedZone("UTC-7", -7*3600), time.FixedZone("UTC+9", 9*3600)
+	jan1West := time.Date(2024, 1, 1, 23, 30, 0, 0, west)
+	jan1East := time.Date(2024, 1, 1, 0, 30, 0, 0, east)
 	uuid16 := [16]byte{0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1, 0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8}
 	return []gtyped{
 		{"boolean", `"boolean"`, reflect.TypeOf(true), []gtval{
@@ -1404,12 +1410,16 @@ func gtypedTypes() []gtyped {
 		}},
 		{"date", `{"type":"int","logicalType":"date"}`, reflect.TypeOf(time.Time{}), []gtval{
 			{boundary: "normal", typed: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC), generic: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)},
+			{boundary: "west-of-utc", typed: jan1West, generic: jan1West, oracle: appendZig(nil, 19723)},
+			{boundary: "east-of-utc", typed: jan1East, generic: jan1East, oracle: appendZig(nil, 19723)},
 		}},
 		{"time-millis", `{"type":"int","logicalType":"time-millis"}`, reflect.TypeOf(time.Duration(0)), []gtval{
 			{boundary: "normal", typed: 3 * time.Hour, generic: 3 * time.Hour},
 		}},
 		{"timestamp-millis", `{"type":"long","logicalType":"timestamp-millis"}`, reflect.TypeOf(time.Time{}), []gtval{
 			{boundary: "normal", typed: ts, generic: ts},
+			{boundary: "west-of-utc", typed: jan1West, generic: jan1West, oracle: appendZig(nil, jan1West.UnixMilli())},
+			{boundary: "east-of-utc", typed: jan1East, generic: jan1East, oracle: appendZig(nil, jan1East.UnixMilli())},
 		}},
 		{"decimal", `{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`, reflect.TypeOf(&big.Rat{}), []gtval{
 			{boundary: "normal", typed: rat, generic: rat},
@@ -1442,6 +1452,20 @@ func gEncEq(t *testing.T, s *avro.Schema, v any, want []byte, what string) []byt
 func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	t.Helper()
 
+	// Encoding must leave its input as it was. keep prints each input before
+	// its first encode, and the end of the cell compares.
+	type input struct {
+		what string
+		v    any
+		snap string
+	}
+	var inputs []input
+	keep := func(what string, v any) {
+		inputs = append(inputs, input{what, v, paritySnap(reflect.ValueOf(v), 0)})
+	}
+	keep("typed value", tv.typed)
+	keep("generic value", tv.generic)
+
 	// ---- P1: bare top scalar (the typed scalar encoder; float32 slow path). ----
 	sTop := avro.MustParse(gd.schema)
 	wTop := gEncEq(t, sTop, tv.typed, tv.oracle, "bare-typed")
@@ -1462,6 +1486,7 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	sRec := avro.MustParse(recSchema)
 	pStruct := reflect.New(st)
 	pStruct.Elem().Field(0).Set(reflect.ValueOf(tv.typed))
+	keep("struct", pStruct.Interface())
 	wAddr := gEncEq(t, sRec, pStruct.Interface(), nil, "struct addressable (unsafe)")  // *struct => addressable
 	wNon := gEncEq(t, sRec, pStruct.Elem().Interface(), nil, "struct non-addressable") // struct value => reflect
 	wRecGen := gEncEq(t, sRec, map[string]any{"f": tv.generic}, nil, "struct generic")
@@ -1478,6 +1503,7 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	arrSchema := avro.MustParse(fmt.Sprintf(`{"type":"array","items":%s}`, gd.schema))
 	slice := reflect.MakeSlice(reflect.SliceOf(gd.goType), 0, 2)
 	slice = reflect.Append(slice, reflect.ValueOf(tv.typed), reflect.ValueOf(tv.typed))
+	keep("[]T", slice.Interface())
 	wSlice := gEncEq(t, arrSchema, slice.Interface(), nil, "[]T")
 	wSliceGen := gEncEq(t, arrSchema, []any{tv.generic, tv.generic}, nil, "[]any")
 	if !bytes.Equal(wSlice, wSliceGen) {
@@ -1494,6 +1520,7 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	mt := reflect.MapOf(reflect.TypeOf(""), gd.goType)
 	m := reflect.MakeMap(mt)
 	m.SetMapIndex(reflect.ValueOf("k"), reflect.ValueOf(tv.typed))
+	keep("map[string]T", m.Interface())
 	wMap := gEncEq(t, mapSchema, m.Interface(), nil, "map[string]T")
 	wMapGen := gEncEq(t, mapSchema, map[string]any{"k": tv.generic}, nil, "map[string]any")
 	if !bytes.Equal(wMap, wMapGen) {
@@ -1510,6 +1537,7 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 		ptrUnionSchema := avro.MustParse(fmt.Sprintf(`["null",%s]`, gd.schema))
 		p := reflect.New(gd.goType)
 		p.Elem().Set(reflect.ValueOf(tv.typed))
+		keep("*T", p.Interface())
 		wPtr := gEncEq(t, ptrUnionSchema, p.Interface(), nil, "*T")
 		wPtrGen := gEncEq(t, ptrUnionSchema, tv.generic, nil, "*T generic")
 		if !bytes.Equal(wPtr, wPtrGen) {
@@ -1536,6 +1564,11 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 		wj, err := sRec.AppendEncode(nil, jBack.Interface())
 		if err != nil || !bytes.Equal(wj, wAddr) {
 			t.Fatalf("typed JSON round-trip wire differs: err=%v\n w=%x\n j=%x", err, wAddr, wj)
+		}
+	}
+	for _, in := range inputs {
+		if after := paritySnap(reflect.ValueOf(in.v), 0); after != in.snap {
+			t.Fatalf("encoding changed the %s:\nbefore: %s\nafter:  %s", in.what, in.snap, after)
 		}
 	}
 }
@@ -10114,24 +10147,148 @@ func FuzzMatrixCore(f *testing.F) {
 // Hostile-wire matrix: deterministic, exhaustive truncation and per-byte
 // corruption of every composed schema's valid wire. Unlike fuzzing (random
 // sampling), every prefix and every single-byte mutant of every cell runs
-// on every test execution. The invariant is purely defensive: never panic,
-// and a successful decode must have consumed the entire input.
+// on every test execution. The invariant is defensive: never panic, and leave
+// the input as it was. A typed twin, a Go type for the schema, must also reach
+// the same verdict, rest, and value as an any, since the typed decoders (the
+// unsafe struct paths among them) are separate code from the any decoders.
 // ---------------------------------------------------------------------------
 
-func hostileDecode(t *testing.T, s *avro.Schema, schemaJSON string, wire []byte, what string) {
+// hostileDecode decodes wire with s into an any and, when twin is not nil,
+// into a new twin. We compare the two values by encoding each with plain and
+// decoding the results with plain into an any. plain is s, or the reader
+// schema when s is resolved, since a resolved schema decodes the writer's
+// bytes.
+func hostileDecode(t *testing.T, s, plain *avro.Schema, schemaJSON string, twin reflect.Type, wire []byte, what string) {
 	t.Helper()
 	defer func() {
 		if r := recover(); r != nil {
 			t.Fatalf("PANIC decoding %s of schema %s: %v\nwire: %x", what, schemaJSON, r, wire)
 		}
 	}()
+	in := bytes.Clone(wire)
 	var sink any
 	rest, err := s.Decode(wire, &sink)
-	if err == nil && len(rest) != 0 {
-		// Decode reports leftover bytes; a "successful" partial decode is
-		// fine as long as it is honest about the remainder.
-		_ = rest
+	if !bytes.Equal(wire, in) {
+		t.Fatalf("decoding %s of schema %s wrote into the input:\nbefore: %x\nafter:  %x", what, schemaJSON, in, wire)
 	}
+	if twin == nil {
+		return
+	}
+	typed := reflect.New(twin)
+	trest, terr := s.Decode(wire, typed.Interface())
+	if !bytes.Equal(wire, in) {
+		t.Fatalf("decoding %s of schema %s into %s wrote into the input:\nbefore: %x\nafter:  %x", what, schemaJSON, twin, in, wire)
+	}
+	if (err == nil) != (terr == nil) {
+		t.Fatalf("decoding %s of schema %s: any and %s disagree:\n  any: %v\ntyped: %v\nwire: %x", what, schemaJSON, twin, err, terr, wire)
+	}
+	if err != nil {
+		return
+	}
+	if len(rest) != len(trest) {
+		t.Fatalf("decoding %s of schema %s: any leaves %d bytes, %s leaves %d\nwire: %x", what, schemaJSON, len(rest), twin, len(trest), wire)
+	}
+	wa, aerr := plain.AppendEncode(nil, sink)
+	wt, terr := plain.AppendEncode(nil, typed.Interface())
+	if (aerr == nil) != (terr == nil) {
+		t.Fatalf("decoding %s of schema %s: the any and the %s encode differently:\n  any: %v\ntyped: %v\nwire: %x", what, schemaJSON, twin, aerr, terr, wire)
+	}
+	if aerr != nil {
+		return
+	}
+	var ba, bt any
+	avrotest.MustDecode(t, plain, wa, &ba)
+	avrotest.MustDecode(t, plain, wt, &bt)
+	if !matEqual(ba, bt) {
+		t.Fatalf("decoding %s of schema %s: any and %s hold different values:\n  any: %#v\ntyped: %#v\nwire: %x", what, schemaJSON, twin, ba, bt, wire)
+	}
+}
+
+// hostileTwin returns the Go type a typed twin decodes matFrags fragment fr
+// into, at matCtxs context cx, or nil for the multi-branch union, which has
+// no Go type but any.
+func hostileTwin(t *testing.T, fr, cx string) reflect.Type {
+	t.Helper()
+	field := func(name, tag string, typ reflect.Type) reflect.StructField {
+		return reflect.StructField{Name: name, Type: typ, Tag: reflect.StructTag(`avro:"` + tag + `"`)}
+	}
+	var leaf reflect.Type
+	switch fr {
+	case "null":
+		leaf = reflect.TypeFor[*struct{}]()
+	case "boolean":
+		leaf = reflect.TypeFor[bool]()
+	case "int":
+		leaf = reflect.TypeFor[int32]()
+	case "long":
+		leaf = reflect.TypeFor[int64]()
+	case "float":
+		leaf = reflect.TypeFor[float32]()
+	case "double":
+		leaf = reflect.TypeFor[float64]()
+	case "string", "enum3", "enum1", "uuid-string":
+		leaf = reflect.TypeFor[string]()
+	case "bytes":
+		leaf = reflect.TypeFor[[]byte]()
+	case "fixed0":
+		leaf = reflect.TypeFor[[0]byte]()
+	case "fixed1":
+		leaf = reflect.TypeFor[[1]byte]()
+	case "fixed16", "uuid-fixed":
+		leaf = reflect.TypeFor[[16]byte]()
+	case "date", "timestamp-millis", "timestamp-micros", "timestamp-nanos", "local-ts-millis":
+		leaf = reflect.TypeFor[time.Time]()
+	case "time-millis", "time-micros":
+		leaf = reflect.TypeFor[time.Duration]()
+	case "decimal-bytes", "decimal-fixed", "big-decimal":
+		leaf = reflect.TypeFor[*big.Rat]()
+	case "duration":
+		leaf = reflect.TypeFor[avro.Duration]()
+	case "rec2":
+		leaf = reflect.StructOf([]reflect.StructField{field("X", "x", reflect.TypeFor[int32]()), field("Y", "y", reflect.TypeFor[string]())})
+	case "rec0":
+		leaf = reflect.TypeFor[struct{}]()
+	case "arr-int":
+		leaf = reflect.TypeFor[[]int32]()
+	case "map-str":
+		leaf = reflect.TypeFor[map[string]string]()
+	default:
+		t.Fatalf("fragment %q has no typed twin; add one", fr)
+	}
+	str := reflect.TypeFor[string]()
+	switch cx {
+	case "top":
+		return leaf
+	case "field":
+		return reflect.StructOf([]reflect.StructField{field("F", "f", leaf)})
+	case "field-mid":
+		return reflect.StructOf([]reflect.StructField{
+			field("A", "a", reflect.TypeFor[int32]()), field("F", "f", leaf), field("Z", "z", str)})
+	case "field-deep3":
+		inner := reflect.StructOf([]reflect.StructField{field("F", "f", leaf)})
+		mid := reflect.StructOf([]reflect.StructField{field("M", "m", inner), field("N", "n", reflect.TypeFor[int64]())})
+		return reflect.StructOf([]reflect.StructField{field("O", "o", mid)})
+	case "array":
+		return reflect.SliceOf(leaf)
+	case "array-of-array":
+		return reflect.SliceOf(reflect.SliceOf(leaf))
+	case "map":
+		return reflect.MapOf(str, leaf)
+	case "map-of-array":
+		return reflect.MapOf(str, reflect.SliceOf(leaf))
+	case "nullfirst-union", "nullsecond-union":
+		return reflect.PointerTo(leaf)
+	case "multibranch-union":
+		return nil
+	case "array-of-nullunion":
+		return reflect.SliceOf(reflect.PointerTo(leaf))
+	case "map-of-nullunion":
+		return reflect.MapOf(str, reflect.PointerTo(leaf))
+	case "field-nullunion":
+		return reflect.StructOf([]reflect.StructField{field("U", "u", reflect.PointerTo(leaf))})
+	}
+	t.Fatalf("context %q has no typed twin; add one", cx)
+	return nil
 }
 
 func hostileDecodeJSON(t *testing.T, s *avro.Schema, schemaJSON string, j []byte, what string) {
@@ -10160,10 +10317,11 @@ func TestMatrix_HostileTruncationAndCorruption(t *testing.T) {
 				vin := cx.wrap(fr.values[0])
 				w1 := avrotest.MustAppendEncode(t, s, nil, vin)
 				j1 := avrotest.MustAppendEncodeJSON(t, s, nil, vin)
+				twin := hostileTwin(t, fr.label, cx.label)
 
-				// Every strict prefix of the valid binary wire.
-				for i := 0; i < len(w1); i++ {
-					hostileDecode(t, s, schemaJSON, w1[:i], fmt.Sprintf("prefix[:%d]", i))
+				// The valid wire, then every strict prefix of it.
+				for i := 0; i <= len(w1); i++ {
+					hostileDecode(t, s, s, schemaJSON, twin, w1[:i], fmt.Sprintf("prefix[:%d]", i))
 				}
 				// Every single-byte mutant (three mutations per position).
 				mut := make([]byte, len(w1))
@@ -10171,7 +10329,7 @@ func TestMatrix_HostileTruncationAndCorruption(t *testing.T) {
 					for _, b := range []byte{0x00, 0xFF, w1[i] + 1} {
 						copy(mut, w1)
 						mut[i] = b
-						hostileDecode(t, s, schemaJSON, mut, fmt.Sprintf("mutant[%d]=%#x", i, b))
+						hostileDecode(t, s, s, schemaJSON, twin, mut, fmt.Sprintf("mutant[%d]=%#x", i, b))
 					}
 				}
 				// JSON prefixes (capped, since JSON wires can be longer).
@@ -10220,15 +10378,19 @@ func TestMatrix_HostileThroughResolution(t *testing.T) {
 		"tail": "end",
 	}
 	w1 := avrotest.MustAppendEncode(t, w, nil, vin)
-	for i := 0; i < len(w1); i++ {
-		hostileDecode(t, res, "resolved(R)", w1[:i], fmt.Sprintf("prefix[:%d]", i))
+	twin := reflect.TypeFor[struct {
+		Keep int64  `avro:"keep"`
+		Tail string `avro:"tail"`
+	}]()
+	for i := 0; i <= len(w1); i++ {
+		hostileDecode(t, res, r, "resolved(R)", twin, w1[:i], fmt.Sprintf("prefix[:%d]", i))
 	}
 	mut := make([]byte, len(w1))
 	for i := 0; i < len(w1); i++ {
 		for _, b := range []byte{0x00, 0xFF, w1[i] + 1} {
 			copy(mut, w1)
 			mut[i] = b
-			hostileDecode(t, res, "resolved(R)", mut, fmt.Sprintf("mutant[%d]=%#x", i, b))
+			hostileDecode(t, res, r, "resolved(R)", twin, mut, fmt.Sprintf("mutant[%d]=%#x", i, b))
 		}
 	}
 }
@@ -15883,6 +16045,8 @@ type typedFrag struct {
 func typedFrags() []typedFrag {
 	rat := big.NewRat(123, 4)
 	ts := time.Date(2024, 6, 1, 12, 34, 56, 789000000, time.UTC)
+	// 2024-01-01 where it is, and 2024-01-02 in UTC.
+	west := time.Date(2024, 1, 1, 23, 30, 0, 0, time.FixedZone("UTC-7", -7*3600))
 	return []typedFrag{
 		{"boolean", `"boolean"`, reflect.TypeOf(true), true, true},
 		{"int", `"int"`, reflect.TypeOf(int32(0)), int32(-5), int32(-5)},
@@ -15905,6 +16069,8 @@ func typedFrags() []typedFrag {
 		{"time-millis", `{"type":"int","logicalType":"time-millis"}`, reflect.TypeOf(time.Duration(0)),
 			3 * time.Hour, 3 * time.Hour},
 		{"timestamp-millis", `{"type":"long","logicalType":"timestamp-millis"}`, reflect.TypeOf(time.Time{}), ts, ts},
+		{"date-west-of-utc", `{"type":"int","logicalType":"date"}`, reflect.TypeOf(time.Time{}), west, west},
+		{"timestamp-millis-west-of-utc", `{"type":"long","logicalType":"timestamp-millis"}`, reflect.TypeOf(time.Time{}), west, west},
 		{"decimal", `{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`,
 			reflect.TypeOf(&big.Rat{}), rat, rat},
 		{"duration", `{"type":"fixed","name":"TYD","size":12,"logicalType":"duration"}`,
@@ -16285,6 +16451,366 @@ func TestMatrix_TypedContainersPerFragment(t *testing.T) {
 				t.Fatalf("typed map re-encode: err=%v", err)
 			}
 		})
+	}
+}
+
+// sgInner is a record that a generated struct has as a field, as a slice
+// item, or behind a pointer.
+type sgInner struct {
+	A int32  `avro:"a"`
+	B string `avro:"b"`
+}
+
+// SgEmbV and SgEmbP are structs that a generated struct embeds, by value or
+// by pointer. reflect.StructOf embeds only a type with an exported name.
+type SgEmbV struct {
+	EA int32  `avro:"ea"`
+	EB string `avro:"eb"`
+}
+
+type SgEmbP struct {
+	PA int64   `avro:"pa"`
+	PB []int32 `avro:"pb"`
+}
+
+// sgKind is one field type of a generated struct. In schema, # stands for the
+// field's index, which keeps named types unique. def is the default an
+// omitzero field may have, and noZero marks a kind whose zero value does not
+// encode. twin returns the field's value in the map twin.
+type sgKind struct {
+	typ    reflect.Type
+	schema string
+	def    string
+	noZero bool
+	gen    func(r *rand.Rand) any
+	twin   func(v reflect.Value) any
+}
+
+func sgKinds() []sgKind {
+	same := func(v reflect.Value) any { return v.Interface() }
+	str := func(r *rand.Rand) string { return strings.Repeat(string(rune('a'+r.IntN(26))), r.IntN(4)) }
+	inner := func(r *rand.Rand) sgInner { return sgInner{A: r.Int32N(1000) - 500, B: str(r)} }
+	innerTwin := func(v reflect.Value) any {
+		return map[string]any{"a": int32(v.Field(0).Int()), "b": v.Field(1).String()}
+	}
+	elemOrNil := func(twin func(reflect.Value) any) func(reflect.Value) any {
+		return func(v reflect.Value) any {
+			if v.IsNil() {
+				return nil
+			}
+			return twin(v.Elem())
+		}
+	}
+	const rec = `{"type":"record","name":"I#","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"}]}`
+	return []sgKind{
+		{reflect.TypeFor[int32](), `"int"`, "5", false, func(r *rand.Rand) any { return r.Int32()>>r.IntN(32) - r.Int32N(2)<<30 }, same},
+		{reflect.TypeFor[int64](), `"long"`, "5", false, func(r *rand.Rand) any { return r.Int64()>>r.IntN(64) - r.Int64N(2)<<62 }, same},
+		{reflect.TypeFor[int16](), `"int"`, "5", false, func(r *rand.Rand) any { return int16(r.IntN(1 << 16)) },
+			func(v reflect.Value) any { return int32(v.Int()) }},
+		{reflect.TypeFor[float32](), `"float"`, "1.5", false, func(r *rand.Rand) any { return float32(r.NormFloat64()) }, same},
+		{reflect.TypeFor[float64](), `"double"`, "1.5", false, func(r *rand.Rand) any { return r.NormFloat64() }, same},
+		{reflect.TypeFor[bool](), `"boolean"`, "true", false, func(r *rand.Rand) any { return r.IntN(2) == 1 }, same},
+		{reflect.TypeFor[string](), `"string"`, `"d"`, false, func(r *rand.Rand) any { return str(r) }, same},
+		{reflect.TypeFor[[]byte](), `"bytes"`, `"ÿ"`, false, func(r *rand.Rand) any { return []byte(str(r)) }, same},
+		{reflect.TypeFor[[4]byte](), `{"type":"fixed","name":"F#","size":4}`, `"abcd"`, false,
+			func(r *rand.Rand) any { return [4]byte{byte(r.IntN(256)), 1, 2, 3} },
+			func(v reflect.Value) any { b := v.Interface().([4]byte); return b[:] }},
+		{reflect.TypeFor[string](), `{"type":"enum","name":"E#","symbols":["X","Y","Z"]}`, `"Y"`, true,
+			func(r *rand.Rand) any { return []string{"X", "Y", "Z"}[r.IntN(3)] }, same},
+		// A default is not in MarshalText's form, so this kind has none.
+		{reflect.TypeFor[markerMarshalPtr](), `"string"`, "", false, func(r *rand.Rand) any { return markerMarshalPtr(str(r)) }, same},
+		{reflect.TypeFor[*int32](), `["null","int"]`, "null", false, func(r *rand.Rand) any {
+			if r.IntN(3) == 0 {
+				return (*int32)(nil)
+			}
+			v := r.Int32N(100)
+			return &v
+		}, elemOrNil(same)},
+		{reflect.TypeFor[[]int32](), `{"type":"array","items":"int"}`, "[1]", false, func(r *rand.Rand) any {
+			return []int32{r.Int32N(9), r.Int32N(9)}[:r.IntN(3)]
+		}, same},
+		// At most one key, so that map order does not change the wire.
+		{reflect.TypeFor[map[string]int64](), `{"type":"map","values":"long"}`, `{"q":3}`, false, func(r *rand.Rand) any {
+			if r.IntN(2) == 0 {
+				return map[string]int64{}
+			}
+			return map[string]int64{str(r): r.Int64N(1000)}
+		}, same},
+		{reflect.TypeFor[sgInner](), rec, `{"a":1,"b":"z"}`, false, func(r *rand.Rand) any { return inner(r) }, innerTwin},
+		{reflect.TypeFor[[]sgInner](), `{"type":"array","items":` + rec + `}`, "[]", false, func(r *rand.Rand) any {
+			return []sgInner{inner(r), inner(r)}[:r.IntN(3)]
+		}, func(v reflect.Value) any {
+			out := []any{}
+			for i := range v.Len() {
+				out = append(out, innerTwin(v.Index(i)))
+			}
+			return out
+		}},
+		{reflect.TypeFor[*sgInner](), `["null",` + rec + `]`, "null", false, func(r *rand.Rand) any {
+			if r.IntN(3) == 0 {
+				return (*sgInner)(nil)
+			}
+			v := inner(r)
+			return &v
+		}, elemOrNil(innerTwin)},
+		{reflect.TypeFor[time.Time](), `{"type":"long","logicalType":"timestamp-micros"}`, "7", false,
+			func(r *rand.Rand) any { return time.UnixMicro(r.Int64N(1 << 50)).UTC() }, same},
+		{reflect.TypeFor[*big.Rat](), `{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`, `"\u0001"`, true,
+			func(r *rand.Rand) any { return big.NewRat(r.Int64N(200000)-100000, 100) }, same},
+		{reflect.TypeFor[any](), `["null","long","string"]`, "null", false, func(r *rand.Rand) any {
+			return []any{nil, r.Int64N(1000), str(r)}[r.IntN(3)]
+		}, same},
+	}
+}
+
+type sgField struct {
+	name     string
+	k        *sgKind
+	omitzero bool
+	def      string
+}
+
+// sgShape is one generated struct type: its direct fields, its embeds (0
+// none, 1 by value, 2 by pointer), and its schema. Go field and schema field
+// orders are each random.
+type sgShape struct {
+	typ        reflect.Type
+	text       string
+	fields     []sgField
+	embV, embP int
+	goIdx      map[string]int // Go field index by Go field name
+	hasMap     bool
+}
+
+func sgBuild(r *rand.Rand, kinds []sgKind) sgShape {
+	sh := sgShape{goIdx: map[string]int{}}
+	var gfs []reflect.StructField
+	var names []string
+	fieldJSON := map[string]string{}
+	for i := range 1 + r.IntN(6) {
+		k := &kinds[r.IntN(len(kinds))]
+		f := sgField{name: fmt.Sprintf("f%d", i), k: k, omitzero: r.IntN(3) == 0}
+		tag := f.name
+		if f.omitzero {
+			tag += ",omitzero"
+			if r.IntN(2) == 0 {
+				f.def = k.def
+			}
+		}
+		sh.fields = append(sh.fields, f)
+		sh.hasMap = sh.hasMap || k.typ.Kind() == reflect.Map
+		gfs = append(gfs, reflect.StructField{Name: strings.ToUpper(f.name), Type: k.typ, Tag: reflect.StructTag(`avro:"` + tag + `"`)})
+		typ := strings.ReplaceAll(k.schema, "#", strconv.Itoa(i))
+		if f.def != "" {
+			fieldJSON[f.name] = fmt.Sprintf(`{"name":%q,"type":%s,"default":%s}`, f.name, typ, f.def)
+		} else {
+			fieldJSON[f.name] = fmt.Sprintf(`{"name":%q,"type":%s}`, f.name, typ)
+		}
+		names = append(names, f.name)
+	}
+	embed := func(mode int, t reflect.Type, fields ...string) {
+		if mode == 0 {
+			return
+		}
+		name := t.Name()
+		if mode == 2 {
+			t = reflect.PointerTo(t)
+		}
+		gfs = append(gfs, reflect.StructField{Name: name, Type: t, Anonymous: true})
+		for i := 0; i < len(fields); i += 2 {
+			fieldJSON[fields[i]] = fmt.Sprintf(`{"name":%q,"type":%s}`, fields[i], fields[i+1])
+			names = append(names, fields[i])
+		}
+	}
+	sh.embV, sh.embP = r.IntN(3), r.IntN(3)
+	embed(sh.embV, reflect.TypeFor[SgEmbV](), "ea", `"int"`, "eb", `"string"`)
+	embed(sh.embP, reflect.TypeFor[SgEmbP](), "pa", `"long"`, "pb", `{"type":"array","items":"int"}`)
+	r.Shuffle(len(gfs), func(i, j int) { gfs[i], gfs[j] = gfs[j], gfs[i] })
+	for i, gf := range gfs {
+		sh.goIdx[gf.Name] = i
+	}
+	sh.typ = reflect.StructOf(gfs)
+	r.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+	parts := make([]string, len(names))
+	for i, n := range names {
+		parts[i] = fieldJSON[n]
+	}
+	sh.text = `{"type":"record","name":"SG","fields":[` + strings.Join(parts, ",") + `]}`
+	return sh
+}
+
+// sgValue returns a new value of sh.typ behind a pointer, and its map twin,
+// which the encoder must write the same.
+func sgValue(r *rand.Rand, sh sgShape) (reflect.Value, map[string]any) {
+	p := reflect.New(sh.typ)
+	m := map[string]any{}
+	for _, f := range sh.fields {
+		fv := p.Elem().Field(sh.goIdx[strings.ToUpper(f.name)])
+		if x := f.k.gen(r); x != nil {
+			fv.Set(reflect.ValueOf(x))
+		}
+		if f.omitzero && (f.def != "" || !f.k.noZero) && r.IntN(2) == 0 {
+			fv.SetZero()
+		}
+		zero := fv.IsZero()
+		if z, ok := fv.Interface().(interface{ IsZero() bool }); ok && !zero {
+			zero = z.IsZero()
+		}
+		switch {
+		case f.omitzero && zero && f.def != "":
+			// A missing key fills the default, as omitzero does.
+		case f.omitzero && zero && strings.HasPrefix(f.k.schema, `["null"`):
+			m[f.name] = nil
+		default:
+			m[f.name] = f.k.twin(fv)
+		}
+	}
+	// A nil embedded pointer encodes the zero value of each of its fields.
+	if sh.embV != 0 {
+		v := SgEmbV{EA: r.Int32N(100), EB: "e"}
+		fv := p.Elem().Field(sh.goIdx["SgEmbV"])
+		switch {
+		case sh.embV == 1:
+			fv.Set(reflect.ValueOf(v))
+		case r.IntN(3) != 0:
+			fv.Set(reflect.ValueOf(&v))
+		default:
+			v = SgEmbV{}
+		}
+		m["ea"], m["eb"] = v.EA, v.EB
+	}
+	if sh.embP != 0 {
+		v := SgEmbP{PA: r.Int64N(1000), PB: []int32{r.Int32N(9)}}
+		fv := p.Elem().Field(sh.goIdx["SgEmbP"])
+		switch {
+		case sh.embP == 1:
+			fv.Set(reflect.ValueOf(v))
+		case r.IntN(3) != 0:
+			fv.Set(reflect.ValueOf(&v))
+		default:
+			v = SgEmbP{PB: []int32{}}
+		}
+		m["pa"], m["pb"] = v.PA, v.PB
+	}
+	return p, m
+}
+
+// TestGenerative_StructShapes builds random multi-field struct types with
+// reflect.StructOf: the typed nets each use a one-field struct, so none mixes
+// fast and slow fields, embeds a struct, orders Go fields apart from the
+// schema, or fills omitzero defaults.
+func TestGenerative_StructShapes(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	kinds := sgKinds()
+	for range 1000 {
+		sh := sgBuild(r, kinds)
+		s := avro.MustParse(sh.text)
+		for range 2 {
+			p, m := sgValue(r, sh)
+			sgCheck(t, r, s, sh, p, m)
+		}
+	}
+}
+
+func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.Value, m map[string]any) {
+	t.Helper()
+	fail := func(format string, args ...any) {
+		t.Helper()
+		t.Fatalf("%s\ntype %s\nschema %s\nvalue %s", fmt.Sprintf(format, args...), sh.typ, sh.text, paritySnap(p, 0))
+	}
+	// Encode(&v), Encode(v), and the map twin agree on both wires, and none
+	// changes v.
+	before := paritySnap(p, 0)
+	var wire, js []byte
+	for _, w := range []struct {
+		name string
+		enc  func(any) ([]byte, error)
+		out  *[]byte
+	}{
+		{"Encode", func(v any) ([]byte, error) { return s.AppendEncode(nil, v) }, &wire},
+		{"EncodeJSON", func(v any) ([]byte, error) { return s.AppendEncodeJSON(nil, v) }, &js},
+	} {
+		addr, err := w.enc(p.Interface())
+		if err != nil {
+			fail("%s(&v): %v", w.name, err)
+		}
+		if val, err := w.enc(p.Elem().Interface()); err != nil || !bytes.Equal(val, addr) {
+			fail("%s(v) = %q, %v; %s(&v) = %q", w.name, val, err, w.name, addr)
+		}
+		if twin, err := w.enc(m); err != nil || !bytes.Equal(twin, addr) {
+			fail("%s(map twin) = %q, %v; %s(&v) = %q\ntwin %#v", w.name, twin, err, w.name, addr, m)
+		}
+		*w.out = addr
+	}
+	if after := paritySnap(p, 0); after != before {
+		fail("encoding changed the input to %s", after)
+	}
+
+	// Decode and DecodeJSON agree, into a new target and into one that has
+	// another value, the input stays as it was, and the value encodes back.
+	src := bytes.Clone(wire)
+	fresh := reflect.New(sh.typ)
+	if rest, err := s.Decode(src, fresh.Interface()); err != nil || len(rest) != 0 {
+		fail("Decode: %v, %d bytes left", err, len(rest))
+	}
+	if !bytes.Equal(src, wire) {
+		fail("Decode wrote into its input")
+	}
+	want := paritySnap(fresh, 0)
+	if back, err := s.AppendEncode(nil, fresh.Interface()); err != nil || !bytes.Equal(back, wire) {
+		fail("the decoded %s encodes to %x, %v; want %x", want, back, err, wire)
+	}
+	targets := []func() reflect.Value{func() reflect.Value { return reflect.New(sh.typ) }}
+	if !sh.hasMap { // A map keeps the keys it has.
+		targets = append(targets, func() reflect.Value { used, _ := sgValue(r, sh); return used })
+	}
+	for _, target := range targets {
+		for _, dec := range []struct {
+			name string
+			fn   func(v any) error
+		}{
+			{"Decode", func(v any) error { _, err := s.Decode(wire, v); return err }},
+			{"DecodeJSON", func(v any) error { return s.DecodeJSON(js, v) }},
+		} {
+			got := target()
+			if err := dec.fn(got.Interface()); err != nil {
+				fail("%s: %v", dec.name, err)
+			}
+			if snap := paritySnap(got, 0); snap != want {
+				fail("%s gives %s\nfrom a new target, Decode gives %s", dec.name, snap, want)
+			}
+		}
+	}
+
+	// A struct with some of the fields, decoded with SkipUnknown, gets each
+	// of them as the full struct does.
+	var sfs []reflect.StructField
+	var from []int
+	for i := range sh.typ.NumField() {
+		if r.IntN(2) == 0 {
+			f := sh.typ.Field(i)
+			f.Index, f.Offset = nil, 0
+			sfs = append(sfs, f)
+			from = append(from, i)
+		}
+	}
+	part := reflect.StructOf(sfs)
+	for _, dec := range []struct {
+		name string
+		fn   func(v any) error
+	}{
+		{"Decode", func(v any) error { _, err := s.Decode(wire, v, avro.SkipUnknown()); return err }},
+		{"DecodeJSON", func(v any) error { return s.DecodeJSON(js, v, avro.SkipUnknown()) }},
+	} {
+		got := reflect.New(part)
+		if err := dec.fn(got.Interface()); err != nil {
+			fail("%s with SkipUnknown into %s: %v", dec.name, part, err)
+		}
+		for j, i := range from {
+			if g, w := paritySnap(got.Elem().Field(j), 0), paritySnap(fresh.Elem().Field(i), 0); g != w {
+				fail("%s with SkipUnknown into %s gives field %s = %s, want %s", dec.name, part, sfs[j].Name, g, w)
+			}
+		}
 	}
 }
 

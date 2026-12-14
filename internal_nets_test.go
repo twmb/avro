@@ -5589,12 +5589,23 @@ func fuzzSeed(s *Schema, v any) []byte {
 	return b
 }
 
-// fuzzEqual is like reflect.DeepEqual but treats NaN == NaN as true,
-// recursing into maps, slices, and arrays.
+// fuzzEqual is like reflect.DeepEqual but treats two NaNs with the same bits
+// as equal, recursing into maps, slices, and arrays. A NaN's payload, and
+// whether it is signaling, is wire data, so a NaN that changes its bits in a
+// round trip is a mismatch.
 func fuzzEqual(a, b any) bool {
 	va := reflect.ValueOf(a)
 	vb := reflect.ValueOf(b)
 	return fuzzDeepEqual(va, vb)
+}
+
+// fuzzFloat32Bits returns the bits of the float32-kind v. Float widens a
+// float32 NaN to a float64 and can set its quiet bit, so we read the bits of
+// a copy instead.
+func fuzzFloat32Bits(v reflect.Value) uint32 {
+	tmp := reflect.New(v.Type())
+	tmp.Elem().Set(v)
+	return *(*uint32)(tmp.UnsafePointer())
 }
 
 func fuzzDeepEqual(a, b reflect.Value) bool {
@@ -5611,7 +5622,10 @@ func fuzzDeepEqual(a, b reflect.Value) bool {
 	case reflect.Float32, reflect.Float64:
 		af, bf := a.Float(), b.Float()
 		if math.IsNaN(af) && math.IsNaN(bf) {
-			return true
+			if a.Kind() == reflect.Float32 {
+				return fuzzFloat32Bits(a) == fuzzFloat32Bits(b)
+			}
+			return math.Float64bits(af) == math.Float64bits(bf)
 		}
 		return af == bf
 	case reflect.Map:
@@ -5859,6 +5873,11 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 		{3, fuzzSeed(fuzzSchemas[3], int64(99))},
 		{4, fuzzSeed(fuzzSchemas[4], float32(1.5))},
 		{5, fuzzSeed(fuzzSchemas[5], float64(2.5))},
+		// Signaling NaNs with payloads, whose bits must survive the round
+		// trip.
+		{4, fuzzSeed(fuzzSchemas[4], math.Float32frombits(0x7f800001))},
+		{5, fuzzSeed(fuzzSchemas[5], math.Float64frombits(0x7ff0000000000001))},
+		{19, fuzzSeed(fuzzSchemas[19], []float32{math.Float32frombits(0xff800123)})},
 		{6, fuzzSeed(fuzzSchemas[6], []byte("abc"))},
 		{7, fuzzSeed(fuzzSchemas[7], "hello")},
 		{8, fuzzSeed(fuzzSchemas[8], "B")},
@@ -5918,9 +5937,10 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 			return
 		}
 
+		// Every value Decode puts in an any must encode again.
 		encoded, err := s.Encode(v1)
 		if err != nil {
-			return // some decoded-into-any types can't re-encode (null, fixed)
+			t.Fatalf("re-encode of decoded value failed: %v\n  v1: %#v", err, v1)
 		}
 
 		var v2 any
@@ -6192,6 +6212,11 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		{13, fuzzSeed(fuzzSchemas[13], true)},
 		{13, fuzzSeed(fuzzSchemas[13], (*int)(nil))},
 		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": 1.5})},
+		// testdata/fuzz entry ecc264c087bc4a4f, index 55, was found when
+		// fuzzSchemas had 32 entries, so it targets map<boolean>. A longer
+		// list moves that index, so we name the schema here.
+		{23, []byte("\x02\x0200\x012\x00X\x00")},
+		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": math.Float64frombits(0x7ff0000000000001)})},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.data)
@@ -6206,7 +6231,7 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		}
 		encoded1, err := s.Encode(tagged1)
 		if err != nil {
-			return
+			t.Fatalf("encode of decoded tagged value failed: %v\n  tagged1: %#v", err, tagged1)
 		}
 		// Canonical idempotence: re-decoding the encoded bytes and
 		// re-encoding must produce the same bytes. Comparing to the
