@@ -5591,6 +5591,64 @@ func init() {
 				]}}
 			]}}
 		]}`,
+
+		// 32-38: evolved forms of the schemas above, so FuzzResolveBroad
+		// resolves pairs through aliases, enum defaults, namespaces, and
+		// explicit field defaults.
+		// 32: R (14) with a promoted field, a field renamed through an
+		// alias, two dropped fields, and a defaulted new field.
+		`{"type":"record","name":"R","fields":[
+			{"name":"a","type":"long"},
+			{"name":"bb","aliases":["b"],"type":"string"},
+			{"name":"e","type":"string","default":"x"}
+		]}`,
+		// 33: R (14) under a namespace, matched through a bare alias.
+		`{"type":"record","name":"R2","namespace":"ns","aliases":["R"],"fields":[
+			{"name":"a","type":"int"},
+			{"name":"z","type":["null","string"],"default":null}
+		]}`,
+		// 34: E (8) reordered, without C, with a default for it.
+		`{"type":"enum","name":"E","symbols":["B","A","D"],"default":"D"}`,
+		// 35: E (8) renamed into a namespace through a bare alias.
+		`{"type":"enum","name":"ns.E2","aliases":["E"],"symbols":["A","B"],"default":"A"}`,
+		// 36: N (28) without b and c, with a default of every kind.
+		`{"type":"record","name":"N","fields":[
+			{"name":"a","type":"int"},
+			{"name":"d1","type":"double","default":1.5},
+			{"name":"d2","type":{"type":"array","items":"int"},"default":[1,2]},
+			{"name":"d3","type":{"type":"map","values":"string"},"default":{"k":"v"}},
+			{"name":"d4","type":["string","null"],"default":"s"},
+			{"name":"d5","type":{"type":"fixed","name":"F5","size":2},"default":"\u0001\u0002"},
+			{"name":"d6","type":{"type":"enum","name":"E6","symbols":["X","Y"]},"default":"Y"},
+			{"name":"d7","type":"bytes","default":"\u00ff"},
+			{"name":"d8","type":{"type":"record","name":"In8","fields":[{"name":"x","type":"int","default":3}]},"default":{}}
+		]}`,
+		// 37: Outer (15) with Inner renamed through an alias, promoted
+		// fields, a dropped field, and a defaulted new field.
+		`{"type":"record","name":"Outer","fields":[
+			{"name":"inner","type":{"type":"record","name":"Inner2","aliases":["Inner"],"fields":[
+				{"name":"x","type":"double"},
+				{"name":"w","type":"string","default":"d"}
+			]}},
+			{"name":"z","type":"double"}
+		]}`,
+		// 38: the general union (13) reordered and widened.
+		`["boolean","string","long","null","double"]`,
+		// 39-49: the logical types 16 and 27 do not have
+		`{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`,
+		`{"type":"fixed","name":"FD","size":8,"logicalType":"decimal","precision":18,"scale":3}`,
+		`{"type":"bytes","logicalType":"big-decimal"}`,
+		`{"type":"fixed","name":"Dur","size":12,"logicalType":"duration"}`,
+		`{"type":"int","logicalType":"time-millis"}`,
+		`{"type":"long","logicalType":"time-micros"}`,
+		`{"type":"long","logicalType":"timestamp-micros"}`,
+		`{"type":"long","logicalType":"timestamp-nanos"}`,
+		`{"type":"long","logicalType":"local-timestamp-millis"}`,
+		`{"type":"long","logicalType":"local-timestamp-micros"}`,
+		`{"type":"long","logicalType":"local-timestamp-nanos"}`,
+		// 50: a union with container branches, whose bare forms are not
+		// ambiguous
+		`["null",{"type":"array","items":"long"},{"type":"record","name":"UR","fields":[{"name":"x","type":"int"}]}]`,
 	}
 	for _, s := range schemas {
 		fuzzSchemas = append(fuzzSchemas, MustParse(s))
@@ -6223,6 +6281,14 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		{12, `{"string":"test"}`},
 		{12, `null`},
 		{14, `{"a":1,"b":"x","c":true,"d":3.14}`},
+		{16, `{"ts":1700000000000,"d":19700,"id":"550e8400-e29b-41d4-a716-446655440000"}`},
+		{39, `"\u0001â@"`}, {39, `1234.56`}, {39, `1.234`}, {39, `123456789012`},
+		{40, `"\u0000\u0000\u0000\u0000\u0000\u0000\u0004Ò"`}, {40, `-1.5`}, {40, `1e20`},
+		{41, `"\u0002d\n"`}, {41, `0.00100`},
+		{42, `"\u0001\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0003\u0000\u0000\u0000"`},
+		{43, `-5`}, {44, `100000000000`}, {45, `1700000000000000`}, {46, `-1`},
+		{47, `0`}, {48, `1700000000000000`}, {49, `9223372036854775807`},
+		{50, `null`}, {50, `{"array":[1,2]}`}, {50, `{"x":4}`}, {50, `{"UR":{"x":1}}`}, {50, `[3]`},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.input)
@@ -6230,6 +6296,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, idx uint8, input string) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
+		checkDiscard(t, s, []byte(input))
 		// Decode tolerates non-canonical-but-valid input (any boolean
 		// byte, bare unions, whole-number floats, etc.). Invalid input
 		// is skipped via the return below. Re-encoding produces canonical
@@ -6238,6 +6305,27 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		var v1 any
 		if err := s.DecodeJSON([]byte(input), &v1); err != nil {
 			return
+		}
+		// The binary form carries what DecodeJSON returns, except a decimal
+		// past its precision, which only Encode rejects.
+		bin, err := s.Encode(v1)
+		switch {
+		case err != nil && strings.Contains(err.Error(), "exceeds schema precision"):
+		case err != nil:
+			t.Fatalf("Encode of what DecodeJSON returned: %v\n  input: %s\n  v1: %#v", err, input, v1)
+		default:
+			var v3 any
+			if _, err := s.Decode(bin, &v3); err != nil {
+				t.Fatalf("Decode of Encode: %v\n  input: %s", err, input)
+			}
+			same := fuzzEqual(v1, v3)
+			if r1, ok := v1.(*big.Rat); ok {
+				r3, ok := v3.(*big.Rat)
+				same = ok && r1.Cmp(r3) == 0
+			}
+			if !same {
+				t.Fatalf("Decode of Encode is not what DecodeJSON returned:\n  v1: %#v\n  v3: %#v\n  input: %s", v1, v3, input)
+			}
 		}
 		encoded1, err := s.EncodeJSON(v1)
 		if err != nil {
@@ -8058,8 +8146,9 @@ func FuzzDecodeUnionObjectDeep(f *testing.F) {
 // FuzzNumberCarriers fuzzes the json.Number / *big.Rat / *big.Int / *big.Float
 // carrier surface across primitive Avro types, reachable via setFloatValue's
 // jsonNumberType branch, setDecimalRat, and the big-decimal payload path. The
-// seeds are adversarial numeric strings ("1e1000", "NaN", forty nines) and the
-// assertion is no panic on encode or decode.
+// seeds are adversarial numeric strings ("1e1000", "NaN", forty nines). The
+// assertions are no panic on encode or decode, and that DecodeJSON of a JSON
+// number agrees with Encode of the same json.Number.
 //
 // safeForBigNum reports whether s is small enough to hand to the stdlib
 // big.Rat.SetString / big.ParseFloat parsers without risking a multi-minute or
@@ -8088,8 +8177,23 @@ func FuzzNumberCarriers(f *testing.F) {
 	intS := MustParse(`"int"`)
 	decimalS := MustParse(`{"type":"bytes","logicalType":"decimal","precision":20,"scale":4}`)
 	bigDecimalS := MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
+	fixedDecimalS := MustParse(`{"type":"fixed","name":"F","size":2,"logicalType":"decimal","precision":4,"scale":2}`)
 
-	schemas := []*Schema{floatS, doubleS, longS, intS, decimalS, bigDecimalS}
+	schemas := []*Schema{floatS, doubleS, longS, intS, decimalS, bigDecimalS, fixedDecimalS}
+
+	// DecodeJSON of a number must accept what Encode of the json.Number
+	// accepts, and decode the same value. DecodeJSON checks no decimal
+	// precision, as Decode does not, so a decimal encodes through a bytes
+	// decimal of the same scale whose precision no literal safeForBigNum
+	// passes reaches. On a fixed, the unscaled value must also fit the size.
+	type oracle struct {
+		s    *Schema
+		size int
+	}
+	oracles := map[*Schema]oracle{
+		decimalS:      {MustParse(`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":4}`), 0},
+		fixedDecimalS: {MustParse(`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":2}`), 2},
+	}
 
 	for sIdx := range schemas {
 		f.Add(uint8(sIdx), "1")
@@ -8104,6 +8208,13 @@ func FuzzNumberCarriers(f *testing.F) {
 		f.Add(uint8(sIdx), strings.Repeat("9", 40))
 		f.Add(uint8(sIdx), "0."+strings.Repeat("0", 100)+"1")
 		f.Add(uint8(sIdx), "")
+		f.Add(uint8(sIdx), "10000000000000000000e-1")
+		f.Add(uint8(sIdx), "1.23456")
+		// The edges of fixedDecimalS's size.
+		f.Add(uint8(sIdx), "327.67")
+		f.Add(uint8(sIdx), "327.68")
+		f.Add(uint8(sIdx), "-327.68")
+		f.Add(uint8(sIdx), "-327.69")
 	}
 
 	f.Fuzz(func(t *testing.T, schemaIdx uint8, numStr string) {
@@ -8122,6 +8233,37 @@ func FuzzNumberCarriers(f *testing.F) {
 		// harness (a 13-byte input could otherwise hang the whole run).
 		if !safeForBigNum(numStr) {
 			return
+		}
+		if isJSONNumber(numStr) {
+			o, ok := oracles[s]
+			if !ok {
+				o.s = s
+			}
+			wire, encErr := o.s.Encode(json.Number(numStr))
+			if encErr == nil && o.size > 0 {
+				if n, _ := binary.Varint(wire); n > int64(o.size) {
+					encErr = fmt.Errorf("unscaled value of %d bytes exceeds fixed size %d", n, o.size)
+				}
+			}
+			var got any
+			decErr := s.DecodeJSON([]byte(numStr), &got)
+			if (encErr == nil) != (decErr == nil) {
+				t.Fatalf("%s: Encode(json.Number) err %v, DecodeJSON err %v", numStr, encErr, decErr)
+			}
+			if encErr == nil {
+				var want any
+				if _, err := o.s.Decode(wire, &want); err != nil {
+					t.Fatalf("%s: Decode of Encode(json.Number): %v", numStr, err)
+				}
+				same := fuzzEqual(got, want)
+				if gr, ok := got.(*big.Rat); ok {
+					wr, ok := want.(*big.Rat)
+					same = ok && gr.Cmp(wr) == 0
+				}
+				if !same {
+					t.Fatalf("%s: DecodeJSON %#v, Decode of Encode(json.Number) %#v", numStr, got, want)
+				}
+			}
 		}
 		r := new(big.Rat)
 		if _, ok := r.SetString(numStr); ok {

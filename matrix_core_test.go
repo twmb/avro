@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/twmb/avro"
 	"github.com/twmb/avro/internal/avrotest"
@@ -13048,26 +13049,30 @@ func TestMatrix_TargetReusePerKind(t *testing.T) {
 // TestMatrix_UsedTargetParity decodes each fragment, and each union the reuse
 // rules act on, with Decode and with DecodeJSON into every target shape that
 // can already have a value, starting from each of many old values, with and
-// without TaggedUnions. The two decoders must agree: both fail or neither
-// does, and they leave the same value and reuse the same containers, after
-// one decode and after two in a row. A decode that fails, at its first byte
-// or in a CustomType Decode that returns an error or panics, must leave the
-// target as the decode before it left it. A decode that fails partway leaves
-// an any target with the value it had, or with the same container, which the
-// decode may have written into. TestMatrix_TargetReusePerKind checks one target
-// shape against a fresh decode; this test crosses the target shapes and the
-// old values.
+// without TaggedUnions. DecodeJSON reads what EncodeJSON writes, the bare form
+// of it, and a respelling of it that other producers may write. The decoders
+// must agree: both fail or neither does, and they leave the same value and
+// reuse the same containers, after one decode and after two in a row. A decode
+// that fails, at its first byte or in a CustomType Decode that returns an error
+// or panics, must leave the target as the decode before it left it. A decode
+// that fails partway leaves an any target with the value it had, or with the
+// same container, which the decode may have written into.
+// TestMatrix_TargetReusePerKind checks one target shape against a fresh decode;
+// this test crosses the target shapes and the old values.
 func TestMatrix_UsedTargetParity(t *testing.T) {
+	t.Parallel()
 	ct := parityCustom()
 	schemas := parityCases()
 
 	positions := parityPositions()
 
 	type input struct {
-		bin, js []byte
-		bare    []byte // the bare JSON, or nil when it has more than one reading
-		panics  bool
+		bin, js   []byte
+		bare      []byte // the bare JSON, or nil when it has more than one reading
+		respelled []byte // js as parityRespell spells it
+		panics    bool
 	}
+	rng := rand.New(rand.NewPCG(1, 2))
 	var failures []string
 	fail := func(format string, args ...any) {
 		failures = append(failures, fmt.Sprintf(format, args...))
@@ -13095,6 +13100,7 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 					if bare := avrotest.MustAppendEncodeJSON(t, s, nil, pos.wrap(v)); !parityBareAmbiguous(s, bare) {
 						in.bare = bare
 					}
+					in.respelled = parityRespell(rng, in.js)
 					return in
 				}
 				var oks []input
@@ -13141,8 +13147,9 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 					bads = append(bads, bad)
 				}
 				// decode decodes in with decoder w (0 for Decode, 1 for
-				// DecodeJSON, 2 for DecodeJSON of the bare form) into ptr,
-				// and returns the error and what a panic recovered.
+				// DecodeJSON, 2 for DecodeJSON of the bare form, 3 for
+				// DecodeJSON of the respelling) into ptr, and returns the
+				// error and what a panic recovered.
 				decode := func(w int, in input, ptr any) (err error, panicked any) {
 					defer func() {
 						panicked = recover()
@@ -13156,20 +13163,27 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 						return err, nil
 					case 1:
 						return s.DecodeJSON(in.js, ptr, opts...), nil
+					case 2:
+						return s.DecodeJSON(in.bare, ptr, opts...), nil
 					}
-					return s.DecodeJSON(in.bare, ptr, opts...), nil
+					return s.DecodeJSON(in.respelled, ptr, opts...), nil
 				}
-				decoders := [3]string{"Decode", "DecodeJSON", "DecodeJSON of the bare form"}
+				decoders := [4]string{"Decode", "DecodeJSON", "DecodeJSON of the bare form", "DecodeJSON of the respelling"}
 				for _, old := range parityOlds() {
 					cell := fmt.Sprintf("%s | %s | %s | old %s", option.name, pos.name, sc.name, old.name)
 					// compare decodes first, if it is not nil, and then in,
 					// on each decoder from a new old value, and compares each
 					// JSON decode with Decode.
 					compare := func(label string, first *input, in input) {
-						var res, errs [3]string
-						var reused, firstFailed, ran, sem [3]bool
-						for w := range 3 {
+						var res, errs [4]string
+						var reused, firstFailed, ran, sem [4]bool
+						for w := range 4 {
 							if w == 2 && (in.bare == nil || first != nil && first.bare == nil) {
+								continue
+							}
+							// The spelling of a value has no bearing on what a
+							// second decode reuses, so one decode is enough.
+							if w == 3 && first != nil {
 								continue
 							}
 							ran[w] = true
@@ -13204,7 +13218,7 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 							id := parityID(parityInside(before))
 							reused[w] = id != 0 && id == parityID(parityInside(got))
 						}
-						for w := 1; w < 3; w++ {
+						for w := 1; w < 4; w++ {
 							switch d := decoders[w]; {
 							case !ran[w]:
 							case firstFailed[0] != firstFailed[w]:
@@ -13212,6 +13226,9 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 							case firstFailed[0]:
 							case (errs[0] == "") != (errs[w] == ""):
 								fail("%s | %s: Decode error %q, %s error %q", cell, label, errs[0], d, errs[w])
+							case w == 3 && errs[0] != "":
+								// The order of the keys decides which field a
+								// failing decode reaches first.
 							case sem[0] != sem[w]:
 								fail("%s | %s: Decode error %q is a SemanticError: %v, %s error %q: %v", cell, label, errs[0], sem[0], d, errs[w], sem[w])
 							case res[0] != res[w]:
@@ -13831,6 +13848,25 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 					var db, dj any
 					de := try(func() error { _, err := s.Decode(bin, &db, opts...); return err })
 					dje := try(func() error { return s.DecodeJSON(js, &dj, opts...) })
+					// The other forms EncodeJSON writes decode as the tagged
+					// form does.
+					for _, form := range []struct {
+						name string
+						opts []avro.Opt
+					}{
+						{"TagLogicalTypes", []avro.Opt{avro.TaggedUnions(), avro.TagLogicalTypes()}},
+						{"LinkedinFloats", []avro.Opt{avro.TaggedUnions(), avro.LinkedinFloats()}},
+					} {
+						var out []byte
+						var d any
+						err := try(func() (err error) { out, err = s.AppendEncodeJSON(nil, w, form.opts...); return err })
+						if err == nil {
+							err = try(func() error { return s.DecodeJSON(out, &d, opts...) })
+						}
+						if (err == nil) != (dje == nil) || err == nil && snap(d) != snap(dj) {
+							fail("%s: EncodeJSON with %s wrote %s, which decodes to %s, err %v; the tagged form decodes to %s, err %v", cell, form.name, out, snap(d), err, snap(dj), dje)
+						}
+					}
 					switch {
 					case (de == nil) != (dje == nil) || isPanic(de) || isPanic(dje):
 						fail("%s: Decode of the encoded value %v, DecodeJSON %v", cell, de, dje)
@@ -14201,6 +14237,108 @@ func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 	}
 	walk(s.Root(), 0)
 	return ambiguous || quotedFloat && (bytes.Contains(js, []byte(`"NaN"`)) || bytes.Contains(js, []byte(`Infinity"`)))
+}
+
+// parityRespell returns the JSON js spelled as other producers may write it
+// and EncodeJSON does not: whitespace between tokens, \u escapes and \/ in
+// strings, an integer as n.0, ne0, nE+0, or n0e-1, or with 20 more zeros and
+// e-20, a decimal point moved into the exponent, and object keys in another
+// order.
+func parityRespell(r *rand.Rand, js []byte) []byte {
+	dec := json.NewDecoder(bytes.NewReader(js))
+	dec.UseNumber()
+	return parityRespellValue(r, nil, dec)
+}
+
+func parityRespellValue(r *rand.Rand, dst []byte, dec *json.Decoder) []byte {
+	ws := func(dst []byte) []byte {
+		for range r.IntN(2) {
+			dst = append(dst, " \t\n\r"[r.IntN(4)])
+		}
+		return dst
+	}
+	dst = ws(dst)
+	tok, _ := dec.Token()
+	switch t := tok.(type) {
+	case json.Delim:
+		var members [][]byte
+		for dec.More() {
+			var m []byte
+			if t == '{' {
+				k, _ := dec.Token()
+				m = append(parityRespellString(r, ws(nil), k.(string)), ':')
+			}
+			members = append(members, parityRespellValue(r, m, dec))
+		}
+		dec.Token()
+		end := byte(']')
+		if t == '{' {
+			r.Shuffle(len(members), func(i, j int) { members[i], members[j] = members[j], members[i] })
+			end = '}'
+		}
+		dst = append(dst, byte(t))
+		dst = append(dst, bytes.Join(members, []byte(","))...)
+		dst = append(ws(dst), end)
+	case string:
+		dst = parityRespellString(r, dst, t)
+	case json.Number:
+		dst = append(dst, parityRespellNumber(r, string(t))...)
+	case bool:
+		dst = strconv.AppendBool(dst, t)
+	default:
+		dst = append(dst, "null"...)
+	}
+	return ws(dst)
+}
+
+func parityRespellString(r *rand.Rand, dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	for _, c := range s {
+		switch {
+		case c == '"' || c == '\\':
+			dst = append(dst, '\\', byte(c))
+		case c == '/' && r.IntN(2) == 0:
+			dst = append(dst, `\/`...)
+		case c < 0x20 || r.IntN(3) == 0:
+			for _, u := range utf16.Encode([]rune{c}) {
+				dst = fmt.Appendf(dst, `\u%04x`, u)
+			}
+		default:
+			dst = utf8.AppendRune(dst, c)
+		}
+	}
+	return append(dst, '"')
+}
+
+func parityRespellNumber(r *rand.Rand, n string) string {
+	abs := strings.TrimPrefix(n, "-")
+	if !strings.ContainsAny(n, ".eE") {
+		forms := []string{n, n + ".0", n + "e0", n + "E+0"}
+		if abs != "0" {
+			// A mantissa past int64 that the exponent brings back.
+			forms = append(forms, n+"0e-1", n+strings.Repeat("0", 20)+"e-20")
+		}
+		return forms[r.IntN(len(forms))]
+	}
+	// The digits around the point become one mantissa, and the exponent
+	// takes the point.
+	mant, exp := n, 0
+	if i := strings.IndexAny(n, "eE"); i >= 0 {
+		mant = n[:i]
+		exp, _ = strconv.Atoi(n[i+1:])
+	}
+	i := strings.IndexByte(mant, '.')
+	if i < 0 || r.IntN(2) == 0 {
+		return n
+	}
+	digits := strings.TrimLeft(strings.Replace(strings.TrimPrefix(mant, "-"), ".", "", 1), "0")
+	if digits == "" {
+		digits = "0"
+	}
+	if strings.HasPrefix(mant, "-") {
+		digits = "-" + digits
+	}
+	return digits + "e" + strconv.Itoa(exp-(len(mant)-i-1))
 }
 
 // checkTakenOut checks the values you took out of a used []any before the next
