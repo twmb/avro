@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"slices"
@@ -5064,6 +5065,289 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 //     the invalid {"type":{X-def}} and the metadata fell back to a dangling
 //     reference. The bare cells stay green throughout, proving the spelling
 //     axis is what catches the bug.
+
+// cacheGen builds one random schema for TestGenerative_SchemaCacheSequences.
+type cacheGen struct {
+	r      *rand.Rand
+	used   map[string]bool // fullnames defined so far
+	defs   []cacheGenDef   // named definitions, the root first
+	budget int             // schema positions left before we write only leaves
+}
+
+// cacheGenDef is one named definition: its fullname, its object in the
+// schema, the index in defs of the definition that encloses it, and how many
+// definitions enclose it. shadows is set on a type in "a" that fields wrote
+// after a reference to the null-namespace type of its short name.
+type cacheGenDef struct {
+	full    string
+	obj     map[string]any
+	parent  int
+	depth   int
+	shadows bool
+}
+
+// cacheGenRef holds the place of a reference at a position in namespace ns
+// inside the definition defs[owner], until fill picks a defined type for it.
+type cacheGenRef struct {
+	ns    string
+	owner int
+}
+
+var (
+	cacheGenShorts = []string{"T", "U", "V"}
+	cacheGenSpaces = []string{"", "a"}
+)
+
+// cacheGenSequence returns the schemas of a SchemaCache sequence: named
+// definitions split out of one random schema, innermost first, and the
+// schema that is left, with a reference by fullname in place of each.
+func cacheGenSequence(r *rand.Rand) (seq []string, top string, ok bool) {
+	g := &cacheGen{r: r, used: map[string]bool{}, budget: 10}
+	// A root in the null namespace holds records in "a" that we can split
+	// out, more often than a root in "a" does.
+	rootNS := ""
+	if r.IntN(3) == 0 {
+		rootNS = "a"
+	}
+	root := map[string]any{"type": "record", "name": "R", "namespace": rootNS}
+	g.used[mpFull(rootNS, "R")] = true
+	g.defs = append(g.defs, cacheGenDef{full: mpFull(rootNS, "R"), obj: root, parent: -1})
+	g.fields(root, rootNS, 0)
+	g.fill(root)
+	if len(g.defs) < 2 {
+		return nil, "", false
+	}
+
+	// A shadowing definition that we split out parses before the record
+	// around it, which then binds its short name to the shadowing type, so
+	// we split one out less often.
+	split := slices.DeleteFunc(slices.Clone(g.defs[1:]), func(d cacheGenDef) bool { return d.shadows && r.IntN(4) != 0 })
+	if len(split) == 0 {
+		return nil, "", false
+	}
+	r.Shuffle(len(split), func(i, j int) { split[i], split[j] = split[j], split[i] })
+	split = split[:1+r.IntN(min(3, len(split)))]
+	slices.SortStableFunc(split, func(a, b cacheGenDef) int { return b.depth - a.depth })
+
+	refs := make(map[uintptr]any)
+	for _, d := range split {
+		def := cacheGenCopy(d.obj, refs).(map[string]any)
+		def["name"], def["namespace"] = mpShort(d.full), mpNS(d.full)
+		seq = append(seq, mpJSON(def))
+		var ref any = d.full
+		if mpNS(d.full) == "" {
+			ref = "." + d.full
+		}
+		if r.IntN(3) == 0 {
+			ref = map[string]any{"type": ref}
+		}
+		refs[reflect.ValueOf(d.obj).Pointer()] = ref
+	}
+	return seq, mpJSON(cacheGenCopy(root, refs)), true
+}
+
+// fields writes the fields of the record defs[owner], m, whose children are
+// in namespace ns.
+func (g *cacheGen) fields(m map[string]any, ns string, owner int) {
+	// A short name inside ns, between the definitions of the null-namespace
+	// type and the type in ns, binds the null-namespace type: the parse has
+	// read only that one. A later parse that splices this record can have
+	// read either first.
+	var types []any
+	short := cacheGenShorts[g.r.IntN(len(cacheGenShorts))]
+	if ns != "" && g.r.IntN(2) == 0 && !g.used[short] && !g.used[mpFull(ns, short)] {
+		var ref any = short
+		if g.r.IntN(4) == 0 {
+			ref = map[string]any{"type": short}
+		}
+		null := g.define(short, map[string]any{"name": short, "namespace": ""}, owner)
+		inNS := g.define(mpFull(ns, short), map[string]any{"name": short}, owner)
+		g.defs[slices.IndexFunc(g.defs, func(d cacheGenDef) bool { return d.full == mpFull(ns, short) })].shadows = true
+		types = append(types, null, ref, inNS)
+	}
+	for range 1 + g.r.IntN(3) {
+		types = slices.Insert(types, g.r.IntN(len(types)+1), g.schema(ns, owner))
+	}
+	fs := make([]any, len(types))
+	for i, typ := range types {
+		fs[i] = map[string]any{"name": fmt.Sprintf("%s_f%d", cacheGenTag(g.defs[owner].full), i), "type": typ}
+	}
+	m["fields"] = fs
+}
+
+// cacheGenTag returns the fullname full with its dots replaced, for the
+// field names and symbols of the type, so that a value names its type and a
+// reference bound to another type changes the value.
+func cacheGenTag(full string) string { return strings.ReplaceAll(full, ".", "_") }
+
+// schema returns a schema at a position in namespace ns inside defs[owner].
+func (g *cacheGen) schema(ns string, owner int) any {
+	g.budget--
+	if g.budget < 0 {
+		if g.r.IntN(3) == 0 {
+			return "int"
+		}
+		return cacheGenRef{ns, owner}
+	}
+	switch g.r.IntN(10) {
+	case 0:
+		return "int"
+	case 1, 2, 3, 4:
+		return g.named(ns, owner)
+	case 5, 6, 7:
+		return cacheGenRef{ns, owner}
+	case 8:
+		return map[string]any{"type": "array", "items": g.schema(ns, owner)}
+	default:
+		return []any{"null", g.schema(ns, owner)}
+	}
+}
+
+// named returns a definition of a name not defined yet, written in one of
+// the ways that give it its namespace, or a reference when both names with
+// the short name it picked are taken.
+func (g *cacheGen) named(ns string, owner int) any {
+	short := cacheGenShorts[g.r.IntN(len(cacheGenShorts))]
+	space := cacheGenSpaces[g.r.IntN(len(cacheGenSpaces))]
+	m := map[string]any{}
+	switch g.r.IntN(3) {
+	case 0:
+		space = ns
+		m["name"] = short
+	case 1:
+		m["name"], m["namespace"] = short, space
+	default:
+		m["name"] = space + "." + short // ".T" is the null namespace
+	}
+	full := mpFull(space, short)
+	if g.used[full] {
+		// The same short name in the other namespace makes the pair that a
+		// short name inside "a" can bind.
+		space = cacheGenSpaces[1-slices.Index(cacheGenSpaces, space)]
+		m = map[string]any{"name": short, "namespace": space}
+		if full = mpFull(space, short); g.used[full] {
+			return cacheGenRef{ns, owner}
+		}
+	}
+	return g.define(full, m, owner)
+}
+
+// define makes m, which holds the name keys that give it the fullname full,
+// a definition of a random kind inside defs[owner], and returns m.
+func (g *cacheGen) define(full string, m map[string]any, owner int) map[string]any {
+	g.used[full] = true
+	g.defs = append(g.defs, cacheGenDef{full: full, obj: m, parent: owner, depth: g.defs[owner].depth + 1})
+	switch g.r.IntN(5) {
+	case 0, 1, 2:
+		m["type"] = "record"
+		g.fields(m, mpNS(full), len(g.defs)-1)
+	case 3:
+		// Each fullname has its own size.
+		m["type"], m["size"] = "fixed", 2*len(full)+strings.Count(full, "U")+2*strings.Count(full, "V")
+	default:
+		m["type"], m["symbols"] = "enum", []any{cacheGenTag(full) + "0", cacheGenTag(full) + "1"}
+	}
+	return m
+}
+
+// fill replaces each cacheGenRef in v with a reference to a defined type. The
+// type is defined inside a definition that encloses the reference, the
+// innermost most often, so that the reference resolves when that definition
+// is split out. A reference is bare where its short name may bind it: inside
+// "a", the short name binds a.T over T when the parse has read a.T, or has
+// read neither and a.T is defined.
+func (g *cacheGen) fill(v any) any {
+	switch t := v.(type) {
+	case cacheGenRef:
+		scope := t.owner
+		for scope > 0 && g.r.IntN(2) == 0 {
+			scope = g.defs[scope].parent
+		}
+		var in []int
+		for i := range g.defs {
+			for p := i; p >= 0; p = g.defs[p].parent {
+				if p == scope {
+					in = append(in, i)
+					break
+				}
+			}
+		}
+		target := in[g.r.IntN(len(in))]
+		d := g.defs[target]
+		space, short := mpNS(d.full), mpShort(d.full)
+		var ref any
+		switch {
+		case (space == "" || space == t.ns) && g.r.IntN(4) != 0:
+			ref = short
+		case space == "":
+			ref = "." + short
+		default:
+			ref = d.full
+		}
+		if g.r.IntN(4) == 0 {
+			ref = map[string]any{"type": ref}
+		}
+		// A type written before the record around the reference can enclose
+		// that record. An array between them ends the recursion, so the
+		// all-zero wire decodes.
+		if target <= t.owner {
+			ref = map[string]any{"type": "array", "items": ref}
+		}
+		return ref
+	case []any:
+		for i := range t {
+			t[i] = g.fill(t[i])
+		}
+	case map[string]any:
+		if items, ok := t["items"]; ok {
+			t["items"] = g.fill(items)
+		}
+		if fs, ok := t["fields"].([]any); ok {
+			for _, f := range fs {
+				fm := f.(map[string]any)
+				fm["type"] = g.fill(fm["type"])
+			}
+		}
+	}
+	return v
+}
+
+// cacheGenCopy deep-copies v, writing refs[m] in place of each map m that
+// refs holds.
+func cacheGenCopy(v any, refs map[uintptr]any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		if ref, ok := refs[reflect.ValueOf(t).Pointer()]; ok {
+			return ref
+		}
+		out := make(map[string]any, len(t))
+		for k, x := range t {
+			out[k] = cacheGenCopy(x, refs)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i := range t {
+			out[i] = cacheGenCopy(t[i], refs)
+		}
+		return out
+	}
+	return v
+}
+
+// cacheGenWires returns wire inputs biased to small varints, so a decode
+// often picks a union branch, fills an array, and ends inside the input.
+func cacheGenWires(r *rand.Rand) [][]byte {
+	out := [][]byte{make([]byte, 32)}
+	for range 4 {
+		w := make([]byte, 32)
+		for i := range w {
+			w[i] = []byte{0, 0, 2, 4, 1, 3}[r.IntN(6)]
+		}
+		out = append(out, w)
+	}
+	return out
+}
 
 // ---------- matrix_concurrent_test.go ----------
 

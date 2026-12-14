@@ -13164,6 +13164,26 @@ func TestMatrix_CanonicalForwardRefAmbiguousShortName(t *testing.T) {
 			`{"name":"a.R","type":"record","fields":[{"name":"f1","type":["null",` + aInnerBody + `]}` + tail,
 		},
 	}
+	// A bare "N" inside b, where the null namespace and b both define N:
+	// before b.N and after the null-namespace N, the parse binds N; before
+	// both, it binds b.N once it has read every definition.
+	nullN := `{"name":"q","type":{"type":"record","name":"Q","namespace":"","fields":[{"name":"u","type":{"type":"record","name":"N","fields":[{"name":"v","type":"int"}]}}]}}`
+	const canonQ = `{"name":"q","type":{"name":"Q","type":"record","fields":[{"name":"u","type":{"name":"N","type":"record","fields":[{"name":"v","type":"int"}]}}]}}`
+	const bN, canonBN = `{"name":"e","type":{"type":"enum","name":"N","symbols":["A"]}}`, `{"name":"e","type":{"name":"b.N","type":"enum","symbols":["A"]}}`
+	for _, pos := range []struct{ name, open, close string }{
+		{"field", "", ""}, {"array", `{"type":"array","items":`, "}"}, {"map", `{"type":"map","values":`, "}"}, {"union", `["null",`, "]"},
+	} {
+		ref := func(t string) string { return `{"name":"f1","type":` + pos.open + t + pos.close + `}` }
+		cases = append(cases, struct{ name, in, want string }{
+			"shadowed-after-null/" + pos.name,
+			`{"type":"record","name":"R","namespace":"b","fields":[` + nullN + `,` + ref(`"N"`) + `,` + bN + `]}`,
+			`{"name":"b.R","type":"record","fields":[` + canonQ + `,` + ref(`"N"`) + `,` + canonBN + `]}`,
+		}, struct{ name, in, want string }{
+			"shadowed-before-both/" + pos.name,
+			`{"type":"record","name":"R","namespace":"b","fields":[` + ref(`"N"`) + `,` + bN + `,` + nullN + `]}`,
+			`{"name":"b.R","type":"record","fields":[` + ref(`{"name":"b.N","type":"enum","symbols":["A"]}`) + `,{"name":"e","type":"b.N"},` + canonQ + `]}`,
+		})
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := avro.Parse(c.in)
@@ -13175,7 +13195,12 @@ func TestMatrix_CanonicalForwardRefAmbiguousShortName(t *testing.T) {
 				t.Fatalf("Canonical mismatch:\n got %s\nwant %s", got, c.want)
 			}
 			// Idempotency: re-parsing the canonical form and re-canonicalizing is
-			// a fixed point (the emitted fullnames re-resolve identically).
+			// a fixed point (the emitted fullnames re-resolve identically). The
+			// canonical form drops Q's empty namespace, as Java's does, so this
+			// check skips the re-parse for the shadowed rows.
+			if strings.HasPrefix(c.name, "shadowed") {
+				return
+			}
 			s2, err := avro.Parse(got)
 			if err != nil {
 				t.Fatalf("reparse canonical: %v", err)
@@ -15526,6 +15551,7 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 		ref    string
 		inline string
 		value  any
+		text   string // what String writes, if set: only Mid names its namespace
 	}{
 		{
 			name:   "inherited-ns-referenced-from-other-ns",
@@ -15547,6 +15573,7 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 			ref:    `{"type":"record","name":"Q","namespace":"other","fields":[{"name":"mid","type":"x.y.Mid"}]}`,
 			inline: `{"type":"record","name":"Q","namespace":"other","fields":[{"name":"mid","type":{"type":"record","name":"Mid","namespace":"x.y","fields":[{"name":"l","type":{"type":"record","name":"Leaf","namespace":"x.y","fields":[{"name":"z","type":"int"}]}}]}}]}`,
 			value:  map[string]any{"mid": map[string]any{"l": map[string]any{"z": int32(4)}}},
+			text:   `{"fields":[{"name":"mid","type":{"fields":[{"name":"l","type":{"fields":[{"name":"z","type":"int"}],"name":"Leaf","type":"record"}}],"name":"Mid","namespace":"x.y","type":"record"}}],"name":"Q","namespace":"other","type":"record"}`,
 		},
 		{
 			name:   "recursive-inherited-ns-into-other-ns",
@@ -15588,6 +15615,9 @@ func TestMatrix_SchemaCacheCrossNamespaceSplice(t *testing.T) {
 			}
 			if _, err := avro.Parse(string(viaCache.Canonical())); err != nil {
 				t.Errorf("Parse(cache.Canonical()) FAILS: %v\n  %s", err, viaCache.Canonical())
+			}
+			if tc.text != "" && viaCache.String() != tc.text {
+				t.Errorf("String:\n got:  %s\n want: %s", viaCache, tc.text)
 			}
 		})
 	}

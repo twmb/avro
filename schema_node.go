@@ -3478,7 +3478,7 @@ func nodeFromJSONObject(m map[string]any, parentNS string, memo strayShapeMemo, 
 	// also enumerates container keys the kind does not bind, since SchemaNode
 	// promises to carry them as written; that is read-only, which is why the
 	// stray positions are gated off for every other walker.
-	walkNodeChildren(m, parentNS, childNS, nodeChildVisitor{
+	walkNodeChildren(m, childNS, nodeChildVisitor{
 		strayKeys:      true,
 		strayShapeMemo: memo,
 		fields:         func(arr []any) { n.Fields = make([]SchemaField, len(arr)); n.present |= presFields },

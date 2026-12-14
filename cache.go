@@ -28,7 +28,12 @@ import (
 // Each returned [*Schema] is fully resolved and independent of the cache. A
 // sub-schema is independent too: a node extracted from [Schema.Root] converts
 // via [SchemaNode.Schema] with every cross-parse reference resolved, so you
-// never need the cache again once Parse returns.
+// never need the cache again once Parse returns. The one exception is a schema
+// that repeats a null-namespace type inside a namespace that has already
+// defined its own type of that short name, since no schema text can name the
+// null-namespace type there. Its [Schema.String] is the text you passed, which
+// parses only through this cache, and SchemaNode.Schema of its Root tree
+// returns an error. Encode, Decode, and Resolve work.
 //
 // Note that if a type is defined with [WithLaxNames], you must pass
 // WithLaxNames to every later Parse that references that type. A schema
@@ -157,12 +162,17 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// re-parse cleanly by forward-binding to a same-named type defined later
 	// in this schema. Binding is eager, so the wire codec holds the inherited
 	// type, and the metadata would then describe a different schema.
+	//
+	// We adopt the rebuild only when it compiles to the codec's types. A
+	// reference with no spelling that binds its type, or a rebuild that
+	// binds any reference elsewhere, keeps the original text, whose
+	// references dangle.
 	selfContained := s.full
 	if len(cloned) > 0 {
 		if tree, terr := unmarshalAnyPreservePrecision(s.full); terr == nil {
-			inlined := make(map[string]bool)
-			tree = inlineTreeDefs(tree, "", c.defs, make(map[string]bool), inlined)
-			if len(inlined) > 0 {
+			sp := &cacheSplice{defs: c.defs, named: b.named, seen: make(map[string]bool)}
+			tree = sp.inlineTreeDefs(tree, s.node, "")
+			if sp.spliced {
 				if marshaled, merr := json.Marshal(tree); merr == nil {
 					s2, rerr := Parse(string(marshaled), opts...)
 					if rerr != nil {
@@ -177,7 +187,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 						laxOpts[len(opts)] = internalReparseNames
 						s2, rerr = Parse(string(marshaled), laxOpts...)
 					}
-					if rerr == nil {
+					if rerr == nil && sameCompiledTypes(s.node, s2.node, make(map[[2]*schemaNode]bool)) {
 						selfContained = s2.full
 						// Adopting s2's canonical form also adopts its SOE
 						// header: it is hashed from c on first use, and
@@ -224,8 +234,9 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 // schema JSON at its first reference, so Canonical/Fingerprint/Root/String
 // stay self-contained with every original attribute. They work on the
 // generic JSON tree, a lossless round-trip via
-// unmarshalAnyPreservePrecision + json.Marshal, tracking namespace scope so
-// references resolve to the right fullname.
+// unmarshalAnyPreservePrecision + json.Marshal, tracking namespace scope.
+// The splice walks the parse's compiled types alongside the tree, so each
+// reference names the type the parse bound it to.
 
 // avroNamedRef reports whether typ, the "type" value of an object, names a
 // type rather than a kind: {"type":"Node"} references Node, and
@@ -276,7 +287,7 @@ func collectTreeDefs(node any, ns string, visit func(fullname string, def any)) 
 		if typ, _ := v["type"].(string); isNamedKind(typ) {
 			visit(nodeFullnameTree(v, ns), v)
 		}
-		walkNodeChildren(v, ns, nodeChildScope(v, ns), nodeChildVisitor{
+		walkNodeChildren(v, nodeChildScope(v, ns), nodeChildVisitor{
 			field: func(_ int, fo map[string]any, typeKey, scope string) {
 				collectTreeDefs(liftFieldLogicalOntoDef(fo, fo[typeKey]), scope, visit)
 			},
@@ -325,48 +336,43 @@ func liftFieldLogicalOntoDef(fo map[string]any, tv any) any {
 	return union
 }
 
-// inlineTreeDefs replaces the first occurrence of each reference to a
-// cache-inherited named type (in defs, not defined locally before the
-// reference, not already inlined) with a deep copy of its definition,
-// recursing into the copy so transitive references resolve too. Later
-// occurrences stay bare.
-//
-// Binding mirrors the parser: eager, in-scope-first, positional. A local
-// definition registered at this point in the walk beats a cache-inherited
-// one, and seen accumulates local fullnames in DFS pre-order as the parser
-// registers them, so a reference after a local definition stays bare while
-// one before it splices the cached type. A position-independent local set
-// would diverge the JSON forms from the wire codec.
+// cacheSplice is one SchemaCache.Parse's splice of cache-inherited
+// definitions into the schema text, which the parse rebuilds its metadata
+// from.
+type cacheSplice struct {
+	defs map[string]any // the cache's definitions, by fullname
+	// named holds every type the parse knows. A definition in the text, as
+	// written or spliced, has one of these fullnames.
+	named map[string]*namedType
+	// seen holds the fullnames the rebuild Parse has registered when it
+	// reaches the walk's position.
+	seen map[string]bool
+	// spliced is set once we write a definition in place of a reference.
+	spliced bool
+}
+
+// inlineTreeDefs splices cache-inherited definitions into v, the schema text
+// at a position in namespace ns, and returns the result. node is the type the
+// parse compiled at that position, and we walk the two in step. At each
+// reference, node is the type the parse bound it to, and ref decides what we
+// write there.
 //
 // The walk also dedupes definitions: two inherited references sharing a
 // transitive type would each carry that type's definition, which the
 // rebuild Parse rejects as a duplicate, so a second definition is rewritten
 // to a reference to the first.
-func inlineTreeDefs(node any, ns string, defs map[string]any, seen, inlined map[string]bool) any {
-	switch v := node.(type) {
+func (sp *cacheSplice) inlineTreeDefs(v any, node *schemaNode, ns string) any {
+	switch t := v.(type) {
 	case string:
-		if !avroBareRef(v) {
-			return v
+		if !avroBareRef(t) {
+			return t
 		}
-		var keys [2]string
-		for _, key := range scopedRefKeys(&keys, v, ns) {
-			if seen[key] {
-				return v // bound to a local def already in scope; keep it bare
-			}
-			if def, ok := defs[key]; ok {
-				if inlined[key] {
-					return v
-				}
-				inlined[key] = true
-				return inlineTreeDefs(deepCopyTree(def), ns, defs, seen, inlined)
-			}
-		}
-		return v
+		return sp.ref(t, node, ns)
 	case []any:
-		for i := range v {
-			v[i] = inlineTreeDefs(v[i], ns, defs, seen, inlined)
+		for i := range t {
+			t[i] = sp.inlineTreeDefs(t[i], wireBranch(node, i), ns)
 		}
-		return v
+		return t
 	case map[string]any:
 		// A wrapped name reference, {"type":"X"} plus optional non-structural
 		// keys, is the bare "X" plus its props. Recursing into the "type"
@@ -374,15 +380,15 @@ func inlineTreeDefs(node any, ns string, defs map[string]any, seen, inlined map[
 		// Parse rejects. So when X splices, the definition replaces the
 		// wrapper and the wrapper's props ride on it, the definition winning
 		// collisions; reserved usage-site attributes do not survive, as in
-		// Java. When X stays bare, a sole-key wrapper collapses to the bare
-		// spelling so String() matches its bare-spelled twin, and a
+		// Java. When X stays a reference, a sole-key wrapper collapses to the
+		// bare spelling so String() matches its bare-spelled twin, and a
 		// props-carrying wrapper keeps its shape.
-		if ref, ok := v["type"].(string); ok && avroNamedRef(ref) {
-			resolved := inlineTreeDefs(ref, ns, defs, seen, inlined)
+		if ref, ok := t["type"].(string); ok && avroNamedRef(ref) {
+			resolved := sp.ref(ref, node, ns)
 			if def, isMap := resolved.(map[string]any); isMap {
 				defTyp, _ := def["type"].(string)
 				defLogical, _ := def["logicalType"].(string)
-				for k, wv := range v {
+				for k, wv := range t {
 					if schemaReservedKeyForObject(k, wv, defTyp, defLogical, strayPresence(k, wv)) {
 						continue
 					}
@@ -393,11 +399,11 @@ func inlineTreeDefs(node any, ns string, defs map[string]any, seen, inlined map[
 				}
 				return def
 			}
-			if len(v) == 1 {
+			if len(t) == 1 {
 				return resolved
 			}
-			v["type"] = resolved
-			return v
+			t["type"] = resolved
+			return t
 		}
 		// Register this node's own name before walking its children, as the
 		// parser does, so a later sibling or descendant sees it. A name
@@ -405,41 +411,83 @@ func inlineTreeDefs(node any, ns string, defs map[string]any, seen, inlined map[
 		// subtree (the diamond A->{B,C}->D, or a nested type referenced
 		// before its container); the JSON keeps the first definition and
 		// references it thereafter, as Java's toString does.
-		if typ, _ := v["type"].(string); isNamedKind(typ) {
-			fullname := nodeFullnameTree(v, ns)
-			if ref, ok := dupDefRef(fullname, ns, seen); ok {
+		if typ, _ := t["type"].(string); isNamedKind(typ) {
+			fullname := nodeFullnameTree(t, ns)
+			if ref, ok := dupDefRef(fullname, ns, sp.seen); ok {
 				return ref
 			}
-			seen[fullname] = true
+			sp.seen[fullname] = true
 		}
-		inlineNodeChildren(v, ns, defs, seen, inlined)
-		return v
+		sp.inlineNodeChildren(t, node, ns)
+		return t
 	}
-	return node
+	return v
 }
 
-// inlineNodeChildren splices inherited references in v's child-schema
-// positions via walkNodeChildren: the node's own "type" value, each record
-// field's type, and array items and map values. A flat-form field recurses
-// in place, since the field object carries the lifted type's structural
-// keys. A flat named field opens its own namespace scope and, when it
-// re-defines an already-seen name, is rewritten to the normal-form reference
-// field, since a field object cannot be replaced by a bare string.
-func inlineNodeChildren(v map[string]any, ns string, defs map[string]any, seen, inlined map[string]bool) {
-	spliceAt := func(key, scope string) {
-		v[key] = inlineTreeDefs(v[key], scope, defs, seen, inlined)
+// ref returns what we write for the reference spelled ref, at a position in
+// namespace ns, that the parse bound to node. When the cache holds node's
+// definition and the text does not define node yet, we write the definition.
+// Otherwise we keep ref where the rebuild Parse binds it to node, and write
+// node's fullname when node has a namespace. A null-namespace type whose
+// short name binds another type here has no spelling, so we keep ref, and the
+// rebuild does not compile to the parse's types.
+func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
+	// With no compiled named type here, we cannot tell what the parse bound.
+	if node == nil || !isNamedKind(node.kind) {
+		return ref
 	}
-	walkNodeChildren(v, ns, nodeChildScope(v, ns), nodeChildVisitor{
-		// A string "type" here is the node's kind or a primitive, since
-		// inlineTreeDefs returned before this for a wrapped reference.
-		typeValue: func(key, scope string) {
-			if _, ok := v[key].(string); !ok {
-				spliceAt(key, scope)
-			}
-		},
-		field: func(_ int, fo map[string]any, typeKey, scope string) {
+	fullname := node.name
+	if !sp.seen[fullname] {
+		if def, ok := sp.defs[fullname]; ok {
+			sp.spliced = true
+			return sp.inlineTreeDefs(deepCopyTree(def), node, ns)
+		}
+	}
+	if sp.binds(ref, fullname, ns) {
+		return ref
+	}
+	if strings.Contains(fullname, ".") {
+		return fullname
+	}
+	return ref
+}
+
+// binds reports whether the rebuild Parse binds ref, at a position in
+// namespace ns, to fullname. The parser binds the first of ref's keys that it
+// has read by then. With none read, it binds the first key that the text
+// defines anywhere. The text may define any key in sp.named after this
+// position, so when such a key comes before fullname, binds returns false.
+func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
+	var keys [2]string
+	refKeys := scopedRefKeys(&keys, ref, ns)
+	for _, k := range refKeys {
+		if sp.seen[k] {
+			return k == fullname
+		}
+	}
+	for _, k := range refKeys {
+		if k == fullname {
+			return true
+		}
+		if sp.named[k] != nil {
+			return false
+		}
+	}
+	return false
+}
+
+// inlineNodeChildren splices inherited references at each child position of v
+// that walkNodeChildren visits (a record field's type, array items, and map
+// values), with node's compiled child there. A flat-form field recurses in
+// place, since the field object carries the lifted type's structural keys. A
+// flat named field opens its own namespace scope and, when it re-defines an
+// already-seen name, is rewritten to the normal-form reference field, since a
+// field object cannot be replaced by a bare string.
+func (sp *cacheSplice) inlineNodeChildren(v map[string]any, node *schemaNode, ns string) {
+	walkNodeChildren(v, nodeChildScope(v, ns), nodeChildVisitor{
+		field: func(i int, fo map[string]any, typeKey, scope string) {
 			_, _, lifted := fieldLogicalLift(fo, fo[typeKey])
-			fo[typeKey] = inlineTreeDefs(fo[typeKey], scope, defs, seen, inlined)
+			fo[typeKey] = sp.inlineTreeDefs(fo[typeKey], wireFieldNode(node, i), scope)
 			// A definition written in place of a reference, bare or wrapped,
 			// would take the field's logicalType, precision, and scale on
 			// parse, where the reference took nothing, so they go, as in
@@ -450,20 +498,56 @@ func inlineNodeChildren(v map[string]any, ns string, defs map[string]any, seen, 
 				delete(fo, "scale")
 			}
 		},
-		flatField: func(_ int, fo map[string]any, kind, scope string) {
+		flatField: func(i int, fo map[string]any, kind, scope string) {
 			if isNamedKind(kind) {
 				fullname := nodeFullnameTree(fo, scope)
-				if ref, ok := dupDefRef(fullname, scope, seen); ok {
+				if ref, ok := dupDefRef(fullname, scope, sp.seen); ok {
 					rewriteFlatFieldToRef(fo, ref)
 					return
 				}
-				seen[fullname] = true
+				sp.seen[fullname] = true
 			}
-			inlineNodeChildren(fo, scope, defs, seen, inlined)
+			sp.inlineNodeChildren(fo, wireFieldNode(node, i), scope)
 		},
-		items:  spliceAt,
-		values: spliceAt,
+		items: func(key, scope string) {
+			v[key] = sp.inlineTreeDefs(v[key], wireItems(node), scope)
+		},
+		values: func(key, scope string) {
+			v[key] = sp.inlineTreeDefs(v[key], wireValues(node), scope)
+		},
 	})
+}
+
+// sameCompiledTypes reports whether a and b, two compiled schemas, describe
+// the same types: each pair of nodes has the same kind, fullname, size,
+// symbols, logical type, and field names in the same order, and their
+// children pair up alike. seen holds the pairs compared so far, so a cycle
+// ends.
+func sameCompiledTypes(a, b *schemaNode, seen map[[2]*schemaNode]bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	pair := [2]*schemaNode{a, b}
+	if seen[pair] {
+		return true
+	}
+	seen[pair] = true
+	if a.kind != b.kind || a.name != b.name || a.size != b.size || a.logical != b.logical ||
+		a.precision != b.precision || a.scale != b.scale || !slices.Equal(a.symbols, b.symbols) ||
+		len(a.fields) != len(b.fields) || len(a.branches) != len(b.branches) {
+		return false
+	}
+	for i := range a.fields {
+		if a.fields[i].name != b.fields[i].name || !sameCompiledTypes(a.fields[i].node, b.fields[i].node, seen) {
+			return false
+		}
+	}
+	for i := range a.branches {
+		if !sameCompiledTypes(a.branches[i], b.branches[i], seen) {
+			return false
+		}
+	}
+	return sameCompiledTypes(a.items, b.items, seen) && sameCompiledTypes(a.values, b.values, seen)
 }
 
 // dupDefRef returns the reference spelling that replaces a second definition
@@ -509,18 +593,23 @@ func rewriteFlatFieldToRef(fo map[string]any, ref string) {
 	fo["type"] = ref
 }
 
-// defWithExplicitNamespace deep-copies a named-type definition and makes its
+// defWithExplicitNamespace copies a named-type definition and makes its
 // namespace explicit from the resolved fullname: "name" becomes the short
 // name and "namespace" the resolved namespace, "" for the null namespace.
 // Otherwise a definition relying on an inherited namespace would re-inherit
 // whatever schema it is later spliced into (a.b.Inner becoming c.d.Inner).
 // Only the top level is rewritten, so nested types resolve against this
-// namespace or keep their own.
+// namespace or keep their own. The copy shares everything below the top level
+// with def, since a full copy per definition would grow with the square of
+// how deep definitions nest, and a splice copies the definition before it
+// writes.
 func defWithExplicitNamespace(def any, fullname string) any {
-	cp := deepCopyTree(def)
-	if obj, ok := cp.(map[string]any); ok {
-		obj["name"] = unqualified(fullname)
-		obj["namespace"] = namespaceOf(fullname)
+	obj, ok := def.(map[string]any)
+	if !ok {
+		return def
 	}
-	return cp
+	obj = maps.Clone(obj)
+	obj["name"] = unqualified(fullname)
+	obj["namespace"] = namespaceOf(fullname)
+	return obj
 }

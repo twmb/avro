@@ -28,11 +28,6 @@ func nodeChildScope(v map[string]any, ns string) string {
 // callback is the exact lowercase spelling, the only one that binds, so a
 // mutating walker writes back to the key actually in the map.
 type nodeChildVisitor struct {
-	// typeValue is the node's own "type" value, resolving in the *enclosing*
-	// scope rather than the child scope: a wrapped reference {"type":"X"}
-	// binds X where the node sits. It is a child position because that
-	// reference can name a cache-inherited type.
-	typeValue func(key, scope string)
 	// fields fires once with the raw array, before any field/flatField, for
 	// sizing.
 	fields func(arr []any)
@@ -67,23 +62,17 @@ type nodeChildVisitor struct {
 	strayShapeMemo strayShapeMemo
 }
 
-// walkNodeChildren enumerates node v's child-schema positions: its own "type"
-// value, each record field's type (flat-form fields lifted), array items, map
-// values. We read keys by exact name. ns is the scope v sits in, handed to
-// typeValue; childNS is the scope v's containers resolve in.
+// walkNodeChildren enumerates node v's child-schema positions: each record
+// field's type (flat-form fields lifted), array items, map values. We read keys
+// by exact name. childNS is the scope v's containers resolve in.
 //
-// Order is fixed: type, fields in declaration order, items, values. Each
+// Order is fixed: fields in declaration order, items, values. Each
 // container key fires only on the kind that binds it (fields on record/error,
 // items on array, values on map) unless vis.strayKeys opts in. Under the
 // default a node fires at most one of the three; a strayKeys walk can fire
 // several on one node, for each key the node's kind does not bind.
-func walkNodeChildren(v map[string]any, ns, childNS string, vis nodeChildVisitor) {
+func walkNodeChildren(v map[string]any, childNS string, vis nodeChildVisitor) {
 	typ, _ := v["type"].(string)
-	if vis.typeValue != nil {
-		if _, ok := v["type"]; ok {
-			vis.typeValue("type", ns)
-		}
-	}
 	if vis.fields != nil || vis.field != nil || vis.flatField != nil {
 		if fv, ok := v["fields"]; ok &&
 			(isRecordKind(typ) || (vis.strayKeys && strayBodyShapeOKMemo(vis.strayShapeMemo, "fields", fv))) {

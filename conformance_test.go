@@ -17087,6 +17087,81 @@ func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
 	})
 }
 
+// mapOrderKey is a map key whose MarshalText fails.
+type mapOrderKey struct{}
+
+func (mapOrderKey) MarshalText() ([]byte, error) { return nil, errors.New("no text") }
+
+// TestRegression_MapOrderDoesNotPickTheError pins the error at each site that
+// ranges over a map and stops at the first failure: with two failures, the
+// error names the first by index or key, on every run. A test that checks an
+// input once passes by chance, so each row repeats its input.
+func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
+	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
+	// Two Props values that Schema refuses for different reasons, under keys
+	// a and b, and the same two inside one map value.
+	bad := func() map[string]any {
+		return map[string]any{"a": map[mapOrderKey]string{{}: "x"}, "b": map[bool]string{true: "x"}}
+	}
+	schemaErr := func(n *avro.SchemaNode) func() error {
+		return func() error {
+			_, err := n.Schema()
+			return err
+		}
+	}
+	stamped := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"fixed","name":"D","size":1}},{"name":"r","type":"D"}]}`).Root().Fields[1].Type
+	stamped.Props = bad()
+	const badText = "avro: SchemaNode default/property value map key MarshalText: no text"
+	const sharedText = "avro: SchemaNode default/property value contains a map with two keys that share the JSON object name \"a\ufffd\""
+	for _, tc := range []struct {
+		name string
+		run  func() error
+		want string
+	}{
+		// Two union branches name types nobody defines.
+		{"union-missing-branches", func() error {
+			_, err := avro.Parse(`["A","B"]`)
+			return err
+		}, `unknown type "A"`},
+		// Two map entries of a field default fail validation.
+		{"map-default-validation", func() error {
+			_, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"int"},"default":{"a":"x","b":true}}]}`)
+			return err
+		}, `record field "m": invalid default: map key "a": int default: expected number, got string`},
+		// Two map entries of a field default each carry an array the decoder
+		// would refuse, and Encode reports the first when it fills the field.
+		{"map-default-deferred-encode", func() error {
+			s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"null"}},"default":{"a":` + nulls(4097) + `,"b":` + nulls(4098) + `}}]}`)
+			if err != nil {
+				return err
+			}
+			_, err = s.Encode(map[string]any{})
+			return err
+		}, `avro: field m: array of 4097 zero-byte items exceeds the decoder's 4096-element limit`},
+		{"node-props", schemaErr(&avro.SchemaNode{Type: "int", Props: bad()}), badText},
+		{"field-props", schemaErr(&avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
+			{Name: "f", Type: avro.SchemaNode{Type: "int"}, Props: bad()}}}), badText},
+		{"splice-props", schemaErr(&stamped), badText},
+		{"props-value-map", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": bad()}}), badText},
+		// Two keys of invalid UTF-8 that share a name, before or after a key
+		// whose value fails.
+		{"props-value-map-shared-name-first", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": map[string]any{
+			"a\xfe": 1, "a\xff": 2, "b": map[mapOrderKey]string{{}: "x"}}}}), sharedText},
+		{"props-value-map-shared-name-last", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"x": map[string]any{
+			"a": map[mapOrderKey]string{{}: "x"}, "b\xfe": 1, "b\xff": 2}}}), badText},
+		// One Props value that Schema refuses, after one it builds.
+		{"node-props-second", schemaErr(&avro.SchemaNode{Type: "int", Props: map[string]any{"a": "x", "b": map[mapOrderKey]string{{}: "x"}}}), badText},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 200 {
+				if err := tc.run(); err == nil || err.Error() != tc.want {
+					t.Fatalf("got %v, want %s", err, tc.want)
+				}
+			}
+		})
+	}
+}
+
 // json.Number is a numeric carrier (RFC 8259). We reject it for stringy
 // schemas (string/bytes/fixed/enum) on the encode side regardless of
 // content, symmetric with the decode-side reject
