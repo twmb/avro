@@ -2126,31 +2126,34 @@ func TestRegression_SchemaNodeDuplicateNamedDefinitionBounded(t *testing.T) {
 	}
 
 	t.Run("many-large-duplicates-bounded", func(t *testing.T) {
-		// w*k = 2.25M; an unbounded conflict marshal would re-emit
+		// w*k = 2.25M; a conflict marshal of each copy would re-emit
 		// ~2*w*k nodes (far past maxSchemaJSONNodes) while the output
-		// is one Dup def + refs. The shared budget caps total work and
-		// rejects over-budget. We run in a goroutine so a regression,
-		// a fresh-budget re-marshal restored, surfaces as the timeout
-		// instead of hanging the suite. The bounded reject finishes
-		// well under it.
+		// is one Dup def + refs. The copies share Dup's storage, so the
+		// conflict check skips them and the walk costs what the tree holds;
+		// the dedup-conflict-marshal cell of
+		// TestMatrix_SchemaNodeWalkBudgetBattery bounds copies that do not.
+		// We run in a goroutine so a regression fails at the timeout
+		// instead of hanging the suite.
 		node := buildOuter(buildDup(1500), 1500)
 		ch := make(chan error, 1)
+		var s *Schema
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
 					ch <- fmt.Errorf("panicked: %v", r)
 				}
 			}()
-			_, err := node.Schema()
+			var err error
+			s, err = node.Schema()
 			ch <- err
 		}()
 		select {
 		case err := <-ch:
-			if err == nil || !strings.Contains(err.Error(), "expands to more") {
-				t.Fatalf("want an over-budget rejection (the conflict marshal must share the node budget), got %v", err)
+			if err != nil || strings.Count(s.String(), `"name":"g0"`) != 1 {
+				t.Fatalf("want one Dup definition and references, got %v", err)
 			}
 		case <-time.After(hangDeadline):
-			t.Fatal("did not complete within 30s — the conflict-comparison marshal is not bounded by the shared node budget")
+			t.Fatal("did not complete within 30s")
 		}
 	})
 
@@ -2482,22 +2485,45 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 		})
 	})
 
-	// The dedup conflict-comparison marshal (the e76cd84 axis): many large-bodied
-	// distinct-pointer duplicates of one named type must be bounded by the shared
-	// budget, not re-marshalled on a fresh one.
+	// 1,500 copies of a record Dup, the e76cd84 axis: the conflict check
+	// renders each copy that holds its own storage from the shared budget,
+	// which stops it, and skips a struct copy, which shares Dup's storage, as
+	// ExpandReferences' copies do.
+	dups := func(own bool) *SchemaNode {
+		branches := make([]SchemaNode, 1500)
+		for i := range branches {
+			branches[i] = SchemaNode{Type: "record", Name: fmt.Sprintf("B%d", i)}
+		}
+		wide := &SchemaNode{Type: "union", Branches: branches}
+		dup := SchemaNode{Type: "record", Name: "Dup", Fields: []SchemaField{{Name: "g", Type: SchemaNode{Type: "array", Items: wide}}}}
+		outer := make([]SchemaField, 1500)
+		for i := range outer {
+			outer[i] = SchemaField{Name: fmt.Sprintf("f%d", i), Type: dup}
+			if own {
+				outer[i].Type.Fields = slices.Clone(dup.Fields)
+			}
+		}
+		return &SchemaNode{Type: "record", Name: "Outer", Fields: outer}
+	}
 	t.Run("dedup-conflict-marshal", func(t *testing.T) {
-		reject(t, "expands to more", func() (*Schema, error) {
-			fields := make([]SchemaField, 1500)
-			for i := range fields {
-				fields[i] = SchemaField{Name: fmt.Sprintf("g%d", i), Type: SchemaNode{Type: "long"}}
-			}
-			dup := SchemaNode{Type: "record", Name: "Dup", Fields: fields}
-			outer := make([]SchemaField, 1500)
-			for i := range outer {
-				outer[i] = SchemaField{Name: fmt.Sprintf("f%d", i), Type: dup}
-			}
-			return (&SchemaNode{Type: "record", Name: "Outer", Fields: outer}).Schema()
-		})
+		reject(t, "expands to more", func() (*Schema, error) { return dups(true).Schema() })
+	})
+	t.Run("dedup-struct-copies", func(t *testing.T) {
+		if _, err := dups(false).Schema(); err != nil {
+			t.Fatalf("struct copies of one record should convert: %v", err)
+		}
+		// An enum of 300 symbols that 2,000 fields reference, expanded.
+		syms := make([]string, 300)
+		for i := range syms {
+			syms[i] = fmt.Sprintf("S%d", i)
+		}
+		top := &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "f0", Type: SchemaNode{Type: "enum", Name: "E", Symbols: syms}}}}
+		for i := 1; i < 2000; i++ {
+			top.Fields = append(top.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: SchemaNode{Type: "E"}})
+		}
+		if _, err := top.Schema(); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	// SchemaFor converts a hand-built CustomType.Schema through the same
@@ -2571,6 +2597,71 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 				t.Fatalf("a benign shared 1 KiB doc across 8 branches should build, got %v", err)
 			}
 		})
+		t.Run("nested-value-copies", func(t *testing.T) {
+			// Each level is a record of two value copies of the level below,
+			// so the walk reaches the bottom 2^40 ways and meets two nodes
+			// for each name. The conflict check compares a copy by its own
+			// fields and each named type inside it once, so the walk charges
+			// a few nodes per level.
+			cur := SchemaNode{Type: "long"}
+			for i := range 40 {
+				cur = SchemaNode{Type: "record", Name: fmt.Sprintf("V%d", i), Fields: []SchemaField{{Name: "a", Type: cur}, {Name: "b", Type: cur}}}
+			}
+			d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+			b := newWalkBudget()
+			cur.toJSONDedup(d, &b)
+			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 16*40 {
+				t.Fatalf("the walk charged %d nodes for 40 levels, err %v", charged, d.err)
+			}
+		})
+		t.Run("one-copy-at-many-places", func(t *testing.T) {
+			// A copy of D built apart from D, under 600 arrays: the conflict
+			// check compares the copy once, so the walk charges about what
+			// the tree holds.
+			def := func() SchemaNode {
+				d := SchemaNode{Type: "record", Name: "D"}
+				for i := range 2000 {
+					d.Fields = append(d.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: SchemaNode{Type: "int"}})
+				}
+				return d
+			}
+			cp := def()
+			top := SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: "d", Type: def()}}}
+			for i := range 600 {
+				top.Fields = append(top.Fields, SchemaField{Name: fmt.Sprintf("r%d", i), Type: SchemaNode{Type: "array", Items: &cp}})
+			}
+			d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+			b := newWalkBudget()
+			top.toJSONDedup(d, &b)
+			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 4*(2000+600) {
+				t.Fatalf("the walk charged %d nodes, err %v", charged, d.err)
+			}
+		})
+		t.Run("compare-spends-the-last-byte", func(t *testing.T) {
+			// The conflict check may spend the byte budget to its last byte.
+			// The walk charges D's doc once and the check charges it twice, so
+			// we size the doc, and the field name the walk charges once, to
+			// leave nothing. The Props maps keep the two copies from sharing
+			// storage.
+			build := func(doc, name string) *SchemaNode {
+				d := func() SchemaNode {
+					return SchemaNode{Type: "fixed", Name: "D", Size: 1, Doc: doc, Props: map[string]any{"k": "v"}}
+				}
+				return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: name, Type: d()}, {Name: "b", Type: d()}}}
+			}
+			left := func(n *SchemaNode) (int, error) {
+				d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+				b := newWalkBudget()
+				n.toJSONDedup(d, &b)
+				return b.bytes, d.err
+			}
+			rest, _ := left(build("", "a"))
+			pad := rest % 3
+			n := build(strings.Repeat("d", rest/3), strings.Repeat("a", 1+pad))
+			if got, err := left(n); got != 0 || err != nil {
+				t.Fatalf("the walk left %d bytes, err %v; want 0 and no error", got, err)
+			}
+		})
 		t.Run("lifted-type-own-logicalType", func(t *testing.T) {
 			// The type's own logicalType wins over the field's, and we charge
 			// it once, so a value over half the byte budget builds, whether
@@ -2593,6 +2684,37 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 }
 
 // ---------- schema_node_namespace_test.go ----------
+
+// collectNamedTypes puts each named type that n's tree defines in table, by
+// fullname.
+func collectNamedTypes(n *SchemaNode, table map[string]*SchemaNode) {
+	collectLocalNames(n, func(fn string, def *SchemaNode) { table[fn] = def }, map[*SchemaNode]bool{}, 0, nil)
+}
+
+// genReach returns the nodes n reaches through Items, Values, Fields, and
+// Branches, each once, in walk order.
+func genReach(n *SchemaNode) []*SchemaNode {
+	var out []*SchemaNode
+	seen := map[*SchemaNode]bool{}
+	work := []*SchemaNode{n}
+	for len(work) > 0 {
+		m := work[len(work)-1]
+		work = work[:len(work)-1]
+		if m == nil || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+		for i := len(m.Branches) - 1; i >= 0; i-- {
+			work = append(work, &m.Branches[i])
+		}
+		for i := len(m.Fields) - 1; i >= 0; i-- {
+			work = append(work, &m.Fields[i].Type)
+		}
+		work = append(work, m.Values, m.Items)
+	}
+	return out
+}
 
 // fingerprintRoundTrip parses schema, runs it through the Root().Schema()
 // metadata round-trip, and asserts the schema identity (fingerprint) is
@@ -4681,16 +4803,14 @@ func TestMatrix_TreeValueGoTypes(t *testing.T) {
 		}
 
 		t.Run("json_marshaler_opaque", func(t *testing.T) {
-			// A value carrying its own MarshalJSON stays opaque.
-			// The merge leaves it alone; a merge would have to
-			// marshal it early. So the tag alias is NOT added, and
-			// the marshal's content is the whole attribute.
+			// The merge adds to what a value's own MarshalJSON
+			// writes.
 			got, err := build(t, tvAliasesMar{"prior.P"})
 			if err != nil {
 				t.Fatalf("build: %v", err)
 			}
-			if !reflect.DeepEqual(got, []string{"prior.P"}) {
-				t.Errorf("marshal-opaque aliases value: got %#v, want the marshal's [prior.P] untouched", got)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("marshal-opaque aliases value: got %#v, want %#v", got, want)
 			}
 		})
 
@@ -4729,14 +4849,10 @@ func TestMatrix_TreeValueGoTypes(t *testing.T) {
 		}
 
 		t.Run("json_marshaler_opaque", func(t *testing.T) {
-			// An object-emitting MarshalJSON def is opaque to the
-			// frontier pin. Parse binds its marshal under the
-			// enclosing namespace, so X lands in com.x, the
-			// documented residual for marshal-opaque values. Use
-			// canonical shapes to keep a null namespace.
-			got := build(t, tvDefMar(xDef()))
-			if !strings.Contains(got, `"name":"com.x.X"`) {
-				t.Errorf("marshal-opaque items def: want X bound under com.x (pin stays out of its marshal), got %s", got)
+			// The pin reads what an object-emitting MarshalJSON
+			// writes, so X keeps its null namespace.
+			if got := build(t, tvDefMar(xDef())); got != control {
+				t.Errorf("marshal-opaque items def composes differently:\n control: %s\n opaque:  %s", control, got)
 			}
 		})
 	})
@@ -6039,6 +6155,11 @@ func TestMatrix_TreeValueJSONRulesPinned(t *testing.T) {
 		{name: "invalid UTF-8 in []string", v: []string{"a\x80b"}, want: []any{"a\uFFFDb"}, utf8: true},
 		{name: "invalid UTF-8 in MarshalText key", v: map[pinnedTextKey]any{"\x80": "v"},
 			want: map[string]any{"text:\uFFFD": "v"}, utf8: true},
+		{name: "invalid UTF-8 keys that share a name", v: map[string]any{"a\x80": 1, "a\x81": 2},
+			err: "share the JSON object name"},
+		{name: "interface keys that share a name", v: map[any]any{pinnedTextKey("k?"): "a", tvTextStr("text:k"): "b"},
+			err: "share the JSON object name"},
+		{name: "int-kind keys", v: map[int]any{1: "a", 2: "b"}, want: map[string]any{"1": "a", "2": "b"}},
 	}
 	for _, surface := range treeValueSurfaces {
 		for _, pos := range positions {
@@ -10446,16 +10567,12 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "one: the same expander, after the two verdict passes"},
 	{fn: "collectLocalNames", file: "schema_node.go", class: schemaDAG,
 		factors:       "distinct nodes x names per node",
-		binds:         "the visited map[*SchemaNode]struct{} memo (mark on entry, return on hit)",
-		reachingPaths: "one: visited created per toJSONDedup, one walk of the tree"},
+		binds:         "the seen memo when non-nil, since a hand-built tree can reach a node along many paths or in a cycle. Root passes nil, structural: its tree is parsed, so each node has one parent, and a reference carries no children",
+		reachingPaths: "three: toJSONDedup and newExpander, each through collectTreeNames with one seen map over the tree and each definition outside it that a stamp names, and Root for the name-ref stamping (seen nil)"},
 	{fn: "stampNameRefs", file: "schema_node.go", class: schemaDAG,
-		factors:       "distinct nodes",
-		binds:         "the visited memo (mark on entry, return on hit)",
-		reachingPaths: "one: visited created per Root() name-ref stamping pass"},
-	{fn: "collectNamedTypes", file: "schema_node.go", class: schemaDAG,
-		factors:       "tree nodes (name-ref nodes are leaves, not followed)",
-		binds:         "structural: a reference SchemaNode carries no children, so the walk is over the definition TREE, linear in it",
-		reachingPaths: "two: the table created in Root() for the name-ref stamping, and the expander's table in ExpandReferences"},
+		factors:       "tree nodes",
+		binds:         "structural: Root stamps the tree it just built from parsed JSON, so each node has one parent and the walk is linear in that tree; it has no memo of its own",
+		reachingPaths: "one: the Root() name-ref stamping pass, over the tree Root built"},
 	{fn: "nodeFromJSON", file: "schema_node.go", class: textTree,
 		factors:       "JSON tree nodes, in step with the compiled node at each position",
 		binds:         "the parsed JSON is a TREE (each occurrence is its own text) that parse already bounded by its bracket-depth pre-scan; the compiled twin is read, never walked on its own",
@@ -10528,6 +10645,10 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "aschema text nodes, bounded by depth",
 		binds:         "the parsed aschema is a TREE (each occurrence is its own text); depth>=maxDepth caps recursion",
 		reachingPaths: "one: per Parse; nested builders share depth but each occurrence is its own text"},
+	{fn: "put", file: "schema_for.go", class: schemaDAG,
+		factors:       "nodes of the tree nodeFromJSON built",
+		binds:         "structural: nodeFromJSON builds a tree from decoded JSON, so each node has one parent and no cycle, and the decoder's own limits bound the JSON",
+		reachingPaths: "one: dedupNamedTypes, once per SchemaFor"},
 }
 
 // graphCostMarker is a source pattern that marks a walk carrying graph-cost

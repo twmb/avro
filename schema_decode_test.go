@@ -414,6 +414,7 @@ var schemaDecodeCallers = map[string]string{
 	"unmarshalDefault":              "schema.go",
 	"cacheNormalizeSchema":          "cache.go",
 	"tagDefaultValue":               "schema_for.go",
+	"asParsed":                      "schema_for.go",    // only what json.Marshal wrote, so no cell's spelling reaches it
 	"decodeSchemaAnyStrict":         "schema_decode.go", // the strict wrapper calls the lenient form
 }
 

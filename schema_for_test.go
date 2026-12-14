@@ -3515,7 +3515,8 @@ type (
 // the tree they are given, so the boundary copy in renderCustomSchemaTree is
 // what keeps those writes off the caller's maps. The comparison runs whether
 // or not the build errors. extra carries SchemaOpts beyond the customs through
-// to the final Parse.
+// to the final Parse, and a WithName in extra names the record in place of
+// "Top", as in SchemaFor.
 func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace string, customs []CustomType, extra ...SchemaOpt) (*Schema, error) {
 	t.Helper()
 	// Every []string reachable from a cell's SchemaNode gets one sentinel element
@@ -3543,13 +3544,20 @@ func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace st
 			}
 		}
 	}()
+	name := "Top"
+	for _, o := range extra {
+		if n, ok := o.(withName); ok {
+			name = string(n)
+		}
+	}
 	st := reflect.StructOf(fields)
 	seen := make(map[reflect.Type]seenForm)
-	s, err := inferRecord(st, "Top", namespace, seen, customs, make(appliedTypeAliases))
+	o := schemaOpts{namespace: namespace, standIns: newStandIns()}
+	s, err := inferRecord(st, name, namespace, seen, customs, make(appliedTypeAliases))
 	if err != nil {
 		return nil, err
 	}
-	s, err = dedupNamedTypes(s, make(map[string]string), "")
+	s, err = dedupNamedTypes(s, o.standIns)
 	if err != nil {
 		return nil, err
 	}
@@ -4955,7 +4963,7 @@ func schemaForType(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err = dedupNamedTypes(s, make(map[string]string), "")
+	s, err = dedupNamedTypes(s, nil)
 	if err != nil {
 		return nil, err
 	}

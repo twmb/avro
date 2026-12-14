@@ -16,6 +16,53 @@ type SchemaOpt interface{ schemaOpt() }
 type schemaOpts struct {
 	namespace string
 	name      string
+	lax       bool // WithLaxNames may allow the name of a generic Go type
+
+	// inherited is the namespace that a type with no namespace attribute
+	// takes in the record we are inferring: that of the record's dotted name,
+	// or else namespace, or else what the record itself inherits.
+	inherited string
+
+	// standIns holds nodes of CustomType Schemas that SchemaFor writes as
+	// stand-ins, for dedupNamedTypes to put back.
+	standIns *standIns
+}
+
+// standIns are the nodes that renderCustomSchemaTree writes as a stand-in: a
+// union node with Props and no Branches, which names a type where another
+// CustomType defines one, and otherwise drops its Props, as Schema does. The
+// stand-in is an object with the key key, whose value indexes nodes.
+type standIns struct {
+	key   string
+	nodes []*SchemaNode
+}
+
+func newStandIns() *standIns {
+	s := new(standIns)
+	s.key = fmt.Sprintf("\x00avro stand-in %p", s) // no caller's key can be this one
+	return s
+}
+
+// put replaces each stand-in in n's tree, which nodeFromJSON built, with the
+// node it stands for.
+func (s *standIns) put(n *SchemaNode) {
+	if s == nil || len(s.nodes) == 0 || n == nil {
+		return
+	}
+	if i, ok := n.Props[s.key].(json.Number); ok && len(n.Props) == 1 {
+		if j, err := i.Int64(); err == nil && j >= 0 && j < int64(len(s.nodes)) {
+			*n = *s.nodes[j]
+			return
+		}
+	}
+	s.put(n.Items)
+	s.put(n.Values)
+	for i := range n.Fields {
+		s.put(&n.Fields[i].Type)
+	}
+	for i := range n.Branches {
+		s.put(&n.Branches[i])
+	}
 }
 
 type withNamespace string
@@ -111,7 +158,7 @@ func SchemaFor[T any](opts ...SchemaOpt) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err = dedupNamedTypes(s, make(map[string]string), "")
+	s, err = dedupNamedTypes(s, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -122,94 +169,39 @@ func SchemaFor[T any](opts ...SchemaOpt) (*Schema, error) {
 	return Parse(string(b), opts...)
 }
 
-// resolveNameScope resolves a named-kind node's identity at its position by
-// the parser's rules: a dotted name is a fullname whose namespace attribute
-// is ignored, an explicit namespace attribute is authoritative, and
-// otherwise the name inherits the enclosing namespace. We return the
-// resolved fullname and the scope the node opens for its children.
-// Reserved keys are read by exact name, as Parse binds them.
-func resolveNameScope(v map[string]any, enclosingNS string) (full, ns string) {
-	name, _ := v["name"].(string)
-	short := name
-	ns = enclosingNS
-	if i := strings.LastIndex(name, "."); i >= 0 {
-		short, ns = name[i+1:], name[:i]
-	} else if attr, ok := v["namespace"].(string); ok {
-		ns = attr
+// dedupNamedTypes returns the schema tree v with each named type defined once
+// and repeated by name, as SchemaNode.Schema converts a tree, so v may define
+// one type on many fields. It returns an error for two different definitions
+// of one name, and for a reference to a null-namespace type that a parse would
+// bind to another type. We put back the nodes that standIns has.
+func dedupNamedTypes(v any, standIns *standIns) (any, error) {
+	v, err := asParsed(v)
+	if err != nil {
+		return nil, fmt.Errorf("avro: marshaling inferred schema: %w", err)
 	}
-	return avroFullName(ns, short), ns
+	n := nodeFromJSON(v, "", make(strayShapeMemo), nil)
+	standIns.put(&n)
+	d := &deduper{defined: make(map[string]*SchemaNode), visited: make(map[*SchemaNode]int), inferred: true}
+	budget := newWalkBudget()
+	tree := n.toJSONDedup(d, &budget)
+	if conflict, ok := d.err.(conflictError); ok {
+		return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
+			"definitions (two Go types, or a logical and a plain form of one type, mapping to one "+
+			"fixed/record/enum fullname); each Avro named type must be unique; rename a Go type so the "+
+			"names are distinct", truncForError(string(conflict)))
+	}
+	return tree, d.err
 }
 
-// normalizeSchemaScope returns a copy of a schema tree with every name
-// resolved against its position, so two renderings of one definition
-// compare equal exactly when they denote the same types; the raw relative
-// JSON can differ by position.
-func normalizeSchemaScope(v any, enclosingNS string) any {
-	switch v := v.(type) {
-	case map[string]any:
-		out := make(map[string]any, len(v))
-		childNS := enclosingNS
-		var typ, full string
-		named := false
-		if tv, ok := v["type"]; ok {
-			typ, _ = tv.(string)
-			if isNamedKind(typ) {
-				named = true
-				full, childNS = resolveNameScope(v, enclosingNS)
-			}
-		}
-		// Only the exact lowercase spelling is the reserved attribute, so
-		// only it normalizes; a case variant compares verbatim. Structural
-		// keys normalize only on the kind that binds them, as in the parser;
-		// on any other kind the key is inert metadata and compares verbatim.
-		for k, val := range v {
-			switch {
-			case named && k == "name":
-				out[k] = full
-			case named && k == "namespace":
-				// Folded into the fullname.
-			case isRecordKind(typ) && k == "fields":
-				fields, ok := val.([]map[string]any)
-				if !ok {
-					out[k] = val
-					continue
-				}
-				nf := make([]map[string]any, len(fields))
-				for i, f := range fields {
-					cf := make(map[string]any, len(f))
-					for fk, fv := range f {
-						if fk == "type" {
-							cf[fk] = normalizeSchemaScope(fv, childNS)
-						} else {
-							cf[fk] = fv
-						}
-					}
-					nf[i] = cf
-				}
-				out[k] = nf
-			case typ == "array" && k == "items",
-				typ == "map" && k == "values":
-				out[k] = normalizeSchemaScope(val, childNS)
-			default:
-				out[k] = val
-			}
-		}
-		return out
-	case []any: // union branches
-		out := make([]any, len(v))
-		for i, b := range v {
-			out[i] = normalizeSchemaScope(b, enclosingNS)
-		}
-		return out
-	case string:
-		// A primitive stays itself; a dotted reference is already a
-		// fullname; a bare reference resolves in the enclosing namespace.
-		if avroPrimitives[v] || strings.Contains(v, ".") || enclosingNS == "" {
-			return v
-		}
-		return enclosingNS + "." + v
+// asParsed returns the schema tree v as a parse reads it: marshaled, and
+// decoded again.
+func asParsed(v any) (any, error) {
+	b, err := marshalSchemaTree(v)
+	if err != nil {
+		return nil, err
 	}
-	return v
+	v, _, err = decodeSchemaAny(string(b))
+	return v, err
 }
 
 // pinCustomSchemaScope pins the namespace scope of a CustomType.Schema
@@ -259,266 +251,27 @@ func pinCustomSchemaScope(v any) {
 // renderCustomSchemaTree renders a CustomType.Schema subtree for embedding
 // into a SchemaFor tree. It uses the error-reporting walk so an over-budget
 // or unnamed-cyclic subtree fails the build by name rather than truncating
-// to a null prop, and it deep-copies and canonicalizes before returning,
-// since the composition walkers write into the tree they are given and a
-// caller-typed map would pass every walker type switch untouched while
-// Parse binds its marshal as structure.
-func renderCustomSchemaTree(n *SchemaNode) (any, error) {
+// to a null prop. It returns the tree as its JSON decodes, since the
+// composition walkers write into the tree they are given, and a caller-typed
+// map would pass every walker type switch untouched while Parse binds its
+// marshal as structure.
+func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
 	d := &deduper{
-		defined: make(map[string]*SchemaNode),
-		visited: make(map[*SchemaNode]struct{}),
+		defined:  make(map[string]*SchemaNode),
+		visited:  make(map[*SchemaNode]int),
+		qualify:  true,
+		standIns: standIns,
 	}
-	tree := n.toJSONDedup(d)
+	b := newWalkBudget()
+	tree := n.toJSONDedup(d, &b)
 	if d.err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", d.err}
 	}
-	return deepCopyJSONTree(tree), nil
-}
-
-// deepCopyJSONTree copies and canonicalizes every container level of a
-// rendered tree, so the composition walkers see every value Parse will bind
-// and no mutating walker reaches storage shared with the source SchemaNode:
-// addTypeAliases appends to a type's aliases, and an append into your slice
-// with spare capacity writes your backing array. Nil-ness is part of the
-// marshal image, so every arm preserves it. Scalar leaves stay shared.
-func deepCopyJSONTree(v any) any {
-	switch v := v.(type) {
-	case map[string]any:
-		if v == nil {
-			return v
-		}
-		out := make(map[string]any, len(v))
-		for k, val := range v {
-			out[validUTF8(k)] = deepCopyJSONTree(val)
-		}
-		return out
-	case []any:
-		if v == nil {
-			return v
-		}
-		out := make([]any, len(v))
-		for i, e := range v {
-			out[i] = deepCopyJSONTree(e)
-		}
-		return out
-	case []map[string]any: // record fields
-		if v == nil {
-			return v
-		}
-		out := make([]map[string]any, len(v))
-		for i, m := range v {
-			out[i] = deepCopyJSONTree(m).(map[string]any)
-		}
-		return out
-	case []string: // aliases, symbols
-		if v == nil {
-			return v
-		}
-		out := make([]string, len(v))
-		for i, s := range v {
-			out[i] = validUTF8(s)
-		}
-		return out
-	case string:
-		return validUTF8(v)
-	case nil, bool, float64, float32, int, int32, int64, json.Number:
-		return v
+	tree, err := asParsed(tree)
+	if err != nil {
+		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", err}
 	}
-	return canonicalizeTreeValue(v)
-}
-
-// canonicalizeTreeValue rewrites a caller-typed tree value into the canonical
-// Go shape whose json.Marshal output is identical: a named string-keyed map
-// into map[string]any, a named slice into []any or []string, a byte-kinded
-// slice into []byte, named leaves into their predeclared types, pointers
-// and interfaces unwrapped. A string-kind map key is named by mapKeyName.
-// Marshal-opaque values and shapes with no same-marshal canonical twin
-// (structs, maps with non-string keys) stay as they are, and Parse reads
-// them from the marshal. Cyclic values cannot reach here; the budgeted walk
-// errors on them first.
-func canonicalizeTreeValue(v any) any {
-	if v == nil || treeValueMarshalOpaque(v) {
-		return v
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return nil
-		}
-		return deepCopyJSONTree(rv.Elem().Interface())
-	case reflect.Map:
-		if !canonicalStringKeyMap(rv.Type()) {
-			return v
-		}
-		if rv.IsNil() {
-			return nil
-		}
-		out := make(map[string]any, rv.Len())
-		for it := rv.MapRange(); it.Next(); {
-			name, err := mapKeyName(it.Key())
-			if err != nil {
-				return v
-			}
-			out[validUTF8(name)] = deepCopyJSONTree(it.Value().Interface())
-		}
-		return out
-	case reflect.Slice, reflect.Array:
-		if rv.Kind() == reflect.Slice && rv.IsNil() {
-			return nil
-		}
-		if rv.Kind() == reflect.Slice && canonicalByteSliceKind(rv.Type()) {
-			b := make([]byte, rv.Len())
-			for i := range b {
-				b[i] = byte(rv.Index(i).Uint())
-			}
-			return b
-		}
-		elem := rv.Type().Elem()
-		if sliceElemMarshalPositionDependent(elem) {
-			return v
-		}
-		if elem.Kind() == reflect.String && elem != jsonNumberType &&
-			!elem.Implements(jsonMarshalerType) && !elem.Implements(textMarshalerType) {
-			out := make([]string, rv.Len())
-			for i := range out {
-				out[i] = validUTF8(rv.Index(i).String())
-			}
-			return out
-		}
-		out := make([]any, rv.Len())
-		for i := range out {
-			out[i] = deepCopyJSONTree(rv.Index(i).Interface())
-		}
-		return out
-	case reflect.String:
-		return validUTF8(rv.String())
-	case reflect.Bool:
-		return rv.Bool()
-	case reflect.Float64:
-		return rv.Float()
-	case reflect.Float32:
-		return float32(rv.Float())
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return rv.Int()
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		return rv.Uint()
-	}
-	return v
-}
-
-// dedupNamedTypes walks a JSON-like schema tree and replaces a repeated,
-// identical named-type definition with a name reference, tracking the
-// enclosing namespace as the parser does. Definitions key on their resolved
-// fullname, a repeat dedups to a dotted fullname reference, and two
-// occurrences compare scope-normalized. A null-namespace type has no dotted
-// spelling, so at a namespaced position its repeat returns an error rather
-// than a wrong-binding bare reference. Two different definitions claiming
-// one name error rather than emit an unrepresentable schema.
-func dedupNamedTypes(v any, defined map[string]string, enclosingNS string) (any, error) {
-	return dedupFieldNamedTypes(v, defined, enclosingNS, nil)
-}
-
-// dedupFieldNamedTypes is dedupNamedTypes for v, the type of the record field
-// fm, whose logicalType the parse lifts onto v or a branch of v. The lift
-// applies only to the definition we keep, so two copies also differ when
-// their fields' lifts leave different logical types on them.
-func dedupFieldNamedTypes(v any, defined map[string]string, enclosingNS string, fm map[string]any) (any, error) {
-	switch v := v.(type) {
-	case map[string]any:
-		childNS := enclosingNS
-		// Is this a named type definition? An expressible fullname is the
-		// registration key; fullname "" (an empty lax name with no
-		// namespace) has no reference spelling, so it stays inline and
-		// un-deduped, mirroring the metadata rebuild's dedup walker.
-		typ, _ := v["type"].(string)
-		if isNamedKind(typ) {
-			full, ns := resolveNameScope(v, enclosingNS)
-			childNS = ns
-			if full != "" {
-				cur, err := json.Marshal(normalizeSchemaScope(v, enclosingNS))
-				if err != nil {
-					return nil, fmt.Errorf("avro: SchemaFor: marshaling %q for the duplicate-definition check: %w", full, err)
-				}
-				cur = append(cur, liftedLogical(fm, v)...)
-				if prev, exists := defined[full]; exists {
-					if string(cur) != prev {
-						return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
-							"definitions (two Go types, or a logical and a plain form of one type, mapping to one "+
-							"fixed/record/enum fullname); each Avro named type must be unique; rename a Go type so the "+
-							"names are distinct", full)
-					}
-					// Identical, so emit a reference. A dotted fullname
-					// re-binds position-independently; a null-namespace
-					// fullname is spellable only from a null enclosing
-					// scope.
-					if strings.Contains(full, ".") || enclosingNS == "" {
-						return full, nil
-					}
-					return nil, fmt.Errorf("avro: SchemaFor: the null-namespace type %q recurs inside namespace %q, "+
-						"where no reference can denote it (a bare name binds in the enclosing namespace, and "+
-						"references have no \"namespace\":\"\" escape); give the type a namespace so a dotted "+
-						"reference can name it, or build without WithNamespace", full, enclosingNS)
-				}
-				defined[full] = string(cur)
-			}
-		}
-		// Record fields resolve in the record's own scope; items and values
-		// pass the scope through. Each descent is gated on the kind that
-		// binds the key, as in the parser: walking a stray body would
-		// register a definition Parse never binds.
-		if isRecordKind(typ) {
-			if fields, ok := v["fields"].([]map[string]any); ok {
-				for i := range fields {
-					if _, ok := fields[i]["type"]; !ok {
-						continue
-					}
-					nt, err := dedupFieldNamedTypes(fields[i]["type"], defined, childNS, fields[i])
-					if err != nil {
-						return nil, err
-					}
-					fields[i]["type"] = nt
-				}
-			}
-		}
-		if typ == "array" {
-			if _, ok := v["items"]; ok {
-				nt, err := dedupNamedTypes(v["items"], defined, childNS)
-				if err != nil {
-					return nil, err
-				}
-				v["items"] = nt
-			}
-		}
-		if typ == "map" {
-			if _, ok := v["values"]; ok {
-				nt, err := dedupNamedTypes(v["values"], defined, childNS)
-				if err != nil {
-					return nil, err
-				}
-				v["values"] = nt
-			}
-		}
-		return v, nil
-	case []any: // union branches
-		at := -1
-		if branch, _, ok := fieldLogicalLift(fm, v); ok {
-			at = branch
-		}
-		for i, elem := range v {
-			var bfm map[string]any
-			if i == at {
-				bfm = fm
-			}
-			nt, err := dedupFieldNamedTypes(elem, defined, enclosingNS, bfm)
-			if err != nil {
-				return nil, err
-			}
-			v[i] = nt
-		}
-		return v, nil
-	}
-	return v, nil
+	return tree, nil
 }
 
 // MustSchemaFor is like [SchemaFor] but panics on error.
@@ -1032,7 +785,7 @@ func inferType(t reflect.Type, logical string, decimal [2]int, namespace string,
 				return nil, fmt.Errorf("avro: a CustomType is registered for %s and supplies the schema; the field's logical-type tag %q has no effect; remove the tag, or set LogicalType/Schema on the CustomType", t, logical)
 			}
 			if ct.Schema != nil {
-				tree, err := renderCustomSchemaTree(ct.Schema)
+				tree, err := renderCustomSchemaTree(ct.Schema, nil)
 				if err != nil {
 					return nil, err
 				}

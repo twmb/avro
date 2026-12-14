@@ -935,7 +935,7 @@ func (s *defaultChargeSink) merge(won *defaultChargeSink) {
 }
 
 func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
-	return encodeDefaultDepth(dst, val, node, 0, nil)
+	return encodeDefaultDepth(dst, val, node, 0, nil, false)
 }
 
 // encodeDefaultCharged is encodeDefault for the one caller that installs the
@@ -943,7 +943,14 @@ func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
 // the payload nests and the producer-compliance verdict for it.
 func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error) {
 	var sink defaultChargeSink
-	b, err := encodeDefaultDepth(nil, val, node, 0, &sink)
+	b, err := encodeDefaultDepth(nil, val, node, 0, &sink, false)
+	if err != nil || sink.err != nil {
+		// Which key of a map fails first, or gets the verdict, depends on
+		// map order, so we encode again in key order and report what that
+		// order meets.
+		sink = defaultChargeSink{}
+		b, err = encodeDefaultDepth(nil, val, node, 0, &sink, true)
+	}
 	return b, sink.nest, sink.err, err
 }
 
@@ -952,8 +959,8 @@ func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error)
 // with no finite encoding, because a required field recurses into its own
 // type (record R{ R self = {} }), would otherwise recurse forever; the wire
 // codec's maxDepth turns that into an errTooDeep parse error, and a finite
-// default nests far below it.
-func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink) ([]byte, error) {
+// default nests far below it. `sorted` has a map encode in key order.
+func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink, sorted bool) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
 	}
@@ -1049,7 +1056,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		dst = appendVarlong(dst, int64(len(arr)))
 		bodyStart := len(dst)
 		for _, item := range arr {
-			dst, err = encodeDefaultDepth(dst, item, node.items, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, item, node.items, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1068,10 +1075,10 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 			return appendVarlong(dst, 0), nil
 		}
 		dst = appendVarlong(dst, int64(len(m)))
-		for k, v := range m {
+		for k, v := range mapEntries(m, sorted) {
 			dst = appendVarlong(dst, int64(len(k)))
 			dst = append(dst, k...)
-			dst, err = encodeDefaultDepth(dst, v, node.values, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, v, node.values, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1091,7 +1098,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 				}
 				fval = f.defaultVal
 			}
-			dst, err = encodeDefaultDepth(dst, fval, f.node, depth+1, sink)
+			dst, err = encodeDefaultDepth(dst, fval, f.node, depth+1, sink, sorted)
 			if err != nil {
 				return nil, err
 			}
@@ -1118,7 +1125,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 			// not that the branch rejects the value, can never move the
 			// branch index.
 			var attemptSink defaultChargeSink
-			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink); err == nil {
+			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink, sorted); err == nil {
 				sink.merge(&attemptSink)
 				return encoded, nil
 			}

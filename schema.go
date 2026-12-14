@@ -3973,12 +3973,22 @@ func walkDefault(val any, node *schemaNode, visit func(any, *schemaNode) (any, e
 		}
 	case "map":
 		if m, ok := val.(map[string]any); ok && node.values != nil {
+			// We report the bad key that sorts first, so the error is the
+			// same on every run without sorting a map that has no bad key.
+			var badKey string
+			var badErr error
 			for k, v := range m {
 				v2, err := walkDefault(v, node.values, visit)
 				if err != nil {
-					return val, fmt.Errorf("map key %q: %w", truncForError(k), err)
+					if badErr == nil || k < badKey {
+						badKey, badErr = k, err
+					}
+					continue
 				}
 				m[k] = v2
+			}
+			if badErr != nil {
+				return val, fmt.Errorf("map key %q: %w", truncForError(badKey), badErr)
 			}
 		}
 	}

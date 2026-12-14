@@ -280,7 +280,8 @@ A named type that appears more than once is a full definition the first time
 and a bare name reference afterward. `SchemaNode.ExpandReferences()` returns a
 copy of the tree with every reference replaced by its definition, so you can
 walk the tree without resolving names yourself. Recursive types stay as
-references.
+references, and some trees come back unexpanded, such as one that would
+expand past a size bound; the method's doc lists the cases.
 
 `SchemaNode` can also be used to build schemas programmatically:
 

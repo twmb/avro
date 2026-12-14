@@ -208,7 +208,6 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit, through mapKeyName", file: "schema_node.go"},
 			{repr: "caller `any` tree, fixup walk", site: "applyJSONFixupKind, through mapKeyName", file: "schema_node.go"},
-			{repr: "caller `any` tree, SchemaFor canonicalize walk", site: "canonicalizeTreeValue, through mapKeyName", file: "schema_for.go"},
 			{
 				repr: "caller `any` tree, which maps to rewrite", site: "canonicalStringKeyMap", file: "schema_node.go",
 				note: "different-by-design: this predicate asks a NARROWER question, 'is this a map we rewrite into map[string]any', which is true only for the string KIND. A non-string-kind key's name comes from its MarshalText or integer formatting under both encoding/json implementations, so those maps stay marshal-opaque and are never rewritten; mapKeyName still charges their keys.",
@@ -230,7 +229,6 @@ var censusRegistry = []censusQuestion{
 			}},
 			{pattern: `mapKeyName(`, files: []string{
 				"schema_node.go", // the definition, the budget walk, the fixup walk
-				"schema_for.go",  // the SchemaFor canonicalize walk
 			}},
 		},
 	},
@@ -256,15 +254,10 @@ var censusRegistry = []censusQuestion{
 				repr: "caller `any` tree, canonicalization", site: "canonicalByteSliceKind / sliceElemMarshalPositionDependent", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's marshal is INDISTINGUISHABLE from its canonical twin's, so the tree can be rewritten without changing the emission. Mirrors newSliceEncoder's byte-slice rule and json's addressability rule respectively.",
 			},
-			{
-				repr: "SchemaFor pre-Parse tree", site: "deepCopyJSONTree's slice arm", file: "schema_for.go",
-				note: "different-by-design: the same canonicalization question on the tree SchemaFor composes. It consults the same jsonMarshalerType/textMarshalerType reflect vars rather than re-deriving the rule.",
-			},
 		},
 		tells: []censusTell{
 			{pattern: `jsonMarshalerType`, files: []string{
 				"schema_node.go",
-				"schema_for.go",
 			}},
 			{pattern: `json.Marshaler`, files: []string{
 				"schema_node.go",
@@ -424,8 +417,8 @@ var censusRegistry = []censusQuestion{
 				note: "same form-vs-answer split for the RECORD half: the build arms and the parse grammar spell the record kinds literally where a switch cannot call isRecordKind.",
 			},
 			{
-				repr: "reference expansion, three passes", site: "isRecordKind (markCycles / sizeOf / copy)", file: "schema_node.go",
-				note: "ExpandReferences walks the tree three times — cycles, then sizes, then the copy — and each asks the shared predicate rather than spelling the kinds. The three must agree exactly: a pass that descended a kind the others did not would size a tree it never builds, or build one it never sized.",
+				repr: "reference expansion, four passes", site: "isRecordKind (list / collectLocalNames / sizeOfFollow / place)", file: "schema_node.go",
+				note: "ExpandReferences walks the tree four times: names, with those a stamp brings in from outside the tree, then cycles (list), then sizes, then the copy (place). Each pass asks the shared predicate rather than spelling the kinds. The passes must agree: a pass that descended a kind the others did not would size a tree it never builds, or build one it never sized.",
 			},
 		},
 		tells: []censusTell{
@@ -434,7 +427,7 @@ var censusRegistry = []censusQuestion{
 				"schema_node.go", "schema_parse.go", "schema_walk.go", "schema.go",
 			}},
 			{pattern: `isRecordKind`, files: []string{
-				"schema_canonical.go", "schema_for.go", "schema_node.go",
+				"schema_canonical.go", "schema_node.go",
 				"schema_parse.go", "schema_walk.go",
 			}},
 			// branchIsNamedKind is the *schemaNode twin of isNamedKind: by the

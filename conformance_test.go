@@ -3971,6 +3971,57 @@ func TestMatrix_SchemaNodeCycleDetection(t *testing.T) {
 	})
 }
 
+// cycleNetValue and cycleNetHolder give SchemaFor a field whose CustomType
+// supplies the hand-built tree under test.
+type cycleNetValue struct{ V int64 }
+
+type cycleNetHolder struct{ M cycleNetValue }
+
+// cycleNetTarget returns the node that an Items or Values back edge points to,
+// with the edge not yet set; a function `wire`; and the JSON a named target
+// emits, the edge written as a reference. `wire(at, to)` points the edge inside
+// `at`, the target as placed in its tree, at `to`. A named target is a record
+// N, and an unnamed one is an array or map. edge picks the pointer that closes
+// the cycle, and site picks whether the node with that pointer is in the target
+// or in a union branch below it.
+
+// cycleNetCycles reports whether a walk from root reaches at and a walk from
+// at's children reaches at again, by index over Fields and Branches and
+// through Items and Values, so a cell's setup cannot leave the cycle out of
+// the tree it walks.
+func cycleNetCycles(root, at *avro.SchemaNode) bool {
+	reaches := func(from []*avro.SchemaNode) bool {
+		seen := map[*avro.SchemaNode]bool{}
+		for len(from) > 0 {
+			n := from[len(from)-1]
+			from = from[:len(from)-1]
+			if n == at {
+				return true
+			}
+			if n == nil || seen[n] {
+				continue
+			}
+			seen[n] = true
+			from = append(from, n.Items, n.Values)
+			for i := range n.Fields {
+				from = append(from, &n.Fields[i].Type)
+			}
+			for i := range n.Branches {
+				from = append(from, &n.Branches[i])
+			}
+		}
+		return false
+	}
+	children := []*avro.SchemaNode{at.Items, at.Values}
+	for i := range at.Fields {
+		children = append(children, &at.Fields[i].Type)
+	}
+	for i := range at.Branches {
+		children = append(children, &at.Branches[i])
+	}
+	return reaches([]*avro.SchemaNode{root}) && reaches(children)
+}
+
 // TestMatrix_LogicalSoftDropRoundTrip pins the encode/decode
 // behavior for soft-dropped schemas: the schema is treated as bare
 // underlying for the entire wire-format path. Across a representative
