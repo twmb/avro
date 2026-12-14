@@ -23083,49 +23083,115 @@ func TestMatrix_CustomPromotionHonorsLogicalSuppression(t *testing.T) {
 // the binary resolved decode as the oracle: resolved.DecodeJSON(writerJSON)
 // must equal resolved.Decode(writerBinary). Decoding against the bare reader
 // node instead errors on a writer-only enum symbol where binary produces the
-// reader default.
+// reader default. Each row decodes into an any, a string, and a []byte, and
+// the two decodes must agree on each.
 func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
+	const (
+		dec4     = `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`
+		dec6     = `{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`
+		fixedDec = `{"type":"fixed","name":"Fd","size":4,"logicalType":"decimal","precision":4,"scale":2}`
+		bigDec   = `{"type":"bytes","logicalType":"big-decimal"}`
+	)
 	cases := []struct {
 		name           string
 		writer, reader string
 		readerOpts     []avro.SchemaOpt
 		writerVal      any
+		// base, if set, writes writerVal in place of the writer: the
+		// writer's schema without its logical type, for a wire value the
+		// logical type's encoder does not write.
+		base string
+		// json, if set, is the writer's JSON in place of what EncodeJSON
+		// writes.
+		json string
 	}{
 		{
 			"enum-writer-symbol-to-reader-default",
 			`{"type":"enum","name":"E","symbols":["A","B","C"]}`,
 			`{"type":"enum","name":"E","symbols":["A","B"],"default":"A"}`,
-			nil, "C", // only in writer; resolution -> reader default "A"
+			nil, "C", "", "", // only in writer; resolution -> reader default "A"
 		},
 		{
 			"promotion-int-to-long",
-			`"int"`, `"long"`, nil, int32(5),
+			`"int"`, `"long"`, nil, int32(5), "", "",
 		},
 		{
 			"promotion-int-to-timestamp-logical",
-			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`, nil, int32(1700000000),
+			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`, nil, int32(1700000000), "", "",
 		},
 		{
 			"promotion-with-nocallback-custom-suppression",
 			`"int"`, `{"type":"long","logicalType":"timestamp-millis"}`,
-			[]avro.SchemaOpt{avro.CustomType{LogicalType: "timestamp-millis"}}, int32(1700000000),
+			[]avro.SchemaOpt{avro.CustomType{LogicalType: "timestamp-millis"}}, int32(1700000000), "", "",
 		},
 		{
 			"record-add-default-drop-writer-field-promote",
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"x","type":"int"}]}`,
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"long"},{"name":"c","type":"int","default":99}]}`,
-			nil, map[string]any{"a": int32(1), "x": int32(2)},
+			nil, map[string]any{"a": int32(1), "x": int32(2)}, "", "",
 		},
 		{
 			"record-field-rename-via-alias",
 			`{"type":"record","name":"R","fields":[{"name":"old","type":"int"}]}`,
 			`{"type":"record","name":"R","fields":[{"name":"new","type":"int","aliases":["old"]}]}`,
-			nil, map[string]any{"old": int32(7)},
+			nil, map[string]any{"old": int32(7)}, "", "",
 		},
 		{
 			"union-writer-branch-promote",
-			`["null","int"]`, `["null","long"]`, nil, int32(9),
+			`["null","int"]`, `["null","long"]`, nil, int32(9), "", "",
 		},
+		// Wire values that a decimal decodes from and encodes to differently.
+		{
+			"decimal-past-precision",
+			dec4, `["null",` + dec4 + `]`, nil, []byte{0x01, 0xE2, 0x40}, `"bytes"`, "",
+		},
+		{
+			"fixed-decimal-past-precision",
+			fixedDec, `["null",` + fixedDec + `]`, nil, []byte{0x00, 0x01, 0xE2, 0x40}, `{"type":"fixed","name":"Fd","size":4}`, "",
+		},
+		{
+			"decimal-not-shortest",
+			dec4, `["null",` + dec4 + `]`, nil, []byte{0x00, 0x01}, `"bytes"`, "",
+		},
+		{
+			"big-decimal-invalid",
+			bigDec, `["null",` + bigDec + `]`, nil, []byte{1, 100, 10}, `"bytes"`, "",
+		},
+		{
+			"big-decimal-trailing-zeros",
+			bigDec, `["null",` + bigDec + `]`, nil, []byte{2, 100, 10}, `"bytes"`, "",
+		},
+		{
+			"decimal-default-past-precision",
+			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"f","type":` + dec4 + `,"default":"\u0001â@"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"f","type":` + dec4 + `,"default":"\u0001â@"},{"name":"g","type":"int","default":3}]}`,
+			nil, map[string]any{"a": int32(1)}, "", `{"a":1}`,
+		},
+		// The bare number a decimal also decodes from.
+		{
+			"bare-decimal",
+			dec6, `["null",` + dec6 + `]`, nil, big.NewRat(123456, 100), "", `1234.56`,
+		},
+		{
+			"bare-fixed-decimal",
+			fixedDec, `["null",` + fixedDec + `]`, nil, big.NewRat(-1, 100), "", `-0.01`,
+		},
+		{
+			"bare-big-decimal",
+			bigDec, `["null",` + bigDec + `]`, nil, big.NewRat(1, 1000), "", `0.001`,
+		},
+		{
+			"bare-decimal-before-double",
+			`["null",` + dec6 + `,"double"]`, `["null",` + dec6 + `,"double","string"]`, nil, big.NewRat(123456, 100), "", `1234.56`,
+		},
+	}
+	targets := []struct {
+		name string
+		make func() any
+	}{
+		{"any", func() any { return new(any) }},
+		{"string", func() any { return new(string) }},
+		{"bytes", func() any { return new([]byte) }},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -23135,23 +23201,35 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Resolve: %v", err)
 			}
-			binWire, err := w.Encode(c.writerVal)
+			src := w
+			if c.base != "" {
+				src = avro.MustParse(c.base)
+			}
+			binWire, err := src.Encode(c.writerVal)
 			if err != nil {
 				t.Fatalf("writer Encode: %v", err)
 			}
-			jsonWire, err := w.EncodeJSON(c.writerVal)
-			if err != nil {
-				t.Fatalf("writer EncodeJSON: %v", err)
+			jsonWire := []byte(c.json)
+			if c.json == "" {
+				if jsonWire, err = src.EncodeJSON(c.writerVal); err != nil {
+					t.Fatalf("writer EncodeJSON: %v", err)
+				}
 			}
-			var binOut, jsonOut any
-			if _, err := resolved.Decode(binWire, &binOut); err != nil {
-				t.Fatalf("resolved.Decode (binary oracle): %v", err)
+			decoded := false
+			for _, tgt := range targets {
+				binOut, jsonOut := tgt.make(), tgt.make()
+				_, binErr := resolved.Decode(binWire, binOut)
+				jsonErr := resolved.DecodeJSON(jsonWire, jsonOut)
+				switch {
+				case (binErr == nil) != (jsonErr == nil):
+					t.Errorf("%s: binary err %v, JSON err %v", tgt.name, binErr, jsonErr)
+				case binErr == nil && !reflect.DeepEqual(binOut, jsonOut):
+					t.Errorf("%s: resolved JSON decode != binary decode:\n  binary=%#v\n  json  =%#v", tgt.name, binOut, jsonOut)
+				}
+				decoded = decoded || binErr == nil
 			}
-			if err := resolved.DecodeJSON(jsonWire, &jsonOut); err != nil {
-				t.Fatalf("resolved.DecodeJSON: %v", err)
-			}
-			if !reflect.DeepEqual(binOut, jsonOut) {
-				t.Errorf("resolved JSON decode != binary decode:\n  binary=%#v\n  json  =%#v", binOut, jsonOut)
+			if !decoded {
+				t.Fatalf("no target decodes the binary oracle")
 			}
 		})
 	}

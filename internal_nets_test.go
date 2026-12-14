@@ -4412,6 +4412,24 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		return MustParse(`"double"`).DecodeJSON([]byte(hostile1MiB), &v)
 	})
 
+	// Many short JSON numbers against the largest scale a schema can declare,
+	// and a skipped field of big-decimals whose scales all differ: the digits
+	// show that each number fits, so we compute and keep no power of ten.
+	maxScale := MustParse(fmt.Sprintf(`{"type":"array","items":{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%[1]d}}`, decimalScaleLimit))
+	wantTerminate(t, "DecodeJSON/short-numbers-at-the-largest-scale", func() error {
+		var v any
+		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
+	})
+	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
+	scales := []byte(`{"x":[1`)
+	for i := len(pow10Cache); i < decimalScaleLimit; i++ {
+		scales = fmt.Appendf(scales, ",1e-%d", i)
+	}
+	scales = append(scales, "]}"...)
+	wantTerminate(t, "DecodeJSON/skipped-big-decimals-of-many-scales", func() error {
+		return bigDec.DecodeJSON(scales, new(struct{}), SkipUnknown())
+	})
+
 	// Encode of a megabyte json.Number against numeric/decimal schemas:
 	// bounded by boundedRatFromString (maxRatInputLen) / parseInt64Lenient's
 	// length cap. Extreme: TestSerJSONNumberOverflowInCollections,
@@ -6083,8 +6101,39 @@ func FuzzSingleObject(f *testing.F) {
 	})
 }
 
+// checkDiscard reads doc as s with discardValue, as DecodeJSON reads a field
+// your struct lacks, and compares that with a decode into a new any without
+// custom types: the same error or none, at the same offset, with nothing left
+// on the slab.
+func checkDiscard(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
+	t.Helper()
+	if s.resolveWriter != nil {
+		return
+	}
+	cfg := parseOpts(opts)
+	read := func(with func(ctx *jsonDecoder) error) (string, int, *slab) {
+		ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, rejectKeys: cfg.rejectKeys,
+			slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, skipUnknown: true}}
+		return fmt.Sprint(with(ctx)), ctx.scanner.pos, ctx.slab
+	}
+	want, wantPos, _ := read(func(ctx *jsonDecoder) error {
+		ctx.slab.bypassCustom = true
+		var v any
+		return ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node)
+	})
+	got, pos, sl := read(func(ctx *jsonDecoder) error { return ctx.discardValue(s.node) })
+	if got != want || pos != wantPos {
+		t.Errorf("schema %s, JSON %q:\n  discarded: %s at %d\n  into any:  %s at %d", s, doc, got, pos, want, wantPos)
+	}
+	if sl.sink != nil || sl.depth != 0 || sl.bypassCustom {
+		t.Errorf("schema %s, JSON %q: the slab keeps sink %v, depth %d, bypassCustom %v", s, doc, sl.sink, sl.depth, sl.bypassCustom)
+	}
+}
+
 // FuzzDecodeJSON feeds random JSON strings into the streaming JSON decoder.
-// It exercises the byte scanner, schema-guided parsing, and error paths.
+// It exercises the byte scanner, schema-guided parsing, and error paths. A
+// short input also goes to checkDiscard, with every schema, cut short at each
+// byte, and with each byte replaced.
 func FuzzDecodeJSON(f *testing.F) {
 	seeds := []struct {
 		idx   uint8
@@ -6125,6 +6174,11 @@ func FuzzDecodeJSON(f *testing.F) {
 		{14, `{"a":"wrong"}`}, {14, `{}`},
 		{10, `"notarray"`},
 		{11, `"notmap"`},
+		// A long past what a time-micros holds, and a code point past a byte.
+		{3, `9223372036854775807`}, {6, `"\u0100"`},
+		// The largest unscaled decimal, and one byte more.
+		{39, `"` + strings.Repeat("a", maxDecimalUnscaledBytes) + `"`},
+		{39, `"` + strings.Repeat("a", maxDecimalUnscaledBytes+1) + `"`},
 	}
 	for _, s := range seeds {
 		f.Add(s.idx, s.input)
@@ -6134,6 +6188,20 @@ func FuzzDecodeJSON(f *testing.F) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
 		var v any
 		s.DecodeJSON([]byte(input), &v)
+		checkDiscard(t, s, []byte(input), RejectUnknownKeys())
+		if len(input) > 80 {
+			return
+		}
+		for _, s := range fuzzSchemas {
+			checkDiscard(t, s, []byte(input))
+			checkDiscard(t, s, []byte(input), TaggedUnions())
+		}
+		for i := range len(input) {
+			checkDiscard(t, s, []byte(input[:i]))
+			for _, c := range `"\\{[]},:nt0.-x` + "\xff\x01" {
+				checkDiscard(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
+			}
+		}
 	})
 }
 

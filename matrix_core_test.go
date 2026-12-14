@@ -7195,36 +7195,59 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 //
 // Our oracle is the binary decode of the same value into the same Go type. We
 // keep no expectation table, and the wire axis is what it measures. Where
-// both accept, the values must match too.
+// both accept, the values must match too. Where Encode rejects the value,
+// every decode of the bare form must reject it as well.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 	// The fixed carrier is sized to hold the widest unscaled value here, so
-	// every magnitude rides both carriers and the axis stays crossed.
+	// every magnitude rides both carriers and the axis stays crossed. Only a
+	// row that tests the size sets its own.
 	const fixedSize = 176
 
+	// The widest unscaled value the decoders take is 32768 bytes, 2^262143-1.
+	one := big.NewInt(1)
+	unscaledLimit := new(big.Int).Lsh(one, 8*32768-1)
 	mags := []struct {
 		name      string
 		lit       string
 		precision int
 		scale     int
+		size      int // the fixed carrier's size, if not fixedSize
+		// raw has a decimal's wires carry the unscaled bytes, the []byte
+		// form Encode takes, since no precision admits a value this wide.
+		raw bool
 	}{
-		{"in-range", "1234.56", 10, 2},
+		{"in-range", "1234.56", 10, 2, 0, false},
 		// Finite in float64, +Inf in float32: the narrowing guard.
-		{"float32-overflow", "1e39", 45, 0},
+		{"float32-overflow", "1e39", 45, 0, 0, false},
 		// Past float64 itself: big.Rat.Float64 returns +Inf, the other guard.
-		{"float64-overflow", "1e310", 400, 0},
+		{"float64-overflow", "1e310", 400, 0, 0, false},
+		// Decode checks no precision, on either wire.
+		{"over-precision", "123456", 4, 2, 0, false},
+		// Encode rejects both of these.
+		{"finer-than-scale", "1.234", 10, 2, 0, false},
+		{"wider-than-fixed", "1000", 2, 0, 1, false},
+		// The decoders take an unscaled value of 32768 bytes, and no more.
+		{"unscaled-at-limit", new(big.Int).Sub(unscaledLimit, one).String(), 1 << 16, 0, 32768, true},
+		{"unscaled-over-limit", unscaledLimit.String(), 1 << 16, 0, 32769, true},
 	}
 	carriers := []struct {
 		name   string
-		schema func(precision, scale int) string
+		schema func(size, precision, scale int) string
+		// widest is a precision no row reaches, or the widest the size
+		// and the parser allow.
+		widest func(size int) int
 	}{
-		{"bytes", func(p, s int) string {
+		{"bytes", func(_, p, s int) string {
 			return fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, p, s)
-		}},
-		{"fixed", func(p, s int) string {
-			return fmt.Sprintf(`{"type":"fixed","name":"DM","size":%d,"logicalType":"decimal","precision":%d,"scale":%d}`, fixedSize, p, s)
-		}},
+		}, func(int) int { return 1000 }},
+		{"fixed", func(size, p, s int) string {
+			return fmt.Sprintf(`{"type":"fixed","name":"DM","size":%d,"logicalType":"decimal","precision":%d,"scale":%d}`, size, p, s)
+		}, func(size int) int { return min(int(float64(8*size-1)*math.Log10(2)), 1<<16) }},
+		{"big-decimal", func(int, int, int) string {
+			return `{"type":"bytes","logicalType":"big-decimal"}`
+		}, func(int) int { return 0 }},
 	}
 	targets := []struct {
 		name string
@@ -7240,16 +7263,43 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 
 	for _, mag := range mags {
 		for _, c := range carriers {
-			s := avro.MustParse(c.schema(mag.precision, mag.scale))
+			size := mag.size
+			if size == 0 {
+				size = fixedSize
+			}
+			s := avro.MustParse(c.schema(size, mag.precision, mag.scale))
+			// Decode checks no precision, so the wires come from a schema
+			// whose precision does not reject the value.
+			wide := avro.MustParse(c.schema(size, c.widest(size), mag.scale))
 			r, ok := new(big.Rat).SetString(mag.lit)
 			if !ok {
-				t.Fatalf("%s: bad literal", mag.lit)
+				t.Fatalf("%s: bad literal", mag.name)
 			}
-			binWire, err := s.AppendEncode(nil, r)
-			if err != nil {
-				t.Fatalf("%s/%s binary encode: %v", mag.name, c.name, err)
+			var enc any = r
+			if mag.raw && c.name != "big-decimal" {
+				// A raw row is a whole number at scale 0, so its unscaled
+				// value is its numerator.
+				b := r.Num().Bytes()
+				if b[0]&0x80 != 0 {
+					b = append([]byte{0}, b...)
+				}
+				if c.name == "fixed" && len(b) < size {
+					b = append(make([]byte, size-len(b)), b...)
+				}
+				enc = b
 			}
-			specJSON, err := s.AppendEncodeJSON(nil, r)
+			binWire, encErr := wide.AppendEncode(nil, enc)
+			if encErr != nil {
+				for _, tgt := range targets {
+					t.Run(mag.name+"/"+c.name+"/"+tgt.name+"/json-bare", func(t *testing.T) {
+						if err := s.DecodeJSON([]byte(mag.lit), tgt.make()); err == nil {
+							t.Fatalf("Encode rejects %s (%v), but DecodeJSON of the bare form accepts it", mag.name, encErr)
+						}
+					})
+				}
+				continue
+			}
+			specJSON, err := wide.AppendEncodeJSON(nil, enc)
 			if err != nil {
 				t.Fatalf("%s/%s json encode: %v", mag.name, c.name, err)
 			}
@@ -11229,11 +11279,12 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 	cases := []struct {
 		in           string
 		magnitudeErr bool // true: the ±65536 gate fires; false: it must NOT
+		scaleErr     bool // the gate passes and the value is finer than scale 2
 	}{
-		{"1.5e65538", true},   // netExp 65537: one past the limit
-		{"1.5e65537", false},  // netExp 65536: at the limit, gate passes
-		{"1.5e-65536", true},  // netExp -65537: one past, negative side
-		{"1.5e-65535", false}, // netExp -65536: at the limit, negative side
+		{"1.5e65538", true, false},  // netExp 65537: one past the limit
+		{"1.5e65537", false, false}, // netExp 65536: at the limit, gate passes
+		{"1.5e-65536", true, false}, // netExp -65537: one past, negative side
+		{"1.5e-65535", false, true}, // netExp -65536: at the limit, negative side
 	}
 	for _, c := range cases {
 		t.Run(c.in, func(t *testing.T) {
@@ -11247,15 +11298,21 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 			}
 			// JSON-decode caller (bare-number decimal form). Decode has no
 			// precision check on this leniency path. The discriminator is
-			// sharper there: at-limit values succeed outright, past-limit
-			// values fail with the gate's error.
+			// sharper there: an at-limit value succeeds outright, or fails
+			// only on the scale, and a past-limit value fails with the
+			// gate's error.
 			var sink any
 			derr := s.DecodeJSON([]byte(c.in), &sink)
-			if c.magnitudeErr {
+			switch {
+			case c.magnitudeErr:
 				if derr == nil || !strings.Contains(derr.Error(), "magnitude exceeds") {
 					t.Fatalf("decodeJSON %s: want magnitude-gate error, got %v", c.in, derr)
 				}
-			} else if derr != nil {
+			case c.scaleErr:
+				if derr == nil || !strings.Contains(derr.Error(), "without rounding") {
+					t.Fatalf("decodeJSON %s: want scale error, got %v", c.in, derr)
+				}
+			case derr != nil:
 				t.Fatalf("decodeJSON %s: at-limit value must decode, got %v", c.in, derr)
 			}
 		})

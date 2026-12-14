@@ -2170,6 +2170,12 @@ var magnitudeSites = []magnitudeSite{
 			"ceiling of its own; magnitudeWidestMultiplier is this site's factor and is what the ceiling is chosen against",
 	},
 	{
+		where: "json_decode.go::bareDecimalFits", count: 6, verdict: magBoundedHere,
+		reason: "the scale is at most decimalScaleLimit, 1<<16, as validateLogical requires, or the number's own " +
+			"exponent, which the function has just bounded by the same limit. With a literal of at most maxRatInputLen " +
+			"digits, 1<<17, the sum is below 1<<19, and times 3322 it fits a 32-bit int",
+	},
+	{
 		where: "json_decode.go::jsonDecodeAppliesLogical", count: 1, verdict: magBoundedHere,
 		reason: "`make(_, probeLen)` is an ALLOCATION, not arithmetic: it needs a far tighter bound than the " +
 			"arithmetic ceiling, and caps at the largest length any fixed logical inspects. See the accessor's note " +

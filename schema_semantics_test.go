@@ -10807,6 +10807,10 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		F In `avro:"f"`
 		G In `avro:"g"`
 	}
+	// Partial lacks f, which SkipUnknown decodes into nothing.
+	type Partial struct {
+		K int64 `avro:"k"`
+	}
 	type target struct {
 		name string
 		new  func() any
@@ -10826,29 +10830,36 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		{"unknown object first", `{"zzz":{"a":1},"a":1}`, `{"a":1}`, true},
 	}
 	// Each placement puts the In document x in a schema, beside an In without
-	// unknown keys where the schema has more than one In.
+	// unknown keys where the schema has more than one In. opts go to every
+	// decode of the placement.
 	placements := []struct {
 		name, schema string
 		doc          func(x string) string
 		targets      []target
+		opts         []avro.Opt
 	}{
 		{"flat", in, func(x string) string { return x },
-			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(In) }}, {"ArrayRecord", func() any { return new(avro.ArrayRecord) }}}, nil},
 		{"nested", `{"type":"record","name":"Out","fields":[{"name":"f","type":` + in + `}]}`,
 			func(x string) string { return `{"f":` + x + `}` },
-			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(Out) }}}, nil},
 		{"diamond", `{"type":"record","name":"D","fields":[{"name":"f","type":` + in + `},{"name":"g","type":"In"}]}`,
 			func(x string) string { return `{"f":` + ok + `,"g":` + x + `}` },
-			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}},
+			[]target{anyT, mapT, {"struct", func() any { return new(Diamond) }}}, nil},
 		{"recursive", `{"type":"record","name":"Node","fields":[{"name":"v","type":` + in + `},{"name":"next","type":["null","Node"]}]}`,
 			func(x string) string { return `{"v":` + ok + `,"next":{"v":` + x + `,"next":null}}` },
-			[]target{anyT, mapT}},
+			[]target{anyT, mapT}, nil},
 		{"array", `{"type":"array","items":` + in + `}`,
-			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}},
+			func(x string) string { return `[` + ok + `,` + x + `]` }, []target{anyT}, nil},
 		{"map value", `{"type":"map","values":` + in + `}`,
-			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}},
-		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}},
-		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}},
+			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}, nil},
+		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}, nil},
+		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}, nil},
+		// A struct without the field still decodes the field's value, so
+		// RejectUnknownKeys reaches the keys in it, as for an any.
+		{"field a struct lacks", `{"type":"record","name":"Out","fields":[{"name":"k","type":"long"},{"name":"f","type":` + in + `}]}`,
+			func(x string) string { return `{"k":1,"f":` + x + `}` },
+			[]target{anyT, {"partial struct", func() any { return new(Partial) }}}, []avro.Opt{avro.SkipUnknown()}},
 	}
 
 	realized := 0
@@ -10859,17 +10870,17 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 				t.Run(p.name+"/"+tg.name+"/"+k.name, func(t *testing.T) {
 					doc := []byte(p.doc(k.doc))
 					skipped, twin := tg.new(), tg.new()
-					if err := s.DecodeJSON(doc, skipped); err != nil {
+					if err := s.DecodeJSON(doc, skipped, p.opts...); err != nil {
 						t.Fatalf("without the option, %s: %v", doc, err)
 					}
-					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin); err != nil {
+					if err := s.DecodeJSON([]byte(p.doc(k.twin)), twin, p.opts...); err != nil {
 						t.Fatalf("twin of %s: %v", doc, err)
 					}
 					if !reflect.DeepEqual(skipped, twin) {
 						t.Fatalf("without the option, %s decoded as %#v, want its twin's %#v", doc, skipped, twin)
 					}
 					strict := tg.new()
-					err := s.DecodeJSON(doc, strict, avro.RejectUnknownKeys())
+					err := s.DecodeJSON(doc, strict, append(p.opts, avro.RejectUnknownKeys())...)
 					if k.unknown {
 						if err == nil || !strings.Contains(err.Error(), wantErr) {
 							t.Fatalf("with the option, %s returned %v, want an error containing %q", doc, err, wantErr)
@@ -10910,8 +10921,8 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 		realized++
 	}
 
-	if realized != 82 {
-		t.Fatalf("realized %d cells, want 82", realized)
+	if realized != 92 {
+		t.Fatalf("realized %d cells, want 92", realized)
 	}
 }
 

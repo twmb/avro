@@ -3,6 +3,7 @@ package avro
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -2369,4 +2370,85 @@ func TestDecodeJSONTaggedUnionTypedInterfaceTarget(t *testing.T) {
 			t.Fatalf("got %#v, want bare %v", got, want)
 		}
 	})
+}
+
+// BenchmarkDecodeJSONSkippedField decodes a document into a struct that lacks
+// its field x. We check x against its schema, and build no value to do so
+// except for a big-decimal written as a string.
+func BenchmarkDecodeJSONSkippedField(b *testing.B) {
+	const rec = `{"type":"record","name":"In","fields":[{"name":"a","type":"string"},{"name":"b","type":["null","long"],"default":null},{"name":"c","type":{"type":"array","items":"double"}}]}`
+	for _, c := range []struct{ name, typ, val string }{
+		{"boolean", `"boolean"`, `true`},
+		{"long", `"long"`, `123456789012`},
+		{"double", `"double"`, `2.5`},
+		{"NaN", `"double"`, `"NaN"`},
+		{"string", `"string"`, `"some text"`},
+		{"string-escapes", `"string"`, `"tab \t and é"`},
+		{"enum", `{"type":"enum","name":"E","symbols":["A","B"]}`, `"B"`},
+		{"bytes", `"bytes"`, `"\u0001ÿ"`},
+		{"fixed", `{"type":"fixed","name":"F","size":2}`, `"ab"`},
+		{"decimal", `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, `"\u0001\u0002"`},
+		{"uuid", `{"type":"string","logicalType":"uuid"}`, `"550e8400-e29b-41d4-a716-446655440000"`},
+		{"timestamp", `{"type":"long","logicalType":"timestamp-micros"}`, `1700000000000000`},
+		{"time", `{"type":"long","logicalType":"time-micros"}`, `1700000000`},
+		{"array", `{"type":"array","items":"string"}`, `["a","b","c","d","e"]`},
+		{"map", `{"type":"map","values":"long"}`, `{"a":100000,"b":200000,"c":3}`},
+		{"record", rec, `{"a":"x","b":{"long":12345678},"c":[1,2,3]}`},
+		{"record-default", rec, `{"a":"x","c":[]}`},
+		{"records", `{"type":"array","items":` + rec + `}`, `[{"a":"x","c":[1]},{"a":"y","b":null,"c":[2,3]},{"a":"z","b":4,"c":[]}]`},
+		{"union-bare", `["null","string","long"]`, `"text"`},
+		{"union-tagged", `["null","string","long"]`, `{"long":123456789}`},
+		{"union-record", `["null",` + rec + `]`, `{"In":{"a":"x","c":[1]}}`},
+	} {
+		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":` + c.typ + `}]}`)
+		doc := []byte(`{"k":7,"x":` + c.val + `}`)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var p struct {
+					K int64 `avro:"k"`
+				}
+				if err := s.DecodeJSON(doc, &p, SkipUnknown()); err != nil || p.K != 7 {
+					b.Fatalf("%s: got %v, %v", doc, p, err)
+				}
+			}
+		})
+	}
+}
+
+// TestDecodeJSONSkippedFieldCustomType: a custom type never runs for a field
+// your struct lacks, as in Decode, and a CustomType without a Decode, which
+// makes a decimal its raw bytes, still rejects a decimal written as a number.
+func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
+	const dec = `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`
+	schema := `{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":` + dec + `}]}`
+	type partial struct {
+		K int64 `avro:"k"`
+	}
+	ran := 0
+	s := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes", Decode: func(any, *SchemaNode) (any, error) {
+		ran++
+		return nil, errors.New("ran")
+	}})
+	var p partial
+	if err := s.DecodeJSON([]byte(`{"x":"\u0001","k":7}`), &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
+		t.Errorf("DecodeJSON: got %v, %v, with %d custom decodes", p, err, ran)
+	}
+	p = partial{}
+	if _, err := s.Decode([]byte{14, 2, 1}, &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
+		t.Errorf("Decode: got %v, %v, with %d custom decodes", p, err, ran)
+	}
+
+	raw := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes"})
+	for _, c := range []struct {
+		val string
+		ok  bool
+	}{{`"\u0001"`, true}, {`1.5`, false}} {
+		doc := []byte(`{"k":7,"x":` + c.val + `}`)
+		var full any
+		ferr, perr := raw.DecodeJSON(doc, &full), raw.DecodeJSON(doc, new(partial), SkipUnknown())
+		if (ferr == nil) != c.ok || (perr == nil) != c.ok {
+			t.Errorf("%s: into an any: %v; into a struct without x: %v; want both to succeed: %v", doc, ferr, perr, c.ok)
+		}
+	}
 }

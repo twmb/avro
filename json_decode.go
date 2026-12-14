@@ -4,9 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -181,6 +183,16 @@ type jsonDecoder struct {
 	// rejectKeys makes iterateRecordFields return an error for a key that
 	// names no field, rather than skip the key. See [RejectUnknownKeys].
 	rejectKeys bool
+	// wire makes every node decode to the value its binary form carries, for
+	// decodeJSONResolved to encode back unchanged: each leaf decodes as if
+	// suppressLogical were set, a bare decimal number decodes to the bytes
+	// Encode writes for it, and decodeRecordAny leaves out a field that it
+	// would fill from the default, which Encode then writes from the
+	// default's binary form.
+	wire bool
+	// discard makes every node read its value, and return the error that the
+	// value decodes to, without building the value. See discardValue.
+	discard bool
 }
 
 var errLookAhead = errors.New("avro json: union object decoded again with look-ahead")
@@ -206,7 +218,7 @@ func (ctx *jsonDecoder) decodeValue(v reflect.Value, node *schemaNode) error {
 // dispatch.
 func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 	// suppressLogical applies to this node's leaf only, never to children.
-	raw := ctx.suppressLogical
+	raw := ctx.suppressLogical || ctx.wire
 	ctx.suppressLogical = false
 
 	// Unions handle pointer/nil targets specially (before indirectAlloc), so
@@ -220,6 +232,9 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 		// A null sets the target itself to its zero value, a pointer and
 		// an any that has one included, as the binary decoder does.
 		return ctx.decodeNull(v)
+	}
+	if ctx.discard {
+		return ctx.discardKind(v, node, raw)
 	}
 
 	v = indirectAlloc(v)
@@ -261,6 +276,141 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 	default:
 		return fmt.Errorf("avro json: unsupported schema kind %q", node.kind)
 	}
+}
+
+// discardValue reads the next JSON value as node, for a field your struct
+// lacks. It returns the error that a decode into a new any returns, so which
+// fields your struct has does not decide whether a document is valid. It
+// keeps no value and runs no custom type, as the binary decoder runs none for
+// a field it skips.
+func (ctx *jsonDecoder) discardValue(node *schemaNode) error {
+	discard, bypass := ctx.discard, ctx.slab.bypassCustom
+	ctx.discard, ctx.slab.bypassCustom = true, true
+	err := ctx.decodeValue(reflect.ValueOf(&ctx.slab.sink).Elem(), node)
+	ctx.discard, ctx.slab.bypassCustom = discard, bypass
+	return err
+}
+
+// discardKind is decodeKind under ctx.discard, for every kind but a null and a
+// union. v is slab.sink, which the values inside an array, map, or record are
+// read into in turn, and which stays nil.
+func (ctx *jsonDecoder) discardKind(v reflect.Value, node *schemaNode, raw bool) error {
+	switch node.kind {
+	case "boolean":
+		_, err := ctx.scanner.consumeBool()
+		return err
+	case "int":
+		_, err := jsonReadInt32(ctx)
+		return err
+	case "long":
+		n, err := jsonReadInt64(ctx)
+		if err == nil && !raw && node.logical == "time-micros" {
+			_, err = timeMicrosToDuration(n)
+		}
+		return err
+	case "float":
+		_, err := ctx.decodeJSONFloat(32, "float")
+		return err
+	case "double":
+		_, err := ctx.decodeJSONFloat(64, "double")
+		return err
+	case "string":
+		return ctx.discardString()
+	case "enum":
+		s, err := ctx.scanner.consumeStringZeroCopy()
+		if err == nil {
+			_, err = symbolOrdinal(node, s)
+		}
+		return err
+	case "bytes", "fixed":
+		return ctx.discardBytes(v, node, raw)
+	case "array", "map":
+		opens, closes, each := byte('['), byte(']'), node.items
+		if node.kind == "map" {
+			opens, closes, each = '{', '}', node.values
+		}
+		if err := ctx.scanner.expect(opens); err != nil {
+			return err
+		}
+		for more := ctx.scanner.peek() != closes; more; {
+			if node.kind == "map" {
+				if err := ctx.discardString(); err != nil {
+					return err
+				}
+				if err := ctx.scanner.expect(':'); err != nil {
+					return err
+				}
+			}
+			if err := ctx.decodeValue(v, each); err != nil {
+				return err
+			}
+			if more = ctx.scanner.peek() == ','; more {
+				ctx.scanner.pos++
+			}
+		}
+		return ctx.scanner.expect(closes)
+	case "record":
+		if err := ctx.scanner.expect('{'); err != nil {
+			return err
+		}
+		return ctx.iterateRecordFields(node, func(idx int, _ string) error {
+			f := &node.fields[idx]
+			if err := ctx.decodeValue(v, f.node); err != nil {
+				return recordFieldError(nil, f.name, err)
+			}
+			return nil
+		}, nil)
+	default:
+		return fmt.Errorf("avro json: unsupported schema kind %q", node.kind)
+	}
+}
+
+// discardString reads a string and checks its escapes.
+func (ctx *jsonDecoder) discardString() error {
+	start, end, hasEscapes, err := ctx.scanner.consumeStringRaw()
+	if err == nil && hasEscapes {
+		err = walkJSONEscapes(ctx.scanner.data[start:end], func(rune) error { return nil })
+	}
+	return err
+}
+
+// discardBytes is discardKind for bytes and fixed. We build only a big-decimal
+// written as a string, whose bytes have a form of their own, and a number that
+// bareDecimalFits cannot decide.
+func (ctx *jsonDecoder) discardBytes(v reflect.Value, node *schemaNode, raw bool) error {
+	if !raw && hasDecimalBareNumberArm(node) {
+		if handled, err := ctx.decodeBareDecimal(v, node, true); handled {
+			v.SetZero()
+			return err
+		}
+	}
+	start, end, _, err := ctx.scanner.consumeStringRaw()
+	if err != nil {
+		return err
+	}
+	if !raw && node.kind == "bytes" && node.logical == "big-decimal" {
+		b, err := scanAvroJSONBytes(ctx.scanner.data[start:end])
+		if err == nil {
+			_, _, err = parseBigDecimalPayload(b)
+		}
+		return err
+	}
+	n := 0
+	if err := walkJSONEscapes(ctx.scanner.data[start:end], func(r rune) error {
+		n++
+		return checkJSONByte(r)
+	}); err != nil {
+		return err
+	}
+	if node.kind == "fixed" {
+		if err := checkJSONFixedLen(n, node); err != nil {
+			return err
+		}
+	}
+	if !raw && node.logical == "decimal" {
+		return checkDecimalUnscaledSize(n)
+	}
+	return nil
 }
 
 // decodeIntoTarget decodes into old, the map or slice that the interface v
@@ -621,11 +771,29 @@ func (ctx *jsonDecoder) decodeEnum(v reflect.Value, node *schemaNode) error {
 	if err != nil {
 		return err
 	}
-	idx, ok := node.symbolIndex(s)
-	if !ok {
-		return fmt.Errorf("avro json: unknown enum symbol %q", truncForError(s))
+	idx, err := symbolOrdinal(node, s)
+	if err != nil {
+		return err
 	}
 	return setEnumTarget(v, idx, s)
+}
+
+// symbolOrdinal returns the ordinal of the symbol s of the enum node.
+func symbolOrdinal(node *schemaNode, s string) (int, error) {
+	idx, ok := node.symbolIndex(s)
+	if !ok {
+		return 0, fmt.Errorf("avro json: unknown enum symbol %q", truncForError(s))
+	}
+	return idx, nil
+}
+
+// checkJSONFixedLen checks n, the code points of the JSON string for the fixed
+// node, which must be its size; Java enforces this too.
+func checkJSONFixedLen(n int, node *schemaNode) error {
+	if n != node.size {
+		return fmt.Errorf("avro json: fixed value has %d bytes, schema declares %d", n, node.size)
+	}
+	return nil
 }
 
 // consumeByteString reads the JSON form of a bytes or fixed value: a
@@ -633,9 +801,9 @@ func (ctx *jsonDecoder) decodeEnum(v reflect.Value, node *schemaNode) error {
 // hand-edited JSON stays convenient, and anything else is the codepoint
 // string. handled reports that the bare-number arm decoded into v itself. A
 // suppressed logical skips that arm, since a bare number has no raw-bytes
-// form.
+// form, except under ctx.wire.
 func (ctx *jsonDecoder) consumeByteString(v reflect.Value, node *schemaNode, toAny, raw bool) (b []byte, handled bool, err error) {
-	if !raw && hasDecimalBareNumberArm(node) {
+	if (!raw || ctx.wire) && hasDecimalBareNumberArm(node) {
 		if handled, err := ctx.decodeBareDecimal(v, node, toAny); handled {
 			return nil, true, err
 		}
@@ -671,10 +839,8 @@ func (ctx *jsonDecoder) decodeFixed(v reflect.Value, node *schemaNode, toAny, ra
 	if handled || err != nil {
 		return err
 	}
-	// The JSON string for a fixed must have exactly node.size code points;
-	// Java enforces this too.
-	if len(b) != node.size {
-		return fmt.Errorf("avro json: fixed value has %d bytes, schema declares %d", len(b), node.size)
+	if err := checkJSONFixedLen(len(b), node); err != nil {
+		return err
 	}
 	if !raw && node.logical == "decimal" {
 		// decodeLogicalFixed has no error return, so the unscaled bound goes
@@ -769,15 +935,20 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	if perr != nil {
 		return true, perr
 	}
-	// boundedRatFromString neither writes nor retains the string.
-	r, ok, perr := boundedRatFromString(unsafe.String(unsafe.SliceData(nb), len(nb)))
+	// Neither function below writes or retains the string.
+	lit := unsafe.String(unsafe.SliceData(nb), len(nb))
+	fits := bareDecimalFits(lit, node)
+	if fits && ctx.discard {
+		return true, nil
+	}
+	r, ok, perr := boundedRatFromString(lit)
 	if perr != nil {
 		return true, fmt.Errorf("avro json: %s %q: %w", node.logical, truncBytesForError(nb), perr)
 	}
 	if !ok {
 		return true, fmt.Errorf("avro json: invalid %s number %q", node.logical, truncBytesForError(nb))
 	}
-	if toAny {
+	if fits && toAny && !ctx.wire {
 		return true, setIface(v, reflect.ValueOf(r), node.kind)
 	}
 	// Big-decimal has no schema-level scale, so we derive it from the rat.
@@ -789,10 +960,130 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 		}
 		scale = s
 	}
+	var unscaled *big.Int
+	if !fits || ctx.wire {
+		if unscaled, err = bareDecimalUnscaled(r, scale, node); err != nil {
+			return true, err
+		}
+	}
+	if ctx.wire {
+		b, err := bareDecimalWire(r, unscaled, node)
+		if err != nil {
+			return true, err
+		}
+		return true, setBytesValue(v, b, node.kind, ctx.slab)
+	}
+	if toAny {
+		return true, setIface(v, reflect.ValueOf(r), node.kind)
+	}
 	if applied, err := setDecimalRat(v, r, scale, node.kind); applied {
 		return true, err
 	}
 	return true, &SemanticError{GoType: v.Type(), AvroType: node.kind}
+}
+
+// bareDecimalFits reports whether the digits of the JSON number lit alone show
+// that bareDecimalUnscaled accepts it for node. An unscaled value can need a
+// power of ten of 27 KB for a number of a few bytes, and reading the digits
+// avoids computing one for each number in a document. False means that we must
+// compute the unscaled value to know.
+func bareDecimalFits(lit string, node *schemaNode) bool {
+	exp := 0
+	if i := strings.IndexAny(lit, "eE"); i >= 0 {
+		var err error
+		if exp, err = strconv.Atoi(lit[i+1:]); err != nil {
+			return false
+		}
+		lit = lit[:i]
+	}
+	// We count digits from the first that is not zero to the last that is not
+	// zero, and the zeros after that.
+	var digits, zeros, frac int
+	point := false
+	for i := range len(lit) {
+		switch c := lit[i]; {
+		case c == '.':
+			point = true
+			continue
+		case c == '-':
+			continue
+		case c != '0':
+			digits, zeros = digits+zeros+1, 0
+		case digits > 0:
+			zeros++
+		}
+		if point {
+			frac++
+		}
+	}
+	if len(lit) > maxRatInputLen || exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit {
+		return false // boundedRatFromString returns an error
+	}
+	// lit is its digits as an integer, times 10^exp, and the last digit is not
+	// zero, so lit needs a scale of -exp.
+	exp += zeros - frac
+	scale := node.scale
+	if node.logical == "big-decimal" {
+		scale = max(0, -exp)
+	}
+	n := 1
+	if digits > 0 {
+		if -exp > scale {
+			return false
+		}
+		// The unscaled value is below 10^(digits+exp+scale), and 3.322 is
+		// above the 3.3219 bits that a decimal digit takes.
+		n = ((digits+exp+scale)*3322/1000+1)/8 + 1
+	}
+	if node.kind == "fixed" {
+		if n > node.size {
+			return false
+		}
+		n = node.size
+	}
+	return checkDecimalUnscaledSize(n) == nil
+}
+
+// bareDecimalUnscaled returns the unscaled value of the bare number r at
+// scale. It returns an error for a value the binary form cannot carry: a
+// value finer than the scale, or, on a fixed, an unscaled value wider than
+// the size, as Encode does, and an unscaled value past
+// maxDecimalUnscaledBytes, as Decode does. A fixed is charged its size, as
+// Decode charges it. We check no precision, since Decode does not.
+func bareDecimalUnscaled(r *big.Rat, scale int, node *schemaNode) (*big.Int, error) {
+	unscaled, err := ratToUnscaled(r, scale)
+	if err != nil {
+		return nil, fmt.Errorf("avro json: %w", err)
+	}
+	n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0)
+	if node.kind == "fixed" {
+		if n > node.size {
+			return nil, fmt.Errorf("avro json: decimal value requires %d bytes, exceeds fixed size %d", n, node.size)
+		}
+		n = node.size
+	}
+	if err := checkDecimalUnscaledSize(n); err != nil {
+		return nil, err
+	}
+	return unscaled, nil
+}
+
+// bareDecimalWire returns the bytes or fixed value that Encode writes for
+// the bare number r, without the precision check. unscaled is r's from
+// bareDecimalUnscaled.
+func bareDecimalWire(r *big.Rat, unscaled *big.Int, node *schemaNode) ([]byte, error) {
+	if node.logical == "big-decimal" {
+		b, err := buildBigDecimalPayload(r)
+		if err != nil {
+			return nil, fmt.Errorf("avro json: %w", err)
+		}
+		return b, nil
+	}
+	b := appendBigIntBytes(nil, unscaled)
+	if node.kind == "fixed" {
+		return appendDecimalFixed(nil, b, node.size, bigRatType)
+	}
+	return b, nil
 }
 
 func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny bool) error {
@@ -1353,6 +1644,9 @@ func (ctx *jsonDecoder) decodeRecordAny(v reflect.Value, node *schemaNode) error
 			return nil
 		},
 		func(idx int) error {
+			if ctx.wire {
+				return nil
+			}
 			f := &node.fields[idx]
 			var defVal any
 			if look {
@@ -1439,7 +1733,10 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 		func(idx int, key string) error {
 			f := &node.fields[idx]
 			if mapping.unmapped(idx) {
-				return ctx.scanner.skipValue(ctx.slab.depth)
+				if err := ctx.discardValue(f.node); err != nil {
+					return recordFieldError(v.Type(), f.name, err)
+				}
+				return nil
 			}
 			fv, err := fieldByIndex(v, mapping.indices[idx])
 			if err != nil {

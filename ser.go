@@ -2708,20 +2708,7 @@ func appendBigIntBytes(dst []byte, i *big.Int) []byte {
 // least significant first with no leading zero word, as big.Int.Bits returns
 // it.
 func appendTwosComplement(dst []byte, mag []big.Word, neg bool) []byte {
-	// The magnitude needs its bit length and the sign one more bit. The
-	// exception is -2^k, whose two's complement is the sign bit over k zeros.
-	bitLen, pow2 := 0, false
-	if top := len(mag) - 1; top >= 0 {
-		bitLen = top*bits.UintSize + bits.Len(uint(mag[top]))
-		pow2 = mag[top]&(mag[top]-1) == 0
-		for _, w := range mag[:top] {
-			pow2 = pow2 && w == 0
-		}
-	}
-	if neg && pow2 {
-		bitLen--
-	}
-	n := bitLen/8 + 1
+	n := twosComplementLen(mag, neg)
 	// The magnitude, most significant byte first. A byte past the last word
 	// is zero.
 	const wordBytes = bits.UintSize / 8
@@ -2746,6 +2733,25 @@ func appendTwosComplement(dst []byte, mag []big.Word, neg bool) []byte {
 		}
 	}
 	return dst
+}
+
+// twosComplementLen returns how many bytes appendTwosComplement writes for
+// the same arguments.
+func twosComplementLen(mag []big.Word, neg bool) int {
+	// The magnitude needs its bit length and the sign one more bit. The
+	// exception is -2^k, whose two's complement is the sign bit over k zeros.
+	bitLen, pow2 := 0, false
+	if top := len(mag) - 1; top >= 0 {
+		bitLen = top*bits.UintSize + bits.Len(uint(mag[top]))
+		pow2 = mag[top]&(mag[top]-1) == 0
+		for _, w := range mag[:top] {
+			pow2 = pow2 && w == 0
+		}
+	}
+	if neg && pow2 {
+		bitLen--
+	}
+	return bitLen/8 + 1
 }
 
 // serFixedUUIDReflect serializes a fixed(16) UUID. We take a [16]byte (raw), a

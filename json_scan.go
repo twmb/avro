@@ -1,6 +1,7 @@
 package avro
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"unicode/utf8"
@@ -359,8 +360,7 @@ func parseJSONInt32(b []byte) (int32, error) {
 
 // parseJSONInt64 parses raw JSON number bytes directly as int64. Fractional
 // and exponent notation is accepted when the value is integral; we hand those
-// to parseInt64Lenient so a value near the int64 boundary is not lost to
-// float64 rounding.
+// to parseJSONInt64Fraction, which refuses a literal past its length limit.
 func parseJSONInt64(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return 0, fmt.Errorf("avro json: empty number")
@@ -392,25 +392,18 @@ func parseJSONInt64(b []byte) (int64, error) {
 	for ; i < len(b); i++ {
 		c := b[i]
 		if c == '.' || c == 'e' || c == 'E' {
-			// Fractional or exponent form: we parse at arbitrary precision so
-			// values near the int64 boundary are not truncated or rejected by
-			// float64 rounding. "-9.2233720368547758e18" is the valid int64
-			// -9223372036854775800 that float64 rounds to int64.Min, and its
-			// positive twin rounds to int64.Max+1 and would be rejected.
-			//
-			// parseInt64Lenient and everything downstream treat s as read-only
-			// and do not retain it, so alias b rather than copying.
-			n, err := parseInt64Lenient(unsafe.String(unsafe.SliceData(b), len(b)))
-			if err != nil {
-				return 0, fmt.Errorf("avro json: %w", err)
-			}
-			return n, nil
+			return parseJSONInt64Fraction(b)
 		}
 		if c < '0' || c > '9' {
 			return 0, fmt.Errorf("avro json: invalid number %q", truncBytesForError(b))
 		}
 		d := uint64(c - '0')
 		if n > cutoff || (n == cutoff && d > maxDigit) {
+			// A mantissa past int64 is still an int64 when a fraction or
+			// exponent brings it back, as in "10000000000000000000e-1".
+			if bytes.ContainsAny(b[i:], ".eE") {
+				return parseJSONInt64Fraction(b)
+			}
 			return 0, fmt.Errorf("avro json: value %q overflows int64", truncBytesForError(b))
 		}
 		n = n*10 + d
@@ -421,6 +414,21 @@ func parseJSONInt64(b []byte) (int64, error) {
 		return -int64(n), nil
 	}
 	return int64(n), nil
+}
+
+// parseJSONInt64Fraction parses a number in fractional or exponent form at
+// arbitrary precision, so values near the int64 boundary are not truncated or
+// rejected by float64 rounding. "-9.2233720368547758e18" is the valid int64
+// -9223372036854775800 that float64 rounds to int64.Min, and its positive
+// twin rounds to int64.Max+1 and would be rejected.
+func parseJSONInt64Fraction(b []byte) (int64, error) {
+	// parseInt64Lenient and everything downstream treat s as read-only and
+	// do not retain it, so we alias b rather than copy it.
+	n, err := parseInt64Lenient(unsafe.String(unsafe.SliceData(b), len(b)))
+	if err != nil {
+		return 0, fmt.Errorf("avro json: %w", err)
+	}
+	return n, nil
 }
 
 // walkJSONEscapes decodes escapes and UTF-8 multi-byte sequences in raw string
@@ -515,16 +523,21 @@ func scanAvroJSONBytes(raw []byte) ([]byte, error) {
 	}
 	var buf []byte
 	err := walkJSONEscapes(raw, func(r rune) error {
-		if r > 255 {
-			return fmt.Errorf("avro json: \\u%04X exceeds byte range in bytes field", r)
-		}
 		buf = append(buf, byte(r))
-		return nil
+		return checkJSONByte(r)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return buf, nil
+}
+
+// checkJSONByte checks a code point of the JSON string for bytes or a fixed.
+func checkJSONByte(r rune) error {
+	if r > 255 {
+		return fmt.Errorf("avro json: \\u%04X exceeds byte range in bytes field", r)
+	}
+	return nil
 }
 
 func parseHex4(b []byte) (rune, error) {

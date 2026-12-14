@@ -62,9 +62,10 @@ func (tagLogicalTypes) opt() {}
 
 // TagLogicalTypes qualifies union branch names with their logical type,
 // "long.timestamp-millis" rather than the spec's "long", which is the
-// linkedin/goavro convention. TagLogicalTypes applies to [Schema.EncodeJSON]
-// and [Schema.Decode], and only alongside [TaggedUnions]; without
-// TaggedUnions, TagLogicalTypes does nothing.
+// linkedin/goavro convention. TagLogicalTypes applies to [Schema.EncodeJSON],
+// [Schema.Decode], [Schema.DecodeJSON], and [Schema.DecodeSingleObject], and
+// only alongside [TaggedUnions]; without TaggedUnions, TagLogicalTypes does
+// nothing.
 func TagLogicalTypes() Opt { return tagLogicalTypes{} }
 
 type skipUnknown struct{}
@@ -77,6 +78,9 @@ func (skipUnknown) opt() {}
 // [Schema.Decode], [Schema.DecodeJSON], and [Schema.DecodeSingleObject]. It is
 // decode only: encoding from a struct that does not cover the record still
 // errors, since the missing fields would go out as zero values.
+//
+// DecodeJSON still checks a field it skips, and returns an error for a value
+// that does not decode as the field's type.
 //
 // Note that an ambiguous field name (two fields at the same depth with that
 // name) still errors. Your type has fields for the name, so there is nothing
@@ -149,6 +153,11 @@ func (linkedinFloats) opt() {}
 // regardless.
 func LinkedinFloats() Opt { return linkedinFloats{} }
 
+// wireForm sets jsonDecoder.wire, for decodeJSONResolved only.
+type wireForm struct{}
+
+func (wireForm) opt() {}
+
 type optConfig struct {
 	tagged      bool
 	tagLogical  bool
@@ -156,6 +165,7 @@ type optConfig struct {
 	skipUnknown bool
 	rejectKeys  bool
 	alias       bool
+	wire        bool
 	// inDefault is above zero while the JSON encoder writes a field's
 	// default; appendAvroJSONUnion reads it. Every encode builds its own
 	// optConfig, so only that encode's goroutine writes it.
@@ -178,6 +188,8 @@ func parseOpts(opts []Opt) optConfig {
 			cfg.rejectKeys = true
 		case aliasInput:
 			cfg.alias = true
+		case wireForm:
+			cfg.wire = true
 		}
 	}
 	return cfg
@@ -264,6 +276,7 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 		scanner:    jsonScanner{data: src},
 		slab:       sl,
 		rejectKeys: cfg.rejectKeys,
+		wire:       cfg.wire,
 	}
 	// A nil pointer that v points at, and that the decode allocates before
 	// its value fails, stays nil.
@@ -308,9 +321,14 @@ func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) e
 	// by first match and rewrite branch identity whenever a later branch's
 	// value also satisfies an earlier one.
 	//
+	// wireForm keeps each logical type's binary form in the intermediate,
+	// which w.Encode writes back unchanged. A decimal decoded to a *big.Rat
+	// would be encoded again in its shortest form, and Encode rejects one
+	// past its precision, which Decode accepts.
+	//
 	// src is in the writer's shape, so RejectUnknownKeys judges its keys
 	// against the writer's records.
-	interOpts := []Opt{TaggedUnions()}
+	interOpts := []Opt{TaggedUnions(), wireForm{}}
 	if parseOpts(opts).rejectKeys {
 		interOpts = append(interOpts, RejectUnknownKeys())
 	}
