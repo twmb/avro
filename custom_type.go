@@ -123,19 +123,24 @@ type CustomType struct {
 	// has, a pointer included. Return [ErrSkipCustomType] to fall
 	// through. Any other non-nil error is fatal.
 	//
-	// When all matching decoders skip at a node, we re-decode the wire
-	// into the target faithfully (identical to a no-custom decode). A
-	// wildcard custom (empty LogicalType and AvroType) that matches leaf
-	// nodes but skips containers therefore makes decoding into a
-	// deeply-nested *typed* target (struct/slice/map) cost O(depth^2), and
-	// the same for an any that is not nil. For untrusted deeply-nested
-	// data, decode into a nil any (single-pass) or register against a
-	// specific LogicalType/AvroType.
+	// When all matching decoders skip at a node, we decode the value as if no
+	// CustomType matched, except into an any. If one that matched sets
+	// LogicalType or AvroType, an any gets the raw Avro-native value: an int64
+	// for a timestamp-millis, and not a [time.Time]. A CustomType with neither
+	// leaves an any the type we decode into it without one.
+	//
+	// We do not call Decode for a null in a union.
+	//
+	// A wildcard custom (empty LogicalType and AvroType) that matches leaf
+	// nodes but skips containers makes decoding into a deeply-nested *typed*
+	// target (struct/slice/map) cost O(depth^2), and the same for an any that
+	// is not nil. For untrusted deeply-nested data, decode into a nil any
+	// (single-pass) or register against a specific LogicalType/AvroType.
 	//
 	// If nil, we bypass the built-in logical type handler and use the
 	// base Avro type decoder directly, producing raw Avro-native values
 	// (int32, int64, etc.) rather than enriched types ([time.Time],
-	// [time.Duration], etc.).
+	// [time.Duration], etc.), whatever the target.
 	//
 	// The schema argument is shared across concurrent callback invocations;
 	// see [CustomType.Encode] for the read-only contract.
@@ -342,7 +347,7 @@ func wrapDeserWithCustomDecoders(inner deserfn, decoders []func(any, *SchemaNode
 		// Typed target: probe into a throwaway any for the chain, then re-decode
 		// faithfully into v on the all-skip fall-through.
 		var tmp any
-		savedMatches := sl.customMatches
+		savedMatches, savedItems := sl.customMatches, sl.zeroByteItems
 		rest, err := inner(src, reflect.ValueOf(&tmp).Elem(), sl)
 		if err != nil {
 			return rest, err
@@ -355,6 +360,7 @@ func wrapDeserWithCustomDecoders(inner deserfn, decoders []func(any, *SchemaNode
 		// Every decoder skipped: re-decode the original wire into the typed
 		// target. No nested custom matched, so bypass for a single pass;
 		// otherwise re-decode with customs active to reproduce the nested match.
+		sl.zeroByteItems = savedItems // the same items again
 		if sl.customMatches == savedMatches {
 			sl.bypassCustom = true
 			_, err = inner(src, v, sl)

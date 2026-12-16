@@ -25125,6 +25125,135 @@ func TestMatrix_CustomSkipNestedMatchRedecodes(t *testing.T) {
 	}
 }
 
+// What a value decodes to when every Decode skips it. A target with a Go type
+// of its own gets what a schema without the CustomType gives it. An any does
+// too under a CustomType that matches every node, and under one that sets
+// LogicalType or AvroType gets the raw value, as from a nil Decode. No Decode
+// runs for a null in a union.
+func TestMatrix_CustomSkipIntoEveryTarget(t *testing.T) {
+	at := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, c := range []struct {
+		logical, schema string
+		v               any
+		promoted        string // a writer type that the reader promotes, or ""
+	}{
+		{"timestamp-millis", `{"type":"long","logicalType":"timestamp-millis"}`, at, ""},
+		{"timestamp-micros", `{"type":"long","logicalType":"timestamp-micros"}`, time.UnixMicro(1234), "int"},
+		{"date", `{"type":"int","logicalType":"date"}`, at.Truncate(24 * time.Hour), ""},
+		{"time-millis", `{"type":"int","logicalType":"time-millis"}`, time.Hour, ""},
+		{"time-micros", `{"type":"long","logicalType":"time-micros"}`, time.Second, "int"},
+		{"decimal", `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, big.NewRat(5, 4), "string"},
+		{"big-decimal", `{"type":"bytes","logicalType":"big-decimal"}`, big.NewRat(5, 4), ""},
+		{"uuid", `{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`, [16]byte{1, 2, 3}, ""},
+		{"duration", `{"type":"fixed","name":"D","size":12,"logicalType":"duration"}`, avro.Duration{Months: 1}, ""},
+	} {
+		skips := func(ct avro.CustomType) avro.CustomType {
+			ct.Decode = func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }
+			return ct
+		}
+		kind := avro.MustParse(c.schema).Root().Type
+		plain := avro.MustParse(c.schema)
+		raw := avro.MustParse(c.schema, avro.CustomType{LogicalType: c.logical})
+		wire, js := avrotest.MustAppendEncode(t, plain, nil, c.v), avrotest.MustAppendEncodeJSON(t, plain, nil, c.v)
+		for name, ct := range map[string]avro.CustomType{"every node": {}, "LogicalType": {LogicalType: c.logical}, "AvroType": {AvroType: kind}} {
+			s := avro.MustParse(c.schema, skips(ct))
+			type decoder struct {
+				name            string
+				got, plain, raw func(any) error
+			}
+			binary := func(s *avro.Schema) func(any) error {
+				return func(v any) error { _, err := s.Decode(wire, v); return err }
+			}
+			text := func(s *avro.Schema) func(any) error { return func(v any) error { return s.DecodeJSON(js, v) } }
+			decoders := []decoder{
+				{"Decode", binary(s), binary(plain), binary(raw)},
+				{"DecodeJSON", text(s), text(plain), text(raw)},
+			}
+			if c.promoted != "" {
+				w := avro.MustParse(`"` + c.promoted + `"`)
+				resolve := func(r *avro.Schema) func(any) error {
+					res, err := avro.Resolve(w, r)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return func(v any) error { _, err := res.Decode(wire, v); return err }
+				}
+				decoders = append(decoders, decoder{"Decode of a promoted " + c.promoted, resolve(s), resolve(plain), resolve(raw)})
+			}
+			for _, d := range decoders {
+				for _, target := range []func() any{
+					func() any { return new(any) }, func() any { return new(*any) }, func() any { var p any = new(time.Duration); return &p },
+					func() any { return new(time.Time) }, func() any { return new(*time.Time) }, func() any { return new(time.Duration) }, func() any { return new(big.Rat) }, func() any { return new(avro.Duration) },
+					func() any { return new(int64) }, func() any { return new(int32) }, func() any { return new(string) }, func() any { return new([]byte) }, func() any { return new([16]byte) },
+					func() any { return new(fmt.Stringer) }, func() any { return new(*fmt.Stringer) },
+				} {
+					got, want := target(), target()
+					like := d.plain
+					if reflect.TypeOf(got) == reflect.TypeFor[*any]() && *got.(*any) == nil || reflect.TypeOf(got) == reflect.TypeFor[**any]() {
+						if name != "every node" {
+							like = d.raw
+						}
+					}
+					gerr, werr := d.got(got), like(want)
+					if (gerr == nil) != (werr == nil) || gerr == nil && !reflect.DeepEqual(got, want) {
+						t.Errorf("%s of a %s into a %T, skipped by %s: got %v, %v, want %v, %v", d.name, c.logical, got, name,
+							reflect.Indirect(reflect.ValueOf(got)), gerr, reflect.Indirect(reflect.ValueOf(want)), werr)
+					}
+				}
+			}
+		}
+	}
+
+	// Fields, items, and values, through the struct decoders.
+	const tm = `{"type":"long","logicalType":"time-micros"}`
+	s := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":`+tm+`},{"name":"p","type":["null",`+tm+`]},{"name":"l","type":{"type":"array","items":`+tm+`}},{"name":"m","type":{"type":"map","values":`+tm+`}},{"name":"a","type":`+tm+`}]}`,
+		avro.CustomType{LogicalType: "time-micros", Decode: func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }})
+	hour := time.Hour
+	in := map[string]any{"d": hour, "p": hour, "l": []any{hour}, "m": map[string]any{"k": hour}, "a": hour}
+	type R struct {
+		D time.Duration            `avro:"d"`
+		P *time.Duration           `avro:"p"`
+		L []time.Duration          `avro:"l"`
+		M map[string]time.Duration `avro:"m"`
+		A any                      `avro:"a"`
+	}
+	want := R{hour, &hour, []time.Duration{hour}, map[string]time.Duration{"k": hour}, hour.Microseconds()}
+	var fromBinary, fromJSON R
+	avrotest.MustDecode(t, s, avrotest.MustAppendEncode(t, s, nil, in), &fromBinary)
+	avrotest.MustDecodeJSON(t, s, avrotest.MustAppendEncodeJSON(t, s, nil, in), &fromJSON)
+	if !reflect.DeepEqual(fromBinary, want) || !reflect.DeepEqual(fromJSON, want) {
+		t.Errorf("a struct whose fields a Decode skips: got %+v and %+v, want %+v", fromBinary, fromJSON, want)
+	}
+
+	for _, schema := range []string{`["null"]`, `["null","int"]`, `["int","null"]`, `["null","int","string"]`, `[{"type":"map","values":"int"},"null","int"]`} {
+		for name, ct := range map[string]avro.CustomType{"every node": {}, "AvroType null": {AvroType: "null"}} {
+			calls := 0
+			ct.Decode = func(any, *avro.SchemaNode) (any, error) { calls++; return nil, avro.ErrSkipCustomType }
+			s := avro.MustParse(schema, ct)
+			res, err := avro.Resolve(avro.MustParse(`["null","string","int",{"type":"map","values":"int"}]`), avro.MustParse(`["string","null","int",{"type":"map","values":"int"}]`, ct))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v any
+			avrotest.MustDecode(t, s, avrotest.MustAppendEncode(t, s, nil, nil), &v)
+			avrotest.MustDecodeJSON(t, s, []byte("null"), &v)
+			if _, err := res.Decode([]byte{0}, &v); err != nil {
+				t.Fatal(err)
+			}
+			// From a writer that is no union.
+			if res, err = avro.Resolve(avro.MustParse(`"null"`), s); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := res.Decode(nil, &v); err != nil {
+				t.Fatal(err)
+			}
+			if calls != 0 || v != nil {
+				t.Errorf("a null in %s called the Decode of %s %d times, and gave %v", schema, name, calls, v)
+			}
+		}
+	}
+}
+
 // TestMatrix_CustomSkipDecodeReusesTarget pins that a wildcard all-skip custom
 // decode reuses a pre-populated target identically to a no-custom decode. A
 // non-nil typed map, and an interface already wrapping a map[string]any, retain

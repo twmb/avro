@@ -4102,6 +4102,9 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		return append(wire, 0)
 	}
 	nestedNulls := MustParse(`{"type":"array","items":{"type":"array","items":"null"}}`)
+	skipArrays := CustomType{AvroType: "array", Decode: func(any, *SchemaNode) (any, error) { return nil, ErrSkipCustomType }}
+	skips := MustParse(nestedNulls.String(), skipArrays)
+	skipsAround := MustParse(nestedNulls.String(), skipArrays, CustomType{AvroType: "null", Decode: func(any, *SchemaNode) (any, error) { return 1, nil }})
 	inRecord := func(typ string) *Schema {
 		return MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + `}]}`)
 	}
@@ -4120,6 +4123,16 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			return err
 		},
 		"skipped": func(b []byte) error { var v any; _, err := skipped.Decode(b, &v); return err },
+		// A typed target under a Decode that skips reads the bytes twice, and
+		// the items count once.
+		"typed, under a CustomType that skips": func(b []byte) error {
+			_, err := skips.Decode(b, new([][]any))
+			return err
+		},
+		"typed, under a CustomType that skips around one that does not": func(b []byte) error {
+			_, err := skipsAround.Decode(b, new([][]any))
+			return err
+		},
 		"SkipUnknown": func(b []byte) error {
 			_, err := inRecord(nestedNulls.String()).Decode(b, new(struct{}), SkipUnknown())
 			return err
@@ -4128,6 +4141,19 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		wantAccept(t, "Decode/array<array<null>>/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode / maxZeroByteItems)) })
 		wantReject(t, "Decode/array<array<null>>-over-the-cap/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode/maxZeroByteItems + 1)) })
 	}
+
+	// DecodeJSON reads such items only from a default, which each record of the
+	// text fills again.
+	filled := MustParse(`{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":"null"},"default":[null`+strings.Repeat(",null", maxZeroByteItems-1)+`]}]}}`, skipArrays)
+	decodeFilled := func(records int) func() error {
+		return func() error {
+			return filled.DecodeJSON([]byte(`[{}`+strings.Repeat(",{}", records-1)+`]`), new([]struct {
+				F []any `avro:"f"`
+			}))
+		}
+	}
+	wantAccept(t, "DecodeJSON/defaults-of-nulls", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems))
+	wantReject(t, "DecodeJSON/defaults-of-nulls-over-the-cap", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems+1))
 
 	// Encode holds an array of zero-byte items to the same cap, and must
 	// reject an over-cap array before it encodes any item. A slice of a

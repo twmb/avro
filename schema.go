@@ -1663,6 +1663,67 @@ func (b *builder) hasMatchingCustomType(kind, logical string) bool {
 	return b.hasMatchingCustomTypeCond(kind, logical, false)
 }
 
+// logicalDeser returns the decoder of a node whose plain decoder is raw and
+// whose logical type's is builtin. Where a CustomType replaces the logical
+// type, we decode raw. Where one that does has a Decode, this is what its
+// wrapper decodes a value with that every Decode skips, and a target with a Go
+// type of its own then gets the built-in decoding: the raw value is the same
+// there, is an error, or for a time.Duration is a number of the wrong unit.
+func (b *builder) logicalDeser(kind, logical string, raw, builtin deserfn) deserfn {
+	switch {
+	case !b.hasMatchingCustomType(kind, logical):
+		return builtin
+	case slices.ContainsFunc(b.customTypes, func(ct CustomType) bool { return ct.Decode != nil && ct.matches(kind, logical) }):
+		return rawIntoAny(raw, builtin)
+	}
+	return raw
+}
+
+func rawIntoAny(raw, builtin deserfn) deserfn {
+	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+		if intoAny(v) {
+			return raw(src, v, sl)
+		}
+		return builtin(src, v, sl)
+	}
+}
+
+// unionBranchDeser returns the decoder of a union's branch. A null in a union
+// is no value for a CustomType, so a null branch never has one's decoder.
+func unionBranchDeser(branch *schemaNode, deser deserfn) deserfn {
+	if branch != nil && branch.kind == "null" {
+		return deserNull
+	}
+	return deser
+}
+
+// intoAny reports whether a decode into v ends at an any, through any pointers,
+// rather than at a Go type of its own or an interface with methods.
+func intoAny(v reflect.Value) bool {
+	for range maxIndirectDepth {
+		switch v.Kind() {
+		case reflect.Interface:
+			p := v.Elem()
+			if p.Kind() != reflect.Pointer || p.IsNil() {
+				return v.NumMethod() == 0
+			}
+			v = p
+		case reflect.Pointer:
+			if v.IsNil() {
+				t := v.Type().Elem()
+				for t.Kind() == reflect.Pointer {
+					t = t.Elem()
+				}
+				return t.Kind() == reflect.Interface && t.NumMethod() == 0
+			}
+			v = v.Elem()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // hasMatchingCustomTypeWithEncode reports whether any matching CustomType
 // has a non-nil Encode callback. We gate suppression of the built-in logical
 // encoder on it. Per [CustomType.Encode], an Encode==nil CustomType leaves
@@ -2221,7 +2282,7 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 
 		b.canon.union = append(b.canon.union, u.canon)
 		ser.fns = append(ser.fns, u.ser)
-		deser.fns = append(deser.fns, u.deser)
+		deser.fns = append(deser.fns, unionBranchDeser(u.node, u.deser))
 
 		// Branch names for TaggedUnions wrapping.
 		// u.node may be nil for forward-referenced types; use the
@@ -2744,11 +2805,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		} else {
 			b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
 		}
-		if b.hasMatchingCustomType(o.Type, o.Logical) {
-			b.deser = deserPrimitive[o.Type]
-		} else {
-			b.deser = (&deserBytesDecimal{scale: scale}).deser
-		}
+		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBytesDecimal{scale: scale}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
@@ -2769,11 +2826,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		} else {
 			b.ser = (&serBigDecimal{}).ser
 		}
-		if b.hasMatchingCustomType(o.Type, o.Logical) {
-			b.deser = deserPrimitive[o.Type]
-		} else {
-			b.deser = (&deserBigDecimal{}).deser
-		}
+		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBigDecimal{}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
@@ -2799,10 +2852,8 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 	if logSer := logicalSers[o.Logical]; logSer != nil && logicalUnderlyingAcceptsObject(o) {
 		b.ser = logSer
 	}
-	if !b.hasMatchingCustomType(o.Type, o.Logical) && logicalUnderlyingAcceptsObject(o) {
-		if logDeser := logicalDesers[o.Logical]; logDeser != nil {
-			b.deser = logDeser
-		}
+	if logDeser := logicalDesers[o.Logical]; logDeser != nil && logicalUnderlyingAcceptsObject(o) {
+		b.deser = b.logicalDeser(o.Type, o.Logical, b.deser, logDeser)
 	}
 	b.canon = aschema{primitive: o.Type}
 	b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -3303,7 +3354,6 @@ func (b *builder) buildFixed(o *aobject) error {
 	// built-in decoder. One gate for both would route a Decode-only
 	// CustomType onto raw serSize, which cannot accept *big.Rat.
 	hasEnc := b.hasMatchingCustomTypeWithEncode("fixed", o.Logical)
-	hasAny := b.hasMatchingCustomType("fixed", o.Logical)
 	switch o.Logical {
 	case "duration":
 		// serDuration always emits 12 bytes, and the CustomType
@@ -3319,13 +3369,10 @@ func (b *builder) buildFixed(o *aobject) error {
 		// size-12 fixed. Mirror the ser gate: a wrong-size duration (which
 		// validateLogical soft-drops and a CustomType can resurrect) keeps
 		// the raw deserFixed{size}, matching the plain fixed and the kind/
-		// size-checked JSON decode. hasAny suppresses for a matching custom;
-		// !logicalUnderlyingAccept covers a resurrection whose custom AvroType
-		// names a different kind (so it does not match for suppression).
-		if hasAny || !logicalUnderlyingAccept["duration"](o) {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = deserDuration
+		// size-checked JSON decode.
+		b.deser = (&deserFixed{size}).deser
+		if logicalUnderlyingAccept["duration"](o) {
+			b.deser = b.logicalDeser("fixed", o.Logical, b.deser, deserDuration)
 		}
 	case "decimal":
 		scale := 0
@@ -3337,11 +3384,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		} else {
 			b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
 		}
-		if hasAny {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = (&deserFixedDecimal{size: size, scale: scale}).deser
-		}
+		b.deser = b.logicalDeser("fixed", o.Logical, (&deserFixed{size}).deser, (&deserFixedDecimal{size: size, scale: scale}).deser)
 	case "uuid":
 		// serFixedUUIDReflect always emits 16 bytes, so it is only correct for
 		// a size-16 fixed. validateLogical soft-drops a uuid on a wrong
@@ -3356,12 +3399,10 @@ func (b *builder) buildFixed(o *aobject) error {
 			b.ser = serFixedUUIDReflect
 		}
 		// deserFixedUUIDReflect always reads 16 bytes; mirror the ser gate so a
-		// wrong-size resurrected uuid keeps the raw deserFixed{size} (see the
-		// duration case for the hasAny / !logicalUnderlyingAccept split).
-		if hasAny || !logicalUnderlyingAccept["uuid"](o) {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = deserFixedUUIDReflect
+		// wrong-size resurrected uuid keeps the raw deserFixed{size}.
+		b.deser = (&deserFixed{size}).deser
+		if logicalUnderlyingAccept["uuid"](o) {
+			b.deser = b.logicalDeser("fixed", o.Logical, b.deser, deserFixedUUIDReflect)
 		}
 	default:
 		b.ser = (&serSize{size}).ser

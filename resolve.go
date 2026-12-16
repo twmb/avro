@@ -266,13 +266,15 @@ func doResolve(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode
 		// The bare promotion deser drops the reader's logical type, so a
 		// writer int against a reader long with timestamp-millis would give
 		// int64 instead of time.Time; Java applies the conversion after the
-		// widening the same way. A CustomType that suppresses the reader's
-		// built-in logical decoder must keep suppressing through promotion,
-		// so the custom decoder sees the raw value on a promoted wire as on a
-		// direct one.
+		// widening the same way. A CustomType that replaces the reader's
+		// logical type replaces it on a promoted wire as on a direct one; see
+		// builder.logicalDeser.
 		if pdLogical := promotionDeserForLogical(w.kind, r); pdLogical != nil {
-			if cw := ctx.custom[r]; cw == nil || !cw.suppressLogical {
+			switch cw := ctx.custom[r]; {
+			case cw == nil || !cw.suppressLogical:
 				deser = pdLogical
+			case len(cw.decoders) > 0:
+				deser = rawIntoAny(deser, pdLogical)
 			}
 		}
 		nd := &schemaNode{
@@ -831,7 +833,7 @@ func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 	// may own the logical spelling.
 	bn, _ := unionBranchNames(rb)
 	wrap := &deserUnion{branchNames: []string{bn}, logicalNames: []string{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
-	inner := resolved.deser
+	inner := unionBranchDeser(rb, resolved.deser)
 	deser := func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 		return wrap.branch(src, v, sl, 0, inner)
 	}
@@ -871,7 +873,7 @@ func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*sc
 		if err != nil {
 			return nil, err
 		}
-		branchDesers[i] = resolved.deser
+		branchDesers[i] = unionBranchDeser(rb, resolved.deser)
 		// Tag name comes from the reader branch, what the consumer's schema
 		// declares, not the writer's. Otherwise a promoted int-to-long branch
 		// decoded with TaggedUnions would emit {"int": ...} against a reader

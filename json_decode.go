@@ -326,7 +326,7 @@ func wrapDecodeJSONWithCustomDecoders(decoders []func(any, *SchemaNode) (any, er
 	return func(ctx *jsonDecoder, v reflect.Value, node *schemaNode) error {
 		// A no-match ancestor is re-decoding the subtree without customs.
 		if ctx.slab.bypassCustom {
-			ctx.suppressLogical = suppressLogical
+			ctx.suppressLogical = suppressLogical && (len(decoders) == 0 || intoAny(v))
 			return ctx.decodeKind(v, node)
 		}
 		if len(decoders) == 0 {
@@ -359,7 +359,7 @@ func wrapDecodeJSONWithCustomDecoders(decoders []func(any, *SchemaNode) (any, er
 		var tmp any
 		tmpV := reflect.ValueOf(&tmp).Elem()
 		savedPos := ctx.scanner.pos
-		savedMatches := ctx.slab.customMatches
+		savedMatches, savedItems := ctx.slab.customMatches, ctx.slab.zeroByteItems
 		ctx.suppressLogical = suppressLogical
 		if err := ctx.decodeKind(tmpV, node); err != nil {
 			return err
@@ -372,7 +372,8 @@ func wrapDecodeJSONWithCustomDecoders(decoders []func(any, *SchemaNode) (any, er
 		// for the re-decode, otherwise we re-decode with them active to
 		// reproduce the nested match.
 		ctx.scanner.pos = savedPos
-		ctx.suppressLogical = suppressLogical
+		ctx.slab.zeroByteItems = savedItems                 // the same items again
+		ctx.suppressLogical = suppressLogical && intoAny(v) // as rawIntoAny does
 		if ctx.slab.customMatches == savedMatches {
 			ctx.slab.bypassCustom = true
 			err := ctx.decodeKind(v, node)
