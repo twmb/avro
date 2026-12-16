@@ -1061,7 +1061,7 @@ func appendAvroJSONNativeArray(buf []byte, v reflect.Value, kind string, cfg *op
 // for a nil defaultVal, otherwise recursive appendAvroJSON, so encoder
 // options apply to defaults too. It errors when the field has no default.
 // The recursion passes a nil custom map, bypassing CustomType.Encode as the
-// binary encodeDefault does, since defaults are already Avro-native. It
+// binary encodeDefaultDepth does, since defaults are already Avro-native. It
 // also marks the encode as inside a default, so a union at any depth of the
 // default picks its branch as appendJSONDefaultUnion does.
 func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) ([]byte, error) {
@@ -1079,8 +1079,8 @@ func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) 
 		}
 		return append(buf, "null"...), nil
 	}
-	// Binary's encodeDefault takes no custom parameter for the same reason;
-	// matching that keeps Encode/EncodeJSON parity for default-fill.
+	// Binary's encodeDefaultDepth takes no custom parameter for the same
+	// reason; matching that keeps Encode/EncodeJSON parity for default-fill.
 	cfg.inDefault++
 	buf, err := appendAvroJSON(buf, reflect.ValueOf(f.defaultVal), f.node, cfg, nil, depth+1)
 	cfg.inDefault--

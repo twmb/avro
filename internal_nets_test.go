@@ -4092,6 +4092,43 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		return err
 	})
 
+	// Arrays of such arrays, each under that cap: two bytes claim 4,096 nulls,
+	// so the items of one value have a cap together, on every way to read them.
+	nested := func(arrays int) []byte {
+		wire := appendVarlong(nil, int64(arrays))
+		for range arrays {
+			wire = append(appendVarlong(wire, maxZeroByteItems), 0)
+		}
+		return append(wire, 0)
+	}
+	nestedNulls := MustParse(`{"type":"array","items":{"type":"array","items":"null"}}`)
+	inRecord := func(typ string) *Schema {
+		return MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + `}]}`)
+	}
+	skipped, err := Resolve(inRecord(nestedNulls.String()), MustParse(`{"type":"record","name":"R","fields":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, decode := range map[string]func([]byte) error{
+		"any":   func(b []byte) error { var v any; _, err := nestedNulls.Decode(b, &v); return err },
+		"typed": func(b []byte) error { var v [][]struct{}; _, err := nestedNulls.Decode(b, &v); return err },
+		"struct": func(b []byte) error {
+			var v struct {
+				F [][]*int `avro:"f"`
+			}
+			_, err := inRecord(nestedNulls.String()).Decode(b, &v)
+			return err
+		},
+		"skipped": func(b []byte) error { var v any; _, err := skipped.Decode(b, &v); return err },
+		"SkipUnknown": func(b []byte) error {
+			_, err := inRecord(nestedNulls.String()).Decode(b, new(struct{}), SkipUnknown())
+			return err
+		},
+	} {
+		wantAccept(t, "Decode/array<array<null>>/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode / maxZeroByteItems)) })
+		wantReject(t, "Decode/array<array<null>>-over-the-cap/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode/maxZeroByteItems + 1)) })
+	}
+
 	// Encode holds an array of zero-byte items to the same cap, and must
 	// reject an over-cap array before it encodes any item. A slice of a
 	// zero-size Go type uses no memory at any length, so hugeZero items cost
@@ -4980,6 +5017,65 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 		_, err := c.Parse(wide.String(), noMatch)
 		return err
 	})
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// C13: defaults that encode to far more than their text.
+//////////////////////////////////////////////////////////////////////////////
+
+// A default of {} takes every field from its own default, so a schema's text
+// says nothing about how much its defaults encode to. maxDefaultWork bounds
+// the bytes, and the values of no bytes, of one parse's defaults together.
+func TestDoSBattery_C13_DefaultExpansion(t *testing.T) {
+	// Each record has two fields of the one before it.
+	doubling := func(n int, leaf string) string {
+		s := `{"type":"record","name":"R0","fields":[` + leaf + `]}`
+		for i := 1; i <= n; i++ {
+			s = fmt.Sprintf(`{"type":"record","name":"R%d","fields":[{"name":"a","type":%s,"default":{}},{"name":"b","type":"R%d","default":{}}]}`, i, s, i-1)
+		}
+		return s
+	}
+	for name, leaf := range map[string]string{
+		"int":    `{"name":"x","type":"int","default":0}`,
+		"null":   `{"name":"x","type":"null","default":null}`,
+		"string": `{"name":"x","type":"string","default":"` + strings.Repeat("s", 1000) + `"}`,
+	} {
+		wantAccept(t, "Parse/doubling-defaults/"+name, func() error { _, err := Parse(doubling(11, leaf)); return err })
+		wantReject(t, "Parse/doubling-defaults-40/"+name, func() error { _, err := Parse(doubling(40, leaf)); return err })
+	}
+	items := func(n int) string {
+		fields := make([]string, n)
+		for i := range fields {
+			fields[i] = fmt.Sprintf(`{"name":"f%d","type":"int","default":0}`, i)
+		}
+		return `{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"array","items":{"type":"record","name":"W","fields":[` + strings.Join(fields, ",") + `]}},"default":[{}` + strings.Repeat(`,{}`, n-1) + `]}]}`
+	}
+	wantAccept(t, "Parse/items-of-a-wide-record", func() error { _, err := Parse(items(1000)); return err })
+	wantReject(t, "Parse/items-of-a-wider-record", func() error { _, err := Parse(items(40_000)); return err })
+
+	// What a default is checked against, for each of n items.
+	checked := func(n int, typ func(list func(format string) string) string, item string) string {
+		return `{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"array","items":` + typ(func(format string) string {
+			all := make([]string, n)
+			for i := range all {
+				all[i] = fmt.Sprintf(format, i)
+			}
+			return strings.Join(all, ",")
+		}) + `},"default":[` + item + strings.Repeat(","+item, n-1) + `]}]}`
+	}
+	union := func(list func(string) string) string {
+		return `[` + list(`{"type":"record","name":"U%d","fields":[{"name":"x","type":"int"}]}`) + `,"string"]`
+	}
+	enum := func(list func(string) string) string {
+		return `{"type":"enum","name":"E","symbols":[` + list(`"s%d"`) + `,"last"]}`
+	}
+	wantAccept(t, "Parse/items-of-a-wide-union", func() error { _, err := Parse(checked(2000, union, `"s"`)); return err })
+	var stepsErr error
+	wantReject(t, "Parse/items-of-a-wider-union", func() error { _, stepsErr = Parse(checked(16_000, union, `"s"`)); return stepsErr })
+	if stepsErr != nil && !strings.Contains(stepsErr.Error(), "steps") {
+		t.Errorf("the error of too many steps says the default is wrong: %v", stepsErr)
+	}
+	wantAccept(t, "Parse/items-of-a-wide-enum", func() error { _, err := Parse(checked(100_000, enum, `"last"`)); return err })
 }
 
 //////////////////////////////////////////////////////////////////////////////

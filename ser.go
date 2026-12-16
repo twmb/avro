@@ -101,10 +101,10 @@ func (s *serUnion) tryUnwrapTagged(v reflect.Value) (int, reflect.Value, bool) {
 }
 
 // ser encodes a union value. We try a tagged union map first. If that fails, or
-// v is not a tagged map, we dispatch on the value's canonical Avro name
-// (Java/fastavro/hamba parity; see unionTags.byKind). With no name match we
-// try every branch in order, which keeps the documented whole-number-float and
-// json.Number-into-int promotions.
+// v is not a tagged map, we try the branches that v's Go type is for, as Java,
+// fastavro, and hamba do; see unionTags.prefer. If v's type is for none, or none
+// takes v, we try every branch in order, which keeps the documented
+// whole-number-float and json.Number-into-int promotions.
 func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
@@ -534,8 +534,8 @@ func jsonNumberToFloat(v reflect.Value, bitSize int) (reflect.Value, bool, error
 // parseJSONNumberAsFloat is the shared json.Number to float64 pipeline: gate
 // through isJSONNumber, then parse through parseFloatAcceptOverflow. Every
 // site turning a JSON number string into a float64 uses it. bitSize is 32 for
-// a "float" schema, avoiding a double rounding. Input routes through truncForError so a hostile literal cannot
-// produce a huge error string.
+// a "float" schema, avoiding a double rounding. Input routes through
+// truncForError so a hostile literal cannot produce a huge error string.
 func parseJSONNumberAsFloat(s string, bitSize int) (float64, error) {
 	if !isJSONNumber(s) {
 		return 0, fmt.Errorf("invalid JSON number %q", truncForError(s))
@@ -1056,6 +1056,16 @@ func (f *serRecordField) appendDefault(dst []byte, depth int) ([]byte, error) {
 		return nil, errTooDeep
 	}
 	return append(dst, f.defaultBytes...), nil
+}
+
+// readDefault returns the bytes that a decoder fills the field from. A decoder
+// takes a default that we cannot write, unless the default has no end, and so
+// no bytes.
+func (f *serRecordField) readDefault() ([]byte, error) {
+	if f.defaultErr == errTooDeep {
+		return nil, errTooDeep
+	}
+	return f.defaultBytes, nil
 }
 
 // fillTooDeep reports whether a value that nests nest levels, written for a

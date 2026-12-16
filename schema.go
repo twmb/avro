@@ -255,7 +255,6 @@ func MustParse(schema string, opts ...SchemaOpt) *Schema {
 func Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	b := &builder{
 		named:      make(map[string]*namedType),
-		building:   make(map[*schemaNode]struct{}),
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
 		minBytes:   newMinBytesWalk(),
@@ -1019,12 +1018,11 @@ type builder struct {
 	ser   serfn
 	deser deserfn
 
-	named    map[string]*namedType
-	building map[*schemaNode]struct{} // record/error nodes whose field loop is in progress (shared across nest, like named)
-	// sites has, for a record in building, the copies siteNodeWith made of it
-	// for references inside its own fields. buildRecord copies the record
-	// into them again once its fields are done. Shared across nest, like
-	// building.
+	named map[string]*namedType
+	// sites has, for a record whose fields are being built, the copies that
+	// siteNodeWith made of it for references inside its own fields.
+	// buildRecord copies the record into them again once its fields are done.
+	// Shared across nest, like named.
 	sites        map[*schemaNode][]*schemaNode
 	definedNamed []*namedType // named types defined by this parse (vs inherited); stamped custom-affected at finalize
 	// definedSet is the membership form of this-parse definitions. Unlike
@@ -1116,7 +1114,6 @@ func (b *builder) validFullnameErr(s string) error {
 func (b *builder) nest() *builder {
 	return &builder{
 		named:           b.named,
-		building:        b.building,
 		sites:           b.sites,
 		checkName:       b.checkName,
 		customTypes:     b.customTypes,
@@ -1457,7 +1454,7 @@ func (b *builder) finalize() error {
 	}
 	// Phase 1: wire every forward-referenced record-field node. We defer
 	// default encoding to phase 2 below so it runs only after every field
-	// and container child node is wired: encodeDefault recurses into a
+	// and container child node is wired: encodeDefaultDepth recurses into a
 	// field's child nodes, and a not-yet-wired child would nil-panic.
 	for _, m := range b.fieldFixups {
 		resolved, nt := b.resolveNamedRef(m.name, m.parentName)
@@ -1502,20 +1499,22 @@ func (b *builder) finalize() error {
 	for _, m := range b.minFixups {
 		m.set(mbw.minBytesOf(m.node))
 	}
-	// Phase 2: field defaults, in two passes. encodeDefault fills an absent
-	// nested record field from its resolved f.defaultVal, so we resolve every
-	// field's default before encoding any default's bytes.
+	// Phase 2: field defaults, in two passes. encodeDefaultDepth fills an
+	// absent nested record field from its resolved f.defaultVal, so we resolve
+	// every field's default before encoding any default's bytes.
+	var r defaultResolver
 	for _, m := range b.defaultFixups {
 		f := &m.nd.fields[m.idx]
-		val, err := resolveDefault(m.val, f.node)
+		val, err := r.resolveDefault(m.val, f.node)
 		if err != nil {
 			return fmt.Errorf("record field %q: invalid default: %v", truncForError(f.name), err)
 		}
 		f.defaultVal = val
 	}
+	room := maxDefaultWork
 	for _, m := range b.defaultFixups {
 		f, srf := &m.nd.fields[m.idx], &m.nd.serRecord.fields[m.idx]
-		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node)
+		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node, &room)
 		if err != nil {
 			return fmt.Errorf("record field %q: encoding default: %v", truncForError(f.name), err)
 		}
@@ -1529,7 +1528,8 @@ func (b *builder) finalize() error {
 		// reach the wire. The verdict comes from inside the walk, where each
 		// leaf asked the same predicate its serializer asks; asking here
 		// instead would answer for the field's kind and miss every cap nested
-		// inside a container.
+		// inside a container. A default that no bytes are for is one too; see
+		// encodeDefaultCharged.
 		srf.defaultErr = deferred
 	}
 	// We stamp each named type this parse defined as custom-affected iff a
@@ -1790,11 +1790,9 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	site.decodeJSON = fn
 	b.custom[&site] = w
 	// A record that is still being built has only the fields declared so
-	// far, so the copy counts as building, and a default through it waits
-	// for finalize. buildRecord copies the record into it again when the
-	// fields are done.
-	if _, ok := b.building[node]; ok {
-		b.building[&site] = struct{}{}
+	// far. buildRecord copies the record into the copy again when the fields
+	// are done, and until then minBytes answers for both alike.
+	if b.minBytes.path[node] {
 		b.minBytes.path[&site] = true
 		b.sites[node] = append(b.sites[node], &site)
 	}
@@ -2787,17 +2785,6 @@ func (b *builder) buildRecord(o *aobject) error {
 	b.registerNamed(o.Name, &namedType{node: nd})
 	b.node = nd
 
-	// We mark this record as under construction. A field default whose
-	// type subtree references this record must defer its default-encode
-	// to finalize: encodeDefault recurses into the referenced record's
-	// fields, and nd.fields holds only the fields declared so far. The set
-	// is shared through nest so a nested record sees it.
-	if b.building == nil {
-		b.building = make(map[*schemaNode]struct{})
-		b.sites = make(map[*schemaNode][]*schemaNode)
-	}
-	b.building[nd] = struct{}{}
-	defer delete(b.building, nd)
 	// An array inside this record can ask for the record's minimum while the
 	// record has only some of its fields. The record costs at least that
 	// array's one byte, which is what minBytes answers for a node on its path,
@@ -2876,7 +2863,6 @@ func (b *builder) buildRecord(o *aobject) error {
 		if len(of.Default) > 0 {
 			// The default can fill a nested record from fields that this parse
 			// has not read yet, so finalize resolves and encodes it.
-			drf.hasDefault = true
 			fn.hasDefault = true
 			b.defaultFixups = append(b.defaultFixups, defaultFixup{nd, fieldIdx, unmarshalDefault(of.Default)})
 		} else if bf.canon.isNullableUnion() {
@@ -2884,7 +2870,6 @@ func (b *builder) buildRecord(o *aobject) error {
 			// implicitly defaults to null when no explicit default is given.
 			// fn.defaultVal stays nil: the JSON encoder treats a nil
 			// default as the null encoding.
-			drf.hasDefault = true
 			fn.hasDefault = true
 			sr.fields[fieldIdx].defaultBytes = []byte{0} // varint 0 = null branch
 			sr.fields[fieldIdx].defaultNest = 1          // the union
@@ -2920,7 +2905,6 @@ func (b *builder) buildRecord(o *aobject) error {
 		fn := site.decodeJSON
 		*site = *nd
 		site.decodeJSON = fn
-		delete(b.building, site)
 		delete(b.minBytes.path, site)
 	}
 	delete(b.sites, nd)
@@ -3704,10 +3688,10 @@ func validateAvroByteString(s, fieldType string) error {
 // defaultObjectShape asserts val is a non-null JSON object for an Avro record
 // or map default, returning the canonical "expected object for <kind> default"
 // error. Shared by the parse-time validator (resolveDefault) and the wire
-// encoder (encodeDefault, resolve.go), two cross-path sites for one shape
+// encoder (encodeDefaultDepth, resolve.go), two cross-path sites for one shape
 // rule, so the error you see cannot drift between them. Only the shape
 // assertion is shared; each caller keeps its own post-assertion work
-// (resolveDefault resolves the fields, encodeDefault emits wire bytes).
+// (resolveDefault resolves the fields, encodeDefaultDepth emits wire bytes).
 func defaultObjectShape(val any, kind string) (map[string]any, error) {
 	if val == nil {
 		return nil, fmt.Errorf("expected object for %s default, got null", kind)
@@ -3759,17 +3743,25 @@ func pickedBranch(val any, union *schemaNode) (int, any, error) {
 // Per Avro 1.12 a default may match any branch of a union, not only the first
 // (AVRO-3649), and the first that accepts it wins. We choose here and nowhere
 // else, so the wire, the JSON, and Root all have the same branch.
-func resolveDefault(val any, node *schemaNode) (any, error) {
-	var r defaultResolver
-	return r.resolve(val, node, false)
+func (r *defaultResolver) resolveDefault(val any, node *schemaNode) (any, error) {
+	val, err := r.resolve(val, node, false)
+	if r.steps > maxDefaultWork {
+		return nil, errDefaultSteps // whatever a union made of it
+	}
+	return val, err
 }
 
-// defaultResolver is the state of one resolveDefault. unions counts the unions
+// defaultResolver resolves the defaults of one parse. unions counts the unions
 // around the walk. Inside two, each branch of the outer one walks the same
 // values again, so done keeps what an array or object there gave for a schema.
+//
+// steps counts each schema that a value is tried against, and each field of a
+// record that is. Each item of an array meets every branch of a union, or every
+// field of a record, so a MiB of schema can need billions.
 type defaultResolver struct {
 	unions int
 	done   map[defaultSite]resolvedDefault
+	steps  int
 }
 
 type defaultSite struct {
@@ -3797,6 +3789,9 @@ func (r *defaultResolver) errorf(format string, args ...any) error {
 // resolve resolves val at node. inUnion reports whether node is a branch of a
 // union, where a string is never a number.
 func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any, error) {
+	if r.steps++; r.steps > maxDefaultWork {
+		return nil, errDefaultSteps
+	}
 	switch node.kind {
 	case "null":
 		if val != nil {
@@ -3856,12 +3851,18 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		// non-member field default; we fail at parse because it can never
 		// encode, and so a union-default selection can skip to a later
 		// branch.
-		if !slices.Contains(node.symbols, sym) {
+		if _, ok := node.symbolIndex(sym); !ok {
 			return nil, r.errorf("enum default %q is not a member of symbols", truncForError(sym))
 		}
 	case "union":
 		return r.union(val, node)
 	case "record", "array", "map":
+		// Most branches of a wide union end here, so they build no error.
+		_, array := val.([]any)
+		_, object := val.(map[string]any)
+		if r.unions > 0 && (node.kind == "array" && !array || node.kind != "array" && !object) {
+			return nil, errDefaultBranch
+		}
 		var at defaultSite
 		if v := reflect.ValueOf(val); r.unions > 1 && (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) {
 			at = defaultSite{v.Pointer(), v.Len(), node}
@@ -3935,6 +3936,7 @@ func (r *defaultResolver) container(val any, node *schemaNode) (any, error) {
 		}
 		return out, nil
 	}
+	r.steps += len(node.fields)
 	for _, f := range node.fields {
 		if _, exists := m[f.name]; !exists && !f.hasDefault {
 			return nil, r.errorf("record default missing field %q with no default", truncForError(f.name))

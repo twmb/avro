@@ -11768,7 +11768,7 @@ var budgetedWalks = []budgetedWalk{
 	{fn: "resolve", file: "schema.go", class: valueTree,
 		factors:       "default value nodes x the union branches and schema nodes that take each",
 		binds:         "the walk follows the concrete default VALUE (a finite JSON tree), and inside a union `done` keeps the answer for each (value, schema) pair, so nested unions do not multiply",
-		reachingPaths: "one: one defaultResolver per field default at parse"},
+		reachingPaths: "one: one defaultResolver per parse"},
 	{fn: "metadataDefault", file: "schema_node.go", class: valueTree,
 		factors:       "default value nodes",
 		binds:         "value-guided recursion over the concrete default the parse already validated; a union takes the branch that the parse recorded",

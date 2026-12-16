@@ -6240,7 +6240,7 @@ func TestEncodeDefaultErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := mustParse(t, tt.schema)
-			_, err := encodeDefault(nil, tt.val, s.node)
+			_, err := encodeDefaultDepth(nil, tt.val, s.node, 0, nil, false)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -6251,7 +6251,7 @@ func TestEncodeDefaultErrors(t *testing.T) {
 func TestEncodeDefaultUnsupportedType(t *testing.T) {
 	// Unknown node kind.
 	node := &schemaNode{kind: "unknown_kind"}
-	_, err := encodeDefault(nil, nil, node)
+	_, err := encodeDefaultDepth(nil, nil, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for unsupported type")
 	}
@@ -6259,7 +6259,7 @@ func TestEncodeDefaultUnsupportedType(t *testing.T) {
 
 func TestEncodeDefaultEmptyUnion(t *testing.T) {
 	node := &schemaNode{kind: "union", branches: nil}
-	_, err := encodeDefault(nil, nil, node)
+	_, err := encodeDefaultDepth(nil, nil, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for empty union")
 	}
@@ -6364,7 +6364,7 @@ func TestEncodeDefaultArrayNil(t *testing.T) {
 	// with default null match the Array branch (empty-array bytes)
 	// instead of falling through to the null branch.
 	node := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
-	if _, err := encodeDefault(nil, nil, node); err == nil {
+	if _, err := encodeDefaultDepth(nil, nil, node, 0, nil, false); err == nil {
 		t.Fatal("expected error for nil array default")
 	}
 }
@@ -6372,7 +6372,7 @@ func TestEncodeDefaultArrayNil(t *testing.T) {
 func TestEncodeDefaultArrayItemError(t *testing.T) {
 	node := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
 	// Array with wrong-type item.
-	_, err := encodeDefault(nil, []any{"not_a_number"}, node)
+	_, err := encodeDefaultDepth(nil, []any{"not_a_number"}, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for wrong item type in array")
 	}
@@ -6381,7 +6381,7 @@ func TestEncodeDefaultArrayItemError(t *testing.T) {
 func TestEncodeDefaultMapValueError(t *testing.T) {
 	node := &schemaNode{kind: "map", values: &schemaNode{kind: "int"}}
 	// Map with wrong-type value.
-	_, err := encodeDefault(nil, map[string]any{"k": "not_a_number"}, node)
+	_, err := encodeDefaultDepth(nil, map[string]any{"k": "not_a_number"}, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for wrong value type in map")
 	}
@@ -6395,7 +6395,7 @@ func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: false},
 		},
 	}
-	_, err := encodeDefault(nil, map[string]any{}, node)
+	_, err := encodeDefaultDepth(nil, map[string]any{}, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for missing field with no default")
 	}
@@ -6410,7 +6410,7 @@ func TestEncodeDefaultRecordFieldSubError(t *testing.T) {
 		},
 	}
 	// Provide wrong type for field.
-	_, err := encodeDefault(nil, map[string]any{"a": "not_a_number"}, node)
+	_, err := encodeDefaultDepth(nil, map[string]any{"a": "not_a_number"}, node, 0, nil, false)
 	if err == nil {
 		t.Fatal("expected error for wrong field type")
 	}
@@ -6485,12 +6485,13 @@ func TestResolveRecordFieldError(t *testing.T) {
 }
 
 func TestResolveRecordDefaultError(t *testing.T) {
-	// Call resolveRecord directly with a field that has a bad default.
+	// Call resolveRecord directly with a field whose default has no bytes.
 	r := &schemaNode{
 		kind: "record", name: "R",
 		fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "int"}, defaultVal: "not_a_number", hasDefault: true},
+			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: true},
 		},
+		serRecord: &serRecord{fields: []serRecordField{{name: "a", defaultErr: errTooDeep}}},
 	}
 	w := &schemaNode{
 		kind: "record", name: "R",
@@ -8403,10 +8404,11 @@ func TestMatrix_DecodeJSONFillsDefaultThroughCustomDecoder(t *testing.T) {
 
 // TestRegression_EncodeJSONBypassesCustomEncoderForDefaultFill locks that
 // AppendEncodeJSON does NOT invoke a registered CustomType.Encode for
-// default-filled record fields, matching binary's encodeDefault. CustomType.Encode
-// converts user-Go-type to Avro-native, and the parsed default is already
-// Avro-native, never having had a Go-domain representation, so the directional
-// contract has nothing to apply. Pre-fix, appendJSONFieldDefault routed defaults
+// default-filled record fields, matching binary's encodeDefaultDepth.
+// CustomType.Encode converts user-Go-type to Avro-native, and the parsed
+// default is already Avro-native, never having had a Go-domain representation,
+// so the directional contract has nothing to apply. Pre-fix,
+// appendJSONFieldDefault routed defaults
 // through appendAvroJSON with a non-nil custom map, firing the user's Encode
 // once per default-filled field where binary fired it zero times: benign for
 // GoType-typed encoders that fall through on a type-assertion miss, but a
@@ -8431,7 +8433,7 @@ func TestRegression_EncodeJSONBypassesCustomEncoderForDefaultFill(t *testing.T) 
 	mustAppendEncode(t, s, nil, map[string]any{})
 	binaryCalls := calls
 	if binaryCalls != 0 {
-		t.Fatalf("binary AppendEncode fired the user encoder %d times on default-fill; defaults bypass encodeDefault", binaryCalls)
+		t.Fatalf("binary AppendEncode fired the user encoder %d times on default-fill; defaults bypass encodeDefaultDepth", binaryCalls)
 	}
 
 	calls = 0

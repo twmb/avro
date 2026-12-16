@@ -5645,7 +5645,7 @@ func TestMatrix_Float32NarrowingDecodeParity(t *testing.T) {
 func TestMatrix_Float32NarrowingEncodeIsLossy(t *testing.T) {
 	const finite = 1e300
 
-	t.Run("resolve.go encodeDefault for float schema", func(t *testing.T) {
+	t.Run("resolve.go encodeDefaultDepth for float schema", func(t *testing.T) {
 		s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":"float","default":1e300}]}`)
 		if err != nil {
 			t.Fatalf("expected schema parse to accept finite-overflow default: %v", err)
@@ -6448,7 +6448,7 @@ func TestMatrix_OmitzeroJSONEncodeValueFieldNullUnion(t *testing.T) {
 // parse-time branch selection when a bytes/fixed default lands on a union. A
 // structural-only matcher that ignored fixed-size constraints would misroute
 // [fixed:8,"string"] with default "abcd" into the fixed:8 branch, and
-// encodeDefault then errors on it.
+// encodeDefaultDepth then errors on it.
 func TestRegression_UnionBytesFixedDefaultMisroutedToWrongBranch(t *testing.T) {
 	cases := []struct {
 		name, schema string
@@ -7587,9 +7587,9 @@ func TestMatrix_UnionContainerNestedIntDefaultOverflowMatchesWire(t *testing.T) 
 // TestMatrix_UnionDefaultEncodeMatchesValidateBranch pins that the wire branch
 // encoded for an auto-filled union default matches the branch
 // resolveDefault picked at parse time, which is the first accepting branch in
-// declaration order. encodeDefault's union arm and the JSON dispatcher must
-// agree, or the wire bytes name a different branch than the parse-time picker
-// chose.
+// declaration order. encodeDefaultDepth's union arm and the JSON dispatcher
+// must agree, or the wire bytes name a different branch than the parse-time
+// picker chose.
 //
 // The runtime dispatcher's type-name fast path (unionTypeNameForValue ->
 // branch.kind) is right for user-supplied values, where the Go type names the
@@ -17579,7 +17579,7 @@ func TestMatrix_JSONNumberSliceMapElementRejected(t *testing.T) {
 //     buildBigDecimalPayload, ratToUnscaled, big-decimal JSON decode.
 //   - truncBytesForError: parseUUIDBytes's 6 echo sites, JSON decode
 //     logical-bytes boundedRatFromString-wrap.
-//   - truncValueForError: resolveDefault and encodeDefault union no-match.
+//   - truncValueForError: resolveDefault and encodeDefaultDepth union no-match.
 //
 // Each subtest also confirms a short hostile input still produces a useful
 // message, so truncation only fires for hostile length.

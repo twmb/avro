@@ -92,6 +92,9 @@ type slab struct {
 	// re-decode can bypass the chain for a single O(subtree) pass. See
 	// wrapDeserWithCustomDecoders.
 	customMatches int
+	// zeroByteItems counts the array items of zero bytes that this call has
+	// read; see maxZeroByteItemsPerDecode.
+	zeroByteItems int64
 	// bypassCustom, when set, makes a custom-decoder wrapper skip its probe and
 	// chain and decode straight through its base deserializer. A no-match
 	// all-skip re-decode sets it so nested wrappers don't re-probe, keeping the
@@ -295,6 +298,7 @@ func (sl *slab) put() {
 	sl.skipUnknown = false
 	sl.alias = false
 	sl.customMatches = 0
+	sl.zeroByteItems = 0
 	sl.bypassCustom = false
 	slabPool.Put(sl)
 }
@@ -952,12 +956,11 @@ func deserString(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 type deserIfaceFn func(src []byte, sl *slab) (any, []byte, error)
 
 type deserRecordField struct {
-	name       string
-	nameVal    reflect.Value // pre-computed reflect.ValueOf(name); avoids alloc per map lookup
-	fn         deserfn
-	fnIface    deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
-	meta       *fieldMeta
-	hasDefault bool
+	name    string
+	nameVal reflect.Value // pre-computed reflect.ValueOf(name); avoids alloc per map lookup
+	fn      deserfn
+	fnIface deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
+	meta    *fieldMeta
 }
 
 // avroType names the field's Avro type, or "" when the field carries no
@@ -1333,6 +1336,11 @@ type deserArray struct {
 // always a schema-design problem.
 const maxZeroByteItems = 4 << 10
 
+// maxZeroByteItemsPerDecode caps the zero-byte items of every array in one
+// Decode together. An array of arrays can claim maxZeroByteItems for every two
+// bytes, where an input of 1 KiB would otherwise allocate tens of MiB.
+const maxZeroByteItemsPerDecode = 1 << 20
+
 // checkArrayBlockBounds validates a block's count against the
 // buffer-relative cap for non-zero-minimum items and the cumulative
 // zero-byte-element cap. The zero-byte branch uses the pre-add form, since
@@ -1340,7 +1348,7 @@ const maxZeroByteItems = 4 << 10
 // minItemBytes selects the rule, not only the magnitude, and neither rule
 // is uniformly looser, so a per-item minimum may never be rounded up;
 // minBytesUnknown is the third rule.
-func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int) error {
+func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int, sl *slab) error {
 	if minItemBytes == minBytesUnknown {
 		// Unknown: admit the union of what both rules admit, so an
 		// uncomputed minimum can only ever loosen. A valid wire satisfies
@@ -1350,6 +1358,9 @@ func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemByt
 		// by the input rather than by the declared number.
 		if lim := max(int64(srcLen), int64(maxZeroByteItems)-totalItems); count > lim {
 			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum: %w", count, srcLen, &ShortBufferError{Type: "array block", Have: srcLen})
+		}
+		if count > int64(srcLen) {
+			return sl.chargeZeroByteItems(count) // some of them take no bytes
 		}
 		return nil
 	}
@@ -1361,6 +1372,13 @@ func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemByt
 	}
 	if count > int64(maxZeroByteItems)-totalItems {
 		return fmt.Errorf("array of zero-byte items exceeds %d-element limit", maxZeroByteItems)
+	}
+	return sl.chargeZeroByteItems(count)
+}
+
+func (s *slab) chargeZeroByteItems(count int64) error {
+	if s.zeroByteItems += count; s.zeroByteItems > maxZeroByteItemsPerDecode {
+		return fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItemsPerDecode)
 	}
 	return nil
 }
@@ -1907,7 +1925,7 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes); err != nil {
+		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes, sl); err != nil {
 			return nil, err
 		}
 		totalItems += count

@@ -1666,8 +1666,11 @@ func (ctx *jsonDecoder) applyFieldDefault(target reflect.Value, node *schemaNode
 	// The schema's own buffer is the src, uncopied; see
 	// defaultOp.encodedDefault. DecodeJSON ignores [AliasInput], so nothing
 	// aliases it.
-	enc := node.serRecord.fields[idx].defaultBytes
-	_, err := node.deserRecord.fields[idx].fn(enc, target, ctx.slab)
+	enc, err := node.serRecord.fields[idx].readDefault()
+	if err != nil {
+		return err
+	}
+	_, err = node.deserRecord.fields[idx].fn(enc, target, ctx.slab)
 	return err
 }
 

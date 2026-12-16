@@ -118,7 +118,7 @@ func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
 // Otherwise totalGuard (when non-nil) gates the per-block count, and inner
 // runs for each item or entry.
 func skipBlocks(src []byte, sl *slab, blockType string,
-	totalGuard func(count, total int64, srcLen int) error,
+	totalGuard func(count, total int64, srcLen int, sl *slab) error,
 	inner func(src []byte, sl *slab) ([]byte, error),
 ) ([]byte, error) {
 	if sl.depth >= maxDepth {
@@ -142,7 +142,7 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 			continue
 		}
 		if totalGuard != nil {
-			if err := totalGuard(count, total, len(src)); err != nil {
+			if err := totalGuard(count, total, len(src), sl); err != nil {
 				return nil, err
 			}
 			total += count
@@ -160,8 +160,8 @@ func skipArray(w *schemaNode, mbw *minBytesWalk) skipfn {
 	minItemBytes := mbw.minBytesOf(w.items)
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "array",
-			func(count, total int64, srcLen int) error {
-				return checkArrayBlockBounds(count, total, srcLen, minItemBytes)
+			func(count, total int64, srcLen int, sl *slab) error {
+				return checkArrayBlockBounds(count, total, srcLen, minItemBytes, sl)
 			},
 			itemSkip)
 	}
@@ -179,7 +179,7 @@ func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
 			// truncates a count above 2^31 on a 32-bit build and mis-frames
 			// what follows. minEntryBytes is at least 1, so a legitimate
 			// block is never rejected.
-			func(count, _ int64, srcLen int) error {
+			func(count, _ int64, srcLen int, _ *slab) error {
 				return checkMapBlockBounds(count, srcLen, minEntryBytes)
 			},
 			func(src []byte, sl *slab) ([]byte, error) {

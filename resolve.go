@@ -353,7 +353,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 		if readerMatched[i] {
 			continue
 		}
-		encoded, err := encodeDefault(nil, rf.defaultVal, rf.node)
+		encoded, err := r.serRecord.fields[i].readDefault()
 		if err != nil {
 			return nil, fmt.Errorf("field %s: %w", truncForError(path.to(rf.name).String()), err)
 		}
@@ -908,7 +908,24 @@ type defaultChargeSink struct {
 	// default back: its deepest record, array, map, or union, counting the
 	// default's own node as level one. Zero for a default that is a leaf.
 	nest int
+	// union is whether the default has a value in a union.
+	union bool
+	// room is how many more values and bytes the defaults of this parse may
+	// take; see maxDefaultWork.
+	room int
 }
+
+// maxDefaultWork bounds the bytes that a schema's defaults encode to, with each
+// value inside them counting as one more. A default of {} takes every field
+// from its own default, so each record that has two fields of the record before
+// it doubles what it encodes, and a few KiB of schema encode to GiBs. It bounds
+// the steps of finding the branches of those defaults too; see defaultResolver.
+const maxDefaultWork = 16 << 20
+
+var (
+	errDefaultsTooLarge = fmt.Errorf("the schema's defaults encode to more than %d bytes", maxDefaultWork)
+	errDefaultSteps     = fmt.Errorf("the schema's defaults take more than %d steps to check", maxDefaultWork)
+)
 
 func (s *defaultChargeSink) record(err error) {
 	if s != nil && err != nil && s.err == nil {
@@ -924,29 +941,32 @@ func (s *defaultChargeSink) nests(depth int) {
 	}
 }
 
-// encodeDefault encodes a default that resolveDefault returned.
-func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
-	return encodeDefaultDepth(dst, val, node, 0, nil, false)
-}
-
-// encodeDefaultCharged is encodeDefault for the one caller that installs the
-// result as a field's pre-encoded default: it additionally reports how deep
-// the payload nests and the producer-compliance verdict for it.
-func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error) {
-	var sink defaultChargeSink
+// encodeDefaultCharged encodes a default that resolveDefault returned. It
+// additionally reports how deep the payload nests and the producer-compliance
+// verdict for it. It takes what the default uses off room.
+//
+// A default with no end that goes through a union is a verdict too. It leaves
+// a record's field out, and the field can still have a value in the data, so a
+// reader must parse the schema.
+func encodeDefaultCharged(val any, node *schemaNode, room *int) ([]byte, int, error, error) {
+	sink := defaultChargeSink{room: *room}
 	b, err := encodeDefaultDepth(nil, val, node, 0, &sink, false)
-	if err != nil || sink.err != nil {
+	if err != nil && err != errDefaultsTooLarge || sink.err != nil {
 		// Which key of a map fails first, or gets the verdict, depends on
 		// map order, so we encode again in key order and report what that
 		// order meets.
-		sink = defaultChargeSink{}
+		sink = defaultChargeSink{room: *room}
 		b, err = encodeDefaultDepth(nil, val, node, 0, &sink, true)
+	}
+	*room = sink.room - len(b)
+	if err == errTooDeep && sink.union {
+		return nil, 0, err, nil
 	}
 	return b, sink.nest, sink.err, err
 }
 
-// encodeDefaultDepth bounds the recursion encodeDefault performs while
-// filling absent nested record fields from their own defaults. A default
+// encodeDefaultDepth bounds the recursion of encoding a default, which fills
+// absent nested record fields from their own defaults. A default
 // with no finite encoding, because a required field recurses into its own
 // type (record R{ R self = {} }), would otherwise recurse forever; the wire
 // codec's maxDepth turns that into an errTooDeep parse error, and a finite
@@ -954,6 +974,11 @@ func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error)
 func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink, sorted bool) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
+	}
+	if sink != nil {
+		if sink.room--; sink.room < len(dst) {
+			return nil, errDefaultsTooLarge
+		}
 	}
 	switch node.kind {
 	case "null":
@@ -1016,10 +1041,8 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		if !ok {
 			return nil, fmt.Errorf("expected string for enum default, got %T", val)
 		}
-		for i, sym := range node.symbols {
-			if sym == s {
-				return appendVarint(dst, int32(i)), nil
-			}
+		if i, ok := node.symbolIndex(s); ok {
+			return appendVarint(dst, int32(i)), nil
 		}
 		return nil, fmt.Errorf("unknown enum symbol %q in default", truncForError(s))
 	case "fixed":
@@ -1101,6 +1124,9 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 			return nil, err
 		}
 		sink.nests(depth)
+		if sink != nil {
+			sink.union = true
+		}
 		return encodeDefaultDepth(appendVarlong(dst, int64(branch)), val, node.branches[branch], depth+1, sink, sorted)
 	default:
 		return nil, fmt.Errorf("unsupported default encoding for type %q", node.kind)
