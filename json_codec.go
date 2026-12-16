@@ -1412,7 +1412,7 @@ func unionBranchNames(node *schemaNode) (standard, logical string) {
 	standard = unionBranchName(node)
 	// standard != node.kind exactly when the branch is a named type
 	// (record/enum/fixed), whose name supersedes any logical qualifier.
-	if node.logical != "" && standard == node.kind {
+	if node.logical != "" && standard == node.kind && !isComplexKind(node.kind) {
 		logical = node.kind + "." + node.logical
 	} else {
 		logical = standard

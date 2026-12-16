@@ -3167,6 +3167,63 @@ func TestShortBufferErrorIntegration(t *testing.T) {
 	if sbe.Type != "boolean" {
 		t.Fatalf("expected Type boolean, got %s", sbe.Type)
 	}
+
+	// Input cut at any byte is truncated, whether we decode it, promote it,
+	// or skip it.
+	cut := func(name string, wire []byte, decode func([]byte) error) {
+		if err := decode(wire); err != nil {
+			t.Fatalf("%s: the whole input: %v", name, err)
+		}
+		for n := range len(wire) {
+			var short *ShortBufferError
+			if err := decode(wire[:n]); !errors.As(err, &short) {
+				t.Errorf("%s cut to %d of %d bytes: want a *ShortBufferError, got %v", name, n, len(wire), err)
+			}
+		}
+	}
+	one := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"x","type":"int"}]}`)
+	for _, c := range []struct {
+		schema string
+		v      any
+	}{
+		{`"int"`, 1 << 20}, {`"long"`, int64(1) << 40}, {`"float"`, float32(1)}, {`"double"`, 1.0},
+		{`"string"`, "hello"}, {`"bytes"`, []byte("hello")},
+		{`{"type":"fixed","name":"F","size":4}`, []byte{1, 2, 3, 4}},
+		{`{"type":"enum","name":"E","symbols":["A","B"]}`, "B"},
+		{`{"type":"array","items":"string"}`, []string{"a", "bc"}},
+		{`{"type":"map","values":"string"}`, map[string]string{"key": "value"}},
+		{`{"type":"map","values":"int"}`, map[string]int{"key": 7}},
+		{`{"type":"map","values":{"type":"map","values":"long"}}`, map[string]any{"key": map[string]any{"inner": int64(7)}}},
+		{`["null","string"]`, "hello"},
+		{`{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, big.NewRat(12345, 100)},
+		{`{"type":"bytes","logicalType":"big-decimal"}`, big.NewRat(12345, 100)},
+	} {
+		s := mustParse(t, c.schema)
+		wire, err := s.Encode(c.v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut(c.schema, wire, func(b []byte) error { var v any; _, err := s.Decode(b, &v); return err })
+
+		// The same value as a field that the reader does not have.
+		w := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"gone","type":`+c.schema+`},{"name":"x","type":"int"}]}`)
+		skip, err := Resolve(w, one)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut("skipped "+c.schema, append(wire, 2), func(b []byte) error { var v any; _, err := skip.Decode(b, &v); return err })
+	}
+	for _, p := range [][2]string{{`"bytes"`, `"string"`}, {`"string"`, `"bytes"`}} {
+		res, err := Resolve(mustParse(t, p[0]), mustParse(t, p[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cut(p[0]+" read as "+p[1], []byte{4, 'h', 'i'}, func(b []byte) error { var v any; _, err := res.Decode(b, &v); return err })
+		var v any
+		if _, err := res.Decode([]byte{1}, &v); err == nil || !strings.Contains(err.Error(), "invalid negative") {
+			t.Errorf("%s read as %s, length -1: %v", p[0], p[1], err)
+		}
+	}
 }
 
 // ---- omitzero tests ----

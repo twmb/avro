@@ -157,14 +157,10 @@ func (CustomType) schemaOpt() {}
 // satisfy [SchemaOpt] directly, so this wrapper is optional.
 func WithCustomType(ct CustomType) SchemaOpt { return ct }
 
-func (ct CustomType) matches(node *schemaNode) bool {
-	if ct.LogicalType != "" && ct.LogicalType != node.logical {
-		return false
-	}
-	if ct.AvroType != "" && ct.AvroType != node.kind {
-		return false
-	}
-	return true
+// matches reports whether ct applies to a schema node of this kind and
+// logical type. A ct with neither matches every node.
+func (ct CustomType) matches(kind, logical string) bool {
+	return (ct.LogicalType == "" || ct.LogicalType == logical) && (ct.AvroType == "" || ct.AvroType == kind)
 }
 
 // NewCustomType returns a type-safe [CustomType] for the common case of

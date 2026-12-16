@@ -274,31 +274,6 @@ var censusRegistry = []censusQuestion{
 		},
 	},
 	{
-		id:       "Q14",
-		question: "Does this registered CustomType match this schema node (kind + logicalType)?",
-		authority: "no external authority. hasMatchingCustomTypeCond (schema.go) is the build-time answer that decides " +
-			"codec suppression; CustomType.matches is the runtime answer. The two must agree on the BASE rule -- an " +
-			"empty field means \"any\", a set field must equal the node's -- and they implement it separately",
-		answerers: []censusAnswerer{
-			{repr: "build-time suppression", site: "hasMatchingCustomTypeCond", file: "schema.go"},
-			{repr: "runtime dispatch", site: "CustomType.matches", file: "custom_type.go"},
-		},
-		tells: []censusTell{
-			{pattern: `.AvroType != "" &&`, files: []string{
-				"schema.go",      // hasMatchingCustomTypeCond
-				"custom_type.go", // CustomType.matches
-			}},
-			{pattern: `.LogicalType != "" &&`, files: []string{
-				"schema.go",
-				"custom_type.go",
-			}},
-			// Rejected tell: `matches(` is too generic, and it names only one
-			// of the two answerers. The site most likely to drift away, the
-			// hand-rolled clause pair inside the build-time loop, would not
-			// be watched at all.
-		},
-	},
-	{
 		id:       "Q5",
 		question: "Does a field-level decimal lift CONSUME precision/scale — so a malformed body must reject rather than ride to Props?",
 		authority: "decimalConsumesPrecisionScale (schema_node.go) owns the carrier test and both sides delegate to it. " +
@@ -740,6 +715,19 @@ var censusRegistry = []censusQuestion{
 		},
 	},
 	{
+		id:       "Q14",
+		question: "Does this registered CustomType match this schema node (kind + logicalType)?",
+		authority: "CustomType.matches: an empty field means \"any\", and a set field must equal the node's. The " +
+			"build-time suppression, the runtime dispatch, and the cached-reference check all call it",
+		answerers: []censusAnswerer{
+			{repr: "the one rule", site: "CustomType.matches", file: "custom_type.go"},
+		},
+		tells: []censusTell{
+			{pattern: `.AvroType == "" ||`, files: []string{"custom_type.go"}},
+			{pattern: `.LogicalType == "" ||`, files: []string{"custom_type.go"}},
+		},
+	},
+	{
 		id:       "Q11",
 		question: "What IDENTITY does a failure carry — is it errors.As-able to *SemanticError, and what Field path does it report?",
 		authority: "no external authority: the contract is doc.go's \"# Errors\" section, and the invariant the " +
@@ -772,7 +760,6 @@ var censusRegistry = []censusQuestion{
 				"json_decode.go",
 				"unsafe.go",
 				"resolve.go",
-				"promote.go",
 				"reflect.go",
 				"custom_type.go",
 				"errors.go",
@@ -2061,7 +2048,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 		name := "ct(" + c.ctAvro + "/" + c.ctLogical + ")-node(" + c.nodeKind + "/" + c.nodeLog + ")"
 		t.Run(name, func(t *testing.T) {
 			ct := CustomType{AvroType: c.ctAvro, LogicalType: c.ctLogical}
-			runtimeAns := ct.matches(&schemaNode{kind: c.nodeKind, logical: c.nodeLog})
+			runtimeAns := ct.matches(c.nodeKind, c.nodeLog)
 
 			b := &builder{customTypes: []CustomType{ct}}
 			buildAns := b.hasMatchingCustomTypeCond(c.nodeKind, c.nodeLog, false)
@@ -2093,7 +2080,7 @@ func TestCensus_Q14_CorpusIsNotVacuous(t *testing.T) {
 		switch {
 		case c.ctAvro == "" && c.ctLogical == "":
 			wildcard++
-		case ct.matches(&schemaNode{kind: c.nodeKind, logical: c.nodeLog}):
+		case ct.matches(c.nodeKind, c.nodeLog):
 			match++
 		default:
 			nonMatch++

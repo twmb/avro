@@ -916,10 +916,10 @@ func TestFieldLevelLogicalType_MismatchSoftDrops(t *testing.T) {
 }
 
 // TestFieldLevelLogicalType_LiftedUnknownLogicalPreserved pins the composition
-// of the flat-form lift with the unknownLogical preservation path. A flat-form
+// of the flat-form lift with the rootLogical preservation path. A flat-form
 // schema whose logicalType has no built-in handler must parse successfully:
 // validateLogical clears unrecognized logicals instead of erroring. It must
-// also preserve the original string in node.unknownLogical, so a later Parse
+// also preserve the original string in node.rootLogical, so a later Parse
 // registering a CustomType for the same logical can detect the silent-drop
 // scenario via rejectCachedRefIfCustomTypeWouldMatch. Pre-lift this test could
 // not exist: the flat-form annotation was dropped at JSON-parse time, before
@@ -939,26 +939,26 @@ func TestFieldLevelLogicalType_LiftedUnknownLogicalPreserved(t *testing.T) {
 	if node.logical != "" {
 		t.Fatalf("node.logical: want \"\" after validateLogical strips unknown, got %q", node.logical)
 	}
-	// ...but preserves them in unknownLogical for the cache check.
-	if node.unknownLogical != "io.debezium.time.Timestamp" {
-		t.Fatalf("node.unknownLogical: want %q, got %q", "io.debezium.time.Timestamp", node.unknownLogical)
+	// ...but preserves them in rootLogical for the cache check.
+	if node.rootLogical != "io.debezium.time.Timestamp" {
+		t.Fatalf("node.rootLogical: want %q, got %q", "io.debezium.time.Timestamp", node.rootLogical)
 	}
 }
 
 // TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm pins that
 // rejectCachedRefIfCustomTypeWouldMatch fires when a Parse references a cached
-// named type whose subtree contains a flat-form-lifted unknownLogical and the
+// named type whose subtree contains a flat-form-lifted unknown logical and the
 // current Parse registers a CustomType that would have matched it. The
 // composition matters because the lift happens at JSON-parse time. By the time
 // caching runs, the lifted logical is indistinguishable from a nested one, and
-// the rejection check correctly consults unknownLogical as a fallback. Without
+// the rejection check correctly consults rootLogical as a fallback. Without
 // the lift this scenario silently succeeds and the user's CustomType never
 // fires on cached fields.
 func TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm(t *testing.T) {
 	var cache SchemaCache
 	// Parse 1: cache a record with a flat-form unknown logical. No
 	// CustomType registered; the logical is stripped from `logical`
-	// but preserved in `unknownLogical` on the field's node.
+	// but preserved in `rootLogical` on the field's node.
 	_, err := cache.Parse(`{"type":"record","name":"DebeziumRow","fields":[
 		{"name":"ts","type":"long","logicalType":"money"}
 	]}`)
@@ -977,6 +977,37 @@ func TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "DebeziumRow") || !strings.Contains(err.Error(), "money") {
 		t.Fatalf("rejection error should mention both the cached type and the matching logical, got: %v", err)
+	}
+
+	// The same on every kind that can carry a logicalType, and a CustomType
+	// for "union", which runs on no node, matches none.
+	for kind, def := range map[string]string{
+		"fixed":  `{"type":"fixed","name":"F","size":1,"logicalType":"money"}`,
+		"enum":   `{"type":"enum","name":"F","symbols":["A"],"logicalType":"money"}`,
+		"record": `{"type":"record","name":"F","logicalType":"money","fields":[]}`,
+		"array":  `{"type":"record","name":"F","fields":[{"name":"a","type":{"type":"array","items":"int","logicalType":"money"}}]}`,
+		"map":    `{"type":"record","name":"F","fields":[{"name":"a","type":{"type":"map","values":"int","logicalType":"money"}}]}`,
+		"union":  `{"type":"record","name":"F","fields":[{"name":"a","type":["null","int"]}]}`,
+	} {
+		var cache SchemaCache
+		mustCacheParse := func(text string, opts ...SchemaOpt) error { _, err := cache.Parse(text, opts...); return err }
+		if err := mustCacheParse(def); err != nil {
+			t.Fatal(err)
+		}
+		ran := false
+		ct := CustomType{LogicalType: "money", Decode: func(v any, _ *SchemaNode) (any, error) { ran = true; return v, nil }}
+		if kind == "union" {
+			ct.LogicalType, ct.AvroType = "", "union"
+		}
+		// Parsed directly, the CustomType runs: one zero byte is each kind's
+		// empty value.
+		var v any
+		if _, err := MustParse(def, ct).Decode([]byte{0}, &v); err != nil || ran != (kind != "union") {
+			t.Errorf("%s: a CustomType for its logicalType ran: %v, err %v", kind, ran, err)
+		}
+		if err := mustCacheParse(`{"type":"array","items":"F"}`, ct); (err != nil) != (kind != "union") {
+			t.Errorf("%s: a reference to the cached type with a CustomType that matches it: %v", kind, err)
+		}
 	}
 }
 
@@ -3663,6 +3694,20 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 		{"SchemaFor", func(n *SchemaNode) (*Schema, error) {
 			return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})
 		}},
+	}
+	// Two references from Root trees whose b.N differ, or do not. The first
+	// is written before the definition, which the null-namespace reference
+	// beside it keeps where the second tree has it.
+	for _, size := range []string{"1", "2"} {
+		far := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"fixed","name":"b.N","size":` + size + `}},{"name":"b","type":"b.N"}]}`).Root()
+		near := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"record","name":"b.R","fields":[
+			{"name":"x","type":{"type":"enum","name":"N","namespace":"","symbols":["A"]}},{"name":"y","type":["null","N"]},{"name":"z","type":{"type":"fixed","name":"N","size":1}}]}},{"name":"b","type":"b.R"}]}`).Root()
+		n := &SchemaNode{Type: "record", Name: "H", Fields: []SchemaField{{Name: "a", Type: far.Fields[1].Type}, {Name: "b", Type: near.Fields[1].Type}}}
+		for _, w := range walkers {
+			if _, err := w.run(n); (err != nil) != (size == "2") || err != nil && !strings.Contains(err.Error(), "conflicting definitions") {
+				t.Errorf("%s of a reference to a b.N of size %s before b.R defines one of size 1: %v", w.name, size, err)
+			}
+		}
 	}
 	// refKinds returns the kinds the parse gave the fields x and y of b.R,
 	// with their names.

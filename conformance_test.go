@@ -10372,10 +10372,26 @@ func TestMatrix_DefaultValueMaterializationParity(t *testing.T) {
 			},
 		},
 	}
+	// A float default one past an integer branch's range: its shortest float32
+	// spelling, 2147483600, is in range. Untagged JSON can read back as another
+	// branch, so these compare only the wire.
+	for _, d := range []string{`["int","float"],"default":2147483648`, `["long","float"],"default":9223372036854775808`, `["int","float"],"default":2147483904`} {
+		cases = append(cases, cases[0])
+		c := &cases[len(cases)-1]
+		c.name, c.schema = d, `{"type":"record","name":"R","fields":[{"name":"x","type":`+d+`}]}`
+		c.assertEq = func(*testing.T, any, any) {}
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			s := avro.MustParse(c.schema)
 			binWire := avrotest.MustAppendEncode(t, s, nil, c.input)
+			rebuilt, err := s.Root().Schema()
+			if err != nil {
+				t.Fatalf("Root().Schema(): %v", err)
+			}
+			if got := avrotest.MustAppendEncode(t, rebuilt, nil, c.input); !bytes.Equal(got, binWire) {
+				t.Errorf("the default encodes as %x, and after Root().Schema() as %x: %s", binWire, got, rebuilt)
+			}
 			jsonWire := avrotest.MustAppendEncodeJSON(t, s, nil, c.input)
 			var binDec, jsonDec map[string]any
 			if _, err := s.Decode(binWire, &binDec); err != nil {

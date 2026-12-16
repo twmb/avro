@@ -2,6 +2,7 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -161,12 +162,6 @@ type schemaNode struct {
 	// count the schema's author chooses.
 	tags      *unionTags     // union: see unionTags
 	symbolIdx map[string]int // enum: symbol to ordinal; nil below enumIndexMin
-
-	// unknownLogical preserves the original logicalType when it failed
-	// validateLogical. Only rejectCachedRefIfCustomTypeWouldMatch consults
-	// it, so a later Parse registering a CustomType for this logical can
-	// detect the silent drop and error.
-	unknownLogical string
 
 	// rootLogical is the logical type a CustomType callback's SchemaNode
 	// reports, the one [Schema.Root] reports here, as written; logical is
@@ -1714,10 +1709,7 @@ func (b *builder) hasMatchingCustomTypeCond(kind, logical string, requireEncode 
 		if ct.LogicalType == "" && ct.AvroType == "" {
 			continue
 		}
-		if ct.LogicalType != "" && ct.LogicalType != logical {
-			continue
-		}
-		if ct.AvroType != "" && ct.AvroType != kind {
+		if !ct.matches(kind, logical) {
 			continue
 		}
 		if requireEncode && ct.Encode == nil {
@@ -1849,7 +1841,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	var goTypes []reflect.Type
 
 	for _, ct := range b.customTypes {
-		if !ct.matches(node) {
+		if !ct.matches(node.kind, node.logical) {
 			continue
 		}
 		if ct.Encode != nil {
@@ -2122,15 +2114,13 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 		return ""
 	}
 	visited[node] = true
-	// Effective logical: prefer the live logical, fall back to the
-	// preserved-but-cleared unknownLogical. Built-in logicals are
-	// always preserved; only unknown-at-original-Parse logicals end
-	// up in unknownLogical. Either may match a CT registered now.
-	effLogical := node.logical
-	if effLogical == "" {
-		effLogical = node.unknownLogical
-	}
+	// A parse clears a logical type it does not know, which a CustomType
+	// registered now can match, so we match the one the schema has.
+	effLogical := cmp.Or(node.logical, node.rootLogical)
 	for _, ct := range b.customTypes {
+		if node.kind == "union" {
+			break // no CustomType runs on a union, only on its branches
+		}
 		// A wildcard (both empty) with a callback runs on every node,
 		// and its callback converts values there. A cached subtree keeps
 		// those conversions, as it keeps any other custom type's. A
@@ -2144,9 +2134,7 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 			}
 			return node.kind
 		}
-		ltMatch := ct.LogicalType == "" || ct.LogicalType == effLogical
-		atMatch := ct.AvroType == "" || ct.AvroType == node.kind
-		if ltMatch && atMatch && (ct.LogicalType != "" || ct.AvroType != "") {
+		if ct.matches(node.kind, effLogical) {
 			if node.name != "" {
 				return node.name
 			}
@@ -2505,7 +2493,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	}
 
 	if ser, isPrimitive := serPrimitive[o.Type]; isPrimitive {
-		return b.buildPrimitiveObject(o, ser, origLogical)
+		return b.buildPrimitiveObject(o, ser)
 	}
 
 	// A named-type reference wrapped in an object, {"type":"Node"} with no
@@ -2588,7 +2576,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 // buildPrimitiveObject builds a primitive written in object form,
 // {"type":"int",...}: the base ser/deser, or the logical-type pair where
 // the logical is valid for the kind and no CustomType suppresses it.
-func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string) error {
+func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 	// "bytes" is the only primitive underlying validateLogical permits for
 	// decimal; fixed is built on the named-type path. The gate matters
 	// because the CustomType resurrection above can restore a dropped
@@ -2678,9 +2666,6 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		rootLogical: o.rootLogical,
 		ser:         b.ser,
 		deser:       b.deser,
-	}
-	if o.Logical == "" && origLogical != "" {
-		nd.unknownLogical = origLogical
 	}
 	// o.Precision/o.Scale are not copied here: the node
 	// fields hold validated decimal parameters only (the bytes-decimal
@@ -3101,6 +3086,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	da.itemMeta = inner
 	arrayNode := &schemaNode{
 		kind:        "array",
+		logical:     o.Logical,
 		rootLogical: o.rootLogical,
 		items:       af.node,
 		ser:         b.ser,
@@ -3187,6 +3173,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	b.meta = fieldMeta{avroType: "map"}
 	mapNode := &schemaNode{
 		kind:        "map",
+		logical:     o.Logical,
 		rootLogical: o.rootLogical,
 		values:      mf.node,
 		ser:         b.ser,

@@ -1350,13 +1350,13 @@ func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemByt
 		// Their union false-rejects neither, and it still bounds the count
 		// by the input rather than by the declared number.
 		if lim := max(int64(srcLen), int64(maxZeroByteItems)-totalItems); count > lim {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum", count, srcLen)
+			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum: %w", count, srcLen, &ShortBufferError{Type: "array block", Have: srcLen})
 		}
 		return nil
 	}
 	if minItemBytes > 0 {
 		if count > int64(srcLen)/int64(minItemBytes) {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item)", count, srcLen, minItemBytes)
+			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
 		}
 		return nil
 	}
@@ -1385,7 +1385,7 @@ func mapEntryMinBytes(valueMin int) int {
 // factored its bound into checkArrayBlockBounds).
 func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
 	if count > int64(srcLen)/int64(minEntryBytes) {
-		return fmt.Errorf("map block count %d exceeds remaining buffer length %d (min %d byte/entry)", count, srcLen, minEntryBytes)
+		return fmt.Errorf("map block count %d exceeds remaining buffer length %d (min %d byte/entry): %w", count, srcLen, minEntryBytes, &ShortBufferError{Type: "map block", Have: srcLen})
 	}
 	return nil
 }
@@ -2448,27 +2448,19 @@ func (s *deserMap) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) 
 // map entry; the work inside (readVarlong, slab string copy) dominates the
 // call overhead.
 func readMapKey(src []byte, keyVal reflect.Value, sl *slab) ([]byte, error) {
-	keyLen, src, err := readVarlong(src)
+	key, src, err := readMapKeyString(src, sl)
 	if err != nil {
 		return nil, err
 	}
-	if keyLen < 0 || keyLen > int64(len(src)) {
-		return nil, fmt.Errorf("invalid map key length %d", keyLen)
-	}
-	n := int(keyLen)
-	keyVal.SetString(sl.string(src, n))
-	return src[n:], nil
+	keyVal.SetString(key)
+	return src, nil
 }
 
 func readMapKeyString(src []byte, sl *slab) (string, []byte, error) {
-	keyLen, src, err := readVarlong(src)
+	n, src, err := readLength(src, "map key")
 	if err != nil {
 		return "", nil, err
 	}
-	if keyLen < 0 || keyLen > int64(len(src)) {
-		return "", nil, fmt.Errorf("invalid map key length %d", keyLen)
-	}
-	n := int(keyLen)
 	return sl.string(src, n), src[n:], nil
 }
 
