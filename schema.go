@@ -1030,7 +1030,7 @@ type builder struct {
 	// definedNamed, which merges up only at unnest, it is shared by reference
 	// across nest(), so a guard running in a nested builder can test whether
 	// a reference points at a name this parse defined. A re-registered
-	// cached name's fresh *namedType is here; cachedNames cannot make that
+	// cached name's fresh *namedType is here; cached cannot make that
 	// distinction.
 	definedSet      map[*namedType]bool
 	missing         []unionMissing
@@ -1063,8 +1063,10 @@ type builder struct {
 	// per parse. Sharing is sound because the walk is idempotent: customTypes
 	// is fixed after applySchemaOpts and existing entries are kept.
 	overlayDone map[*schemaNode]bool
-	cachedNames map[string]bool // names inherited from SchemaCache, not from this parse
-	// allowReRegister permits re-defining an inherited (cachedNames) type
+	// cached has the types that earlier parses left in a SchemaCache. It is the
+	// cache's own map, which we only read: named has what this parse defines.
+	cached map[string]*namedType
+	// allowReRegister permits re-defining an inherited (cached) type
 	// instead of erroring "duplicate named type". Set by SchemaCache.Parse only
 	// for parses that skip dedup and re-parse to get fresh CustomType wiring
 	// (custom parses, and re-parses of a previously-custom-parsed schema).
@@ -1120,7 +1122,7 @@ func (b *builder) nest() *builder {
 		custom:          b.custom,
 		customMatch:     b.customMatch,
 		overlayDone:     b.overlayDone,
-		cachedNames:     b.cachedNames,
+		cached:          b.cached,
 		definedSet:      b.definedSet,
 		allowReRegister: b.allowReRegister,
 		depth:           b.depth,
@@ -1270,7 +1272,7 @@ func (b *builder) registerNamed(name string, nt *namedType) {
 	// cached-ref guard can recognize a this-parse definition from inside a
 	// nested builder. Nil only for white-box test builders that construct a
 	// builder literal without the top-level init; those degrade to the
-	// cachedNames-only behavior (the guard's other early return).
+	// cached-only behavior (the guard's other early return).
 	if b.definedSet != nil {
 		b.definedSet[nt] = true
 	}
@@ -1363,8 +1365,22 @@ func lookupScoped[V any](table map[string]V, ref, ns string) (string, V, bool) {
 // forward reference into a namespaced scope resolves the same as the
 // byte-identical backward-ordered schema.
 func (b *builder) resolveNamedRef(name, parentName string) (string, *namedType) {
-	k, nt, _ := lookupScoped(b.named, name, namespaceOf(parentName))
-	return k, nt
+	var keys [2]string
+	for _, k := range scopedRefKeys(&keys, name, namespaceOf(parentName)) {
+		if nt := b.lookup(k); nt != nil {
+			return k, nt
+		}
+	}
+	return "", nil
+}
+
+// lookup returns the named type with this fullname, which this parse or an
+// earlier parse of the SchemaCache defined, or nil.
+func (b *builder) lookup(fullname string) *namedType {
+	if nt := b.named[fullname]; nt != nil {
+		return nt
+	}
+	return b.cached[fullname]
 }
 
 // tryAssignNamedRef resolves a named-type reference, possibly with
@@ -1391,7 +1407,7 @@ func (b *builder) tryAssignNamedRef(name, parentName string) (bool, error) {
 	// resolve-time custom re-application sees the inherited nodes.
 	// b.overlayDone makes repeated references walk the subtree once per
 	// parse.
-	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cachedNames[resolved] {
+	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cached[resolved] != nil {
 		if b.overlayDone == nil {
 			b.overlayDone = make(map[*schemaNode]bool)
 		}
@@ -1993,12 +2009,12 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *name
 	// authoritative "defined this parse" test: it holds every definition this
 	// parse registered, a re-registered cached name included, and it is
 	// shared across nest(), so it is populated when the guard runs while
-	// building a self-referential field. cachedNames cannot make either
+	// building a self-referential field. cached cannot make either
 	// distinction.
 	if b.definedSet[nt] {
 		return nil
 	}
-	if !b.cachedNames[refName] {
+	if b.cached[refName] == nil {
 		return nil
 	}
 	// A cached named type and the Parse referencing it must agree on whether
@@ -2534,9 +2550,9 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	case "enum":
 		return b.buildEnum(o)
 	case "array":
-		return b.buildArray(parentName, o, canonObj)
+		return b.buildArray(parentName, o)
 	case "map":
-		return b.buildMap(parentName, o, canonObj)
+		return b.buildMap(parentName, o)
 	case "fixed":
 		return b.buildFixed(o)
 	}
@@ -2690,12 +2706,10 @@ func (b *builder) bindDefinitionName(o *aobject, parentName string, canonObj *ao
 	}
 	o.Namespace = nil      // canonical form omits namespace
 	canonObj.Name = o.Name // use fully-qualified name
-	if _, exists := b.named[o.Name]; exists {
-		if !(b.cachedNames[o.Name] && b.allowReRegister) {
-			return fmt.Errorf("duplicate named type %q", truncForError(o.Name))
-		}
-		// Inherited name re-registered by a custom (re-)parse, allowed so
-		// it gets fresh CustomType wiring.
+	// A custom (re-)parse can register an inherited name again, so that it gets
+	// fresh CustomType wiring.
+	if b.named[o.Name] != nil || b.cached[o.Name] != nil && !b.allowReRegister {
+		return fmt.Errorf("duplicate named type %q", truncForError(o.Name))
 	}
 	return nil
 }
@@ -2811,9 +2825,10 @@ func (b *builder) buildRecord(o *aobject) error {
 		if err != nil {
 			return err
 		}
+		*of.Type = bf.canon // a copy, so that the schema does not keep bf
 		o.Fields[i] = afield{
 			Name:       of.Name,
-			Type:       &bf.canon,
+			Type:       of.Type,
 			hasDefault: len(of.Default) > 0,
 		}
 		meta := new(fieldMeta)
@@ -2846,7 +2861,7 @@ func (b *builder) buildRecord(o *aobject) error {
 				idx:        fieldIdx,
 				name:       fwdRefName,
 				parentName: o.Name, // fields build under the record's fullname
-				canon:      &bf.canon,
+				canon:      of.Type,
 				props:      fieldProps,
 			}
 			b.fieldFixups = append(b.fieldFixups, fix)
@@ -2964,7 +2979,7 @@ func (b *builder) buildEnum(o *aobject) error {
 	return nil
 }
 
-func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) error {
+func (b *builder) buildArray(parentName string, o *aobject) error {
 	if o.Items == nil {
 		return errors.New("array is missing items schema")
 	}
@@ -2973,12 +2988,9 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	if err != nil {
 		return err
 	}
-	o.Items = &af.canon
-	// canonObj captured o.Items by value before this recursion ran, so we
-	// repoint it at the canonicalized child, as Java's SchemaNormalization
-	// does. Record fields stay correct via the o.Fields slice alias; only
-	// the Items/Values pointers need the sync.
-	canonObj.Items = &af.canon
+	// In place, since b.canon has the same Items, and a copy, so that the
+	// schema does not keep af.
+	*o.Items = af.canon
 	// One computation feeds every slot that needs the item minimum. The
 	// array readers, safe and unsafe, bound block counts with it, and the
 	// array writers, safe and unsafe, ask whether it is 0. Computing it
@@ -3052,7 +3064,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 			deserItem:   &da.deserItem,
 			setMinBytes: setMin,
 			nodeChild:   &arrayNode.items,
-			canon:       &af.canon,
+			canon:       o.Items,
 			name:        fwdRefName,
 			parentName:  parentName,
 			props:       itemProps,
@@ -3062,7 +3074,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	return nil
 }
 
-func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) error {
+func (b *builder) buildMap(parentName string, o *aobject) error {
 	if o.Values == nil {
 		return errors.New("map is missing values schema")
 	}
@@ -3071,12 +3083,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	if err != nil {
 		return err
 	}
-	o.Values = &mf.canon
-	// See the array case above: canonObj.Values still points at the
-	// as-parsed values schema, so we repoint it at the canonicalized
-	// child. Otherwise the canonical form (and fingerprint) diverges for
-	// any map-of-wrapped-or-attribute-bearing-value schema.
-	canonObj.Values = &mf.canon
+	*o.Values = mf.canon // in place and a copy, as in buildArray
 	sm := &serMap{serItem: mf.ser}
 	// minEntryBytes = 1 (empty-key length varint) + values' minimum
 	// wire bytes. Matches deserArray.minItemBytes in spirit; bounds
@@ -3124,7 +3131,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 			deserItem:   &dm.deserItem,
 			setMinBytes: func(n int) { dm.minEntryBytes = mapEntryMinBytes(n) },
 			nodeChild:   &mapNode.values,
-			canon:       &mf.canon,
+			canon:       o.Values,
 			name:        fwdRefName,
 			parentName:  parentName,
 			ctxLabel:    "map",

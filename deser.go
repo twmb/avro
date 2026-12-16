@@ -107,10 +107,15 @@ type slab struct {
 const slabSize = 1024
 
 // carve advances past what it returns: a handed-out region is never revisited,
-// which is what makes string's unsafe.String safe across a pooled slab.
+// which is what makes string's unsafe.String safe across a pooled slab. What
+// we carve keeps its whole slab alive, so a large value has its own allocation
+// and a short one you keep costs a share of a slab of short ones.
 func (s *slab) carve(n int) []byte {
+	if n > slabSize/4 {
+		return make([]byte, n)
+	}
 	if len(s.buf) < n {
-		s.buf = make([]byte, max(slabSize, n))
+		s.buf = make([]byte, slabSize)
 	}
 	b := s.buf[:n:n]
 	s.buf = s.buf[n:]

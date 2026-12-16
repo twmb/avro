@@ -15,6 +15,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"math/rand/v2"
 	"os"
 	"reflect"
 	"runtime"
@@ -5913,38 +5914,119 @@ func TestBuildSkipUnknownType(t *testing.T) {
 	}
 }
 
-// A record that refers to itself twice has a path for each shape of a value, and
-// a schema that decodes for months skips many shapes. The skipper compiles once
-// for the record and not once for a path, which would keep memory for each.
-func TestSkipRecursiveRecordCompilesOnce(t *testing.T) {
-	tree := mustParse(t, `{"type":"record","name":"T","fields":[{"name":"l","type":["null","T"]},{"name":"r","type":["null","T"]}]}`)
-	// One path of 12 nodes for each bit pattern.
-	var shapes [][]byte
-	for bits := range 3 {
-		var v any
-		for i := range 12 {
-			n := map[string]any{"l": nil, "r": nil}
-			n[string("lr"[bits>>(i%2)&1])] = v
-			v = n
+// What a call leaves behind, against how many calls there were: a Schema and a
+// SchemaCache live as long as the process. Nothing may stay for a value that we
+// decoded or skipped, whatever its shape, a cached schema keeps its own size
+// whatever else the cache holds, and a short string you keep does not keep the
+// message it was in. This measures what is *kept*, not what a call allocates.
+func TestKeptMemory(t *testing.T) {
+	heap := func() int {
+		runtime.GC()
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	// A record that refers to itself twice, so values have many shapes.
+	const node = `{"type":"record","name":"T","fields":[{"name":"l","type":["null","T"]},{"name":"r","type":["null","T"]}]}`
+	with := mustParse(t, `{"type":"record","name":"M","fields":[{"name":"t","type":`+node+`},{"name":"x","type":"int"}]}`)
+	resolved, err := Resolve(with, mustParse(t, `{"type":"record","name":"M","fields":[{"name":"x","type":"int"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var grow func(r *rand.Rand, n int) any
+	grow = func(r *rand.Rand, n int) any {
+		if n == 0 {
+			return nil
 		}
-		wire, err := tree.Encode(v)
+		k := r.IntN(n)
+		return map[string]any{"l": grow(r, k), "r": grow(r, n-1-k)}
+	}
+	value := func(i int) any { return map[string]any{"t": grow(rand.New(rand.NewPCG(uint64(i), 1)), 200), "x": i} }
+	binary := func(i int) []byte {
+		b, err := with.Encode(value(i))
 		if err != nil {
 			t.Fatal(err)
 		}
-		shapes = append(shapes, wire)
+		return b
 	}
-	skip := buildSkip(tree.node, newMinBytesWalk())
-	next := 0
-	// AllocsPerRun skips the first shape before it counts, which compiles.
-	if n := testing.AllocsPerRun(len(shapes)-1, func() {
-		if rest, err := skip(shapes[next], &slab{}); err != nil || len(rest) > 0 {
-			t.Errorf("shape %d: %d bytes left, err %v", next, len(rest), err)
+	text := func(i int) []byte {
+		b, err := with.EncodeJSON(value(i))
+		if err != nil {
+			t.Fatal(err)
 		}
-		next++
-	}); n > 1 {
-		t.Errorf("skipping a shape we have not seen allocates %v times, so it compiled again", n)
+		return b
 	}
+	type onlyX struct {
+		X int `avro:"x"`
+	}
+	ids := mustParse(t, `{"type":"record","name":"I","fields":[{"name":"id","type":"string"},{"name":"payload","type":"string"}]}`)
+	var cache SchemaCache
+
+	for _, c := range []struct {
+		name         string
+		calls, bytes int // bytes is what each call may keep
+		run          func(i int) (any, error)
+	}{
+		{"Encode", 200, 0, func(i int) (any, error) { return nil, errOf(with.Encode(value(i))) }},
+		{"EncodeJSON", 200, 0, func(i int) (any, error) { return nil, errOf(with.EncodeJSON(value(i))) }},
+		{"Decode", 200, 0, func(i int) (any, error) { var v any; return nil, errOf(with.Decode(binary(i), &v)) }},
+		{"Decode, resolved, skipping the tree", 200, 0, func(i int) (any, error) { var v any; return nil, errOf(resolved.Decode(binary(i), &v)) }},
+		{"Decode, SkipUnknown of the tree", 200, 0, func(i int) (any, error) {
+			return nil, errOf(with.Decode(binary(i), new(onlyX), SkipUnknown()))
+		}},
+		{"DecodeJSON", 200, 0, func(i int) (any, error) { var v any; return nil, with.DecodeJSON(text(i), &v) }},
+		{"DecodeJSON, SkipUnknown of the tree", 200, 0, func(i int) (any, error) { return nil, with.DecodeJSON(text(i), new(onlyX), SkipUnknown()) }},
+		{"Parse and Resolve", 200, 0, func(i int) (any, error) {
+			s, err := Parse(fmt.Sprintf(`{"type":"record","name":"M","fields":[{"name":"t","type":%s},{"name":"f%d","type":"int"}]}`, node, i))
+			if err != nil {
+				return nil, err
+			}
+			return nil, errOf(Resolve(s, mustParse(t, `{"type":"record","name":"M","fields":[]}`)))
+		}},
+		{"SchemaCache.Parse of unrelated schemas", 2000, 8 << 10, func(i int) (any, error) {
+			return nil, errOf(cache.Parse(fmt.Sprintf(`{"type":"record","name":"C%d","fields":[{"name":"f","type":"int"}]}`, i)))
+		}},
+		{"SchemaCache.Parse of a schema it has", 2000, 0, func(int) (any, error) {
+			return nil, errOf(cache.Parse(`{"type":"record","name":"C0","fields":[{"name":"f","type":"int"}]}`))
+		}},
+		{"Decode, keeping a short string beside a long one", 20_000, 64, func(i int) (any, error) {
+			b, err := ids.Encode(map[string]any{"id": fmt.Sprintf("%016d", i), "payload": strings.Repeat("p", 1000)})
+			if err != nil {
+				return nil, err
+			}
+			var v struct {
+				ID      string `avro:"id"`
+				Payload string `avro:"payload"`
+			}
+			_, err = ids.Decode(b, &v)
+			return v.ID, err
+		}},
+	} {
+		kept := make([]any, c.calls)
+		run := func(i int) {
+			v, err := c.run(i)
+			if err != nil {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+			kept[i] = v
+		}
+		run(0) // what one call compiles or pools is not growth
+		before := heap()
+		for i := range c.calls {
+			run(i)
+		}
+		const slack = 512 << 10
+		if grew := heap() - before; grew > c.calls*c.bytes+slack {
+			t.Errorf("%s: %d calls keep %d bytes, want at most %d a call", c.name, c.calls, grew, c.bytes)
+		}
+		runtime.KeepAlive(kept)
+	}
+	runtime.KeepAlive(&cache)
 }
+
+// errOf returns the error of a call, without its value.
+func errOf(_ any, err error) error { return err }
 
 func TestSkipRecordFieldError(t *testing.T) {
 	// A record with an int field, but truncated data.

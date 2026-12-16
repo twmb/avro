@@ -107,10 +107,10 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	}
 
 	schema = cacheNormalizeSchema(schema)
-	// Clone the cache's map so a failed parse doesn't corrupt the cache.
-	cloned := maps.Clone(c.named)
+	// The parse only reads the cache's map, so a failed parse leaves it as is.
 	b := &builder{
-		named:      cloned,
+		named:      make(map[string]*namedType),
+		cached:     c.named,
 		building:   make(map[*schemaNode]struct{}),
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
@@ -132,20 +132,6 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		}
 	}
 
-	// cachedNames marks every name inherited from the cache. It cannot by
-	// itself tell an inherited reference from a name this parse re-defines,
-	// since a re-registered name is in both, so
-	// rejectCachedRefIfCustomTypeWouldMatch keys "defined this parse" on
-	// definedSet and reads cachedNames only to recognize a cross-parse
-	// reference. We populate it for every parse with inherited names: the
-	// cross-parse custom-boundary guard must fire even for a plain parse that
-	// references a custom-built cached type.
-	if len(cloned) > 0 {
-		b.cachedNames = make(map[string]bool, len(cloned))
-		for name := range cloned {
-			b.cachedNames[name] = true
-		}
-	}
 	// allowReRegister lets a parse re-define an inherited name, granted only
 	// when the cache has already seen this exact schema string: such a
 	// re-parse re-registers the names it defined itself, which is not a
@@ -177,9 +163,9 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// binds any reference elsewhere, keeps the original text, whose
 	// references dangle.
 	selfContained := s.full
-	if len(cloned) > 0 {
+	if len(c.named) > 0 {
 		if tree, terr := unmarshalAnyPreservePrecision(s.full); terr == nil {
-			sp := &cacheSplice{defs: c.defs, named: b.named, seen: make(map[string]bool)}
+			sp := &cacheSplice{defs: c.defs, lookup: b.lookup, seen: make(map[string]bool)}
 			tree = sp.inlineTreeDefs(tree, s.node, "")
 			if sp.spliced {
 				s.danglingText = true // until we adopt the rebuild below
@@ -228,7 +214,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// Named types are safe to cache unconditionally: applyCustomTypes
 	// wraps b.ser/b.deser without mutating the node's ser/deser, so
 	// cached named type nodes keep their unwrapped functions.
-	c.named = b.named
+	maps.Copy(c.named, b.named)
 	// The condition that decided whether to consult dedup decides which side
 	// to record on.
 	if skipDedup {
@@ -352,9 +338,9 @@ func liftFieldLogicalOntoDef(fo map[string]any, tv any) any {
 // from.
 type cacheSplice struct {
 	defs map[string]any // the cache's definitions, by fullname
-	// named holds every type the parse knows. A definition in the text, as
+	// lookup returns a type the parse knows. A definition in the text, as
 	// written or spliced, has one of these fullnames.
-	named map[string]*namedType
+	lookup func(fullname string) *namedType
 	// seen holds the fullnames the rebuild Parse has registered when it
 	// reaches the walk's position.
 	seen map[string]bool
@@ -478,7 +464,7 @@ func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 // binds reports whether the rebuild Parse binds ref, at a position in
 // namespace ns, to fullname. The parser binds the first of ref's keys that it
 // has read by then. With none read, it binds the first key that the text
-// defines anywhere. The text may define any key in sp.named after this
+// defines anywhere. The text may define any key that sp.lookup has after this
 // position, so when such a key comes before fullname, binds returns false.
 func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 	var keys [2]string
@@ -492,7 +478,7 @@ func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 		if k == fullname {
 			return true
 		}
-		if sp.named[k] != nil {
+		if sp.lookup(k) != nil {
 			return false
 		}
 	}

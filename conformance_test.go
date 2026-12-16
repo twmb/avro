@@ -23542,7 +23542,7 @@ func TestMatrix_ResolvedDecodeJSONWriterCustomDecodeRawRoundTrip(t *testing.T) {
 // every node. The cached-named-ref guard is for types inherited from a
 // SchemaCache across Parses. A self-reference resolves mid-build, before the
 // record's fields finish wiring their CTs, so hadCustomType is still false
-// there. Gating on cachedNames is what keeps the guard from rejecting valid
+// there. Gating on builder.cached is what keeps the guard from rejecting valid
 // recursive schemas. A reference to the record from inside its own fields
 // must see every field, including in a default Parse encodes.
 func TestMatrix_RecursiveCustomTypeParsesAndParity(t *testing.T) {
