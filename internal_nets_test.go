@@ -4432,7 +4432,7 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	// Short numbers whose exponent says they are no int64, where each power of
 	// ten has 16,384 digits: in a property, in a default that a union's int
 	// refuses, and in the value of an int or long.
-	const many = 50_000
+	const many = 200_000
 	tiny := strings.Repeat("1e16384,", many) + strings.Repeat("1e-16384,", many)
 	wantTerminate(t, "Parse+Root/huge-exponents-in-a-property", func() error {
 		s, err := Parse(`{"type":"int","p":[` + tiny + `1]}`)
@@ -4894,7 +4894,7 @@ func TestDoSBattery_C8_DirectByteAPIs(t *testing.T) {
 // it, since a size the spec permits must not become an error.
 func wantAccept(t *testing.T, name string, fn func() error) {
 	t.Helper()
-	if err := fn(); err != nil {
+	if err, ok := dosRun(t, name, fn); ok && err != nil {
 		t.Errorf("%s: %v", name, err)
 	}
 }
@@ -4980,6 +4980,94 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 		_, err := c.Parse(wide.String(), noMatch)
 		return err
 	})
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// C12: every shape of a large schema by every operation on it.
+//////////////////////////////////////////////////////////////////////////////
+
+// The columns above each drive the shape of a bug found earlier. A walk that
+// costs the square of a schema's size hides in one pair of a shape and an
+// operation, so this drives every pair. Each schema is about 1 MiB, where a
+// walk of it takes a fraction of a second and its square runs past dosBudget.
+func TestDoSBattery_C12_LargeSchemas(t *testing.T) {
+	t.Parallel()
+	n := 12_000
+	if raceEnabled {
+		n = 1000 // the race detector slows a walk by more than it helps here
+	}
+	list := func(f func(i int) string) string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = f(i)
+		}
+		return strings.Join(s, ",")
+	}
+	fields := func(format string) string {
+		return list(func(i int) string {
+			return strings.NewReplacer("#", strconv.Itoa(i), "@", strconv.Itoa(min(i+1, n-1)), "^", strconv.Itoa(max(i-1, 0))).Replace(format)
+		})
+	}
+	rec := func(name, fields string) string {
+		return `{"type":"record","name":"` + name + `","fields":[` + fields + `]}`
+	}
+	wide := rec("W", fields(`{"name":"f#","type":"int","default":0}`))
+	nested := `"int"`
+	for i := range 450 {
+		nested = rec(fmt.Sprintf("D%d", i), `{"name":"a","type":`+nested+`}`)
+	}
+	for name, text := range map[string]string{
+		"fields":                       wide,
+		"records":                      rec("T", fields(`{"name":"f#","type":`+rec("R#", `{"name":"a","type":"int"}`)+`}`)),
+		"references to a wide record":  rec("T", `{"name":"w","type":`+wide+`},`+fields(`{"name":"r#","type":["null","W"],"default":null}`)),
+		"references before the record": rec("T", fields(`{"name":"r#","type":["null","W"],"default":null}`)+`,{"name":"w","type":`+wide+`}`),
+		"arrays of a wide record":      rec("T", `{"name":"w","type":`+wide+`},`+fields(`{"name":"r#","type":{"type":"array","items":"W"},"default":[]}`)),
+		"a chain to the next record":   rec("T", fields(`{"name":"c#","type":`+rec("C#", `{"name":"n","type":["null","C@"]}`)+`}`)),
+		"a chain to the last record":   rec("T", fields(`{"name":"c#","type":`+rec("C#", `{"name":"n","type":["null","C^"]}`)+`}`)),
+		"a wide union":                 rec("T", `{"name":"u","type":["null",`+fields(rec("U#", `{"name":"a","type":"int"}`))+`],"default":null}`),
+		"an enum":                      rec("T", `{"name":"e","type":{"type":"enum","name":"E","symbols":[`+fields(`"S#"`)+`]},"default":"S0"}`),
+		"aliases":                      rec("T", fields(`{"name":"f#","type":"int","aliases":["g#","h#"]}`)),
+		"aliases of one field":         rec("T", `{"name":"f","type":"int","aliases":[`+fields(`"g#"`)+`]}`),
+		"properties":                   `{"type":"int",` + fields(`"p#":{"a":[#]}`) + `}`,
+		"a default array":              rec("T", `{"name":"d","type":{"type":"array","items":["null","int","string"]},"default":[`+fields(`#`)+`]}`),
+		"nested records":               nested,
+		"namespaces":                   rec("T", fields(`{"name":"f#","type":{"type":"record","name":"N","namespace":"n#","fields":[{"name":"a","type":"int"}]}}`)),
+		"decimals":                     rec("T", fields(`{"name":"f#","type":{"type":"bytes","logicalType":"decimal","precision":16000,"scale":#},"default":"\u0001"}`)),
+	} {
+		s, err := Parse(text)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		root := s.Root()
+		// A reader that differs, so that Resolve walks the pair.
+		reader, err := Parse(strings.Replace(text, `"type":"int"`, `"type":"long"`, 1))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		wildcard := CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }}
+		for op, run := range map[string]func() error{
+			"Parse":                 func() error { s, err := Parse(text); s.Canonical(); return err },
+			"Parse with a wildcard": func() error { _, err := Parse(text, wildcard); return err },
+			"SchemaCache.Parse":     func() error { _, err := new(SchemaCache).Parse(text); return err },
+			"Root":                  func() error { s.Root(); return nil },
+			"SchemaNode.Schema":     func() error { _, err := root.Schema(); return err },
+			"ExpandReferences":      func() error { root.ExpandReferences(); return nil },
+			"Resolve":               func() error { _, err := Resolve(s, reader); return err },
+			"Encode": func() error {
+				// The zero value where every field has a default, and an
+				// error where one has none.
+				b, err := s.Encode(map[string]any{})
+				if err != nil {
+					return nil
+				}
+				var v any
+				_, err = s.Decode(b, &v)
+				return err
+			},
+		} {
+			wantAccept(t, name+"/"+op, run)
+		}
+	}
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5198,8 +5286,10 @@ type raceRelaxation struct {
 // `// ---------- x ----------` banner still names which original file a consult
 // sits in, so a row covering more than one says so and splits its count.
 var raceRelaxations = []raceRelaxation{
-	{file: "internal_nets_test.go", sites: 3, kind: "authority",
-		why: "the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
+	{file: "deser_test.go", sites: 1, kind: "skip",
+		why: "TestKeptMemory measures what stays allocated. Under the race detector sync.Pool drops a part of what it is given, so decodes keep more slabs than they do otherwise, and the measure says nothing about us"},
+	{file: "internal_nets_test.go", sites: 4, kind: "authority, and one case size",
+		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
 	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
 		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
 }

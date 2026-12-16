@@ -340,7 +340,7 @@ func wrapDecodeJSONWithCustomDecoders(decoders []func(any, *SchemaNode) (any, er
 		// while the chain runs, so that a decoder that fails or panics
 		// leaves it nil. A non-nil interface would reuse the value it has in
 		// place, so it takes the probe and re-decode path below.
-		if v.Kind() == reflect.Interface && v.IsNil() {
+		if v.Kind() == reflect.Interface && v.Type().NumMethod() == 0 && v.IsNil() {
 			ctx.suppressLogical = suppressLogical
 			if err := ctx.decodeKind(v, node); err != nil {
 				return err

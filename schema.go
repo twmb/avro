@@ -293,6 +293,7 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 	// append to b.customTypes after this point; that is what makes the memo
 	// correct (see customMatchInSubtree).
 	if len(b.customTypes) > 0 {
+		b.custom = make(map[*schemaNode]*customWiring)
 		b.customMatch = make(map[*schemaNode]string)
 		b.overlayDone = make(map[*schemaNode]bool)
 	}
@@ -1139,20 +1140,7 @@ func (b *builder) unnest(nest *builder) {
 	b.containerFixups = append(b.containerFixups, nest.containerFixups...)
 	b.minFixups = append(b.minFixups, nest.minFixups...)
 	b.defaultFixups = append(b.defaultFixups, nest.defaultFixups...)
-	if len(nest.custom) > 0 {
-		if b.custom == nil {
-			b.custom = make(map[*schemaNode]*customWiring, len(nest.custom))
-		}
-		maps.Copy(b.custom, nest.custom)
-	}
 	b.sawInheritedCustom = b.sawInheritedCustom || nest.sawInheritedCustom
-}
-
-func (b *builder) putCustomWiring(node *schemaNode, w *customWiring) {
-	if b.custom == nil {
-		b.custom = make(map[*schemaNode]*customWiring)
-	}
-	b.custom[node] = w
 }
 
 // makeCustomSer wraps base with the custom-Encode function ce: apply ce to the
@@ -1741,7 +1729,7 @@ func (b *builder) applyCustomTypes(node *schemaNode, props map[string]any) error
 	// The shared node keeps the wiring of the type's own props, and a
 	// wrapped reference's wiring goes only on its copy.
 	if props == nil {
-		b.putCustomWiring(node, wiring)
+		b.custom[node] = wiring
 	}
 	b.node = b.siteNodeWith(node, wiring)
 	b.meta.hasCustomType = true
@@ -1800,7 +1788,7 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	}
 	site := *node
 	site.decodeJSON = fn
-	b.putCustomWiring(&site, w)
+	b.custom[&site] = w
 	// A record that is still being built has only the fields declared so
 	// far, so the copy counts as building, and a default through it waits
 	// for finalize. buildRecord copies the record into it again when the
@@ -1961,7 +1949,7 @@ func (b *builder) overlayInheritedCustom(node *schemaNode, def map[*schemaNode]*
 	visited[node] = true
 	if b.custom[node] == nil {
 		if w := def[node]; w != nil {
-			b.putCustomWiring(node, w)
+			b.custom[node] = w
 		}
 	}
 	for _, f := range node.fields {
@@ -2315,6 +2303,10 @@ type unionTags struct {
 	byKind map[string]int // primitive branch kind to branch index; first wins
 	emit   []string       // the tag each branch emits under TagLogicalTypes
 	shape  unionShape     // what each branch decodes to in an any
+
+	// records has the branches that are records, where there are several and
+	// no CustomType encodes them; misfit asks them.
+	records []*serRecord
 }
 
 func (t *unionTags) branchByName(name string) (int, bool) {
@@ -2341,6 +2333,21 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // builds the union's shape, with the custom types of this parse's overlay.
 func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []string) {
 	tags.shape = newUnionShape(branches, custom)
+	tags.records = nil
+	var records int
+	for i, n := range branches {
+		if n == nil || n.serRecord == nil || custom[n] != nil && custom[n].encode != nil {
+			continue
+		}
+		if tags.records == nil {
+			tags.records = make([]*serRecord, len(branches))
+		}
+		tags.records[i] = n.serRecord
+		records++
+	}
+	if records < 2 {
+		tags.records = nil
+	}
 	deser.branchNames = append(deser.branchNames[:0], standard...)
 	deser.logicalNames = deser.logicalNames[:0]
 	for i, ln := range logical {
@@ -3658,15 +3665,15 @@ func parseFloatAcceptOverflow(s string, bitSize int) (float64, error) {
 // literal fits in ~320 chars, so this leaves comfortable headroom.
 const maxParseFloatLen = 1024
 
-// defaultAsFloat extracts a numeric default for a float or double field. It
-// accepts json.Number, float64, int64 and int32 but not a string: the spec
-// requires a JSON number, and Java's text-to-double carveout for outer
-// float/double fields is applied upstream in resolveDefault. Integers past
-// the mantissa IEEE-round, as in Java and fastavro.
-func defaultAsFloat(val any) (float64, error) {
+// defaultAsFloat extracts a numeric default for a float or double field, of
+// bitSize 32 or 64. It accepts json.Number, float64, int64 and int32 but not a
+// string: the spec requires a JSON number, and Java's text-to-double carveout
+// for outer float/double fields is applied upstream in resolveDefault.
+// Integers past the mantissa IEEE-round, as in Java and fastavro.
+func defaultAsFloat(val any, bitSize int) (float64, error) {
 	switch v := val.(type) {
 	case json.Number:
-		return parseJSONNumberAsFloat(v.String(), 64)
+		return parseJSONNumberAsFloat(v.String(), bitSize)
 	case float64:
 		return v, nil
 	case int64:
@@ -3816,7 +3823,7 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 				return f, nil
 			}
 		}
-		if _, err := defaultAsFloat(val); err != nil {
+		if _, err := defaultAsFloat(val, 64); err != nil {
 			return nil, r.errorf("%s default: %w", node.kind, err)
 		}
 	case "string":

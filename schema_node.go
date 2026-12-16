@@ -54,8 +54,10 @@ type SchemaNode struct {
 	Name string // name for record, enum, fixed; on any other kind, an inert attribute as written
 
 	// Namespace is the named type's resolved namespace. [Schema.Root]
-	// fills it for every named type, and a child that inherits its
-	// enclosing namespace shows that namespace here. "" means the null
+	// fills it for every named type whose Name has no dot, and a child that
+	// inherits its enclosing namespace shows that namespace here. A dotted
+	// Name has its own namespace, and Namespace is then what the schema text
+	// has beside it. "" means the null
 	// namespace, never "inherit", unless the node's own Props hold a string
 	// "namespace", which is then the namespace. A child's "" is the null
 	// namespace whether its parent's namespace comes from this field or from
@@ -1006,7 +1008,7 @@ func liftedLogical(fm map[string]any, def any) string {
 		o = t
 	}
 	l, p, s := reportedLogical(o)
-	return fmt.Sprintf("%q/%d/%d", l, p, s)
+	return fmt.Sprintf("%q/%d/%d", validUTF8(l), p, s) // as Schema writes l
 }
 
 // deduper tracks named type definitions during toJSONDedup and records
@@ -2867,8 +2869,9 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			for k, v := range mapEntries(f.Props, b.sortMapKeys) {
 				// A key the field's attributes wrote above wins over the
 				// same key in Props, so Props cannot change the field's
-				// type or name.
-				if _, wrote := fd[k]; wrote {
+				// type or name. We leave out a key in drop before we read
+				// its value, which json may not be able to write.
+				if _, wrote := fd[k]; wrote || slices.Contains(drop, k) {
 					continue
 				}
 				// We emit the Props key as a JSON object key, so charge it,
@@ -2878,9 +2881,6 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 					continue
 				}
 				fd[k] = boundedSerializableValue(d, depth, b, v)
-			}
-			for _, k := range drop {
-				delete(fd, k)
 			}
 			if d.snapshot {
 				dropNamedLift(fd)
@@ -3719,11 +3719,11 @@ func metadataDefault(val any, node *schemaNode) any {
 			return n
 		}
 	case "float":
-		if f, err := defaultAsFloat(val); err == nil {
+		if f, err := defaultAsFloat(val, 32); err == nil {
 			return float32(f)
 		}
 	case "double":
-		if f, err := defaultAsFloat(val); err == nil {
+		if f, err := defaultAsFloat(val, 64); err == nil {
 			return f
 		}
 	case "bytes", "fixed":

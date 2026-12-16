@@ -983,7 +983,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		}
 		return appendVarlong(dst, n), nil
 	case "float":
-		f, err := defaultAsFloat(val)
+		f, err := defaultAsFloat(val, 32)
 		if err != nil {
 			return nil, fmt.Errorf("float default: %w", err)
 		}
@@ -991,7 +991,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		// accepted at encode (matches appendAvroFloat32 / Java).
 		return appendUint32(dst, math.Float32bits(float32(f))), nil
 	case "double":
-		f, err := defaultAsFloat(val)
+		f, err := defaultAsFloat(val, 64)
 		if err != nil {
 			return nil, fmt.Errorf("double default: %w", err)
 		}

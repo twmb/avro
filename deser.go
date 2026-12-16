@@ -3347,11 +3347,17 @@ func applyBigDecimalPayload(v reflect.Value, payload []byte) (done bool, err err
 		}
 		return false, nil
 	}
-	if v.Kind() != reflect.Slice && v.Kind() != reflect.String && v.Kind() != reflect.Array {
+	// A string reads a big-decimal as its digits, so one that is too large is
+	// an error there and not its raw bytes.
+	if v.Kind() != reflect.Slice && v.Kind() != reflect.String && v.Kind() != reflect.Array || v.Kind() == reflect.String && errors.Is(perr, errBigDecimalTooLarge) {
 		return true, perr
 	}
 	return false, nil
 }
+
+// errBigDecimalTooLarge is in the error of a big-decimal that is well formed
+// and past a limit of ours.
+var errBigDecimalTooLarge = errors.New("big-decimal is too large")
 
 // parseBigDecimalPayload parses the big-decimal inner payload bytes
 // (length-prefixed unscaled || zigzag scale) into a *big.Rat and a
@@ -3365,7 +3371,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 	uBytes := p[:uLen]
 	p = p[uLen:]
 	if err := checkDecimalUnscaledLen(uBytes); err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: %w", errBigDecimalTooLarge, err)
 	}
 	scale, p, err := readVarlong(p)
 	if err != nil {
@@ -3375,7 +3381,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 		return nil, 0, fmt.Errorf("big-decimal: %d trailing bytes after scale", len(p))
 	}
 	if scale > decimalScaleLimit || scale < -decimalScaleLimit {
-		return nil, 0, fmt.Errorf("big-decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
+		return nil, 0, fmt.Errorf("%w: big-decimal scale %d exceeds %d limit", errBigDecimalTooLarge, scale, decimalScaleLimit)
 	}
 	r := scaledRat(bytesToBigInt(uBytes), int(scale))
 	displayScale := max(int(scale), 0)

@@ -466,6 +466,10 @@ schema, err := cache.Parse(`{
 }`)
 ```
 
+A name has one definition in a cache, and a second one is an error. A registry
+has many versions of one type, so use a cache for a schema and the schemas it
+references, and not one for the whole registry.
+
 Parsing the same schema string multiple times returns the cached result, so
 diamond dependencies need no deduplication on your side. The returned
 `*Schema` is independent of the cache and safe to use concurrently.
@@ -749,7 +753,7 @@ below are deliberate exceptions.
 - **`time.Time` as `time-millis` / `time-micros`** keeps only the time-of-day;
   date and zone are dropped. The decoded `time.Time` is at the Unix epoch with
   the original time-of-day. Use `timestamp-*` to keep the full instant.
-- **`time.Time` as `date`** keeps only the UTC date; time-of-day and zone are dropped.
+- **`time.Time` as `date`** keeps only the date in the value's own zone; time-of-day and zone are dropped.
 - **`big-decimal` trailing-zero scale** is not preserved: scale is derived per
   value, and `big.Rat` cannot carry the distinction.
 

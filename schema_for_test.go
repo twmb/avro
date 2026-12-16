@@ -6290,7 +6290,33 @@ var embedIndexSites = map[string]int{
 // Its encode behavior is deliberately NOT the oracle: json omits a nil embed's
 // promoted fields, while an Avro record has no absent field and writes the
 // zero. The encode arm uses the all-zero map twin instead.
+//
+// An embed with a name tag is a field and not promoted, so every route decodes
+// into it whether or not its type is exported.
 func TestMatrix_NilEmbedPointerRouteAgreement(t *testing.T) {
+	for _, text := range []string{`{"type":"record","name":"I","fields":[{"name":"a","type":"int"}]}`, `["null",{"type":"record","name":"I","fields":[{"name":"a","type":"int"}]}]`} {
+		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":` + text + `},{"name":"c","type":"int"}]}`)
+		wide := MustParse(`{"type":"record","name":"R","fields":[{"name":"gone","type":"int"},{"name":"x","type":` + text + `},{"name":"c","type":"int"}]}`)
+		resolved, err := Resolve(wide, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := map[string]any{"gone": 1, "x": map[string]any{"a": 7}, "c": 3}
+		for name, decode := range map[string]func(any) error{
+			"Decode":           func(v any) error { _, err := s.Decode(mustEncode(t, s, in), v); return err },
+			"DecodeJSON":       func(v any) error { return s.DecodeJSON([]byte(`{"x":{"a":7},"c":3}`), v) },
+			"Decode, resolved": func(v any) error { _, err := resolved.Decode(mustEncode(t, wide, in), v); return err },
+		} {
+			var v struct {
+				*unexportedInner `avro:"x"`
+				C                int32 `avro:"c"`
+			}
+			if err := decode(&v); err != nil || v.unexportedInner == nil || v.A != 7 || v.C != 3 {
+				t.Errorf("%s of %s into a tagged unexported embed: %+v, %v", name, text, v, err)
+			}
+		}
+	}
+
 	full := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"c","type":"int"}]}`)
 	// withDefault carries a default for "a", so the JSON decoder's default-fill
 	// arm, a second fieldByIndex site, runs when "a" is absent.

@@ -5920,6 +5920,9 @@ func TestBuildSkipUnknownType(t *testing.T) {
 // whatever else the cache holds, and a short string you keep does not keep the
 // message it was in. This measures what is *kept*, not what a call allocates.
 func TestKeptMemory(t *testing.T) {
+	if raceEnabled {
+		t.Skip("under the race detector, sync.Pool drops a part of what it is given, and we keep more")
+	}
 	heap := func() int {
 		runtime.GC()
 		runtime.GC()
@@ -8188,6 +8191,42 @@ func TestCustomTypeNilPointerEncode(t *testing.T) {
 	_, err := s.Encode((*testMoney)(nil))
 	// Should not panic. May error (nil for non-null string) but not panic.
 	_ = err
+}
+
+type testShape interface{ Area() int64 }
+
+type testSquare int64
+
+func (s testSquare) Area() int64 { return int64(s) * int64(s) }
+
+// A CustomType's result goes into any interface that it implements, nil or
+// not, and is an error in one that it does not.
+func TestCustomTypeIntoInterfaceWithMethods(t *testing.T) {
+	ct := CustomType{LogicalType: "square", Decode: func(v any, _ *SchemaNode) (any, error) { return testSquare(v.(int64)), nil }}
+	s := mustParse(t, `{"type":"record","name":"R","fields":[
+		{"name":"s","type":{"type":"long","logicalType":"square"}},{"name":"u","type":["null",{"type":"long","logicalType":"square"}]}]}`, ct)
+	type target struct {
+		S testShape `avro:"s"`
+		U testShape `avro:"u"`
+	}
+	decoders := map[string]func(any) error{
+		"Decode":     func(v any) error { _, err := s.Decode([]byte{6, 2, 8}, v); return err },
+		"DecodeJSON": func(v any) error { return s.DecodeJSON([]byte(`{"s":3,"u":4}`), v) },
+	}
+	for name, decode := range decoders {
+		for _, v := range []target{{}, {testSquare(9), testSquare(9)}} {
+			if err := decode(&v); err != nil || v.S != testSquare(3) || v.U != testSquare(4) {
+				t.Errorf("%s into a nil or used interface with methods: %+v, %v", name, v, err)
+			}
+		}
+		var wrong struct {
+			S fmt.Stringer `avro:"s"`
+			U any          `avro:"u"`
+		}
+		if err := decode(&wrong); err == nil {
+			t.Errorf("%s into an interface that the value does not implement: want an error, got %+v", name, wrong)
+		}
+	}
 }
 
 func TestWithCustomTypeWrapper(t *testing.T) {

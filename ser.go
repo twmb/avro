@@ -141,6 +141,10 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	// closest match failed instead of a bare "no matching branch".
 	var lastErr error
 	for i, fn := range s.fns {
+		if err := s.tags.misfit(i, v, depth); err != nil {
+			lastErr = err
+			continue
+		}
 		attempt := appendVarint(base, int32(i))
 		out, err := fn(attempt, v, depth+1)
 		if err == nil {
@@ -162,6 +166,47 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		e.Err = errors.New("no matching branch")
 	}
 	return nil, e
+}
+
+// misfitDepth is how deep a value nests before misfit looks at it. It trades
+// the work that the levels above repeat against the cost of looking.
+const misfitDepth = 8
+
+// misfit returns the error that branch i would give for v, when v is a
+// map[string]any, the branch is one of several records, and a field that does
+// not nest says so. Encoding the branch finds out too, but only after it
+// encodes the fields before that one. Where those refer to the union again,
+// each level of v would encode everything below it once for each branch.
+func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
+	if depth < misfitDepth || t == nil || t.records == nil || t.records[i] == nil {
+		return nil
+	}
+	v, err := indirect(v)
+	if err != nil || v.Type() != mapStringAnyType {
+		return nil
+	}
+	m := v.Interface().(map[string]any)
+	var buf [64]byte
+	for j := range t.records[i].fields {
+		f := &t.records[i].fields[j]
+		value, ok := m[f.name]
+		if !ok {
+			if !f.hasDefault {
+				return &SemanticError{GoType: v.Type(), AvroType: "record", Field: f.name, Err: errors.New("missing key")}
+			}
+			continue
+		}
+		if value == nil || f.meta != nil && f.meta.hasCustomType {
+			continue
+		}
+		switch f.avroType() {
+		case "boolean", "int", "long", "float", "double", "string", "bytes", "enum", "fixed":
+			if _, err := f.fn(buf[:0], reflect.ValueOf(value), depth+1); err != nil {
+				return recordFieldError(v.Type(), f.name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // unionTypeNameForValue returns the Avro primitive kind name matching v's Go
@@ -475,11 +520,11 @@ func floatFitsInt64From(f float64, bits int) (int64, error) {
 //   - (v, false, nil): not a json.Number, so you fall through.
 //   - (v, true, err): a json.Number, but JSON-grammar-invalid (hex float,
 //     underscore, past the length cap). Java and fastavro reject these.
-func jsonNumberToFloat(v reflect.Value) (reflect.Value, bool, error) {
+func jsonNumberToFloat(v reflect.Value, bitSize int) (reflect.Value, bool, error) {
 	if v.Type() != jsonNumberType {
 		return v, false, nil
 	}
-	f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), 64)
+	f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), bitSize)
 	if err != nil {
 		return v, true, err
 	}
@@ -488,9 +533,8 @@ func jsonNumberToFloat(v reflect.Value) (reflect.Value, bool, error) {
 
 // parseJSONNumberAsFloat is the shared json.Number to float64 pipeline: gate
 // through isJSONNumber, then parse through parseFloatAcceptOverflow. Every
-// site turning a JSON number string into a float64 uses it. bitSize is 32
-// only for decodeJSONFloat against a "float" schema, avoiding a double
-// rounding. Input routes through truncForError so a hostile literal cannot
+// site turning a JSON number string into a float64 uses it. bitSize is 32 for
+// a "float" schema, avoiding a double rounding. Input routes through truncForError so a hostile literal cannot
 // produce a huge error string.
 func parseJSONNumberAsFloat(s string, bitSize int) (float64, error) {
 	if !isJSONNumber(s) {
@@ -773,7 +817,7 @@ func appendAvroFloat32(dst []byte, v reflect.Value) ([]byte, error) {
 	if v.CanUint() {
 		return appendUint32(dst, math.Float32bits(float32(v.Uint()))), nil
 	}
-	if fv, ok, err := jsonNumberToFloat(v); ok {
+	if fv, ok, err := jsonNumberToFloat(v, 32); ok {
 		if err != nil {
 			return nil, semErrW(v, "float", err)
 		}
@@ -795,7 +839,7 @@ func appendAvroFloat64(dst []byte, v reflect.Value) ([]byte, error) {
 	if v.CanUint() {
 		return appendUint64(dst, math.Float64bits(float64(v.Uint()))), nil
 	}
-	if fv, ok, err := jsonNumberToFloat(v); ok {
+	if fv, ok, err := jsonNumberToFloat(v, 64); ok {
 		if err != nil {
 			return nil, semErrW(v, "double", err)
 		}

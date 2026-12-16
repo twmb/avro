@@ -98,11 +98,12 @@ type CustomType struct {
 	Schema *SchemaNode
 
 	// Encode converts your Go value to an Avro-native value. We call it
-	// before serialization with the value as you passed it to
-	// [Schema.Encode] (e.g. a custom Money type); return the
-	// corresponding Avro-native value (e.g. int64 cents). Return
-	// [ErrSkipCustomType] to fall through to the next matching custom
-	// type or built-in behavior. Any other non-nil error is fatal.
+	// before serialization with the value you passed to [Schema.Encode]
+	// (e.g. a custom Money type), behind a pointer only when GoType is a
+	// pointer; return the corresponding Avro-native value (e.g. int64
+	// cents). Return [ErrSkipCustomType] to fall through to the next
+	// matching custom type or built-in behavior. Any other non-nil error is
+	// fatal.
 	//
 	// If nil, we use the built-in logical type encoder, which accepts
 	// both enriched types ([time.Time], [time.Duration]) and raw
@@ -324,7 +325,7 @@ func wrapDeserWithCustomDecoders(inner deserfn, decoders []func(any, *SchemaNode
 		// decoder that fails or panics leaves it nil. A non-nil interface
 		// would reuse the value it has in place, so it takes the probe and
 		// re-decode path.
-		if v.Kind() == reflect.Interface && v.IsNil() {
+		if v.Kind() == reflect.Interface && v.Type().NumMethod() == 0 && v.IsNil() {
 			rest, err := inner(src, v, sl)
 			if err != nil {
 				return rest, err

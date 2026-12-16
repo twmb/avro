@@ -9526,6 +9526,7 @@ func TestMatrix_SelfRefContainerDefaultEncodes(t *testing.T) {
 // for each branch, does not finish at this depth.
 func TestMatrix_InfiniteRecursiveDefaultRejected(t *testing.T) {
 	nested := strings.Repeat(`{"n":`, 200) + `%s` + strings.Repeat(`}`, 200)
+	tagged := strings.Repeat(`{"n":`, 200) + `{"n":null,"v":"x"}` + strings.Repeat(`,"v":"x"}`, 200)
 	for _, c := range []struct {
 		name, schema string
 		ok           bool
@@ -9555,9 +9556,9 @@ func TestMatrix_InfiniteRecursiveDefaultRejected(t *testing.T) {
 			{"name":"f","type":["null","R"],"default":null}]}`, true},
 		{"nested 200 deep", `{"type":"record","name":"T","fields":[{"name":"f","type":{"type":"record","name":"N","fields":[
 			{"name":"n","type":["null","N"]}]},"default":` + fmt.Sprintf(nested, "null") + `}]}`, true},
-		{"nested 200 deep, and the first branch fails at the end", `{"type":"record","name":"T","fields":[{"name":"f","type":[
-			{"type":"record","name":"A","fields":[{"name":"n","type":["int","A",{"type":"record","name":"B","fields":[{"name":"n","type":["string","A","B"]}]}]}]},"B"],
-			"default":` + fmt.Sprintf(nested, `"x"`) + `}]}`, true},
+		{"nested 200 deep, and the first branch fails after its nested field", `{"type":"record","name":"T","fields":[{"name":"f","type":[
+			{"type":"record","name":"A","fields":[{"name":"n","type":["null","A",{"type":"record","name":"B","fields":[{"name":"n","type":["null","A","B"]},{"name":"v","type":"string"}]}]},{"name":"v","type":"int"}]},"B"],
+			"default":` + tagged + `}]}`, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := avro.Parse(c.schema)

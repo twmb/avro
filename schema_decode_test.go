@@ -1278,6 +1278,34 @@ func TestExpandReferencesWrappedReferenceKept(t *testing.T) {
 	}
 }
 
+// A field's Props beside a definition, or beside a reference that Schema
+// replaces with one, can have values that the text has another spelling for,
+// or none.
+func TestSchemaFieldPropsBesideDefinition(t *testing.T) {
+	// The logicalType is no UTF-8, so the text has U+FFFD for its byte, and the
+	// copies of D that ExpandReferences writes have the byte.
+	def := SchemaNode{Type: "fixed", Name: "D", Size: 2}
+	n := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{
+		{Name: "a", Type: def, Props: map[string]any{"logicalType": "\xff"}},
+		{Name: "b", Type: SchemaNode{Type: "D"}},
+	}}
+	for name, tree := range map[string]*SchemaNode{"Schema": n, "ExpandReferences": n.ExpandReferences()} {
+		if _, err := tree.Schema(); err != nil {
+			t.Errorf("%s of a field whose logicalType is not UTF-8: %v", name, err)
+		}
+	}
+
+	// Beside a reference, the field's scale does nothing. Schema leaves it out
+	// where it writes the definition, so it does not read the value, which
+	// holds itself.
+	loop := map[string]any{}
+	loop["loop"] = loop
+	ref := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"fixed","name":"D","size":12}},{"name":"b","type":"D"}]}`).Root().Fields[1].Type
+	if _, err := (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: ref, Props: map[string]any{"logicalType": "duration", "scale": loop}}}}).Schema(); err != nil {
+		t.Errorf("Schema reads a property that it leaves out: %v", err)
+	}
+}
+
 func TestExpandReferencesNil(t *testing.T) {
 	var n *SchemaNode
 	if got := n.ExpandReferences(); got != nil {

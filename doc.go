@@ -160,9 +160,8 @@
 // default, or null for a nullable field with no default. A non-nullable field
 // with no default has nothing to fill with, so it encodes the zero value
 // itself. Note that omitzero differs from map fill for a [T, "null"] union
-// with no default: a union default must match the first branch, so no null
-// default can exist there, and omitzero encodes null where map fill errors on
-// the missing key.
+// with no default: omitzero encodes null where map fill errors on the missing
+// key.
 //
 // We inline embedded (anonymous) struct fields automatically; an explicit name
 // tag prevents the inlining. When several fields resolve to one name, a tagged

@@ -1291,6 +1291,23 @@ func TestRegression_OmitzeroNilPointerIsZero(t *testing.T) {
 	if len(w2) != 1 || w2[0] != 0x00 {
 		t.Errorf("non-nil zero time omitzero: got % x, want 00", w2)
 	}
+
+	// The same nil pointer in an interface, and a time in one, which is kept.
+	type A struct {
+		T any `avro:"t,omitzero"`
+	}
+	at := time.UnixMilli(1)
+	for _, c := range []struct {
+		v    any
+		wire []byte
+	}{{(*time.Time)(nil), []byte{0}}, {nil, []byte{0}}, {time.Time{}, []byte{0}}, {at, []byte{2, 2}}, {&at, []byte{2, 2}}} {
+		for _, v := range []any{A{c.v}, &A{c.v}} {
+			if got, err := s.Encode(v); err != nil || !bytes.Equal(got, c.wire) {
+				t.Errorf("%T holding a %T: got % x, %v, want % x", v, c.v, got, err, c.wire)
+			}
+			mustEncodeJSON(t, s, v)
+		}
+	}
 }
 
 // ozPtrCounter has a pointer-receiver IsZero that treats the sentinel 7 as

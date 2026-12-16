@@ -2768,6 +2768,42 @@ func TestMatrix_JsonNumberOverflowToInfFloatEncodeParity(t *testing.T) {
 		{"double_negative_overflow_-1.8e308", doubleS, json.Number("-1.8e308"), true, "000000000000f0ff"},
 		{"double_positive_overflow_1e400", doubleS, json.Number("1e400"), false, "000000000000f07f"},
 	}
+
+	// A float rounds its digits once. Through a float64 this number is halfway
+	// between two floats, and rounds to the one below.
+	const digits = "16777217.0000000001"
+	const want = float32(16777218)
+	def := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[{"name":"f","type":"float","default":`+digits+`}]}`)
+	for name, encode := range map[string]func() ([]byte, error){
+		"Encode": func() ([]byte, error) { return floatS.Encode(json.Number(digits)) },
+		"DecodeJSON": func() ([]byte, error) {
+			var f float32
+			if err := floatS.DecodeJSON([]byte(digits), &f); err != nil {
+				return nil, err
+			}
+			return floatS.Encode(f)
+		},
+		"EncodeJSON": func() ([]byte, error) {
+			var f float32
+			j, err := floatS.EncodeJSON(json.Number(digits))
+			if err == nil {
+				err = floatS.DecodeJSON(j, &f)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return floatS.Encode(f)
+		},
+		"a default":      func() ([]byte, error) { return def.Encode(map[string]any{}) },
+		"Root's default": func() ([]byte, error) { return floatS.Encode(def.Root().Fields[0].Default) },
+	} {
+		var f float32
+		if b, err := encode(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		} else if avrotest.MustDecode(t, floatS, b, &f); f != want {
+			t.Errorf("%s of %s: got %v, want %v", name, digits, f, want)
+		}
+	}
 	for _, tc := range accepts {
 		t.Run("binary/"+tc.name, func(t *testing.T) {
 			got := avrotest.MustAppendEncode(t, tc.s, nil, tc.v)
@@ -8549,6 +8585,23 @@ func TestRegression_BigDecimalJSONOpaquePassThrough(t *testing.T) {
 	}
 	if strBack != string(rawPayload) {
 		t.Errorf("json round-trip into string: got %q want %q", strBack, rawPayload)
+	}
+
+	// A payload that does parse, and is past the largest scale we decode, has
+	// digits that a string cannot get. []byte still gets the raw payload.
+	large := []byte{2, 5, 0x82, 0x80, 2}
+	for name, decode := range map[string]func(v any) error{
+		"Decode":     func(v any) error { _, err := s.Decode(avrotest.MustAppendEncode(t, s, nil, large), v); return err },
+		"DecodeJSON": func(v any) error { return s.DecodeJSON(avrotest.MustAppendEncodeJSON(t, s, nil, large), v) },
+	} {
+		var b []byte
+		if err := decode(&b); err != nil || !bytes.Equal(b, large) {
+			t.Errorf("%s of a big-decimal of scale 16385 into []byte: %x, %v", name, b, err)
+		}
+		var str string
+		if err := decode(&str); err == nil {
+			t.Errorf("%s of a big-decimal of scale 16385 into a string: want an error, got %q", name, str)
+		}
 	}
 
 	// JSON decode into a structured big.Rat: must still error (the parse
@@ -24364,6 +24417,40 @@ func TestMatrix_JSONEncodeErrorSemanticParity(t *testing.T) {
 					t.Errorf("the wires word the error differently:\n binary: %v\n JSON:   %v", berr, jerr)
 				}
 			})
+		}
+	}
+}
+
+// An untagged map for a union of records takes the first branch that it fits.
+// Finding out must not encode everything below the map once for each branch:
+// at each level of a recursive schema that doubles the work, and a tree of a
+// few dozen levels, as Decode returns it, would never finish. The branches
+// differ in a field after the recursive one, by its name or by its type.
+func TestUntaggedUnionEncodeNoExponentialBacktrack(t *testing.T) {
+	for _, c := range []struct{ name, a, b string }{
+		{"a field that only one has", `{"name":"a","type":"int"}`, `{"name":"b","type":"string"}`},
+		{"a field of two types", `{"name":"b","type":"int"}`, `{"name":"b","type":"string"}`},
+		{"a field with a default", `{"name":"b","type":["null","int"],"default":null},{"name":"a","type":"int"}`, `{"name":"b","type":"string"}`},
+	} {
+		s := avro.MustParse(`{"type":"record","name":"B","fields":[
+			{"name":"l","type":["null",{"type":"record","name":"A","fields":[{"name":"l","type":["null","A","B"]},{"name":"r","type":["null","A","B"]},` + c.a + `]},"B"]},
+			{"name":"r","type":["null","A","B"]},` + c.b + `]}`)
+		v := map[string]any{"l": nil, "r": nil, "b": "x"}
+		for i := range 200 {
+			n := map[string]any{"l": nil, "r": nil, "b": "x"}
+			n[string("lr"[i%2])] = v
+			v = n
+		}
+		bin := avrotest.MustAppendEncode(t, s, nil, v)
+		js := avrotest.MustAppendEncodeJSON(t, s, nil, v, avro.TaggedUnions())
+		for name, decode := range map[string]func(*any) error{
+			"Encode":     func(got *any) error { _, err := s.Decode(bin, got); return err },
+			"EncodeJSON": func(got *any) error { return s.DecodeJSON(js, got) },
+		} {
+			var got any
+			if err := decode(&got); err != nil || !reflect.DeepEqual(got, any(v)) {
+				t.Errorf("%s: %s does not round trip: %v", c.name, name, err)
+			}
 		}
 	}
 }

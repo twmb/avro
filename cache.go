@@ -58,6 +58,10 @@ func init() {
 // type that matches inside the type. Register the same custom types on every
 // Parse that shares types.
 //
+// Note that a name has one definition in a cache. A schema registry has many
+// versions of one type, so use a cache for a schema and the schemas it
+// references, and not one for the whole registry.
+//
 // The zero value is ready to use. A SchemaCache is safe for concurrent use.
 type SchemaCache struct {
 	mu    sync.Mutex

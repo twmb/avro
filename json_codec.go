@@ -461,14 +461,14 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	case "long":
 		return appendAvroJSONLong(buf, v, node)
 	case "float":
-		f, err := jsonCoerceToFloat64(v, "float")
+		f, err := jsonCoerceToFloat64(v, "float", 32)
 		if err != nil {
 			return nil, err
 		}
 		return appendJSONFloat(buf, f, 32, cfg), nil
 
 	case "double":
-		f, err := jsonCoerceToFloat64(v, "double")
+		f, err := jsonCoerceToFloat64(v, "double", 64)
 		if err != nil {
 			return nil, err
 		}
@@ -1348,8 +1348,12 @@ tryAll:
 	// keep the last concrete error so the final message names the closest
 	// reason.
 	var lastErr error
-	for _, branch := range node.branches {
+	for i, branch := range node.branches {
 		if len(node.branches) == 2 && branch.kind == "null" {
+			continue
+		}
+		if err := node.tags.misfit(i, v, depth); err != nil {
+			lastErr = err
 			continue
 		}
 		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
@@ -1775,7 +1779,7 @@ func appendJSONFloat(buf []byte, f float64, bits int, cfg *optConfig) []byte {
 // int, uint and json.Number. Encoding into a float schema is lossy by
 // destination, as in Java and fastavro. avroType tags failures as a
 // SemanticError carrying the field path, as the binary encoder does.
-func jsonCoerceToFloat64(v reflect.Value, avroType string) (float64, error) {
+func jsonCoerceToFloat64(v reflect.Value, avroType string, bitSize int) (float64, error) {
 	switch {
 	case v.CanFloat():
 		return v.Float(), nil
@@ -1787,7 +1791,7 @@ func jsonCoerceToFloat64(v reflect.Value, avroType string) (float64, error) {
 		// Route through the shared json.Number to float64 helper, the
 		// same predicate binary encode (jsonNumberToFloat) and
 		// schema-parse default validation (defaultAsFloat) use.
-		f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), 64)
+		f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), bitSize)
 		if err != nil {
 			return 0, semErrW(v, avroType, err)
 		}

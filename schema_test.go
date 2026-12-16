@@ -1009,6 +1009,26 @@ func TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm(t *testing.T) {
 			t.Errorf("%s: a reference to the cached type with a CustomType that matches it: %v", kind, err)
 		}
 	}
+
+	// The logicalType of an array or a map is in no union tag, since no
+	// decoder reads one like "array.money" back.
+	for kind, text := range map[string]string{"array": `{"type":"array","items":"int","logicalType":"money"}`, "map": `{"type":"map","values":"int","logicalType":"money"}`} {
+		s := MustParse(`["null",`+text+`]`, CustomType{LogicalType: "money"})
+		var v any
+		if _, err := s.Decode([]byte{2, 0}, &v, TaggedUnions(), TagLogicalTypes()); err != nil {
+			t.Fatal(err)
+		}
+		if m, _ := v.(map[string]any); m[kind] == nil {
+			t.Errorf("a tagged %s with a logicalType: got %v, want the tag %q", kind, v, kind)
+		}
+		j, err := s.EncodeJSON(v, TaggedUnions(), TagLogicalTypes())
+		if err == nil {
+			err = s.DecodeJSON(j, new(any))
+		}
+		if err != nil {
+			t.Errorf("a tagged %s with a logicalType does not round trip %s: %v", kind, j, err)
+		}
+	}
 }
 
 // The metadata name-table must register exactly what the wire builder
@@ -8492,6 +8512,42 @@ func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
 	}
 	if want := len(optionSets) * len(optionSets) * 2; realized != want {
 		t.Fatalf("realized %d cells, want %d", realized, want)
+	}
+}
+
+// Two SchemaCache schemas can have one canonical form and differ: no text names
+// the null-namespace T from beside a.T, so both write it as they write a.T.
+// Resolve must not take the one for the other.
+func TestResolveSchemasWhoseTextDangles(t *testing.T) {
+	build := func(first string) *Schema {
+		var c SchemaCache
+		var s *Schema
+		for _, text := range []string{
+			first,
+			`{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"p","type":".T"},{"name":"q","type":"a.T"}]}`,
+		} {
+			var err error
+			if s, err = c.Parse(text); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	}
+	w := build(`{"type":"record","name":"T","fields":[{"name":"a","type":"int"}]}`)
+	r := build(`{"type":"record","name":"T","fields":[{"name":"b","type":"string","default":"d"},{"name":"a","type":"int"}]}`)
+	if !bytes.Equal(w.Canonical(), r.Canonical()) {
+		t.Fatal("the canonical forms differ, so this tests nothing")
+	}
+	wire := mustEncode(t, w, map[string]any{"p": map[string]any{"a": 1}, "q": map[string]any{"g": map[string]any{"a": 3}, "n": 5}})
+	var got any
+	mustDecode(t, mustResolve(t, w, r), wire, &got)
+	want := map[string]any{
+		"p": map[string]any{"a": int32(1), "b": "d"},
+		"q": map[string]any{"g": map[string]any{"a": int32(3), "b": "d"}, "n": int32(5)},
+	}
+	if !reflect.DeepEqual(got, any(want)) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 
