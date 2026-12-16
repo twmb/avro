@@ -354,13 +354,15 @@ func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompresse
 // lax-named header schemas. [NewAppendWriter] needs it whenever the header
 // schema requires an option to parse at all. [NewWriter] ignores
 // WithSchemaOpts: you already parsed the schema you pass to NewWriter.
+//
+// With [WithReaderSchema] or [WithReaderSchemaFunc] we decode with your reader
+// schema's custom types. Parse that schema with them as well.
 func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
 
 // WithDecodeOpts passes [avro.Opt] values to the [avro.Schema.Decode] behind
 // every [Reader.Decode], overriding the default of no options. Without it you
 // cannot use [avro.TaggedUnions] or [avro.TagLogicalTypes], which change what
 // a union decodes to in an *any target. Repeated calls are cumulative.
-// [NewWriter] and [NewAppendWriter] ignore it.
 //
 // We drop any option that would make decoded values point into the decode
 // input, such as [avro.AliasInput]. A Reader decodes out of a block buffer it
@@ -778,8 +780,8 @@ func (w *Writer) flush() error {
 	} else {
 		data, err := w.codec.Compress(w.buf)
 		if err != nil {
-			w.err = err
-			return fmt.Errorf("ocf: compressing block: %w", err)
+			w.err = fmt.Errorf("ocf: compressing block: %w", err)
+			return w.err
 		}
 		block = make([]byte, blockHeaderMax, blockHeaderMax+len(data)+len(w.sync))
 		block = append(block, data...)
@@ -792,8 +794,8 @@ func (w *Writer) flush() error {
 	copy(block[start:], h)
 	block = append(block, w.sync[:]...)
 	if err := writeFull(w.w, block[start:]); err != nil {
-		w.err = err
-		return fmt.Errorf("ocf: writing block: %w", err)
+		w.err = fmt.Errorf("ocf: writing block: %w", err)
+		return w.err
 	}
 	w.dataHint = n
 	w.buf = w.buf[:0]
@@ -903,6 +905,12 @@ func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error)
 		codec:   codec,
 		sync:    sync,
 		hasSync: true,
+	}
+	// Reset writes a header of its own, with the metadata of this one.
+	for _, k := range slices.Sorted(maps.Keys(meta)) {
+		if !strings.HasPrefix(k, "avro.") {
+			wr.userMeta = append(wr.userMeta, kv{k, meta[k]})
+		}
 	}
 
 	for _, o := range opts {
@@ -1020,6 +1028,7 @@ type Reader struct {
 	maxBlockBytes   int64
 	maxDecompressed int64
 	closed          bool
+	err             error // why the rest of r cannot be read: a block was cut or corrupt
 	// decodeOpts are the caller's [WithDecodeOpts], already stripped of
 	// anything that would alias block.
 	decodeOpts []avro.Opt
@@ -1050,7 +1059,7 @@ func allocDeclared(n int64, src *checkedReader, br *bufio.Reader) bool {
 
 // noEOF converts a bare io.EOF from a mid-structure read into
 // io.ErrUnexpectedEOF. io.EOF is Decode's end-of-stream sentinel, so it must
-// be reachable only from the block-count read at the top of readBlock; the
+// be reachable only from the Peek at the top of readBlock; the
 // stdlib readers return bare io.EOF for any other cut, and a %w wrap would
 // make the idiomatic termination check read a truncated file as complete.
 func noEOF(err error) error {
@@ -1085,7 +1094,7 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 	}
 	schema, err = avro.Parse(string(schemaBytes), schemaOpts...)
 	if err != nil {
-		return nil, nil, sync, fmt.Errorf("ocf: parsing schema: %w", err)
+		return nil, nil, sync, fmt.Errorf("ocf: parsing schema: %w", noEOF(err))
 	}
 
 	if _, err = io.ReadFull(br, sync[:]); err != nil {
@@ -1217,6 +1226,9 @@ func (rd *Reader) Decode(v any) error {
 		return errClosed
 	}
 	if rd.remain == 0 {
+		if rd.err != nil {
+			return rd.err
+		}
 		if err := rd.readBlock(); err != nil {
 			return err
 		}
@@ -1269,64 +1281,21 @@ func (rd *Reader) Close() error {
 }
 
 // readBlock advances to the next block containing at least one datum. We skip
-// validated count-0 blocks. io.EOF means the block-count read hit the true
-// end of the stream.
+// validated count-0 blocks. io.EOF means the stream ends at a block boundary.
 func (rd *Reader) readBlock() error {
 	for {
-		count, err := binary.ReadVarint(rd.r)
+		// Nothing of the next block is read yet, so we do not keep this
+		// error: a later Decode can read on, such as from a growing file. We
+		// compare with ==, because a reader that fails can wrap io.EOF.
+		if _, err := rd.r.Peek(1); err == io.EOF {
+			return err
+		} else if err != nil {
+			return fmt.Errorf("ocf: reading block count: %w", noEOF(err))
+		}
+		count, compressed, err := rd.readFrame()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return io.EOF
-			}
-			return fmt.Errorf("ocf: reading block count: %w", err)
-		}
-		size, err := binary.ReadVarint(rd.r)
-		if err != nil {
-			// A complete count varint promised a block; a stream ending
-			// here is truncated, not ended, and noEOF keeps the io.EOF
-			// sentinel exclusive to the count read above.
-			return fmt.Errorf("ocf: reading block size: %w", noEOF(err))
-		}
-		if count < 0 {
-			return fmt.Errorf("ocf: invalid negative block count %d", count)
-		}
-		if size < 0 {
-			return fmt.Errorf("ocf: invalid negative block size %d", size)
-		}
-		if size > rd.maxBlockBytes {
-			return fmt.Errorf("ocf: block size %d exceeds safety limit of %d (raise WithMaxBlockBytes)", size, rd.maxBlockBytes)
-		}
-		// Guard against int truncation on 32-bit even when the user-configured
-		// limit allows large values (e.g. larger than MaxInt32).
-		if size > math.MaxInt {
-			return fmt.Errorf("ocf: block size %d exceeds platform max int", size)
-		}
-		// size is the attacker-declared block length, bounded only by
-		// WithMaxBlockBytes. Where allocDeclared declines, we read
-		// incrementally, so a declared-but-absent size fails after
-		// consuming what is there rather than forcing an allocation.
-		var compressed []byte
-		if allocDeclared(size, rd.src, rd.r) {
-			compressed = make([]byte, int(size))
-			if n, err := io.ReadFull(rd.r, compressed); err != nil {
-				return fmt.Errorf("ocf: reading block data (%d of %d bytes): %w", n, size, noEOF(err))
-			}
-		} else {
-			var buf bytes.Buffer
-			if n, err := io.CopyN(&buf, rd.r, size); err != nil {
-				// io.CopyN reports *any* shortfall, zero bytes or a partial
-				// copy, as bare io.EOF, unlike io.ReadFull's
-				// ErrUnexpectedEOF on partial reads; both shapes normalize.
-				return fmt.Errorf("ocf: reading block data (%d of %d bytes): %w", n, size, noEOF(err))
-			}
-			compressed = buf.Bytes()
-		}
-		var sync [16]byte
-		if _, err := io.ReadFull(rd.r, sync[:]); err != nil {
-			return fmt.Errorf("ocf: reading block sync marker: %w", noEOF(err))
-		}
-		if sync != rd.sync {
-			return errors.New("ocf: sync marker mismatch")
+			rd.err = err
+			return err
 		}
 		// A count=0 block still requires reading size, data and sync, per
 		// spec; bailing on count alone would accept a tail-truncated file as
@@ -1364,6 +1333,44 @@ func (rd *Reader) readBlock() error {
 		rd.zeroRun = 0
 		return nil
 	}
+}
+
+// readFrame reads one block: its count, size, data, and sync marker. A stream
+// that ends here is truncated, so no error matches io.EOF.
+func (rd *Reader) readFrame() (count int64, compressed []byte, err error) {
+	if count, err = binary.ReadVarint(rd.r); err != nil {
+		return 0, nil, fmt.Errorf("ocf: reading block count: %w", noEOF(err))
+	}
+	size, err := binary.ReadVarint(rd.r)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ocf: reading block size: %w", noEOF(err))
+	}
+	if count < 0 {
+		return 0, nil, fmt.Errorf("ocf: invalid negative block count %d", count)
+	}
+	if size < 0 {
+		return 0, nil, fmt.Errorf("ocf: invalid negative block size %d", size)
+	}
+	if size > rd.maxBlockBytes {
+		return 0, nil, fmt.Errorf("ocf: block size %d exceeds safety limit of %d (raise WithMaxBlockBytes)", size, rd.maxBlockBytes)
+	}
+	// Guard against int truncation on 32-bit even when the user-configured
+	// limit allows large values (e.g. larger than MaxInt32).
+	if size > math.MaxInt {
+		return 0, nil, fmt.Errorf("ocf: block size %d exceeds platform max int", size)
+	}
+	compressed, n, err := readDeclared(rd.r, rd.src, size)
+	if err != nil {
+		return 0, nil, fmt.Errorf("ocf: reading block data (%d of %d bytes): %w", n, size, noEOF(err))
+	}
+	var sync [16]byte
+	if _, err := io.ReadFull(rd.r, sync[:]); err != nil {
+		return 0, nil, fmt.Errorf("ocf: reading block sync marker: %w", noEOF(err))
+	}
+	if sync != rd.sync {
+		return 0, nil, errors.New("ocf: sync marker mismatch")
+	}
+	return count, compressed, nil
 }
 
 // maxOCFZeroByteSlack is the cap on count - len(block) for an OCF block.
@@ -1428,8 +1435,8 @@ func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	defer r.Close()
 	if max <= 0 {
 		// flate.NewReader streams without a header length, so io.ReadAll grows
-		// unbounded: a deflate "zip bomb" decompresses to arbitrary size. Only
-		// the trusted writer path (and an explicit "no limit") reaches here.
+		// unbounded: a deflate "zip bomb" decompresses to arbitrary size. A
+		// Reader always has a limit, so only your own call reaches here.
 		return io.ReadAll(r)
 	}
 	// Read at most max+1 bytes: if the stream yields more, it exceeds the limit
@@ -1457,6 +1464,9 @@ func (snappyCodec) Name() string { return "snappy" }
 func (snappyCodec) Close() error { return nil }
 
 func (snappyCodec) Compress(src []byte) ([]byte, error) {
+	if snappy.MaxEncodedLen(len(src)) < 0 {
+		return nil, fmt.Errorf("ocf: snappy cannot compress a block of %d bytes", len(src))
+	}
 	dst := snappy.Encode(nil, src)
 	dst = binary.BigEndian.AppendUint32(dst, crc32.ChecksumIEEE(src))
 	return dst, nil
@@ -1612,7 +1622,7 @@ func releaseUnadopted(supplied []Codec, adopted int) {
 	// seen records c if it is new, so each distinct codec is decided once.
 	seen := func(c Codec) bool {
 		t := reflect.TypeOf(c)
-		if t.Comparable() {
+		if reflect.ValueOf(c).Comparable() {
 			if decided[c] {
 				return true
 			}
@@ -1653,6 +1663,9 @@ func releaseUnadopted(supplied []Codec, adopted int) {
 func isNilCodec(c Codec) bool {
 	if c == nil {
 		return true
+	}
+	if n, ok := c.(nopCloser); ok {
+		return isNilCodec(n.Codec)
 	}
 	switch v := reflect.ValueOf(c); v.Kind() {
 	case reflect.Pointer, reflect.UnsafePointer, reflect.Map,
@@ -1714,19 +1727,19 @@ func metadataValueLimit(key string) int64 {
 	return ocfMetadataSafetyLimit
 }
 
-// readDeclared reads the n bytes a header value declares, as readBlock reads
-// a block.
-func readDeclared(r *bufio.Reader, src *checkedReader, n int64) ([]byte, error) {
-	if allocDeclared(n, src, r) {
-		b := make([]byte, int(n))
-		_, err := io.ReadFull(r, b)
-		return b, err
+// readDeclared reads the size bytes that a block or a header value declares,
+// and returns how many it read. Where allocDeclared declines, we read
+// incrementally, so a declared-but-absent size fails after consuming what is
+// there rather than forcing an allocation.
+func readDeclared(r *bufio.Reader, src *checkedReader, size int64) ([]byte, int64, error) {
+	if allocDeclared(size, src, r) {
+		b := make([]byte, int(size))
+		n, err := io.ReadFull(r, b)
+		return b, int64(n), err
 	}
 	var buf bytes.Buffer
-	if _, err := io.CopyN(&buf, r, n); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
+	n, err := io.CopyN(&buf, r, size)
+	return buf.Bytes(), n, err
 }
 
 func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
@@ -1771,7 +1784,7 @@ func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
 			if valLen < 0 || valLen > metadataValueLimit(string(key)) {
 				return nil, fmt.Errorf("map value length %d out of range", valLen)
 			}
-			val, err := readDeclared(r, src, valLen)
+			val, _, err := readDeclared(r, src, valLen)
 			if err != nil {
 				return nil, err
 			}
