@@ -1829,6 +1829,7 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	// fields are done.
 	if _, ok := b.building[node]; ok {
 		b.building[&site] = struct{}{}
+		b.minBytes.path[&site] = true
 		b.sites[node] = append(b.sites[node], &site)
 	}
 	return &site
@@ -2975,6 +2976,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		*site = *nd
 		site.decodeJSON = fn
 		delete(b.building, site)
+		delete(b.minBytes.path, site)
 	}
 	delete(b.sites, nd)
 	return nil

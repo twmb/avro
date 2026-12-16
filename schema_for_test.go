@@ -3242,7 +3242,7 @@ func TestMatrix_SchemaForTagGuardPathCensus(t *testing.T) {
 		{guard: "alias empty element", tag: `avro:"X,alias=[a,]"`, wantErr: "empty element"},
 		{guard: "type-alias empty brackets", tag: `avro:"X,type-alias=[]"`, wantErr: "empty brackets"},
 		{guard: "decimal trailing junk", tag: `avro:"X,decimal(1,2,3)"`, wantErr: "invalid decimal tag"},
-		{guard: "unknown tag option", tag: `avro:"X,bogusopt"`, wantErr: "unknown avro tag option"},
+		{guard: "unknown tag option", tag: `avro:"X,bogusopt"`, wantErr: ": unknown avro tag option"},
 		// We ask the custom-match question BEFORE the Go-type check, so a matched
 		// field is rejected for the tag having nothing to apply to rather than for
 		// the type being wrong, even when the type is also wrong. The pair of

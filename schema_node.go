@@ -498,7 +498,7 @@ type cycleWalk struct{ at, end, from int32 }
 // count of nodes in the subtree, as cycleFrame's nodes.
 func (x *expander) list(n *SchemaNode, ns string, depth int) int {
 	x.calls++
-	if n == nil {
+	if n == nil || x.cut {
 		return 0
 	}
 	if depth > maxSchemaJSONDepth {
@@ -522,6 +522,10 @@ func (x *expander) list(n *SchemaNode, ns string, depth int) int {
 			x.items = append(x.items, cycleItem{frame: i, next: at})
 		}
 		return f.nodes
+	}
+	if len(x.frames) > maxExpandedNodes {
+		x.cut = true // each frame is at least one node of the copy
+		return 0
 	}
 	i = int32(len(x.frames))
 	x.frameOf[k] = i
@@ -612,7 +616,7 @@ type expandSize struct{ nodes, height int }
 // cuts. Both set cut.
 func (x *expander) sizeOfFollow(n *SchemaNode, ns string, depth int, follow bool) expandSize {
 	x.calls++
-	if n == nil {
+	if n == nil || x.cut {
 		return expandSize{}
 	}
 	if depth > maxSchemaJSONDepth {
@@ -641,6 +645,13 @@ func (x *expander) sizeOfFollow(n *SchemaNode, ns string, depth int, follow bool
 			x.sizes[fn] = v.nodes
 			return v
 		}
+	}
+	if !follow {
+		ns = "" // nothing below resolves, so every scope sizes the same
+	}
+	if len(x.nodeSizes) > maxExpandedNodes {
+		x.cut = true // each entry is at least one node of the copy
+		return expandSize{}
 	}
 	k := expandKey{n, ns, follow}
 	if v, ok := x.nodeSizes[k]; ok {
@@ -1080,6 +1091,17 @@ type deduper struct {
 	orphans map[string]*SchemaNode
 	spliced map[*SchemaNode]bool
 
+	// home is the namespace that SchemaFor writes the tree in, when the tree's
+	// null-namespace types take it. moved holds those that do, and staying
+	// counts the definitions around the walk that do not: one in a namespace,
+	// and any null-namespace type inside one. We know whether a type moves
+	// only once we write its definition, so inside a definition that stays we
+	// write a reference to a null-namespace type behind nullMark, and
+	// renderCustomSchemaTree writes its fullname.
+	home    string
+	moved   map[string]bool
+	staying int
+
 	// nullRefs holds each reference that noteNullRef leaves for
 	// checkNullRefs, as its fullname and the namespace around it.
 	nullRefs [][2]string
@@ -1088,11 +1110,23 @@ type deduper struct {
 	// whole tree; see standIns.
 	standIns *standIns
 
+	// nullErrs holds every null-namespace error the walk meets, so that
+	// toJSONDedup defers them all before it walks again.
+	nullErrs []nullRefError
+
+	// undecided reports that a snapshot under standIns rendered a union node
+	// with no Branches as an empty union, which a type named union that
+	// another CustomType defines would make a reference.
+	undecided bool
+
 	// deferred holds each null-namespace name from outside the tree whose
 	// definition the walk writes where the definition occurs, and not at the
 	// first stamped reference to it. The value is the error that writing it
 	// at the first reference gave.
 	deferred map[string]error
+	// behind holds the stamped definition of each reference that the walk
+	// writes before the definition that deferred leaves for later.
+	behind []repeat
 }
 
 // repeat is a definition of a fullname that the walk writes as a reference,
@@ -1187,6 +1221,11 @@ func (n *SchemaNode) toJSONDedup(d *deduper, b *walkBudget) any {
 	saved, fresh := *b, *d
 	for {
 		tree := n.toJSONWalk(d.visited, d, "", 0, b, false)
+		for _, r := range d.behind {
+			if d.defined[nodeFullname(r.n)] != nil {
+				d.repeats = append(d.repeats, r)
+			}
+		}
 		if !d.checkRepeats(b) {
 			d.checkNullRefs()
 			for _, fn := range slices.Sorted(maps.Keys(d.deferred)) {
@@ -1197,18 +1236,30 @@ func (n *SchemaNode) toJSONDedup(d *deduper, b *walkBudget) any {
 			// A stamp's definition written at its first reference can leave a
 			// later reference to it with no spelling, where the definition it
 			// came from is inside another namespace's type. Then we walk again
-			// and write it where it occurs, behind a forward reference. Each
-			// walk charges the same budget.
+			// and write it where it occurs, behind a forward reference. If we
+			// already do, we write the definition that shadows it where that
+			// occurs. We defer every such name a walk meets before we walk
+			// again, and each walk charges the same budget.
 			var nullRef nullRefError
-			if errors.As(d.err, &nullRef) && !d.localNames[nullRef.fn] && d.deferred[nullRef.fn] == nil && !b.sortMapKeys {
+			if errors.As(d.err, &nullRef) && !b.sortMapKeys {
 				deferred := maps.Clone(d.deferred)
 				if deferred == nil {
 					deferred = make(map[string]error)
 				}
-				deferred[nullRef.fn] = d.err
-				*d = fresh
-				d.defined, d.visited, d.deferred = map[string]*SchemaNode{}, map[*SchemaNode]int{}, deferred
-				continue
+				grew := false
+				for _, e := range d.nullErrs {
+					for _, fn := range []string{e.fn, e.shadow} {
+						if !d.localNames[fn] && deferred[fn] == nil {
+							deferred[fn], grew = e, true
+							break
+						}
+					}
+				}
+				if grew {
+					*d = fresh
+					d.defined, d.visited, d.deferred = map[string]*SchemaNode{}, map[*SchemaNode]int{}, deferred
+					continue
+				}
 			}
 			if d.err == nil || b.sortMapKeys {
 				return tree
@@ -1219,7 +1270,9 @@ func (n *SchemaNode) toJSONDedup(d *deduper, b *walkBudget) any {
 			b.sortMapKeys = true
 			continue
 		}
-		*d = deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}, localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, qualify: d.qualify, inferred: d.inferred, orphans: d.orphans, deferred: d.deferred}
+		orphans, deferred := d.orphans, d.deferred
+		*d = fresh
+		d.defined, d.visited, d.orphans, d.deferred = map[string]*SchemaNode{}, map[*SchemaNode]int{}, orphans, deferred
 	}
 }
 
@@ -1239,12 +1292,17 @@ func isNegativeZero(f float64) bool {
 	return f == 0 && math.Signbit(f)
 }
 
+// shortensIntoInt reports whether json writes f, which no int or long can
+// have, as a number that one can: float32(1<<31) is 2147483600, so a union
+// default of it would move to the int branch. We write the exact value.
+func shortensIntoInt(f float32) bool { return f == 1<<31 || f == 1<<63 }
+
 func needsJSONFixup(v any) bool {
 	switch tv := v.(type) {
 	case float64:
 		return math.IsInf(tv, 0) || math.IsNaN(tv) || isNegativeZero(tv)
 	case float32:
-		return math.IsInf(float64(tv), 0) || math.IsNaN(float64(tv)) || isNegativeZero(float64(tv))
+		return math.IsInf(float64(tv), 0) || math.IsNaN(float64(tv)) || isNegativeZero(float64(tv)) || shortensIntoInt(tv)
 	case []byte:
 		return true
 	case string:
@@ -1458,6 +1516,9 @@ func applyJSONFixup(v any) any {
 		}
 		if isNegativeZero(float64(tv)) {
 			return json.Number("-0.0")
+		}
+		if shortensIntoInt(tv) {
+			return float64(tv)
 		}
 		return tv
 	case []byte:
@@ -2070,13 +2131,13 @@ func boundedSerializableValue(d *deduper, depth int, b *walkBudget, v any) any {
 // reference in r.n names. On exhaustion the caller reports over-budget rather
 // than a spurious conflict, since asymmetric truncation could make identical
 // bodies compare unequal.
-func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) any {
-	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r}
+func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) (any, bool) {
+	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, standIns: d.standIns}
 	out := r.n.toJSONWalk(make(map[*SchemaNode]int), snap, "", 0, b, false)
 	if snap.err != nil {
 		d.fail(snap.err)
 	}
-	return out
+	return out, snap.undecided
 }
 
 // compareRepeat compares r.n, a definition of a fullname that prev defined
@@ -2101,10 +2162,12 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		d.checked[r.n] = true
 		nested = &d.repeats
 	}
-	curJ := r.toJSONShared(d, b, nested)
+	curJ, undecided := r.toJSONShared(d, b, nested)
 	prevJ := curJ
 	if prev != r.n {
-		prevJ = repeat{n: prev}.toJSONShared(d, b, nil)
+		var prevUndecided bool
+		prevJ, prevUndecided = repeat{n: prev}.toJSONShared(d, b, nil)
+		undecided = undecided || prevUndecided
 	}
 	cur, _ := json.Marshal(d.withoutSetLogical(r.n, curJ, b))
 	prevB, _ := json.Marshal(d.withoutSetLogical(prev, prevJ, b))
@@ -2115,6 +2178,8 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		d.fail(errSchemaTreeBytes())
 	case string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ):
 		d.fail(conflictError(fn))
+	case undecided:
+		d.standIns.pending = append(d.standIns.pending, pendingRepeat{prev, prevLift, r})
 	}
 }
 
@@ -2199,20 +2264,35 @@ func (d *deduper) noteNullRef(fn, ref, ns string) {
 		return
 	}
 	shadow, _ := resolveScope(fn, ns, true, "")
-	if _, ok := d.defined[shadow]; ok {
-		d.fail(errNullRef(fn, ns, shadow))
-	} else if _, ok := d.defined[fn]; !ok {
+	if _, ok := d.defined[shadow]; ok && d.home == "" {
+		d.failNullRef(fn, ns, shadow)
+	} else if _, defined := d.defined[fn]; ok || !defined {
 		d.nullRefs = append(d.nullRefs, [2]string{fn, ns})
 	}
+}
+
+// nullMark starts a reference that renderCustomSchemaTree resolves; see
+// deduper.home. No name starts with it, since a parse accepts no NUL there.
+const nullMark = "\x00null:"
+
+// markNull returns how we write the reference ref where the walk is.
+func (d *deduper) markNull(ref string) string {
+	if d.staying == 0 || strings.Contains(ref, ".") || !d.allNames[ref] {
+		return ref
+	}
+	return nullMark + ref
 }
 
 // checkNullRefs sets d.err for the first reference on d.nullRefs whose short
 // name binds a type in the namespace around the reference.
 func (d *deduper) checkNullRefs() {
 	for _, r := range d.nullRefs {
+		if d.moved[r[0]] {
+			continue // its fullname names it anywhere
+		}
 		shadow, _ := resolveScope(r[0], r[1], true, "")
 		if _, ok := d.defined[shadow]; ok {
-			d.fail(errNullRef(r[0], r[1], shadow))
+			d.failNullRef(r[0], r[1], shadow)
 		}
 	}
 }
@@ -2234,6 +2314,11 @@ func (e nullRefError) Error() string {
 }
 
 func errNullRef(fn, ns, shadow string) error { return nullRefError{fn, ns, shadow} }
+
+func (d *deduper) failNullRef(fn, ns, shadow string) {
+	d.nullErrs = append(d.nullErrs, nullRefError{fn, ns, shadow})
+	d.fail(errNullRef(fn, ns, shadow))
+}
 
 // bindRef returns the fullname that a reference written as ref binds in
 // namespace ns where the walk writes it, or "". A parse binds a short name
@@ -2386,7 +2471,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		if isName {
 			fn := nodeFullname(n)
 			d.noteNullRef(fn, fn, enclosingNS)
-			return fn
+			return d.markNull(fn)
 		}
 		if named == d.named {
 			if d.err == nil {
@@ -2436,12 +2521,23 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 					"references have no \"namespace\":\"\" escape); give the type a namespace so a dotted "+
 					"reference can name it, or build without WithNamespace", truncForError(fn), truncForError(enclosingNS)))
 			}
-			return fn
+			return d.markNull(fn)
 		}
 	}
 
 	// The namespace scope inside this node: a named type opens its own.
 	childNS := nsForChildren(n, enclosingNS)
+	if d.home != "" && isNamedKind(n.Type) && !stray {
+		if d.staying == 0 && childNS == "" && !strings.Contains(n.Name, ".") {
+			if d.moved == nil {
+				d.moved = make(map[string]bool)
+			}
+			d.moved[n.Name] = true
+		} else {
+			d.staying++
+			defer func() { d.staying-- }()
+		}
+	}
 
 	// A reference to a name this tree does not define emits the stamped
 	// definition at its first occurrence through this same recursion, so an
@@ -2497,6 +2593,8 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 				*d.nested = append(*d.nested, repeat{n: n.refTarget, in: d.in})
 			} else if prev := d.defined[fn]; prev != nil && d.err == nil {
 				d.compareRepeat(prev, repeat{n: n.refTarget}, b)
+			} else if d.deferred[fn] != nil {
+				d.behind = append(d.behind, repeat{n: n.refTarget})
 			}
 			refType, stampedRef = fn, true
 		} else if d.bindRef(n.Type, enclosingNS) != fn {
@@ -2520,11 +2618,15 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	// as a reference, and decides on the whole tree what it is.
 	kindRef := false
 	if !stray && reusedKindName(n.Type) && kindRefShape(n) {
-		_, _, ok := lookupScoped(d.localNames, n.Type, enclosingNS)
+		_, _, ok := lookupScoped(d.allNames, n.Type, enclosingNS)
 		kindRef = ok || stampedRef || d.qualify
-		if !ok && !stampedRef && d.standIns != nil && n.Type == "union" && len(n.Props) > 0 {
-			d.standIns.nodes = append(d.standIns.nodes, n)
-			return map[string]any{d.standIns.key: len(d.standIns.nodes) - 1}
+		if !ok && !stampedRef && d.standIns != nil && n.Type == "union" {
+			if d.snapshot {
+				d.undecided = true
+			} else if len(n.Props) > 0 {
+				d.standIns.nodes = append(d.standIns.nodes, n)
+				return map[string]any{d.standIns.key: len(d.standIns.nodes) - 1}
+			}
 		}
 	}
 	// A bare reference to a name that only repeated definitions define emits
@@ -2546,8 +2648,11 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			refType = k
 		}
 	}
-	if _, prim := serPrimitive[n.Type]; d.inferred && !d.snapshot && !stray && !prim && d.allNames[n.Type] {
+	if _, prim := serPrimitive[n.Type]; d.inferred && !d.snapshot && !stray && !prim && (kindRef || !reusedKindName(n.Type)) && d.allNames[n.Type] {
 		d.noteNullRef(n.Type, n.Type, enclosingNS)
+	}
+	if _, prim := serPrimitive[refType]; !stray && !prim && (kindRef || !reusedKindName(n.Type)) {
+		refType = d.markNull(refType)
 	}
 	// A snapshot writes a reference as the fullname it binds, so a reference
 	// compares equal to a definition of that name. A short name that both

@@ -1726,6 +1726,9 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		{"items", func(u SchemaNode) SchemaNode { return SchemaNode{Type: "array", Items: &u} }},
 		{"values", func(u SchemaNode) SchemaNode { return SchemaNode{Type: "map", Values: &u} }},
 	}
+	// splits put the type the copies name in one CustomType, and both copies
+	// in another, whose render does not know that name.
+	var splits []row
 	for _, p := range pairs {
 		for _, w := range wraps {
 			x := func(u SchemaNode) SchemaNode {
@@ -1737,8 +1740,21 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 			}
 			fields = append(fields, SchemaField{Name: "a", Type: x(p.u1)}, SchemaField{Name: "b", Type: x(p.u2)})
 			rows = append(rows, row{p.name + "/" + w.name, fields, p.conflict})
+			if p.def != "" {
+				splits = append(splits, row{p.name + "/" + w.name, fields, p.conflict})
+			}
 		}
 	}
+	// The same property beside two copies of X, the second of which defines
+	// the M that the first names, so that we walk the tree a second time.
+	xm := func(f SchemaNode) SchemaNode {
+		return SchemaNode{Type: "record", Name: "X", Fields: []SchemaField{{Name: "f", Type: f}}}
+	}
+	rows = append(rows, row{"empty-union-props-json-cannot-write-beside-a-second-walk", []SchemaField{
+		{Name: "u", Type: props("union", map[bool]string{true: "x"})},
+		{Name: "a", Type: xm(SchemaNode{Type: "M"})},
+		{Name: "c", Type: xm(SchemaNode{Type: "fixed", Name: "M", Size: 1})},
+	}, false})
 
 	// Two unions that share one Branches slice, with a decimal beside one of
 	// them: D is a decimal in one and not in the other.
@@ -1857,6 +1873,22 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 			fmt.Fprintf(&b, "%s:%q/%d/%d ", fn, table[fn].LogicalType, table[fn].Precision, table[fn].Scale)
 		}
 		return b.String()
+	}
+	for _, r := range splits {
+		copies := SchemaNode{Type: "record", Name: "C", Fields: r.fields[1:]}
+		_, err := schemaForScopeCell(t, []reflect.StructField{
+			{Name: "D", Type: reflect.TypeFor[[0]rowValue](), Tag: `avro:"d"`},
+			{Name: "C", Type: reflect.TypeFor[[1]rowValue](), Tag: `avro:"c"`},
+		}, "", []CustomType{
+			{GoType: reflect.TypeFor[[0]rowValue](), Schema: &r.fields[0].Type},
+			{GoType: reflect.TypeFor[[1]rowValue](), Schema: &copies},
+		}, WithName("r"))
+		switch {
+		case r.conflict && (err == nil || !strings.Contains(err.Error(), "conflicting definitions for named type")):
+			t.Errorf("%s: SchemaFor with the copies in one CustomType: want a conflict, got %v", r.name, err)
+		case !r.conflict && err != nil:
+			t.Errorf("%s: SchemaFor with the copies in one CustomType: %v", r.name, err)
+		}
 	}
 	for _, r := range rows {
 		node := SchemaNode{Type: "record", Name: "r", Fields: r.fields}
@@ -2430,7 +2462,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 						t.Errorf("collectTreeNames met %d nodes of %d", len(seen), len(genReach(n)))
 					}
 					x.markCycles(n)
-					if x.sizeOf(n, "", 0) <= maxExpandedNodes {
+					if x.sizeOf(n, "", 0) <= maxExpandedNodes && !x.cut {
 						t.Fatalf("the 2^depth expansion fits the ceiling; this cell measures nothing")
 					}
 					return x.calls
@@ -3580,6 +3612,48 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			}}}}
 		}, ""},
 	}
+	// Many null-namespace types that the walk writes where b.R defines them,
+	// and a stamped reference to a record whose definition names b.N before
+	// a use of N inside b, convert as their definitions do.
+	t.Run("many-stamped-defined-inside", func(t *testing.T) {
+		var rf, tf []string
+		for i := range 400 {
+			rf = append(rf, fmt.Sprintf(`{"name":"n%d","type":{"type":"fixed","name":"N%d","size":1}},{"name":"x%d","type":{"type":"enum","name":"N%d","namespace":"","symbols":["A"]}}`, i, i, i, i))
+			tf = append(tf, fmt.Sprintf(`{"name":"q%d","type":"N%d"}`, i, i))
+		}
+		tf = append(tf, `{"name":"r","type":"b.R"}`)
+		for i := range 2000 {
+			tf = append(tf, fmt.Sprintf(`{"name":"z%d","type":"int"}`, i))
+		}
+		top := MustParse(`{"type":"record","name":"S","namespace":"b","fields":[{"name":"r","type":{"type":"record","name":"R","fields":[` + strings.Join(rf, ",") +
+			`]}},{"name":"t","type":{"type":"record","name":"Top","namespace":"","fields":[` + strings.Join(tf, ",") + `]}}]}`).Root().Fields[1].Type
+		if _, err := top.Schema(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("stamped-reference-to-a-forward-definition", func(t *testing.T) {
+		r := MustParse(`{"type":"record","name":"H","fields":[{"name":"M","type":{"type":"record","name":"Top","fields":[{"name":"f0","type":{"type":"record","name":"R","namespace":"b","fields":[
+			{"name":"f0","type":["null","N"]},{"name":"f1","type":{"type":"record","name":"N","namespace":"","fields":[{"name":"v","type":"int"}]}},
+			{"name":"f2","type":{"type":"array","items":"N"}},{"name":"f5","type":{"type":"fixed","name":"N","size":1}}]}}]}},{"name":"M2","type":"Top"}]}`).Root()
+		def, err := r.Fields[0].Type.Schema()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, run := range map[string]func() (*Schema, error){
+			"Schema": func() (*Schema, error) { return r.Fields[1].Type.Schema() },
+			"SchemaFor": func() (*Schema, error) {
+				return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: &r.Fields[1].Type})
+			},
+		} {
+			s, err := run()
+			switch {
+			case err != nil:
+				t.Errorf("%s: %v", name, err)
+			case name == "Schema" && string(s.Canonical()) != string(def.Canonical()):
+				t.Errorf("%s: %s, want %s", name, s.Canonical(), def.Canonical())
+			}
+		}
+	})
 	walkers := []struct {
 		name string
 		run  func(*SchemaNode) (*Schema, error)
@@ -8420,6 +8494,28 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 	got := decoded.(map[string]any)["hash"].([]byte)
 	if got[0] != 0xAB {
 		t.Errorf("hash[0]: got %x", got[0])
+	}
+
+	// A schema that names the types nested in a cached definition splices the
+	// outer definition, and writes a reference where it already wrote an inner
+	// one. The cache's definitions stay as they were, in either order.
+	if _, err := cache.Parse(`{"type":"record","name":"Out","fields":[{"name":"m","type":{"type":"record","name":"Mid","fields":[{"name":"i","type":{"type":"record","name":"In","fields":[{"name":"h","type":"Hash"}]}}]}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	before := deepCopyTree(cache.defs).(map[string]any)
+	for i, order := range [][3]string{{"In", "Mid", "Out"}, {"Out", "Mid", "In"}} {
+		s, err := cache.Parse(fmt.Sprintf(`{"type":"record","name":"Use%d","fields":[{"name":"a","type":%q},{"name":"b","type":%q},{"name":"c","type":%q}]}`, i, order[0], order[1], order[2]))
+		if err != nil {
+			t.Fatalf("%v: %v", order, err)
+		}
+		if _, err := Parse(s.String()); err != nil {
+			t.Errorf("%v: the spliced text does not parse on its own: %v", order, err)
+		}
+		for name, def := range before {
+			if !reflect.DeepEqual(def, cache.defs[name]) {
+				t.Fatalf("%v: the splice changed the cache's definition of %s", order, name)
+			}
+		}
 	}
 }
 

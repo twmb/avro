@@ -360,6 +360,10 @@ type cacheSplice struct {
 	seen map[string]bool
 	// spliced is set once we write a definition in place of a reference.
 	spliced bool
+	// inDef counts the cached definitions we are inside. There, we copy each
+	// map and slice as we enter it, so that we never write to defs, and we
+	// copy no subtree that the walk replaces with a reference.
+	inDef int
 }
 
 // inlineTreeDefs splices cache-inherited definitions into v, the schema text
@@ -380,11 +384,17 @@ func (sp *cacheSplice) inlineTreeDefs(v any, node *schemaNode, ns string) any {
 		}
 		return sp.ref(t, node, ns)
 	case []any:
+		if sp.inDef > 0 {
+			t = slices.Clone(t)
+		}
 		for i := range t {
 			t[i] = sp.inlineTreeDefs(t[i], wireBranch(node, i), ns)
 		}
 		return t
 	case map[string]any:
+		if sp.inDef > 0 {
+			t = maps.Clone(t)
+		}
 		// A wrapped name reference, {"type":"X"} plus optional non-structural
 		// keys, is the bare "X" plus its props. Recursing into the "type"
 		// value would emit {"type":{X-def}} when X splices, which the rebuild
@@ -451,7 +461,9 @@ func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 	if !sp.seen[fullname] {
 		if def, ok := sp.defs[fullname]; ok {
 			sp.spliced = true
-			return sp.inlineTreeDefs(deepCopyTree(def), node, ns)
+			sp.inDef++
+			defer func() { sp.inDef-- }()
+			return sp.inlineTreeDefs(def, node, ns)
 		}
 	}
 	if sp.binds(ref, fullname, ns) {
@@ -495,6 +507,15 @@ func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 // already-seen name, is rewritten to the normal-form reference field, since a
 // field object cannot be replaced by a bare string.
 func (sp *cacheSplice) inlineNodeChildren(v map[string]any, node *schemaNode, ns string) {
+	if fs, ok := v["fields"].([]any); ok && sp.inDef > 0 {
+		fs = slices.Clone(fs)
+		for i, f := range fs {
+			if fo, ok := f.(map[string]any); ok {
+				fs[i] = maps.Clone(fo)
+			}
+		}
+		v["fields"] = fs
+	}
 	walkNodeChildren(v, nodeChildScope(v, ns), nodeChildVisitor{
 		field: func(i int, fo map[string]any, typeKey, scope string) {
 			_, _, lifted := fieldLogicalLift(fo, fo[typeKey])

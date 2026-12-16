@@ -36,7 +36,7 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 	}
 	w := new(genWorker)
 	t.Cleanup(w.close)
-	converted := 0
+	converted, twins := 0, 0
 	shapes := map[string]int{}
 	for seed := range cases {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
@@ -50,7 +50,13 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 			if ok {
 				converted++
 			}
-			genReport(t, c, fails)
+			twinFails, twinOK := checkRenamedTwin(w, func() *SchemaNode {
+				return genSchemaNodeCase(rand.New(rand.NewPCG(seed, 0x5eed)), genBaseFor(seed)).root
+			}, genOddNames[seed%uint64(len(genOddNames))])
+			if twinOK {
+				twins++
+			}
+			genReport(t, c, append(fails, twinFails...))
 		})
 	}
 	// The checks after Schema run only on a tree that converts, and a
@@ -58,6 +64,9 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 	t.Logf("%d of %d trees convert; cases per mutation: %v", converted, cases, shapes)
 	if converted < int(cases)/5 {
 		t.Errorf("only %d of %d trees convert; the round-trip checks barely run", converted, cases)
+	}
+	if twins < int(cases)/10 {
+		t.Errorf("only %d of %d renamed trees convert; the twin check barely runs", twins, cases)
 	}
 	for _, k := range genShapeKinds {
 		if shapes[k] < int(cases)/200 {
@@ -244,6 +253,119 @@ func genSchemaNodeCase(r *rand.Rand, base int) *genCase {
 			return &genCase{root: g.root, shape: g.shape}
 		}
 	}
+}
+
+// genOddNames are the names that also name a kind of type.
+var genOddNames = []string{"union", "array", "map", "record", "enum", "fixed", "error"}
+
+// genStampReach returns every node that n and the definitions its stamps name
+// reach.
+func genStampReach(n *SchemaNode) (all []*SchemaNode) {
+	seen := map[*SchemaNode]bool{}
+	for work := []*SchemaNode{n}; len(work) > 0; {
+		m := work[len(work)-1]
+		work = work[:len(work)-1]
+		if m == nil || seen[m] {
+			continue
+		}
+		for _, m := range genReach(m) {
+			if !seen[m] {
+				seen[m] = true
+				all, work = append(all, m), append(work, m.refTarget)
+			}
+		}
+	}
+	return all
+}
+
+// genRename renames each type of short name from to to, in every node that
+// genStampReach returns.
+func genRename(n *SchemaNode, from, to string) {
+	name := func(s string) string {
+		if s == from || strings.HasSuffix(s, "."+from) {
+			return strings.TrimSuffix(s, from) + to
+		}
+		return s
+	}
+	for _, m := range genStampReach(n) {
+		m.Type, m.Name = name(m.Type), name(m.Name)
+	}
+}
+
+// genHasKindKey reports whether f has, beside its type, a key that a kind
+// declares itself with. The parser reads such a field whose type names a kind
+// as the definition of one: {"name":"f","type":"enum","symbols":["A"]}.
+func genHasKindKey(f *SchemaField) bool {
+	return slices.ContainsFunc([]string{"fields", "symbols", "items", "values", "size", "name"}, func(k string) bool { _, has := f.Props[k]; return has })
+}
+
+// checkRenamedTwin builds one tree twice, and renames its N to odd, which also
+// names a kind, in one, and to a plain name in the other. What a type is named
+// changes nothing else, so every walker must treat the two alike, and where
+// Schema converts the tree, SchemaFor must convert it under each option, except
+// for the null-namespace references that Avro has no spelling for, and a tree
+// at the depth limit, which SchemaFor puts in a record.
+//
+// Four trees are left out, whose meaning the rename changes: one with a bare
+// node of Type odd, which becomes a reference, one with a reference to N that
+// has more than its Type, or a field with a kind's keys beside one, which
+// becomes a declaration, one that names a "union" that nothing defines, which
+// is an empty union, and one whose union has a kind and a type of its name,
+// whose tags would be the same. ok reports that the trees convert.
+func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails []genFailure, ok bool) {
+	const plain = "Zq"
+	n, twin := build(), build()
+	toN := func(m *SchemaNode) bool { return m.Type == "N" || strings.HasSuffix(m.Type, ".N") }
+	for _, m := range genStampReach(n) {
+		bare := m.Name == "" && m.Items == nil && m.Values == nil && len(m.Fields) == 0 && (odd != "union" || len(m.Branches) == 0) && len(m.Symbols) == 0 && m.Size == 0
+		if m.Type == odd && bare || toN(m) && (!nodeCarriesOnlyType(m) || m.Branches != nil) {
+			return nil, false
+		}
+		for i := range m.Fields {
+			if f := &m.Fields[i]; toN(&f.Type) && genHasKindKey(f) {
+				return nil, false
+			}
+		}
+	}
+	genRename(n, "N", odd)
+	genRename(twin, "N", plain)
+	schemaFor := func(n *SchemaNode, opts ...SchemaOpt) (*Schema, error) {
+		return SchemaFor[customHolder](append(opts, CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})...)
+	}
+	for _, c := range []struct {
+		name string
+		run  func(*SchemaNode) (*Schema, error)
+	}{
+		{"Schema", func(n *SchemaNode) (*Schema, error) { return n.Schema() }},
+		{"ExpandReferences", func(n *SchemaNode) (*Schema, error) { return n.ExpandReferences().Schema() }},
+		{"SchemaFor", func(n *SchemaNode) (*Schema, error) { return schemaFor(n) }},
+		{"SchemaFor WithNamespace", func(n *SchemaNode) (*Schema, error) { return schemaFor(n, WithNamespace("x")) }},
+		{"SchemaFor WithName", func(n *SchemaNode) (*Schema, error) { return schemaFor(n, WithName("x.Y")) }},
+	} {
+		var s, ts *Schema
+		var err, terr error
+		if p := w.guard(func() { s, err = c.run(n); ts, terr = c.run(twin) }); p != "" {
+			return append(fails, genFailure{"renamed-twin", c.name, p}), ok
+		}
+		// Schema can refuse the tree for another reason before it reaches the
+		// "union" that nothing defines, so we ask at every option. A tree that
+		// Schema converts has no such name.
+		if !ok && odd == "union" && terr != nil && strings.Contains(terr.Error(), "unknown ") && strings.Contains(terr.Error(), `"`+plain+`"`) {
+			return fails, false
+		}
+		if c.name == "Schema" {
+			if err != nil && strings.Contains(err.Error(), "duplicate union type") {
+				return nil, false
+			}
+			ok = terr == nil
+		} else if ok && terr != nil && !strings.Contains(terr.Error(), "null-namespace type") && !strings.Contains(terr.Error(), "nests deeper") {
+			fails = append(fails, genFailure{"option-parity", c.name, "Schema converts the tree: " + terr.Error()})
+		}
+		if got, want := genCanon(s, err), strings.ReplaceAll(genCanon(ts, terr), plain, odd); got != want {
+			fails = append(fails, genFailure{"renamed-twin", c.name, fmt.Sprintf("N renamed to %s: %s\n  N renamed to %s: %s", odd, genTrunc(genOutcome(s, err)), plain, genTrunc(genOutcome(ts, terr)))})
+		}
+	}
+	return fails, ok
 }
 
 // genExpandedSize estimates the nodes a walk of n unfolds to: a shared node
@@ -1346,7 +1468,14 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	if err == nil {
 		wantFor = genCanon(Parse(`{"type":"record","name":"customHolder","fields":[{"name":"M","type":` + s.String() + `}]}`))
 	}
-	if got := genCanon(sf, ef); got != wantFor {
+	// A nameless kind in a field with that kind's keys is an error for Schema,
+	// and a definition that takes the field's name once SchemaFor reads it.
+	flat := slices.ContainsFunc(genReach(n), func(m *SchemaNode) bool {
+		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool {
+			return isComplexKind(f.Type.Type) && nodeCarriesOnlyType(&f.Type) && genHasKindKey(&f)
+		})
+	})
+	if got := genCanon(sf, ef); got != wantFor && !flat {
 		fail("parity", "SchemaFor", "Schema: %s\n  SchemaFor: %s", genTrunc(out), genTrunc(fout))
 	}
 	if forBytes > 32*schemaBytes+8<<20 {
@@ -1414,10 +1543,8 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		// Schema of n drops a key such as "values" from a reference it writes
 		// a definition in place of. Where the copy has the definition later,
 		// it keeps the reference, and the key fails the parse, or its value
-		// fails json. The copy drops a logicalType, precision, and scale beside
-		// a reference it replaces, and with them a value that fails json.
-		dropped := eerr == nil && err != nil && strings.Contains(err.Error(), "no JSON object-key form")
-		if !dropped && (eerr == nil || !strings.Contains(eerr.Error(), "marshaling schema node") && !strings.Contains(eerr.Error(), "unknown complex type")) {
+		// fails json or holds itself.
+		if eerr == nil || !slices.ContainsFunc([]string{"marshaling schema node", "unknown complex type", "property value nests deeper"}, func(s string) bool { return strings.Contains(eerr.Error(), s) }) {
 			fail("expand-parity", "ExpandReferences", "Schema: %s\n  ExpandReferences().Schema: %s", genTrunc(out), genTrunc(genOutcome(es, eerr)))
 		}
 	} else if err == nil && !sameCompiledTypes(es.node, s.node, sameLogical, map[[2]*schemaNode]bool{}) {
@@ -1452,7 +1579,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { _, ok := fieldLiftBranch(&f); return ok })
 	})
 	tolerated := lifts && errHas(ferr, "two different definitions") || ferr == nil && errHas(perr, "nests deeper than the supported limit")
-	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && (len(names) == len(local) || ferr == nil && perr == nil) {
+	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(names) == len(local) || ferr == nil && perr == nil) {
 		fail("parity", "SchemaFor", "two CustomTypes, n and n.ExpandReferences():\n  SchemaFor: %s\n  Schema of a record holding both: %s",
 			genTrunc(genOutcome(fs, ferr)), genTrunc(genOutcome(ps, perr)))
 	}

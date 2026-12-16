@@ -8121,6 +8121,20 @@ func TestMatrix_KindNamedTypeReferences(t *testing.T) {
 				return root.ExpandReferences().Fields[1].Type.Schema()
 			},
 		}
+		// A hand-built reference beside a stamped one binds the type the stamp
+		// brings, and SchemaFor declares a record named after the kind inside a
+		// namespace, beside the null-namespace type of that name.
+		surfaces["stamp beside a hand-built reference"] = func(root *avro.SchemaNode) (*avro.Schema, error) {
+			def := root.Fields[0].Type
+			name := def.Name
+			if def.Namespace != "" {
+				name = def.Namespace + "." + name
+			}
+			return (&avro.SchemaNode{Type: "record", Name: "H", Fields: []avro.SchemaField{{Name: "s", Type: root.Fields[1].Type}, {Name: "h", Type: avro.SchemaNode{Type: name}}}}).Schema()
+		}
+		surfaces["SchemaFor in a namespace"] = func(root *avro.SchemaNode) (*avro.Schema, error) {
+			return avro.SchemaFor[cycleNetHolder](avro.WithNamespace("x"), avro.WithName(c.kind), avro.CustomType{GoType: reflect.TypeFor[cycleNetValue](), Schema: root})
+		}
 		if c.recursive {
 			surfaces["extract self-reference"] = func(root *avro.SchemaNode) (*avro.Schema, error) {
 				return (&root.Fields[0].Type.Fields[0].Type).Schema()

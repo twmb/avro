@@ -1120,6 +1120,32 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 		t.Errorf("the fully expanded tree does not rebuild: %v", err)
 	}
 
+	// Records in many namespaces that each hold one shared unnamed subtree,
+	// as a field's items or as a stray body, would list that subtree once per
+	// namespace. The walks stop at the ceiling instead.
+	var nest func(d int) *SchemaNode
+	nest = func(d int) *SchemaNode {
+		if d == 0 {
+			return &SchemaNode{Type: "long"}
+		}
+		return &SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, {Type: "array", Items: nest(d - 1)}, {Type: "map", Values: nest(d - 1)}}}
+	}
+	shared := nest(9) // 2556 nodes
+	for _, stray := range []bool{false, true} {
+		root := &SchemaNode{Type: "record", Name: "Root"}
+		for i := range 600 {
+			r := SchemaNode{Type: "record", Name: "R", Namespace: fmt.Sprintf("ns%d", i), Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "array", Items: shared}}}}
+			if stray {
+				r.Fields, r.Items = nil, shared
+			}
+			root.Fields = append(root.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: r})
+		}
+		root.Fields = append(root.Fields, SchemaField{Name: "ref", Type: SchemaNode{Type: "ns0.R"}})
+		if x := newExpander(root); x.calls > 2*maxExpandedNodes {
+			t.Errorf("stray %v: %d calls over a tree of %d nodes", stray, x.calls, 600*3+2556)
+		}
+	}
+
 	// A tree whose expansion holds exactly the ceiling expands, and one more
 	// node does not. L3 holds three L2s, each of 340 L1s of 256 ints, so the
 	// expansion holds 1 + 3*(1 + 340*257) = 2^18 nodes.

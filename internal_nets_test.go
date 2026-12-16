@@ -4240,6 +4240,10 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	}{
 		{"kids-first", kidsFirst, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-first-struct", kidsFirst, &recur{Kids: make([]recur, over)}},
+		{"kids-first-record-decoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-first-record-encoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Encode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-last", MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`),
 			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-only", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`),
