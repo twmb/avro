@@ -1319,23 +1319,20 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 		}
 	}
 
-	// Type-name dispatch, for parity with Java, fastavro and hamba: if v's Go
-	// type has a canonical Avro primitive name and exactly one branch matches,
-	// we prefer it over try-each, mirroring serUnion.ser. We fall through to
-	// try-each on no-match or on encode failure, such as a numeric value that
-	// needs promotion via the encoder's lenient arms, since try-each preserves
-	// those paths.
-	if name := unionTypeNameForValue(v); name != "" {
-		if branch := unionBranchOfKind(node, name); branch != nil {
-			// Only one branch has this kind, so there is nothing to fall
-			// through *to*: a failure here goes straight to try-each.
-			out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
-			if err == nil {
-				return out, nil
+	// The branches that v's Go type is for, as in serUnion.ser.
+	if first, then, only := node.tags.prefer(v); first != nil || then != nil {
+		var lastErr error
+		for _, branches := range [...][]int{first, then} {
+			for _, idx := range branches {
+				out, err := appendUnionBranch(buf, v, node, node.branches[idx], cfg, custom, depth)
+				if err == nil || errors.Is(err, errTooDeep) {
+					return out, err
+				}
+				lastErr = err
 			}
-			if errors.Is(err, errTooDeep) {
-				return nil, err
-			}
+		}
+		if only {
+			return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
 		}
 	}
 
@@ -1377,13 +1374,7 @@ tryAll:
 		lastErr != nil {
 		return nil, lastErr
 	}
-	e := &SemanticError{GoType: v.Type(), AvroType: "union"}
-	if lastErr != nil {
-		e.Err = &causeError{"avro json: no union branch matched", lastErr}
-	} else {
-		e.Err = errors.New("avro json: no union branch matched")
-	}
-	return nil, e
+	return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
 }
 
 // unionBranchName returns the Avro JSON type name for a union branch: a
@@ -1573,7 +1564,7 @@ func unionBranchOfKind(union *schemaNode, kind string) *schemaNode {
 	// Same shape as findUnionBranch: a table, when present, *is* the answer.
 	// A miss there is a miss, not a reason to scan.
 	if union.tags != nil {
-		i, ok := union.tags.byKind[kind]
+		i, ok := union.tags.branchByKind(kind)
 		if !ok {
 			return nil
 		}

@@ -126,20 +126,23 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	}
 
 	base := dst
-	if name := unionTypeNameForValue(v); name != "" {
-		if idx, ok := s.tags.branchByKind(name); ok {
-			attempt := appendVarint(base, int32(idx))
-			if result, err := s.fns[idx](attempt, v, depth+1); err == nil {
-				return result, nil
-			} else if errors.Is(err, errTooDeep) {
-				return nil, err
+	first, then, only := s.tags.prefer(v)
+	var lastErr error
+	for _, branches := range [...][]int{first, then} {
+		for _, idx := range branches {
+			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth+1)
+			if err == nil || errors.Is(err, errTooDeep) {
+				return result, err
 			}
+			lastErr = err
 		}
+	}
+	if only {
+		return nil, unionNoMatch(v, "no matching branch", lastErr)
 	}
 
 	// Try every branch, keeping the last concrete error so you see why the
 	// closest match failed instead of a bare "no matching branch".
-	var lastErr error
 	for i, fn := range s.fns {
 		if err := s.tags.misfit(i, v, depth); err != nil {
 			lastErr = err
@@ -156,16 +159,22 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		}
 		lastErr = err
 	}
+	return nil, unionNoMatch(v, "no matching branch", lastErr)
+}
+
+// unionNoMatch is the error, text, for v in a union that no branch takes, where
+// lastErr is the last branch's own or nil.
+func unionNoMatch(v reflect.Value, text string, lastErr error) error {
 	e := &SemanticError{AvroType: "union"}
 	if v.IsValid() {
 		e.GoType = v.Type()
 	}
 	if lastErr != nil {
-		e.Err = &causeError{"no matching branch", lastErr}
+		e.Err = &causeError{text, lastErr}
 	} else {
-		e.Err = errors.New("no matching branch")
+		e.Err = errors.New(text)
 	}
-	return nil, e
+	return e
 }
 
 // misfitDepth is how deep a value nests before misfit looks at it. It trades
@@ -1908,6 +1917,7 @@ var (
 	durationType     = reflect.TypeFor[time.Duration]()
 	avroDurationType = reflect.TypeFor[Duration]()
 	bigRatType       = reflect.TypeFor[big.Rat]()
+	uuidBytesType    = reflect.TypeFor[[16]byte]()
 )
 
 // timeOf returns v as a time.Time. v.Interface would copy an addressable

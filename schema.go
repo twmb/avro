@@ -120,6 +120,8 @@ type customWiring struct {
 	// with the node as a branch replaces a value of one of these types when
 	// another branch arrives.
 	goTypes []reflect.Type
+	// encodeTypes is the GoType of each matching CustomType with an Encode.
+	encodeTypes []reflect.Type
 }
 
 // schemaNode preserves full schema metadata that canonical form strips:
@@ -1810,7 +1812,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	}
 	var encoders []encoder
 	var decoders []func(any, *SchemaNode) (any, error)
-	var goTypes []reflect.Type
+	var goTypes, encodeTypes []reflect.Type
 
 	for _, ct := range b.customTypes {
 		if !ct.matches(node.kind, node.logical) {
@@ -1818,6 +1820,9 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 		}
 		if ct.Encode != nil {
 			encoders = append(encoders, encoder{goType: ct.GoType, fn: ct.Encode})
+			if ct.GoType != nil {
+				encodeTypes = append(encodeTypes, ct.GoType)
+			}
 		}
 		if ct.Decode != nil {
 			decoders = append(decoders, ct.Decode)
@@ -1929,6 +1934,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 		wiring.decoders = decoders
 	}
 	wiring.goTypes = goTypes
+	wiring.encodeTypes = encodeTypes
 	return wiring
 }
 
@@ -2237,17 +2243,19 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	// tagged dispatch, and the spec guarantees primitive kinds are unique
 	// within a union. finalizeUnionNames need not rebuild it, since a forward
 	// reference always names a named type.
+	index := make([]int, len(branchNodes)) // the one-branch lists of byKind
 	for i, branch := range branchNodes {
+		index[i] = i
 		if branch == nil {
 			continue
 		}
 		switch branch.kind {
 		case "null", "boolean", "int", "long", "float", "double", "string", "bytes":
 			if tags.byKind == nil {
-				tags.byKind = make(map[string]int, len(branchNodes))
+				tags.byKind = make(map[string][]int, len(branchNodes))
 			}
 			if _, exists := tags.byKind[branch.kind]; !exists {
-				tags.byKind[branch.kind] = i
+				tags.byKind[branch.kind] = index[i : i+1]
 			}
 		}
 	}
@@ -2297,14 +2305,22 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 // every holder must see that rebuild. The methods tolerate a nil receiver
 // for hand-assembled nodes.
 type unionTags struct {
-	byName map[string]int // the tag you write, to branch index
-	byKind map[string]int // primitive branch kind to branch index; first wins
-	emit   []string       // the tag each branch emits under TagLogicalTypes
-	shape  unionShape     // what each branch decodes to in an any
+	byName map[string]int   // the tag you write, to branch index
+	byKind map[string][]int // primitive branch kind to its one branch; first wins
+	emit   []string         // the tag each branch emits under TagLogicalTypes
+	shape  unionShape       // what each branch decodes to in an any
 
 	// records has the branches that are records, where there are several and
 	// no CustomType encodes them; misfit asks them.
 	records []*serRecord
+
+	// byGo has the branches whose logical type or CustomType a Go type is for.
+	// byCarrier has
+	// the bytes and fixed branches for "bytes", and the string and enum
+	// branches for "string", where the union has a fixed or an enum. Both are
+	// in the order that prefer returns.
+	byGo      map[reflect.Type][]int
+	byCarrier map[string][]int
 }
 
 func (t *unionTags) branchByName(name string) (int, bool) {
@@ -2315,12 +2331,91 @@ func (t *unionTags) branchByName(name string) (int, bool) {
 	return i, ok
 }
 
+// logicalGoType returns the Go type that is for n's logical type alone: what a
+// value of it decodes to in an any. It is nil for a logical type whose value is
+// a plain string.
+func logicalGoType(n *schemaNode) reflect.Type {
+	if n == nil {
+		return nil
+	}
+	switch n.logical {
+	case "date", "timestamp-millis", "timestamp-micros", "timestamp-nanos",
+		"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos":
+		return timeType
+	case "time-millis", "time-micros":
+		return durationType
+	case "decimal", "big-decimal":
+		return bigRatType
+	case "duration":
+		return avroDurationType
+	case "uuid":
+		if n.kind == "fixed" {
+			return uuidBytesType
+		}
+	}
+	return nil
+}
+
+// customGoTypes returns the GoTypes of the CustomTypes that w has for n, behind
+// their pointers. It leaves out a type that the language declares, such as a
+// string, which is for the branch of its kind.
+func customGoTypes(n *schemaNode, w *customWiring) (types []reflect.Type) {
+	if n == nil || w == nil {
+		return nil
+	}
+	for _, ts := range [...][]reflect.Type{w.goTypes, w.encodeTypes} {
+		for _, t := range ts {
+			for t.Kind() == reflect.Pointer {
+				t = t.Elem()
+			}
+			if t.PkgPath() != "" && !slices.Contains(types, t) {
+				types = append(types, t)
+			}
+		}
+	}
+	return types
+}
+
+// prefer returns the branches that v's Go type is for, which the encoders try
+// before every other branch. A value of a logical type's own Go type is that
+// logical type, as in Java, fastavro, and hamba. Otherwise v's kind names a
+// primitive, or for bytes a fixed and for a string an enum's symbol.
+//
+// only reports that no other branch may take v: a time.Duration is no plain
+// number, since its int64 is nanoseconds, which no reader of a long knows.
+func (t *unionTags) prefer(v reflect.Value) (first, then []int, only bool) {
+	if t == nil {
+		return nil, nil, false
+	}
+	if t.byGo != nil {
+		p := v
+		for range maxIndirectDepth {
+			if k := p.Kind(); k != reflect.Pointer && k != reflect.Interface {
+				break
+			}
+			p = p.Elem()
+		}
+		if p.IsValid() {
+			first = t.byGo[p.Type()]
+			only = first != nil && p.Type() == durationType
+		}
+	}
+	if name := unionTypeNameForValue(v); name != "" && !only {
+		if then = t.byCarrier[name]; then == nil {
+			then = t.byKind[name]
+		}
+	}
+	return first, then, only
+}
+
 func (t *unionTags) branchByKind(kind string) (int, bool) {
 	if t == nil {
 		return 0, false
 	}
-	i, ok := t.byKind[kind]
-	return i, ok
+	if i := t.byKind[kind]; i != nil {
+		return i[0], true
+	}
+	return 0, false
 }
 
 // fillUnionTagTables builds a union's four tag tables: the two the decoder
@@ -2331,6 +2426,66 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // builds the union's shape, with the custom types of this parse's overlay.
 func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []string) {
 	tags.shape = newUnionShape(branches, custom)
+	tags.byGo, tags.byCarrier = nil, nil
+	isNull := func(n *schemaNode) bool { return n != nil && n.kind == "null" }
+	choice := len(branches) > 2 || len(branches) == 2 && !slices.ContainsFunc(branches, isNull)
+	// A CustomType's GoType is for the branch it matches. Where one claims a
+	// type that other branches are for as well, the order is the union's, since
+	// we cannot say which of them loses nothing.
+	var byCustom map[reflect.Type]bool
+	for _, n := range branches {
+		for _, t := range customGoTypes(n, custom[n]) {
+			if byCustom == nil {
+				byCustom = make(map[reflect.Type]bool)
+			}
+			byCustom[t] = true
+		}
+	}
+	for _, coarse := range []bool{false, true} {
+		for i, n := range branches {
+			if !choice || n == nil {
+				continue
+			}
+			types := customGoTypes(n, custom[n])
+			// A CustomType's Encode replaces a branch's built-in one.
+			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) && (custom[n] == nil || !custom[n].encodeSuppresses) {
+				types = append(types, t)
+			}
+			for _, t := range types {
+				// A time.Time is a timestamp before it is a date, and a
+				// time.Duration has micros before millis, so neither loses
+				// the rest of its value.
+				if last := !byCustom[t] && (n.logical == "date" || n.logical == "time-millis"); last != coarse {
+					continue
+				}
+				if tags.byGo == nil {
+					tags.byGo = make(map[reflect.Type][]int)
+				}
+				tags.byGo[t] = append(tags.byGo[t], i)
+			}
+		}
+	}
+	// Bytes are a plain bytes or fixed before they are the raw form of a
+	// logical one.
+	for _, c := range [...]struct{ kind, named string }{{"bytes", "fixed"}, {"string", "enum"}} {
+		if !choice || !slices.ContainsFunc(branches, func(n *schemaNode) bool { return n != nil && n.kind == c.named }) {
+			continue
+		}
+		var order []int
+		for _, logical := range []bool{false, true} {
+			for _, kind := range []string{c.kind, c.named} {
+				for i, n := range branches {
+					if n != nil && n.kind == kind && (n.logical != "") == logical {
+						order = append(order, i)
+					}
+				}
+			}
+		}
+		if tags.byCarrier == nil {
+			tags.byCarrier = make(map[string][]int, 2)
+		}
+		tags.byCarrier[c.kind] = order
+	}
 	tags.records = nil
 	var records int
 	for i, n := range branches {

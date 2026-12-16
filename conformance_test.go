@@ -24421,6 +24421,148 @@ func TestMatrix_JSONEncodeErrorSemanticParity(t *testing.T) {
 	}
 }
 
+// What Decode gives an any for a union encodes back to the same value, for every
+// pair of branches in either order, and to the same bytes where the branches
+// decode to two Go types: a value's Go type picks its branch over one that
+// merely takes the same Go kind. Where they decode to one Go type, such as a
+// date and a timestamp, the branch may differ, and never loses a part of the
+// value.
+func TestMatrix_UnionValueReencodesToItsBranch(t *testing.T) {
+	at := time.Date(2020, 1, 2, 3, 4, 5, 678e6, time.UTC)
+	branches := []struct {
+		schema string
+		v      any
+	}{
+		{`"boolean"`, true}, {`"int"`, int32(7)}, {`"long"`, int64(7)}, {`"float"`, float32(1.5)}, {`"double"`, 1.5}, {`"string"`, "s"}, {`"bytes"`, []byte("b")},
+		{`{"type":"fixed","name":"F","size":16}`, []byte("0123456789abcdef")},
+		{`{"type":"enum","name":"E","symbols":["s","t"]}`, "t"},
+		{`{"type":"array","items":"int"}`, []any{int32(1)}},
+		{`{"type":"map","values":"int"}`, map[string]any{"k": int32(1)}},
+		{`{"type":"int","logicalType":"date"}`, at.Truncate(24 * time.Hour)},
+		{`{"type":"int","logicalType":"time-millis"}`, 5 * time.Millisecond},
+		{`{"type":"long","logicalType":"time-micros"}`, 5 * time.Microsecond},
+		{`{"type":"long","logicalType":"timestamp-millis"}`, at}, {`{"type":"long","logicalType":"timestamp-micros"}`, at}, {`{"type":"long","logicalType":"timestamp-nanos"}`, at},
+		{`{"type":"long","logicalType":"local-timestamp-millis"}`, at},
+		{`{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, big.NewRat(5, 4)},
+		{`{"type":"fixed","name":"D","size":4,"logicalType":"decimal","precision":9,"scale":2}`, big.NewRat(5, 4)},
+		{`{"type":"bytes","logicalType":"big-decimal"}`, big.NewRat(5, 4)},
+		{`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`, [16]byte{1, 2, 3}},
+		{`{"type":"fixed","name":"P","size":12,"logicalType":"duration"}`, avro.Duration{Months: 1, Days: 2, Milliseconds: 3}},
+	}
+	pairs := 0
+	for i, a := range branches {
+		for j, b := range branches {
+			s, err := avro.Parse(`[` + a.schema + `,` + b.schema + `]`)
+			if i == j || err != nil {
+				continue // one kind twice is no union
+			}
+			for k, c := range []struct {
+				schema string
+				v      any
+			}{a, b} {
+				// The branch's own bytes, behind its index.
+				wire := append([]byte{byte(2 * k)}, avrotest.MustAppendEncode(t, avro.MustParse(c.schema), nil, c.v)...)
+				var v any
+				avrotest.MustDecode(t, s, wire, &v)
+				// One Go type for both branches: a wire of either will do.
+				other := []any{a.v, b.v}[1-k]
+				oneType := reflect.TypeOf(other) == reflect.TypeOf(v)
+				same := func(got []byte) bool {
+					if !oneType {
+						return bytes.Equal(got, wire)
+					}
+					var v2 any
+					_, err := s.Decode(got, &v2)
+					r1, ok := v.(*big.Rat)
+					if r2, ok2 := v2.(*big.Rat); ok && ok2 {
+						return err == nil && r1.Cmp(r2) == 0
+					}
+					return err == nil && reflect.DeepEqual(v, v2)
+				}
+				pairs++
+				carriers := map[string]any{"the value": v, "a pointer": &v}
+				if r, ok := v.(*big.Rat); ok {
+					carriers["a big.Rat by value"] = *r
+				}
+				for name, v := range carriers {
+					if got, err := s.Encode(v); err != nil || !same(got) {
+						t.Errorf("%s: branch %d decodes to %T, and %s of it encodes to %x, %v, want %x", s, k, v, name, got, err, wire)
+					}
+					j, err := s.EncodeJSON(v, avro.TaggedUnions())
+					var back any
+					if err == nil {
+						err = s.DecodeJSON(j, &back)
+					}
+					if got, _ := s.Encode(back); err != nil || !same(got) {
+						t.Errorf("%s: branch %d: %s as JSON is %s, %v, which encodes to %x, want %x", s, k, name, j, err, got, wire)
+					}
+				}
+			}
+		}
+	}
+	if pairs < 600 {
+		t.Errorf("only %d values tested", pairs)
+	}
+
+	// A time.Duration past an int32 of milliseconds is an error, and not a long
+	// of nanoseconds. A *big.Rat finer than the decimal is still a string.
+	s := avro.MustParse(`["long",{"type":"int","logicalType":"time-millis"}]`)
+	for name, encode := range map[string]func(any, ...avro.Opt) ([]byte, error){"Encode": s.Encode, "EncodeJSON": s.EncodeJSON} {
+		if b, err := encode(1000 * 24 * time.Hour); err == nil {
+			t.Errorf("%s of 1,000 days in %s: want an error, got %x", name, s, b)
+		}
+	}
+	s = avro.MustParse(`["string",{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}]`)
+	if b, err := s.Encode(big.NewRat(1, 3)); err != nil || string(b) != "\x00\x061/3" {
+		t.Errorf("Encode of 1/3 in %s: %q, %v, want the string 1/3", s, b, err)
+	}
+
+	// A CustomType that makes a time-millis a time.Time, with no Encode, in a
+	// union with another branch whose values are a time.Time too. Each value
+	// encodes back in its branch when its own comes first, and is never another
+	// kind of value, such as the string.
+	clock := avro.NewCustomType[time.Time, int32]("time-millis", nil, func(ms int32, _ *avro.SchemaNode) (time.Time, error) {
+		return time.Time{}.Add(time.Duration(ms) * time.Millisecond), nil
+	})
+	s = avro.MustParse(`["null","string",{"type":"int","logicalType":"time-millis"},{"type":"long","logicalType":"timestamp-millis"}]`, clock)
+	for _, encode := range []func(any) ([]byte, error){
+		func(v any) ([]byte, error) { return s.Encode(v) },
+		func(v any) ([]byte, error) {
+			j, err := s.EncodeJSON(v, avro.TaggedUnions())
+			if err != nil {
+				return nil, err
+			}
+			var back any
+			if err := s.DecodeJSON(j, &back, avro.TaggedUnions()); err != nil {
+				return nil, err
+			}
+			return s.Encode(back)
+		},
+	} {
+		var v any
+		wire := []byte{4, 10} // 5ms of time-millis
+		avrotest.MustDecode(t, s, wire, &v)
+		if got, err := encode(v); err != nil || !bytes.Equal(got, wire) {
+			t.Errorf("a time-millis that a CustomType makes a %T encodes to %x, %v, want %x", v, got, err, wire)
+		}
+	}
+
+	// A GoType that the language declares claims nothing: a string is a string.
+	s = avro.MustParse(`[{"type":"fixed","name":"U","size":16,"logicalType":"uuid"},"string"]`, avro.CustomType{LogicalType: "uuid", GoType: reflect.TypeFor[string](), Decode: func(v any, _ *avro.SchemaNode) (any, error) { return fmt.Sprintf("%x", v), nil }})
+	if b, err := s.Encode("0123456789abcdef"); err != nil || b[0] != 2 {
+		t.Errorf("Encode of a string beside a uuid that a CustomType makes a string: %x, %v, want the string branch", b, err)
+	}
+
+	// A CustomType's Encode keeps its own Go type, whatever branch it is on.
+	custom := avro.CustomType{LogicalType: "ticks", GoType: reflect.TypeFor[time.Duration](), Encode: func(v any, _ *avro.SchemaNode) (any, error) {
+		return int64(v.(time.Duration) / 100), nil
+	}}
+	s = avro.MustParse(`[{"type":"long","logicalType":"ticks"},{"type":"int","logicalType":"time-millis"}]`, custom)
+	if b, err := s.Encode(time.Microsecond); err != nil || !bytes.Equal(b, []byte{0, 20}) {
+		t.Errorf("Encode of 1us with a CustomType for time.Duration: %x, %v, want 0014", b, err)
+	}
+}
+
 // An untagged map for a union of records takes the first branch that it fits.
 // Finding out must not encode everything below the map once for each branch:
 // at each level of a recursive schema that doubles the work, and a tree of a
