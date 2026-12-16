@@ -8,10 +8,15 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/twmb/avro/internal/dangling"
+	"github.com/twmb/avro/internal/headertext"
 )
 
-func init() { dangling.Text = func(s any) bool { return s.(*Schema).danglingText } }
+func init() {
+	headertext.Dangles = func(s any) bool { return s.(*Schema).danglingText }
+	headertext.Describes = func(text, s any) bool {
+		return sameCompiledTypes(text.(*Schema).node, s.(*Schema).node, sameHeaderLogical, make(map[[2]*schemaNode]bool))
+	}
+}
 
 // SchemaCache accumulates named types across multiple [SchemaCache.Parse]
 // calls, so that a schema can reference types defined in previously parsed
@@ -192,7 +197,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 						laxOpts[len(opts)] = internalReparseNames
 						s2, rerr = Parse(string(marshaled), laxOpts...)
 					}
-					if rerr == nil && sameCompiledTypes(s.node, s2.node, make(map[[2]*schemaNode]bool)) {
+					if rerr == nil && sameCompiledTypes(s.node, s2.node, sameLogical, make(map[[2]*schemaNode]bool)) {
 						selfContained = s2.full
 						// Adopting s2's canonical form also adopts its SOE
 						// header: it is hashed from c on first use, and
@@ -526,10 +531,10 @@ func (sp *cacheSplice) inlineNodeChildren(v map[string]any, node *schemaNode, ns
 
 // sameCompiledTypes reports whether a and b, two compiled schemas, describe
 // the same types: each pair of nodes has the same kind, fullname, size,
-// symbols, logical type, and field names in the same order, and their
-// children pair up alike. seen holds the pairs compared so far, so a cycle
-// ends.
-func sameCompiledTypes(a, b *schemaNode, seen map[[2]*schemaNode]bool) bool {
+// symbols, and field names in the same order, logical accepts their logical
+// types, and their children pair up alike. seen holds the pairs compared so
+// far, so a cycle ends.
+func sameCompiledTypes(a, b *schemaNode, logical func(a, b *schemaNode) bool, seen map[[2]*schemaNode]bool) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -538,22 +543,31 @@ func sameCompiledTypes(a, b *schemaNode, seen map[[2]*schemaNode]bool) bool {
 		return true
 	}
 	seen[pair] = true
-	if a.kind != b.kind || a.name != b.name || a.size != b.size || a.logical != b.logical ||
-		a.precision != b.precision || a.scale != b.scale || !slices.Equal(a.symbols, b.symbols) ||
+	if a.kind != b.kind || a.name != b.name || a.size != b.size || !logical(a, b) || !slices.Equal(a.symbols, b.symbols) ||
 		len(a.fields) != len(b.fields) || len(a.branches) != len(b.branches) {
 		return false
 	}
 	for i := range a.fields {
-		if a.fields[i].name != b.fields[i].name || !sameCompiledTypes(a.fields[i].node, b.fields[i].node, seen) {
+		if a.fields[i].name != b.fields[i].name || !sameCompiledTypes(a.fields[i].node, b.fields[i].node, logical, seen) {
 			return false
 		}
 	}
 	for i := range a.branches {
-		if !sameCompiledTypes(a.branches[i], b.branches[i], seen) {
+		if !sameCompiledTypes(a.branches[i], b.branches[i], logical, seen) {
 			return false
 		}
 	}
-	return sameCompiledTypes(a.items, b.items, seen) && sameCompiledTypes(a.values, b.values, seen)
+	return sameCompiledTypes(a.items, b.items, logical, seen) && sameCompiledTypes(a.values, b.values, logical, seen)
+}
+
+func sameLogical(a, b *schemaNode) bool {
+	return a.logical == b.logical && a.precision == b.precision && a.scale == b.scale
+}
+
+// sameHeaderLogical reports whether a header with a's logical type describes
+// b. The header may leave the logical type out, as the canonical form does.
+func sameHeaderLogical(a, b *schemaNode) bool {
+	return a.logical == "" || sameLogical(a, b)
 }
 
 // dupDefRef returns the reference spelling that replaces a second definition

@@ -1420,7 +1420,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		if !dropped && (eerr == nil || !strings.Contains(eerr.Error(), "marshaling schema node") && !strings.Contains(eerr.Error(), "unknown complex type")) {
 			fail("expand-parity", "ExpandReferences", "Schema: %s\n  ExpandReferences().Schema: %s", genTrunc(out), genTrunc(genOutcome(es, eerr)))
 		}
-	} else if err == nil && !sameCompiledTypes(es.node, s.node, map[[2]*schemaNode]bool{}) {
+	} else if err == nil && !sameCompiledTypes(es.node, s.node, sameLogical, map[[2]*schemaNode]bool{}) {
 		fail("expand-types", "ExpandReferences", "Schema: %s\n  ExpandReferences().Schema: %s", genTrunc(out), genTrunc(genOutcome(es, eerr)))
 	}
 
@@ -1533,7 +1533,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 			// customPair nests n a level deeper than n alone.
 		case cerr != nil && !strings.Contains(cerr.Error(), "null-namespace type"):
 			fail("parity", "SchemaFor", "beside %s: %v", genTrunc(genOutcome(shadows.Schema())), cerr)
-		case cerr == nil && !sameCompiledTypes(cs.node.fields[1].node, s.node, map[[2]*schemaNode]bool{}):
+		case cerr == nil && !sameCompiledTypes(cs.node.fields[1].node, s.node, sameLogical, map[[2]*schemaNode]bool{}):
 			fail("binding", "SchemaFor", "beside %s, n's types change:\n  %s", genTrunc(genOutcome(shadows.Schema())), genTrunc(genOutcome(cs, nil)))
 		}
 	}
@@ -1567,7 +1567,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 			fail("round-trip", walker, "Schema: %s\n  %s.Schema: %s", genTrunc(out), walker, genTrunc(genOutcome(xs, xerr)))
 		}
 		if xerr == nil && w != nil {
-			if p, perr := Parse(xs.String()); perr != nil || !sameCompiledTypes(p.node, w, map[[2]*schemaNode]bool{}) {
+			if p, perr := Parse(xs.String()); perr != nil || !sameCompiledTypes(p.node, w, sameLogical, map[[2]*schemaNode]bool{}) {
 				fail("binding", walker, "%s.Schema does not parse to the types the parse built there: %s", walker, genTrunc(genOutcome(xs, xerr)))
 			}
 		}
@@ -1576,7 +1576,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		}
 		if genCanon(xes, xeerr) != genCanon(xs, xerr) {
 			fail("expand-parity", walker, "%s.Schema: %s\n  %s.ExpandReferences().Schema: %s", walker, genTrunc(genOutcome(xs, xerr)), walker, genTrunc(genOutcome(xes, xeerr)))
-		} else if xerr == nil && !sameCompiledTypes(xes.node, xs.node, map[[2]*schemaNode]bool{}) {
+		} else if xerr == nil && !sameCompiledTypes(xes.node, xs.node, sameLogical, map[[2]*schemaNode]bool{}) {
 			fail("expand-types", walker, "%s.Schema: %s\n  %s.ExpandReferences().Schema: %s", walker, genTrunc(genOutcome(xs, xerr)), walker, genTrunc(genOutcome(xes, xeerr)))
 		}
 		return true

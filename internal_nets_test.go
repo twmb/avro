@@ -182,7 +182,6 @@ var censusRegistry = []censusQuestion{
 			{pattern: `+ "." +`, files: []string{
 				"schema_for.go", // SchemaFor composition
 				"schema.go",     // resolveScope, the one definition-side join; the logical key join is not this question
-				"ocf/ocf.go",    // addDefinitions, over a tree from Root, which holds the resolved namespace
 				// Not answerers: an error field-path join, not a schema name.
 				"compat.go",
 				"errors.go",
@@ -444,7 +443,6 @@ var censusRegistry = []censusQuestion{
 			}},
 			{pattern: `"record", "error"`, files: []string{
 				"schema_parse.go", "schema.go",
-				"ocf/ocf.go", // sameLogicalTypes, outside the package that has isRecordKind
 			}},
 			// Rejected tell: `== "record"` also matches the recursion question
 			// (json_decode.go's `kind == "record" || kind == "array" || kind

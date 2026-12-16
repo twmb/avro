@@ -1735,6 +1735,7 @@ func TestWithSchema(t *testing.T) {
 	enumSchema := `{"type":"record","name":"person","fields":[{"name":"name","type":"string"},{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}}]}`
 	laxSchema := `{"type":"record","name":"per-son","fields":[{"name":"name","type":"string"},{"name":"age","type":"int"}]}`
 	lax := avro.WithLaxNames(nil)
+	anyName := avro.WithLaxNames(func(string) error { return nil })
 	millis := `{"type":"long","logicalType":"timestamp-millis"}`
 	micros := `{"type":"long","logicalType":"timestamp-micros"}`
 	decimal := func(precision, scale int) string {
@@ -1775,6 +1776,7 @@ func TestWithSchema(t *testing.T) {
 		{"decimal precision 10 under a precision 12 text", decimal(10, 2), nil, decimal(12, 2), true, nil, nil},
 		{"a logical type in a union, array, and map differs", deep(millis), nil, deep(micros), true, nil, nil},
 		{"a text that adds a logical type", `"long"`, nil, millis, true, nil, nil},
+		{"a text that adds an unknown logical type", `"long"`, nil, `{"type":"long","logicalType":"nope"}`, false, int64(7), nil},
 		{"a text that drops the logical type", millis, nil, `"long"`, false, ts, ts.UnixMilli()},
 		{
 			"the canonical form of a forward reference", fwdRecord, nil, string(avro.MustParse(fwdRecord).Canonical()), false,
@@ -1792,6 +1794,22 @@ func TestWithSchema(t *testing.T) {
 			forward("", strings.Replace(plain, `"N"`, `"array"`, 1), `"array"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
 		{"a reference to a type named map", forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), nil,
 			forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named record in a namespace", forward("n", strings.Replace(plain, `"N"`, `"record"`, 1), `"n.record"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"record"`, 1), `"record"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named error in a namespace", forward("n", strings.Replace(plain, `"N"`, `"error"`, 1), `"n.error"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"error"`, 1), `"error"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named enum in a namespace", forward("n", strings.Replace(plain, `"N"`, `"enum"`, 1), `"n.enum"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"enum"`, 1), `"enum"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named fixed in a namespace", forward("n", strings.Replace(plain, `"N"`, `"fixed"`, 1), `"n.fixed"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"fixed"`, 1), `"fixed"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a logical type on a reference to a type named union", forward("", strings.Replace(plain, `"N"`, `"union"`, 1), `"union"`), nil,
+			forward("", strings.Replace(plain, `"N"`, `"union"`, 1), `{"type":"union","logicalType":"decimal","precision":4}`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a name with a leading dot", forward("", strings.Replace(plain, `"N"`, `".N"`, 1), `".N"`), []avro.SchemaOpt{anyName},
+			forward("", plain, `"N"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a nameless decimal fixed at another scale", forward("", strings.Replace(dec(2), `"N"`, `""`, 1), `"int"`), []avro.SchemaOpt{anyName},
+			forward("", strings.Replace(dec(1), `"N"`, `""`, 1), `"int"`), true, nil, nil},
+		{"a decimal a CustomType returns raw", decimal(10, 2), []avro.SchemaOpt{avro.CustomType{LogicalType: "decimal"}}, decimal(10, 2), false, []byte{1}, nil},
+		{"a decimal a CustomType returns raw, at another scale", decimal(10, 2), []avro.SchemaOpt{avro.CustomType{LogicalType: "decimal"}}, decimal(10, 4), true, nil, nil},
 		{"a logical type on a reference", forward("", `"N"`, plain), nil, forward("", `{"type":"N","logicalType":"decimal","precision":4}`, plain), false,
 			map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
 		{
@@ -5264,6 +5282,11 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 			if c.reject {
 				if !over {
 					t.Fatalf("want the over-limit rejection, got %v", err)
+				}
+				// The package doc promises that a built-in codec's error
+				// names the option to raise.
+				if !strings.HasPrefix(c.name, "custom") && !strings.Contains(err.Error(), "WithMaxDecompressedBlockBytes") {
+					t.Fatalf("the over-limit rejection does not name the option to raise: %v", err)
 				}
 				return
 			}
