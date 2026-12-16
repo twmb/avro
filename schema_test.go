@@ -2122,21 +2122,24 @@ func TestMatrix_SchemaNodeSchemaDeepValueBounded(t *testing.T) {
 		}
 	})
 
-	// Boundary-1: a value nested well below the cap must still build and
-	// survive the round-trip. The bound must not false-reject or silently
-	// drop a legitimately structured property.
+	// A value nested just below the cap must still build and survive the
+	// round-trip. The bound must not false-reject or silently drop a
+	// legitimately structured property.
 	t.Run("usable depth builds and round-trips", func(t *testing.T) {
 		var v any = "leaf"
-		for range 500 {
+		for range maxSchemaJSONDepth - 10 {
 			v = map[string]any{"k": v}
 		}
 		node := &SchemaNode{Type: "int", Props: map[string]any{"x": v}}
 		s, err := node.Schema()
 		if err != nil {
-			t.Fatalf("a 500-deep Props value should build, got %v", err)
+			t.Fatalf("a Props value just below the cap should build, got %v", err)
 		}
 		if got := s.Root().Props["x"]; got == nil {
 			t.Fatal("the usable-depth Props value was dropped")
+		}
+		if _, err := s.Root().Schema(); err != nil {
+			t.Fatalf("Root().Schema() of the schema that Schema wrote: %v", err)
 		}
 	})
 
@@ -5623,16 +5626,14 @@ func cvHostileValues() []cvHostile {
 		{name: "invalidRawMessage", val: json.RawMessage("{oops")},
 		{name: "nonNumericJSONNumber", val: json.Number("notanumber")},
 		{name: "hugeString", val: strings.Repeat("x", 1<<20)},
-		// The depth pair straddles the documented walk budget,
-		// measured rather than assumed. An earlier draft used 2000 and
-		// expected a refusal, but the bound sits above that, so the
-		// cell asserted a rejection that correctly never came.
+		// The depth pair straddles the documented walk budget of
+		// maxSchemaJSONDepth levels of JSON.
 		{
-			name: "deepNest-underBudget", val: cvDeep(2000),
+			name: "deepNest-underBudget", val: cvDeep(maxSchemaJSONDepth - 100),
 			// no override: the stdlib marshals it and so does this package
 		},
 		{
-			name: "deepNest-overBudget", val: cvDeep(3000), override: "error",
+			name: "deepNest-overBudget", val: cvDeep(maxSchemaJSONDepth + 100), override: "error",
 			why: "the stdlib marshals it; this package's documented walk DEPTH budget refuses it first",
 		},
 		{

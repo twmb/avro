@@ -1955,6 +1955,12 @@ func valueWalkLimit(rv reflect.Value, depthLeft int, b *walkBudget) int {
 		if rv.IsNil() {
 			return valueWalkOK
 		}
+		// JSON writes neither as a bracket. A pointer charges a level so that
+		// a cycle of pointers ends, and an interface holds no interface, so
+		// the value inside charges what it writes.
+		if rv.Kind() == reflect.Interface {
+			return valueWalkLimit(rv.Elem(), depthLeft, b)
+		}
 		return valueWalkLimit(rv.Elem(), depthLeft-1, b)
 	case reflect.Map:
 		var keys []reflect.Value // nil walks the map in map order
