@@ -466,6 +466,10 @@ schema, err := cache.Parse(`{
 }`)
 ```
 
+A name has one definition in a cache, and a second one is an error. A registry
+has many versions of one type, so use a cache for a schema and the schemas it
+references, and not one for the whole registry.
+
 Parsing the same schema string multiple times returns the cached result, so
 diamond dependencies need no deduplication on your side. The returned
 `*Schema` is independent of the cache and safe to use concurrently.
@@ -749,7 +753,7 @@ below are deliberate exceptions.
 - **`time.Time` as `time-millis` / `time-micros`** keeps only the time-of-day;
   date and zone are dropped. The decoded `time.Time` is at the Unix epoch with
   the original time-of-day. Use `timestamp-*` to keep the full instant.
-- **`time.Time` as `date`** keeps only the UTC date; time-of-day and zone are dropped.
+- **`time.Time` as `date`** keeps only the date in the value's own zone; time-of-day and zone are dropped.
 - **`big-decimal` trailing-zero scale** is not preserved: scale is derived per
   value, and `big.Rat` cannot carry the distinction.
 
@@ -767,6 +771,11 @@ below are deliberate exceptions.
   because we choose the branch from the static type, which keeps the wire size
   deterministic. Force the `int` branch with an `int32` value or
   `map[string]any{"int": v}`.
+- **A logical type's own Go type picks that logical type** over a plain branch.
+  A `time.Duration` in `["long", time-millis]` is the `time-millis`, a
+  `*big.Rat` in `["string", decimal]` is the `decimal`, and a `time.Time` in
+  `[date, timestamp-millis]` is the timestamp, since a `date` would lose the
+  time. Use `map[string]any{"int": v}` to pick another branch.
 - **Encoding a `json.Number` into an `int`/`long` works even in fractional or
   exponent form, as long as the value is whole.** `json.Number("9.5e17")`
   succeeds (it is exactly 950000000000000000). Note that the same literal as a

@@ -505,6 +505,11 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 		}
 		v = v.Field(i)
 	}
+	// An unexported embedded struct with a name tag is a field like any other,
+	// but reflect does not set it. The unsafe decoders do.
+	if !v.CanSet() && v.CanAddr() {
+		v = reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
+	}
 	return v, nil
 }
 
@@ -824,10 +829,15 @@ func ambiguousFieldError(t reflect.Type, name string, fields [2]string) error {
 // valueIsZero reports whether v is the zero value for its type, or implements
 // an IsZero() bool method that returns true.
 func valueIsZero(v reflect.Value) bool {
-	// A nil pointer or interface *is* the zero value. We short-circuit before
-	// the IsZero assertion: a promoted value-receiver IsZero on a nil
-	// *time.Time dereferences the nil and panics.
-	if k := v.Kind(); (k == reflect.Pointer || k == reflect.Interface) && v.IsNil() {
+	// A nil pointer, in an interface or not, and a nil interface *are* the
+	// zero value. We short-circuit before the IsZero assertion: a promoted
+	// value-receiver IsZero on a nil *time.Time dereferences the nil and
+	// panics.
+	p := v
+	if p.Kind() == reflect.Interface {
+		p = p.Elem()
+	}
+	if !p.IsValid() || p.Kind() == reflect.Pointer && p.IsNil() {
 		return true
 	}
 	if v.CanInterface() {

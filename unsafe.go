@@ -1709,7 +1709,7 @@ func udArrayBlocks(
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), minItemBytes); err != nil {
+		if err := checkArrayBlockBounds(count, totalItems, len(src), minItemBytes, sl); err != nil {
 			return nil, err
 		}
 		totalItems += count

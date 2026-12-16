@@ -92,16 +92,15 @@ type slab struct {
 	// re-decode can bypass the chain for a single O(subtree) pass. See
 	// wrapDeserWithCustomDecoders.
 	customMatches int
+	// zeroByteItems counts the array items of zero bytes that this call has
+	// read; see maxZeroByteItemsPerDecode.
+	zeroByteItems int64
 	// bypassCustom, when set, makes a custom-decoder wrapper skip its probe and
 	// chain and decode straight through its base deserializer. A no-match
 	// all-skip re-decode sets it so nested wrappers don't re-probe, keeping the
 	// re-decode O(subtree). Skipping the chain is faithful because no
 	// custom matched in the subtree.
 	bypassCustom bool
-	// sink is the nil any that DecodeJSON reads a field into when your struct
-	// has no field for it; see discardValue. A pooled slab has it, so that the
-	// any is not an allocation per field.
-	sink any
 }
 
 // slabSize is the slab batch: short decoded strings and byte slices are
@@ -111,10 +110,15 @@ type slab struct {
 const slabSize = 1024
 
 // carve advances past what it returns: a handed-out region is never revisited,
-// which is what makes string's unsafe.String safe across a pooled slab.
+// which is what makes string's unsafe.String safe across a pooled slab. What
+// we carve keeps its whole slab alive, so a large value has its own allocation
+// and a short one you keep costs a share of a slab of short ones.
 func (s *slab) carve(n int) []byte {
+	if n > slabSize/4 {
+		return make([]byte, n)
+	}
 	if len(s.buf) < n {
-		s.buf = make([]byte, max(slabSize, n))
+		s.buf = make([]byte, slabSize)
 	}
 	b := s.buf[:n:n]
 	s.buf = s.buf[n:]
@@ -294,8 +298,8 @@ func (sl *slab) put() {
 	sl.skipUnknown = false
 	sl.alias = false
 	sl.customMatches = 0
+	sl.zeroByteItems = 0
 	sl.bypassCustom = false
-	sl.sink = nil
 	slabPool.Put(sl)
 }
 
@@ -952,13 +956,11 @@ func deserString(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 type deserIfaceFn func(src []byte, sl *slab) (any, []byte, error)
 
 type deserRecordField struct {
-	name       string
-	nameVal    reflect.Value // pre-computed reflect.ValueOf(name); avoids alloc per map lookup
-	fn         deserfn
-	fnIface    deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
-	meta       *fieldMeta
-	defaultVal any
-	hasDefault bool
+	name    string
+	nameVal reflect.Value // pre-computed reflect.ValueOf(name); avoids alloc per map lookup
+	fn      deserfn
+	fnIface deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
+	meta    *fieldMeta
 }
 
 // avroType names the field's Avro type, or "" when the field carries no
@@ -1334,6 +1336,11 @@ type deserArray struct {
 // always a schema-design problem.
 const maxZeroByteItems = 4 << 10
 
+// maxZeroByteItemsPerDecode caps the zero-byte items of every array in one
+// Decode together. An array of arrays can claim maxZeroByteItems for every two
+// bytes, where an input of 1 KiB would otherwise allocate tens of MiB.
+const maxZeroByteItemsPerDecode = 1 << 20
+
 // checkArrayBlockBounds validates a block's count against the
 // buffer-relative cap for non-zero-minimum items and the cumulative
 // zero-byte-element cap. The zero-byte branch uses the pre-add form, since
@@ -1341,7 +1348,7 @@ const maxZeroByteItems = 4 << 10
 // minItemBytes selects the rule, not only the magnitude, and neither rule
 // is uniformly looser, so a per-item minimum may never be rounded up;
 // minBytesUnknown is the third rule.
-func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int) error {
+func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int, sl *slab) error {
 	if minItemBytes == minBytesUnknown {
 		// Unknown: admit the union of what both rules admit, so an
 		// uncomputed minimum can only ever loosen. A valid wire satisfies
@@ -1350,18 +1357,28 @@ func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemByt
 		// Their union false-rejects neither, and it still bounds the count
 		// by the input rather than by the declared number.
 		if lim := max(int64(srcLen), int64(maxZeroByteItems)-totalItems); count > lim {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum", count, srcLen)
+			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum: %w", count, srcLen, &ShortBufferError{Type: "array block", Have: srcLen})
+		}
+		if count > int64(srcLen) {
+			return sl.chargeZeroByteItems(count) // some of them take no bytes
 		}
 		return nil
 	}
 	if minItemBytes > 0 {
 		if count > int64(srcLen)/int64(minItemBytes) {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item)", count, srcLen, minItemBytes)
+			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
 		}
 		return nil
 	}
 	if count > int64(maxZeroByteItems)-totalItems {
 		return fmt.Errorf("array of zero-byte items exceeds %d-element limit", maxZeroByteItems)
+	}
+	return sl.chargeZeroByteItems(count)
+}
+
+func (s *slab) chargeZeroByteItems(count int64) error {
+	if s.zeroByteItems += count; s.zeroByteItems > maxZeroByteItemsPerDecode {
+		return fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItemsPerDecode)
 	}
 	return nil
 }
@@ -1385,7 +1402,7 @@ func mapEntryMinBytes(valueMin int) int {
 // factored its bound into checkArrayBlockBounds).
 func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
 	if count > int64(srcLen)/int64(minEntryBytes) {
-		return fmt.Errorf("map block count %d exceeds remaining buffer length %d (min %d byte/entry)", count, srcLen, minEntryBytes)
+		return fmt.Errorf("map block count %d exceeds remaining buffer length %d (min %d byte/entry): %w", count, srcLen, minEntryBytes, &ShortBufferError{Type: "map block", Have: srcLen})
 	}
 	return nil
 }
@@ -1449,6 +1466,41 @@ func isJSONNumber(s string) bool {
 	return json.Valid(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
+// numberExponent splits s, a JSON number, into its digits, with their sign and
+// decimal point, and the power of ten that they are times as a whole number.
+func numberExponent(s string) (digits string, exp int64, err error) {
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		if exp, err = strconv.ParseInt(s[i+1:], 10, 64); err != nil {
+			// The grammar is valid, so ParseInt can fail only on range.
+			return "", 0, fmt.Errorf("decimal exponent %s overflows int64", truncForError(s[i+1:]))
+		}
+		s = s[:i]
+	}
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fracLen := int64(len(s) - i - 1)
+		if exp < math.MinInt64+fracLen {
+			return "", 0, errors.New("decimal exponent overflow")
+		}
+		exp -= fracLen
+	}
+	return s, exp, nil
+}
+
+// int64ExponentErr returns an error for a JSON number whose exponent alone says
+// it is no int64, which spares the power of ten that big.Rat computes for it.
+func int64ExponentErr(s string) error {
+	digits, exp, err := numberExponent(s)
+	switch {
+	case err != nil || strings.Trim(digits, "-0.") == "":
+		return nil
+	case exp > 18:
+		return fmt.Errorf("value %s overflows int64", s)
+	case exp < -int64(len(digits)):
+		return fmt.Errorf("value %s is not a whole number", s)
+	}
+	return nil
+}
+
 // boundedRatFromString parses s into a *big.Rat, gating on isJSONNumber and
 // rejecting decimal forms whose net exponent exceeds decimalScaleLimit,
 // since SetString materializes 10^|exp| eagerly. It returns (rat, true, nil)
@@ -1473,27 +1525,12 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		}
 		return nil, false, nil
 	}
-	netExp := int64(0)
-	body := s
-	if i := strings.IndexAny(body, "eE"); i >= 0 {
-		exp, err := strconv.ParseInt(body[i+1:], 10, 64)
-		if err != nil {
-			// isJSONNumber already accepted the grammar, so ParseInt can fail
-			// only on range. That is the "numeric but rejected" lane, not the
-			// "non-numeric" lane you may fall back to raw bytes on.
-			return nil, false, fmt.Errorf("decimal exponent %s overflows int64", truncForError(body[i+1:]))
-		}
-		netExp = exp
-		body = body[:i]
+	body, netExp, err := numberExponent(s)
+	if err != nil {
+		return nil, false, err
 	}
-	if i := strings.IndexByte(body, '.'); i >= 0 {
-		fracLen := int64(len(body) - i - 1)
-		if netExp < math.MinInt64+fracLen {
-			return nil, false, fmt.Errorf("decimal exponent overflow")
-		}
-		netExp -= fracLen
-	}
-	if netExp > decimalScaleLimit || netExp < -decimalScaleLimit {
+	// A zero has no magnitude, and SetString computes no power of ten for it.
+	if (netExp > decimalScaleLimit || netExp < -decimalScaleLimit) && strings.Trim(body, "-0.") != "" {
 		return nil, false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
 	}
 	r, ok := new(big.Rat).SetString(s)
@@ -1603,16 +1640,17 @@ const minBytesUnknown = -1
 // test can see, since a wrong memo is faster, so a parity check against an
 // unmemoized walk settles it.
 type minBytesWalk struct {
-	// mu guards the three fields below. The skip path's share of an operation
+	// mu guards the fields below. The skip path's share of an operation
 	// runs at decode time, inside a record's sync.Once, so two records of one
 	// resolved schema can compile concurrently on one walk. It is uncontended
 	// in steady state. Drain order is nondeterministic and need not be
 	// otherwise: an exhausted allowance yields minBytesUnknown, so which record
 	// drains the walk can only loosen a later bound.
 	mu        sync.Mutex
-	path      map[*schemaNode]bool // the nodes currently being computed
-	done      map[*schemaNode]int  // results for nodes whose subtree has no cycle
-	allowance int                  // children left to examine; see maxMinBytesWork
+	path      map[*schemaNode]bool   // the nodes currently being computed
+	done      map[*schemaNode]int    // results for nodes whose subtree has no cycle
+	allowance int                    // children left to examine; see maxMinBytesWork
+	skips     map[*schemaNode]skipfn // the skipper of each record; see skipRecord
 }
 
 // take charges n children about to be examined, reporting false once the
@@ -1887,7 +1925,7 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes); err != nil {
+		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes, sl); err != nil {
 			return nil, err
 		}
 		totalItems += count
@@ -2448,27 +2486,19 @@ func (s *deserMap) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) 
 // map entry; the work inside (readVarlong, slab string copy) dominates the
 // call overhead.
 func readMapKey(src []byte, keyVal reflect.Value, sl *slab) ([]byte, error) {
-	keyLen, src, err := readVarlong(src)
+	key, src, err := readMapKeyString(src, sl)
 	if err != nil {
 		return nil, err
 	}
-	if keyLen < 0 || keyLen > int64(len(src)) {
-		return nil, fmt.Errorf("invalid map key length %d", keyLen)
-	}
-	n := int(keyLen)
-	keyVal.SetString(sl.string(src, n))
-	return src[n:], nil
+	keyVal.SetString(key)
+	return src, nil
 }
 
 func readMapKeyString(src []byte, sl *slab) (string, []byte, error) {
-	keyLen, src, err := readVarlong(src)
+	n, src, err := readLength(src, "map key")
 	if err != nil {
 		return "", nil, err
 	}
-	if keyLen < 0 || keyLen > int64(len(src)) {
-		return "", nil, fmt.Errorf("invalid map key length %d", keyLen)
-	}
-	n := int(keyLen)
 	return sl.string(src, n), src[n:], nil
 }
 
@@ -3335,11 +3365,17 @@ func applyBigDecimalPayload(v reflect.Value, payload []byte) (done bool, err err
 		}
 		return false, nil
 	}
-	if v.Kind() != reflect.Slice && v.Kind() != reflect.String && v.Kind() != reflect.Array {
+	// A string reads a big-decimal as its digits, so one that is too large is
+	// an error there and not its raw bytes.
+	if v.Kind() != reflect.Slice && v.Kind() != reflect.String && v.Kind() != reflect.Array || v.Kind() == reflect.String && errors.Is(perr, errBigDecimalTooLarge) {
 		return true, perr
 	}
 	return false, nil
 }
+
+// errBigDecimalTooLarge is in the error of a big-decimal that is well formed
+// and past a limit of ours.
+var errBigDecimalTooLarge = errors.New("big-decimal is too large")
 
 // parseBigDecimalPayload parses the big-decimal inner payload bytes
 // (length-prefixed unscaled || zigzag scale) into a *big.Rat and a
@@ -3353,7 +3389,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 	uBytes := p[:uLen]
 	p = p[uLen:]
 	if err := checkDecimalUnscaledLen(uBytes); err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("%w: %w", errBigDecimalTooLarge, err)
 	}
 	scale, p, err := readVarlong(p)
 	if err != nil {
@@ -3363,7 +3399,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 		return nil, 0, fmt.Errorf("big-decimal: %d trailing bytes after scale", len(p))
 	}
 	if scale > decimalScaleLimit || scale < -decimalScaleLimit {
-		return nil, 0, fmt.Errorf("big-decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
+		return nil, 0, fmt.Errorf("%w: big-decimal scale %d exceeds %d limit", errBigDecimalTooLarge, scale, decimalScaleLimit)
 	}
 	r := scaledRat(bytesToBigInt(uBytes), int(scale))
 	displayScale := max(int(scale), 0)

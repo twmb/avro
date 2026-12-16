@@ -5293,6 +5293,27 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		if _, err := ocf.NewWriter(new(bytes.Buffer), w); err == nil {
 			t.Error("ocf.NewWriter wrote a header whose text does not parse on its own")
 		}
+		// A text that defines the types in place describes the schema.
+		var file bytes.Buffer
+		fw, err := ocf.NewWriter(&file, w, ocf.WithSchema(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}}]}`))
+		if err != nil {
+			t.Fatalf("ocf.NewWriter with a text that describes the schema: %v", err)
+		}
+		if err := fw.Encode(in); err != nil {
+			t.Fatal(err)
+		}
+		if err := fw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		fr, err := ocf.NewReader(&file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fr.Close()
+		var back any
+		if err := fr.Decode(&back); err != nil || !reflect.DeepEqual(back, any(in)) {
+			t.Errorf("read back %v, err %v; want %v", back, err, in)
+		}
 		if res, err := avro.Resolve(r, w); err != nil {
 			t.Errorf("Resolve onto the cache schema: %v", err)
 		} else if _, err := ocf.NewWriter(new(bytes.Buffer), res); err == nil {

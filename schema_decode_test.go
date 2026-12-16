@@ -1120,6 +1120,32 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 		t.Errorf("the fully expanded tree does not rebuild: %v", err)
 	}
 
+	// Records in many namespaces that each hold one shared unnamed subtree,
+	// as a field's items or as a stray body, would list that subtree once per
+	// namespace. The walks stop at the ceiling instead.
+	var nest func(d int) *SchemaNode
+	nest = func(d int) *SchemaNode {
+		if d == 0 {
+			return &SchemaNode{Type: "long"}
+		}
+		return &SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, {Type: "array", Items: nest(d - 1)}, {Type: "map", Values: nest(d - 1)}}}
+	}
+	shared := nest(9) // 2556 nodes
+	for _, stray := range []bool{false, true} {
+		root := &SchemaNode{Type: "record", Name: "Root"}
+		for i := range 600 {
+			r := SchemaNode{Type: "record", Name: "R", Namespace: fmt.Sprintf("ns%d", i), Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "array", Items: shared}}}}
+			if stray {
+				r.Fields, r.Items = nil, shared
+			}
+			root.Fields = append(root.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: r})
+		}
+		root.Fields = append(root.Fields, SchemaField{Name: "ref", Type: SchemaNode{Type: "ns0.R"}})
+		if x := newExpander(root); x.calls > 2*maxExpandedNodes {
+			t.Errorf("stray %v: %d calls over a tree of %d nodes", stray, x.calls, 600*3+2556)
+		}
+	}
+
 	// A tree whose expansion holds exactly the ceiling expands, and one more
 	// node does not. L3 holds three L2s, each of 340 L1s of 256 ints, so the
 	// expansion holds 1 + 3*(1 + 340*257) = 2^18 nodes.
@@ -1249,6 +1275,34 @@ func TestExpandReferencesWrappedReferenceKept(t *testing.T) {
 	}
 	if b.Props["tag"] != "keep" {
 		t.Errorf("wrapped reference lost its property: %s", expandJSON(t, &b))
+	}
+}
+
+// A field's Props beside a definition, or beside a reference that Schema
+// replaces with one, can have values that the text has another spelling for,
+// or none.
+func TestSchemaFieldPropsBesideDefinition(t *testing.T) {
+	// The logicalType is no UTF-8, so the text has U+FFFD for its byte, and the
+	// copies of D that ExpandReferences writes have the byte.
+	def := SchemaNode{Type: "fixed", Name: "D", Size: 2}
+	n := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{
+		{Name: "a", Type: def, Props: map[string]any{"logicalType": "\xff"}},
+		{Name: "b", Type: SchemaNode{Type: "D"}},
+	}}
+	for name, tree := range map[string]*SchemaNode{"Schema": n, "ExpandReferences": n.ExpandReferences()} {
+		if _, err := tree.Schema(); err != nil {
+			t.Errorf("%s of a field whose logicalType is not UTF-8: %v", name, err)
+		}
+	}
+
+	// Beside a reference, the field's scale does nothing. Schema leaves it out
+	// where it writes the definition, so it does not read the value, which
+	// holds itself.
+	loop := map[string]any{}
+	loop["loop"] = loop
+	ref := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"fixed","name":"D","size":12}},{"name":"b","type":"D"}]}`).Root().Fields[1].Type
+	if _, err := (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: ref, Props: map[string]any{"logicalType": "duration", "scale": loop}}}}).Schema(); err != nil {
+		t.Errorf("Schema reads a property that it leaves out: %v", err)
 	}
 }
 

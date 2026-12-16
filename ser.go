@@ -101,10 +101,10 @@ func (s *serUnion) tryUnwrapTagged(v reflect.Value) (int, reflect.Value, bool) {
 }
 
 // ser encodes a union value. We try a tagged union map first. If that fails, or
-// v is not a tagged map, we dispatch on the value's canonical Avro name
-// (Java/fastavro/hamba parity; see unionTags.byKind). With no name match we
-// try every branch in order, which keeps the documented whole-number-float and
-// json.Number-into-int promotions.
+// v is not a tagged map, we try the branches that v's Go type is for, as Java,
+// fastavro, and hamba do; see unionTags.prefer. If v's type is for none, or none
+// takes v, we try every branch in order, which keeps the documented
+// whole-number-float and json.Number-into-int promotions.
 func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
@@ -126,21 +126,28 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	}
 
 	base := dst
-	if name := unionTypeNameForValue(v); name != "" {
-		if idx, ok := s.tags.branchByKind(name); ok {
-			attempt := appendVarint(base, int32(idx))
-			if result, err := s.fns[idx](attempt, v, depth+1); err == nil {
-				return result, nil
-			} else if errors.Is(err, errTooDeep) {
-				return nil, err
+	first, then, only := s.tags.prefer(v)
+	var lastErr error
+	for _, branches := range [...][]int{first, then} {
+		for _, idx := range branches {
+			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth+1)
+			if err == nil || errors.Is(err, errTooDeep) {
+				return result, err
 			}
+			lastErr = err
 		}
+	}
+	if only {
+		return nil, unionNoMatch(v, "no matching branch", lastErr)
 	}
 
 	// Try every branch, keeping the last concrete error so you see why the
 	// closest match failed instead of a bare "no matching branch".
-	var lastErr error
 	for i, fn := range s.fns {
+		if err := s.tags.misfit(i, v, depth); err != nil {
+			lastErr = err
+			continue
+		}
 		attempt := appendVarint(base, int32(i))
 		out, err := fn(attempt, v, depth+1)
 		if err == nil {
@@ -152,16 +159,63 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		}
 		lastErr = err
 	}
+	return nil, unionNoMatch(v, "no matching branch", lastErr)
+}
+
+// unionNoMatch is the error, text, for v in a union that no branch takes, where
+// lastErr is the last branch's own or nil.
+func unionNoMatch(v reflect.Value, text string, lastErr error) error {
 	e := &SemanticError{AvroType: "union"}
 	if v.IsValid() {
 		e.GoType = v.Type()
 	}
 	if lastErr != nil {
-		e.Err = &causeError{"no matching branch", lastErr}
+		e.Err = &causeError{text, lastErr}
 	} else {
-		e.Err = errors.New("no matching branch")
+		e.Err = errors.New(text)
 	}
-	return nil, e
+	return e
+}
+
+// misfitDepth is how deep a value nests before misfit looks at it. It trades
+// the work that the levels above repeat against the cost of looking.
+const misfitDepth = 8
+
+// misfit returns the error that branch i would give for v, when v is a
+// map[string]any, the branch is one of several records, and a field that does
+// not nest says so. Encoding the branch finds out too, but only after it
+// encodes the fields before that one. Where those refer to the union again,
+// each level of v would encode everything below it once for each branch.
+func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
+	if depth < misfitDepth || t == nil || t.records == nil || t.records[i] == nil {
+		return nil
+	}
+	v, err := indirect(v)
+	if err != nil || v.Type() != mapStringAnyType {
+		return nil
+	}
+	m := v.Interface().(map[string]any)
+	var buf [64]byte
+	for j := range t.records[i].fields {
+		f := &t.records[i].fields[j]
+		value, ok := m[f.name]
+		if !ok {
+			if !f.hasDefault {
+				return &SemanticError{GoType: v.Type(), AvroType: "record", Field: f.name, Err: errors.New("missing key")}
+			}
+			continue
+		}
+		if value == nil || f.meta != nil && f.meta.hasCustomType {
+			continue
+		}
+		switch f.avroType() {
+		case "boolean", "int", "long", "float", "double", "string", "bytes", "enum", "fixed":
+			if _, err := f.fn(buf[:0], reflect.ValueOf(value), depth+1); err != nil {
+				return recordFieldError(v.Type(), f.name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // unionTypeNameForValue returns the Avro primitive kind name matching v's Go
@@ -475,11 +529,11 @@ func floatFitsInt64From(f float64, bits int) (int64, error) {
 //   - (v, false, nil): not a json.Number, so you fall through.
 //   - (v, true, err): a json.Number, but JSON-grammar-invalid (hex float,
 //     underscore, past the length cap). Java and fastavro reject these.
-func jsonNumberToFloat(v reflect.Value) (reflect.Value, bool, error) {
+func jsonNumberToFloat(v reflect.Value, bitSize int) (reflect.Value, bool, error) {
 	if v.Type() != jsonNumberType {
 		return v, false, nil
 	}
-	f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), 64)
+	f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), bitSize)
 	if err != nil {
 		return v, true, err
 	}
@@ -488,10 +542,9 @@ func jsonNumberToFloat(v reflect.Value) (reflect.Value, bool, error) {
 
 // parseJSONNumberAsFloat is the shared json.Number to float64 pipeline: gate
 // through isJSONNumber, then parse through parseFloatAcceptOverflow. Every
-// site turning a JSON number string into a float64 uses it. bitSize is 32
-// only for decodeJSONFloat against a "float" schema, avoiding a double
-// rounding. Input routes through truncForError so a hostile literal cannot
-// produce a huge error string.
+// site turning a JSON number string into a float64 uses it. bitSize is 32 for
+// a "float" schema, avoiding a double rounding. Input routes through
+// truncForError so a hostile literal cannot produce a huge error string.
 func parseJSONNumberAsFloat(s string, bitSize int) (float64, error) {
 	if !isJSONNumber(s) {
 		return 0, fmt.Errorf("invalid JSON number %q", truncForError(s))
@@ -584,6 +637,9 @@ func parseInt64Lenient(s string) (int64, error) {
 	// check and an accurate error message.
 	if errors.Is(err, strconv.ErrRange) && !strings.ContainsAny(s, ".eE") {
 		return 0, fmt.Errorf("integer literal overflows int64: %q", s)
+	}
+	if err := int64ExponentErr(s); err != nil {
+		return 0, err
 	}
 	r, ok, perr := boundedRatFromString(s)
 	if perr != nil {
@@ -770,7 +826,7 @@ func appendAvroFloat32(dst []byte, v reflect.Value) ([]byte, error) {
 	if v.CanUint() {
 		return appendUint32(dst, math.Float32bits(float32(v.Uint()))), nil
 	}
-	if fv, ok, err := jsonNumberToFloat(v); ok {
+	if fv, ok, err := jsonNumberToFloat(v, 32); ok {
 		if err != nil {
 			return nil, semErrW(v, "float", err)
 		}
@@ -792,7 +848,7 @@ func appendAvroFloat64(dst []byte, v reflect.Value) ([]byte, error) {
 	if v.CanUint() {
 		return appendUint64(dst, math.Float64bits(float64(v.Uint()))), nil
 	}
-	if fv, ok, err := jsonNumberToFloat(v); ok {
+	if fv, ok, err := jsonNumberToFloat(v, 64); ok {
 		if err != nil {
 			return nil, semErrW(v, "double", err)
 		}
@@ -1009,6 +1065,16 @@ func (f *serRecordField) appendDefault(dst []byte, depth int) ([]byte, error) {
 		return nil, errTooDeep
 	}
 	return append(dst, f.defaultBytes...), nil
+}
+
+// readDefault returns the bytes that a decoder fills the field from. A decoder
+// takes a default that we cannot write, unless the default has no end, and so
+// no bytes.
+func (f *serRecordField) readDefault() ([]byte, error) {
+	if f.defaultErr == errTooDeep {
+		return nil, errTooDeep
+	}
+	return f.defaultBytes, nil
 }
 
 // fillTooDeep reports whether a value that nests nest levels, written for a
@@ -1851,6 +1917,7 @@ var (
 	durationType     = reflect.TypeFor[time.Duration]()
 	avroDurationType = reflect.TypeFor[Duration]()
 	bigRatType       = reflect.TypeFor[big.Rat]()
+	uuidBytesType    = reflect.TypeFor[[16]byte]()
 )
 
 // timeOf returns v as a time.Time. v.Interface would copy an addressable
