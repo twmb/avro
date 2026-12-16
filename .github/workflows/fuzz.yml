@@ -141,13 +141,15 @@ jobs:
           [ "$ran" -gt 0 ] || { echo "::error::shard $SHARD ran no targets"; exit 1; }
           [ "$failed" -eq 0 ] || exit 1
 
-      # A crasher Go finds is written to testdata/fuzz/<Fuzz>/ on the runner
-      # and would otherwise die with it. Upload it so the input can be
+      # A crasher Go finds is written to the package's testdata/fuzz/<Fuzz>/ on
+      # the runner and would otherwise die with it. Upload it so the input can be
       # committed as a regression without transcribing it out of the log.
       - name: Upload crashers
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: fuzz-crashers-shard-${{ strategy.job-index }}
-          path: testdata/fuzz/
+          path: |
+            testdata/fuzz/
+            ocf/testdata/fuzz/
           if-no-files-found: ignore

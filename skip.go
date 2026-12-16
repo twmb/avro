@@ -65,33 +65,47 @@ type skipRecordFields struct {
 	mbw    *minBytesWalk
 }
 
+// skipRecord returns the skipper of the record w, of which mbw keeps one: a
+// record that refers to itself would otherwise compile another, and keep it,
+// for each distinct path through the data we skip.
 func skipRecord(w *schemaNode, mbw *minBytesWalk) skipfn {
-	s := &skipRecordFields{node: w, mbw: mbw}
-	return func(src []byte, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
-		s.once.Do(func() {
-			// We use the operation's walk, threaded down from Resolve, not a
-			// fresh one: the schema chooses how many records a dropped
-			// subtree references, and a per-record walk would multiply the
-			// per-walk allowance by that count. This runs at decode time on
-			// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
-			s.fields = make([]skipfn, len(s.node.fields))
-			for i := range s.node.fields {
-				s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
-			}
-		})
-		var err error
-		for _, f := range s.fields {
-			if src, err = f(src, sl); err != nil {
-				return nil, err
-			}
-		}
-		return src, nil
+	mbw.mu.Lock()
+	defer mbw.mu.Unlock()
+	if skip := mbw.skips[w]; skip != nil {
+		return skip
 	}
+	s := &skipRecordFields{node: w, mbw: mbw}
+	if mbw.skips == nil {
+		mbw.skips = make(map[*schemaNode]skipfn)
+	}
+	mbw.skips[w] = s.skip
+	return s.skip
+}
+
+func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
+	if sl.depth >= maxDepth {
+		return nil, errTooDeep
+	}
+	sl.depth++
+	defer func() { sl.depth-- }()
+	s.once.Do(func() {
+		// We use the operation's walk, threaded down from Resolve, not a
+		// fresh one: the schema chooses how many records a dropped
+		// subtree references, and a per-record walk would multiply the
+		// per-walk allowance by that count. This runs at decode time on
+		// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
+		s.fields = make([]skipfn, len(s.node.fields))
+		for i := range s.node.fields {
+			s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
+		}
+	})
+	var err error
+	for _, f := range s.fields {
+		if src, err = f(src, sl); err != nil {
+			return nil, err
+		}
+	}
+	return src, nil
 }
 
 // skipBlocks iterates Avro block-framed data, calling inner once per item or
@@ -104,7 +118,7 @@ func skipRecord(w *schemaNode, mbw *minBytesWalk) skipfn {
 // Otherwise totalGuard (when non-nil) gates the per-block count, and inner
 // runs for each item or entry.
 func skipBlocks(src []byte, sl *slab, blockType string,
-	totalGuard func(count, total int64, srcLen int) error,
+	totalGuard func(count, total int64, srcLen int, sl *slab) error,
 	inner func(src []byte, sl *slab) ([]byte, error),
 ) ([]byte, error) {
 	if sl.depth >= maxDepth {
@@ -128,7 +142,7 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 			continue
 		}
 		if totalGuard != nil {
-			if err := totalGuard(count, total, len(src)); err != nil {
+			if err := totalGuard(count, total, len(src), sl); err != nil {
 				return nil, err
 			}
 			total += count
@@ -146,8 +160,8 @@ func skipArray(w *schemaNode, mbw *minBytesWalk) skipfn {
 	minItemBytes := mbw.minBytesOf(w.items)
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "array",
-			func(count, total int64, srcLen int) error {
-				return checkArrayBlockBounds(count, total, srcLen, minItemBytes)
+			func(count, total int64, srcLen int, sl *slab) error {
+				return checkArrayBlockBounds(count, total, srcLen, minItemBytes, sl)
 			},
 			itemSkip)
 	}
@@ -165,7 +179,7 @@ func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
 			// truncates a count above 2^31 on a 32-bit build and mis-frames
 			// what follows. minEntryBytes is at least 1, so a legitimate
 			// block is never rejected.
-			func(count, _ int64, srcLen int) error {
+			func(count, _ int64, srcLen int, _ *slab) error {
 				return checkMapBlockBounds(count, srcLen, minEntryBytes)
 			},
 			func(src []byte, sl *slab) ([]byte, error) {

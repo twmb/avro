@@ -12,16 +12,58 @@ import (
 //
 // See [Resolve] for a note on argument order.
 func CheckCompatibility(writer, reader *Schema) error {
-	return checkCompat(reader.node, writer.node, "", make(map[nodePair]bool))
+	return checkCompat(reader.node, writer.node, nil, make(map[nodePair]bool))
 }
 
 type nodePair struct {
 	r, w *schemaNode
 }
 
-func compatErr(path, readerType, writerType, detail string) error {
+// schemaPath is where a walk of a pair of schemas is. We keep a link for each
+// level and write the path only into an error, since a recursive pair can nest
+// as deep as the product of the two schemas' sizes. Root is nil.
+type schemaPath struct {
+	up    *schemaPath
+	name  string // a field's name, or ".items" or ".values"
+	depth int
+}
+
+func (p *schemaPath) to(name string) *schemaPath { return &schemaPath{p, name, p.len() + 1} }
+
+func (p *schemaPath) len() int {
+	if p == nil {
+		return 0
+	}
+	return p.depth
+}
+
+func (p *schemaPath) String() string {
+	if p == nil {
+		return "(root)"
+	}
+	names := make([]string, p.depth)
+	for ; p != nil; p = p.up {
+		names[p.depth-1] = p.name
+	}
+	var b strings.Builder
+	for i, name := range names {
+		if i > 0 && !strings.HasPrefix(name, ".") {
+			b.WriteByte('.')
+		}
+		b.WriteString(name)
+	}
+	return b.String()
+}
+
+// maxPathDepth bounds how deep we walk a pair of schemas. Two recursive types
+// whose cycles have different lengths pair up anew at each level, until the
+// recursion overflows the goroutine stack and ends the process. No field path
+// anyone writes is near this deep.
+const maxPathDepth = 100_000
+
+func compatErr(path *schemaPath, readerType, writerType, detail string) error {
 	return &CompatibilityError{
-		Path:       pathOrRoot(path),
+		Path:       path.String(),
 		ReaderType: readerType,
 		WriterType: writerType,
 		Detail:     detail,
@@ -35,7 +77,7 @@ const (
 	detailWriterBranchNoReaderBranch = "writer union branch has no matching reader branch"
 )
 
-func checkCompat(r, w *schemaNode, path string, seen map[nodePair]bool) error {
+func checkCompat(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
 	if r == nil || w == nil {
 		return compatErr(path, nodeKind(r), nodeKind(w), "nil schema")
 	}
@@ -45,6 +87,9 @@ func checkCompat(r, w *schemaNode, path string, seen map[nodePair]bool) error {
 		return nil
 	}
 	seen[pair] = true
+	if path.len() > maxPathDepth {
+		return &CompatibilityError{Path: "(recursive)", ReaderType: r.kind, WriterType: w.kind, Detail: fmt.Sprintf("the schemas pair up more than %d levels deep", maxPathDepth)}
+	}
 
 	if w.kind == "union" {
 		return checkWriterUnion(r, w, path, seen)
@@ -72,7 +117,7 @@ func checkCompat(r, w *schemaNode, path string, seen map[nodePair]bool) error {
 // never emits the dropped branch stays readable there. We fail fast, like
 // the rest of our resolution: such a producer must update its schema, and in
 // exchange you see schema problems before any data flows.
-func checkWriterUnion(r, w *schemaNode, path string, seen map[nodePair]bool) error {
+func checkWriterUnion(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
 	// Built once for the whole loop: this asks per writer branch, and the
 	// answer is a property of the reader union.
 	var readerBranches readerBranchLookup
@@ -98,7 +143,7 @@ func checkWriterUnion(r, w *schemaNode, path string, seen map[nodePair]bool) err
 	return nil
 }
 
-func checkReaderUnion(r, w *schemaNode, path string, seen map[nodePair]bool) error {
+func checkReaderUnion(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
 	rb := newReaderBranchLookup(r).match(w)
 	if rb == nil {
 		return compatErr(path, "union", w.kind, detailWriterTypeNoReaderBranch)
@@ -106,7 +151,7 @@ func checkReaderUnion(r, w *schemaNode, path string, seen map[nodePair]bool) err
 	return checkCompat(rb, w, path, seen)
 }
 
-func checkSameKind(r, w *schemaNode, path string, seen map[nodePair]bool) error {
+func checkSameKind(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
 	switch r.kind {
 	case "record":
 		if !namesMatch(r, w) {
@@ -119,9 +164,9 @@ func checkSameKind(r, w *schemaNode, path string, seen map[nodePair]bool) error 
 		}
 		return checkEnumCompat(r, w, path)
 	case "array":
-		return checkCompat(r.items, w.items, path+".items", seen)
+		return checkCompat(r.items, w.items, path.to(".items"), seen)
 	case "map":
-		return checkCompat(r.values, w.values, path+".values", seen)
+		return checkCompat(r.values, w.values, path.to(".values"), seen)
 	case "fixed":
 		if !namesMatch(r, w) {
 			return compatErr(path, r.name, w.name, "fixed names do not match")
@@ -144,7 +189,7 @@ func checkSameKind(r, w *schemaNode, path string, seen map[nodePair]bool) error 
 	return nil
 }
 
-func checkRecordCompat(r, w *schemaNode, path string, seen map[nodePair]bool) error {
+func checkRecordCompat(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
 	writerFields := make(map[string]*fieldNode, len(w.fields))
 	for i := range w.fields {
 		writerFields[w.fields[i].name] = &w.fields[i]
@@ -155,14 +200,14 @@ func checkRecordCompat(r, w *schemaNode, path string, seen map[nodePair]bool) er
 		if wf == nil {
 			if !rf.hasDefault {
 				return &CompatibilityError{
-					Path:       fieldPath(path, rf.name),
+					Path:       path.to(rf.name).String(),
 					ReaderType: rf.node.kind,
 					Detail:     "reader field has no default and is missing from writer",
 				}
 			}
 			continue
 		}
-		if err := checkCompat(rf.node, wf.node, fieldPath(path, rf.name), seen); err != nil {
+		if err := checkCompat(rf.node, wf.node, path.to(rf.name), seen); err != nil {
 			return err
 		}
 	}
@@ -178,7 +223,7 @@ func checkRecordCompat(r, w *schemaNode, path string, seen map[nodePair]bool) er
 // checkRecordFieldClaimsUnique reports two writer fields resolving to one
 // reader-field index: one by canonical name and one by alias, or both by
 // aliases. The twin of resolveRecord's guard.
-func checkRecordFieldClaimsUnique(r, w *schemaNode, path string) error {
+func checkRecordFieldClaimsUnique(r, w *schemaNode, path *schemaPath) error {
 	if len(r.fields) == 0 {
 		return nil
 	}
@@ -195,7 +240,7 @@ func checkRecordFieldClaimsUnique(r, w *schemaNode, path string) error {
 		}
 		if claimed[ri] {
 			return &CompatibilityError{
-				Path:       pathOrRoot(path),
+				Path:       path.String(),
 				ReaderType: "record",
 				WriterType: "record",
 				Detail: fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
@@ -208,7 +253,7 @@ func checkRecordFieldClaimsUnique(r, w *schemaNode, path string) error {
 	return nil
 }
 
-func checkEnumCompat(r, w *schemaNode, path string) error {
+func checkEnumCompat(r, w *schemaNode, path *schemaPath) error {
 	readerSymbols := make(map[string]bool, len(r.symbols))
 	for _, s := range r.symbols {
 		readerSymbols[s] = true
@@ -450,20 +495,6 @@ func (lk readerBranchLookup) match(w *schemaNode) *schemaNode {
 		return nil
 	}
 	return lk.branches[best]
-}
-
-func pathOrRoot(path string) string {
-	if path == "" {
-		return "(root)"
-	}
-	return path
-}
-
-func fieldPath(parent, field string) string {
-	if parent == "" {
-		return field
-	}
-	return parent + "." + field
 }
 
 func nodeKind(n *schemaNode) string {

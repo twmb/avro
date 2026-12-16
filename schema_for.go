@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/big"
 	"reflect"
 	"slices"
@@ -36,6 +37,20 @@ type schemaOpts struct {
 type standIns struct {
 	key   string
 	nodes []*SchemaNode
+	home  string // the namespace that null-namespace types take; see deduper.home
+
+	// pending are copies of a named type in a CustomType's Schema that we
+	// found equal while such a union node in them was an empty union. We
+	// compare them again once we know every name the whole tree defines.
+	pending []pendingRepeat
+}
+
+// pendingRepeat is a compareRepeat call to make again: prev, with the lift
+// on it, and the repeat r of it.
+type pendingRepeat struct {
+	prev     *SchemaNode
+	prevLift map[string]any
+	r        repeat
 }
 
 func newStandIns() *standIns {
@@ -191,6 +206,24 @@ func dedupNamedTypes(v any, standIns *standIns) (any, error) {
 	d := &deduper{defined: make(map[string]*SchemaNode), visited: make(map[*SchemaNode]int), inferred: true}
 	budget := newWalkBudget()
 	tree := n.toJSONDedup(d, &budget)
+	if d.err == nil && standIns != nil {
+		// The copies name a type that moved to home by its short name.
+		names := d.allNames
+		if standIns.home != "" && len(standIns.pending) > 0 {
+			names = maps.Clone(names)
+			for fn := range d.allNames {
+				if short, ok := strings.CutPrefix(fn, standIns.home+"."); ok && !strings.Contains(short, ".") {
+					names[short] = true
+				}
+			}
+		}
+		for _, p := range standIns.pending {
+			again := &deduper{localNames: d.localNames, allNames: names, shadowed: d.shadowed, lifts: map[string]map[string]any{nodeFullname(p.prev): p.prevLift}}
+			if again.compareRepeat(p.prev, p.r, &budget); again.err != nil {
+				return nil, &causeError{"avro: SchemaFor: CustomType.Schema", again.err}
+			}
+		}
+	}
 	if conflict, ok := d.err.(conflictError); ok {
 		return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
 			"definitions (two Go types, or a logical and a plain form of one type, mapping to one "+
@@ -269,6 +302,9 @@ func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
 		qualify:  true,
 		standIns: standIns,
 	}
+	if standIns != nil {
+		d.home = standIns.home
+	}
 	b := newWalkBudget()
 	tree := n.toJSONDedup(d, &b)
 	if d.err != nil {
@@ -278,7 +314,20 @@ func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
 	if err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", err}
 	}
-	return tree, nil
+	if d.home == "" {
+		return tree, nil
+	}
+	return mapTree(tree, func(leaf any) any {
+		s, _ := leaf.(string)
+		name, ok := strings.CutPrefix(s, nullMark)
+		switch {
+		case !ok:
+			return leaf
+		case d.moved[name]:
+			return d.home + "." + name
+		}
+		return name
+	}), nil
 }
 
 // MustSchemaFor is like [SchemaFor] but panics on error.
@@ -380,7 +429,7 @@ func collectFields(root reflect.Type, visited map[reflect.Type]bool) ([]schemaFi
 	err := walkPromotedFields(root, nil, visited, true, func(f promotedField) error {
 		sf, err := parseSchemaTag(f.sf, f.parts, f.index)
 		if err != nil {
-			return err
+			return fmt.Errorf("avro: field %s: %w", f.sf.Name, err)
 		}
 		raw = append(raw, f)
 		parsed = append(parsed, sf)
@@ -813,6 +862,9 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 				return nil, fmt.Errorf("avro: a CustomType is registered for %s and supplies the schema; the field's logical-type tag %q has no effect; remove the tag, or set LogicalType/Schema on the CustomType", t, logical)
 			}
 			if ct.Schema != nil {
+				if o.namespace == "" && o.standIns != nil {
+					o.standIns.home = o.inherited
+				}
 				tree, err := renderCustomSchemaTree(ct.Schema, o.standIns)
 				if err != nil {
 					return nil, err

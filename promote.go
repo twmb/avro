@@ -81,30 +81,8 @@ var (
 		})
 )
 
-// readBytesPrefix reads a varlong length prefix and validates it against the
-// remaining buffer. Every length-prefixed promotion comes through here, so the
-// three error shapes (varlong, negative, overrun) stay in one place.
-//
-// destAvroType labels the negative-length SemanticError, wireTypeName the
-// overrun ShortBufferError. The two swap by direction: string->bytes tags
-// negative as "bytes" (destination) and short-buffer as "string" (the writer's
-// wire type).
-func readBytesPrefix(src []byte, destAvroType, wireTypeName string) (n int, rest []byte, err error) {
-	length, rest, err := readVarlong(src)
-	if err != nil {
-		return 0, nil, err
-	}
-	if length < 0 {
-		return 0, nil, &SemanticError{AvroType: destAvroType}
-	}
-	if length > int64(len(rest)) {
-		return 0, nil, &ShortBufferError{Type: wireTypeName, Need: int(length), Have: len(rest)}
-	}
-	return int(length), rest, nil
-}
-
 func promoteStringToBytes(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readBytesPrefix(src, "bytes", "string")
+	n, src, err := readLength(src, "string")
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +162,7 @@ func promoteIntToLongTimeMicros(src []byte, v reflect.Value, sl *slab) ([]byte, 
 // the reader's schema scale.
 func promoteStringToBytesDecimal(scale int) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		n, src, err := readBytesPrefix(src, "bytes", "string")
+		n, src, err := readLength(src, "string")
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +187,7 @@ func promoteStringToBytesDecimal(scale int) deserfn {
 // dispatches to deserBigDecimal's arms: parse as a structured big-decimal
 // payload, fall back to raw bytes for opaque-pass-through targets.
 func promoteStringToBytesBigDecimal(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readBytesPrefix(src, "bytes", "string")
+	n, src, err := readLength(src, "string")
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +200,7 @@ func promoteStringToBytesBigDecimal(src []byte, v reflect.Value, sl *slab) ([]by
 // promoteBytesToStringUUID reads the writer's length-prefixed bytes as a
 // canonical UUID string, dispatching to deserFixedUUIDReflect's target arms.
 func promoteBytesToStringUUID(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readBytesPrefix(src, "string", "bytes")
+	n, src, err := readLength(src, "bytes")
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +211,7 @@ func promoteBytesToStringUUID(src []byte, v reflect.Value, sl *slab) ([]byte, er
 }
 
 func promoteBytesToString(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readBytesPrefix(src, "string", "bytes")
+	n, src, err := readLength(src, "bytes")
 	if err != nil {
 		return nil, err
 	}

@@ -182,9 +182,7 @@ var censusRegistry = []censusQuestion{
 			{pattern: `+ "." +`, files: []string{
 				"schema_for.go", // SchemaFor composition
 				"schema.go",     // resolveScope, the one definition-side join; the logical key join is not this question
-				"ocf/ocf.go",    // addDefinitions, over a tree from Root, which holds the resolved namespace
-				// Not answerers: an error field-path join, not a schema name.
-				"compat.go",
+				// Not an answerer: an error field-path join, not a schema name.
 				"errors.go",
 				// Not an answerer: a kind.logicalType lookup key.
 				"json_codec.go",
@@ -272,31 +270,6 @@ var censusRegistry = []censusQuestion{
 			// that matches everything reports nothing. The usable pair above
 			// is narrow because both names exist only to answer "does this
 			// type define its own JSON form".
-		},
-	},
-	{
-		id:       "Q14",
-		question: "Does this registered CustomType match this schema node (kind + logicalType)?",
-		authority: "no external authority. hasMatchingCustomTypeCond (schema.go) is the build-time answer that decides " +
-			"codec suppression; CustomType.matches is the runtime answer. The two must agree on the BASE rule -- an " +
-			"empty field means \"any\", a set field must equal the node's -- and they implement it separately",
-		answerers: []censusAnswerer{
-			{repr: "build-time suppression", site: "hasMatchingCustomTypeCond", file: "schema.go"},
-			{repr: "runtime dispatch", site: "CustomType.matches", file: "custom_type.go"},
-		},
-		tells: []censusTell{
-			{pattern: `.AvroType != "" &&`, files: []string{
-				"schema.go",      // hasMatchingCustomTypeCond
-				"custom_type.go", // CustomType.matches
-			}},
-			{pattern: `.LogicalType != "" &&`, files: []string{
-				"schema.go",
-				"custom_type.go",
-			}},
-			// Rejected tell: `matches(` is too generic, and it names only one
-			// of the two answerers. The site most likely to drift away, the
-			// hand-rolled clause pair inside the build-time loop, would not
-			// be watched at all.
 		},
 	},
 	{
@@ -444,7 +417,6 @@ var censusRegistry = []censusQuestion{
 			}},
 			{pattern: `"record", "error"`, files: []string{
 				"schema_parse.go", "schema.go",
-				"ocf/ocf.go", // sameLogicalTypes, outside the package that has isRecordKind
 			}},
 			// Rejected tell: `== "record"` also matches the recursion question
 			// (json_decode.go's `kind == "record" || kind == "array" || kind
@@ -742,6 +714,19 @@ var censusRegistry = []censusQuestion{
 		},
 	},
 	{
+		id:       "Q14",
+		question: "Does this registered CustomType match this schema node (kind + logicalType)?",
+		authority: "CustomType.matches: an empty field means \"any\", and a set field must equal the node's. The " +
+			"build-time suppression, the runtime dispatch, and the cached-reference check all call it",
+		answerers: []censusAnswerer{
+			{repr: "the one rule", site: "CustomType.matches", file: "custom_type.go"},
+		},
+		tells: []censusTell{
+			{pattern: `.AvroType == "" ||`, files: []string{"custom_type.go"}},
+			{pattern: `.LogicalType == "" ||`, files: []string{"custom_type.go"}},
+		},
+	},
+	{
 		id:       "Q11",
 		question: "What IDENTITY does a failure carry — is it errors.As-able to *SemanticError, and what Field path does it report?",
 		authority: "no external authority: the contract is doc.go's \"# Errors\" section, and the invariant the " +
@@ -774,7 +759,6 @@ var censusRegistry = []censusQuestion{
 				"json_decode.go",
 				"unsafe.go",
 				"resolve.go",
-				"promote.go",
 				"reflect.go",
 				"custom_type.go",
 				"errors.go",
@@ -2063,7 +2047,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 		name := "ct(" + c.ctAvro + "/" + c.ctLogical + ")-node(" + c.nodeKind + "/" + c.nodeLog + ")"
 		t.Run(name, func(t *testing.T) {
 			ct := CustomType{AvroType: c.ctAvro, LogicalType: c.ctLogical}
-			runtimeAns := ct.matches(&schemaNode{kind: c.nodeKind, logical: c.nodeLog})
+			runtimeAns := ct.matches(c.nodeKind, c.nodeLog)
 
 			b := &builder{customTypes: []CustomType{ct}}
 			buildAns := b.hasMatchingCustomTypeCond(c.nodeKind, c.nodeLog, false)
@@ -2095,7 +2079,7 @@ func TestCensus_Q14_CorpusIsNotVacuous(t *testing.T) {
 		switch {
 		case c.ctAvro == "" && c.ctLogical == "":
 			wildcard++
-		case ct.matches(&schemaNode{kind: c.nodeKind, logical: c.nodeLog}):
+		case ct.matches(c.nodeKind, c.nodeLog):
 			match++
 		default:
 			nonMatch++
@@ -4108,6 +4092,69 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		return err
 	})
 
+	// Arrays of such arrays, each under that cap: two bytes claim 4,096 nulls,
+	// so the items of one value have a cap together, on every way to read them.
+	nested := func(arrays int) []byte {
+		wire := appendVarlong(nil, int64(arrays))
+		for range arrays {
+			wire = append(appendVarlong(wire, maxZeroByteItems), 0)
+		}
+		return append(wire, 0)
+	}
+	nestedNulls := MustParse(`{"type":"array","items":{"type":"array","items":"null"}}`)
+	skipArrays := CustomType{AvroType: "array", Decode: func(any, *SchemaNode) (any, error) { return nil, ErrSkipCustomType }}
+	skips := MustParse(nestedNulls.String(), skipArrays)
+	skipsAround := MustParse(nestedNulls.String(), skipArrays, CustomType{AvroType: "null", Decode: func(any, *SchemaNode) (any, error) { return 1, nil }})
+	inRecord := func(typ string) *Schema {
+		return MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + `}]}`)
+	}
+	skipped, err := Resolve(inRecord(nestedNulls.String()), MustParse(`{"type":"record","name":"R","fields":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, decode := range map[string]func([]byte) error{
+		"any":   func(b []byte) error { var v any; _, err := nestedNulls.Decode(b, &v); return err },
+		"typed": func(b []byte) error { var v [][]struct{}; _, err := nestedNulls.Decode(b, &v); return err },
+		"struct": func(b []byte) error {
+			var v struct {
+				F [][]*int `avro:"f"`
+			}
+			_, err := inRecord(nestedNulls.String()).Decode(b, &v)
+			return err
+		},
+		"skipped": func(b []byte) error { var v any; _, err := skipped.Decode(b, &v); return err },
+		// A typed target under a Decode that skips reads the bytes twice, and
+		// the items count once.
+		"typed, under a CustomType that skips": func(b []byte) error {
+			_, err := skips.Decode(b, new([][]any))
+			return err
+		},
+		"typed, under a CustomType that skips around one that does not": func(b []byte) error {
+			_, err := skipsAround.Decode(b, new([][]any))
+			return err
+		},
+		"SkipUnknown": func(b []byte) error {
+			_, err := inRecord(nestedNulls.String()).Decode(b, new(struct{}), SkipUnknown())
+			return err
+		},
+	} {
+		wantAccept(t, "Decode/array<array<null>>/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode / maxZeroByteItems)) })
+		wantReject(t, "Decode/array<array<null>>-over-the-cap/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode/maxZeroByteItems + 1)) })
+	}
+
+	// DecodeJSON reads such items only from a default, which each record of the
+	// text fills again.
+	filled := MustParse(`{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":"null"},"default":[null`+strings.Repeat(",null", maxZeroByteItems-1)+`]}]}}`, skipArrays)
+	decodeFilled := func(records int) func() error {
+		return func() error {
+			return filled.DecodeJSON([]byte(`[{}`+strings.Repeat(",{}", records-1)+`]`), new([]struct {
+				F []any `avro:"f"`
+			}))
+		}
+	}
+	wantAccept(t, "DecodeJSON/defaults-of-nulls", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems))
+	wantReject(t, "DecodeJSON/defaults-of-nulls-over-the-cap", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems+1))
+
 	// Encode holds an array of zero-byte items to the same cap, and must
 	// reject an over-cap array before it encodes any item. A slice of a
 	// zero-size Go type uses no memory at any length, so hugeZero items cost
@@ -4242,6 +4289,10 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	}{
 		{"kids-first", kidsFirst, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-first-struct", kidsFirst, &recur{Kids: make([]recur, over)}},
+		{"kids-first-record-decoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-first-record-encoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Encode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-last", MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`),
 			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
 		{"kids-only", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`),
@@ -4423,6 +4474,14 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
+	// Short numbers finer than the largest scale, in a union that takes them
+	// as doubles: the digits show that each fails the decimal, so we compute
+	// no power of ten before we try the double.
+	finer := MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}`, decimalScaleLimit, decimalScaleLimit-1))
+	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
+		var v any
+		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
+	})
 	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
 	scales := []byte(`{"x":[1`)
 	for i := len(pow10Cache); i < decimalScaleLimit; i++ {
@@ -4431,6 +4490,27 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	scales = append(scales, "]}"...)
 	wantTerminate(t, "DecodeJSON/skipped-big-decimals-of-many-scales", func() error {
 		return bigDec.DecodeJSON(scales, new(struct{}), SkipUnknown())
+	})
+
+	// Short numbers whose exponent says they are no int64, where each power of
+	// ten has 16,384 digits: in a property, in a default that a union's int
+	// refuses, and in the value of an int or long.
+	const many = 200_000
+	tiny := strings.Repeat("1e16384,", many) + strings.Repeat("1e-16384,", many)
+	wantTerminate(t, "Parse+Root/huge-exponents-in-a-property", func() error {
+		s, err := Parse(`{"type":"int","p":[` + tiny + `1]}`)
+		if err == nil {
+			s.Root()
+		}
+		return err
+	})
+	wantTerminate(t, "Parse/huge-exponents-in-a-default", func() error {
+		_, err := Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":["int","long","double"]},"default":[` + tiny + `1]}]}`)
+		return err
+	})
+	wantTerminate(t, "Encode/huge-exponents-in-json.Numbers", func() error {
+		_, err := MustParse(`{"type":"array","items":["long","double"]}`).Encode(slices.Repeat([]any{json.Number("1e16384")}, many))
+		return err
 	})
 
 	// Encode of a megabyte json.Number against numeric/decimal schemas:
@@ -4877,7 +4957,7 @@ func TestDoSBattery_C8_DirectByteAPIs(t *testing.T) {
 // it, since a size the spec permits must not become an error.
 func wantAccept(t *testing.T, name string, fn func() error) {
 	t.Helper()
-	if err := fn(); err != nil {
+	if err, ok := dosRun(t, name, fn); ok && err != nil {
 		t.Errorf("%s: %v", name, err)
 	}
 }
@@ -4963,6 +5043,153 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 		_, err := c.Parse(wide.String(), noMatch)
 		return err
 	})
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// C13: defaults that encode to far more than their text.
+//////////////////////////////////////////////////////////////////////////////
+
+// A default of {} takes every field from its own default, so a schema's text
+// says nothing about how much its defaults encode to. maxDefaultWork bounds
+// the bytes, and the values of no bytes, of one parse's defaults together.
+func TestDoSBattery_C13_DefaultExpansion(t *testing.T) {
+	// Each record has two fields of the one before it.
+	doubling := func(n int, leaf string) string {
+		s := `{"type":"record","name":"R0","fields":[` + leaf + `]}`
+		for i := 1; i <= n; i++ {
+			s = fmt.Sprintf(`{"type":"record","name":"R%d","fields":[{"name":"a","type":%s,"default":{}},{"name":"b","type":"R%d","default":{}}]}`, i, s, i-1)
+		}
+		return s
+	}
+	for name, leaf := range map[string]string{
+		"int":    `{"name":"x","type":"int","default":0}`,
+		"null":   `{"name":"x","type":"null","default":null}`,
+		"string": `{"name":"x","type":"string","default":"` + strings.Repeat("s", 1000) + `"}`,
+	} {
+		wantAccept(t, "Parse/doubling-defaults/"+name, func() error { _, err := Parse(doubling(11, leaf)); return err })
+		wantReject(t, "Parse/doubling-defaults-40/"+name, func() error { _, err := Parse(doubling(40, leaf)); return err })
+	}
+	items := func(n int) string {
+		fields := make([]string, n)
+		for i := range fields {
+			fields[i] = fmt.Sprintf(`{"name":"f%d","type":"int","default":0}`, i)
+		}
+		return `{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"array","items":{"type":"record","name":"W","fields":[` + strings.Join(fields, ",") + `]}},"default":[{}` + strings.Repeat(`,{}`, n-1) + `]}]}`
+	}
+	wantAccept(t, "Parse/items-of-a-wide-record", func() error { _, err := Parse(items(1000)); return err })
+	wantReject(t, "Parse/items-of-a-wider-record", func() error { _, err := Parse(items(40_000)); return err })
+
+	// What a default is checked against, for each of n items.
+	checked := func(n int, typ func(list func(format string) string) string, item string) string {
+		return `{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"array","items":` + typ(func(format string) string {
+			all := make([]string, n)
+			for i := range all {
+				all[i] = fmt.Sprintf(format, i)
+			}
+			return strings.Join(all, ",")
+		}) + `},"default":[` + item + strings.Repeat(","+item, n-1) + `]}]}`
+	}
+	union := func(list func(string) string) string {
+		return `[` + list(`{"type":"record","name":"U%d","fields":[{"name":"x","type":"int"}]}`) + `,"string"]`
+	}
+	enum := func(list func(string) string) string {
+		return `{"type":"enum","name":"E","symbols":[` + list(`"s%d"`) + `,"last"]}`
+	}
+	wantAccept(t, "Parse/items-of-a-wide-union", func() error { _, err := Parse(checked(2000, union, `"s"`)); return err })
+	var stepsErr error
+	wantReject(t, "Parse/items-of-a-wider-union", func() error { _, stepsErr = Parse(checked(16_000, union, `"s"`)); return stepsErr })
+	if stepsErr != nil && !strings.Contains(stepsErr.Error(), "steps") {
+		t.Errorf("the error of too many steps says the default is wrong: %v", stepsErr)
+	}
+	wantAccept(t, "Parse/items-of-a-wide-enum", func() error { _, err := Parse(checked(100_000, enum, `"last"`)); return err })
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// C12: every shape of a large schema by every operation on it.
+//////////////////////////////////////////////////////////////////////////////
+
+// The columns above each drive the shape of a bug found earlier. A walk that
+// costs the square of a schema's size hides in one pair of a shape and an
+// operation, so this drives every pair. Each schema is about 1 MiB, where a
+// walk of it takes a fraction of a second and its square runs past dosBudget.
+func TestDoSBattery_C12_LargeSchemas(t *testing.T) {
+	t.Parallel()
+	n := 12_000
+	if raceEnabled {
+		n = 1000 // the race detector slows a walk by more than it helps here
+	}
+	list := func(f func(i int) string) string {
+		s := make([]string, n)
+		for i := range s {
+			s[i] = f(i)
+		}
+		return strings.Join(s, ",")
+	}
+	fields := func(format string) string {
+		return list(func(i int) string {
+			return strings.NewReplacer("#", strconv.Itoa(i), "@", strconv.Itoa(min(i+1, n-1)), "^", strconv.Itoa(max(i-1, 0))).Replace(format)
+		})
+	}
+	rec := func(name, fields string) string {
+		return `{"type":"record","name":"` + name + `","fields":[` + fields + `]}`
+	}
+	wide := rec("W", fields(`{"name":"f#","type":"int","default":0}`))
+	nested := `"int"`
+	for i := range 450 {
+		nested = rec(fmt.Sprintf("D%d", i), `{"name":"a","type":`+nested+`}`)
+	}
+	for name, text := range map[string]string{
+		"fields":                       wide,
+		"records":                      rec("T", fields(`{"name":"f#","type":`+rec("R#", `{"name":"a","type":"int"}`)+`}`)),
+		"references to a wide record":  rec("T", `{"name":"w","type":`+wide+`},`+fields(`{"name":"r#","type":["null","W"],"default":null}`)),
+		"references before the record": rec("T", fields(`{"name":"r#","type":["null","W"],"default":null}`)+`,{"name":"w","type":`+wide+`}`),
+		"arrays of a wide record":      rec("T", `{"name":"w","type":`+wide+`},`+fields(`{"name":"r#","type":{"type":"array","items":"W"},"default":[]}`)),
+		"a chain to the next record":   rec("T", fields(`{"name":"c#","type":`+rec("C#", `{"name":"n","type":["null","C@"]}`)+`}`)),
+		"a chain to the last record":   rec("T", fields(`{"name":"c#","type":`+rec("C#", `{"name":"n","type":["null","C^"]}`)+`}`)),
+		"a wide union":                 rec("T", `{"name":"u","type":["null",`+fields(rec("U#", `{"name":"a","type":"int"}`))+`],"default":null}`),
+		"an enum":                      rec("T", `{"name":"e","type":{"type":"enum","name":"E","symbols":[`+fields(`"S#"`)+`]},"default":"S0"}`),
+		"aliases":                      rec("T", fields(`{"name":"f#","type":"int","aliases":["g#","h#"]}`)),
+		"aliases of one field":         rec("T", `{"name":"f","type":"int","aliases":[`+fields(`"g#"`)+`]}`),
+		"properties":                   `{"type":"int",` + fields(`"p#":{"a":[#]}`) + `}`,
+		"a default array":              rec("T", `{"name":"d","type":{"type":"array","items":["null","int","string"]},"default":[`+fields(`#`)+`]}`),
+		"nested records":               nested,
+		"namespaces":                   rec("T", fields(`{"name":"f#","type":{"type":"record","name":"N","namespace":"n#","fields":[{"name":"a","type":"int"}]}}`)),
+		"decimals":                     rec("T", fields(`{"name":"f#","type":{"type":"bytes","logicalType":"decimal","precision":16000,"scale":#},"default":"\u0001"}`)),
+	} {
+		s, err := Parse(text)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		root := s.Root()
+		// A reader that differs, so that Resolve walks the pair.
+		reader, err := Parse(strings.Replace(text, `"type":"int"`, `"type":"long"`, 1))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		wildcard := CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }}
+		for op, run := range map[string]func() error{
+			"Parse":                 func() error { s, err := Parse(text); s.Canonical(); return err },
+			"Parse with a wildcard": func() error { _, err := Parse(text, wildcard); return err },
+			"SchemaCache.Parse":     func() error { _, err := new(SchemaCache).Parse(text); return err },
+			"Root":                  func() error { s.Root(); return nil },
+			"SchemaNode.Schema":     func() error { _, err := root.Schema(); return err },
+			"ExpandReferences":      func() error { root.ExpandReferences(); return nil },
+			"Resolve":               func() error { _, err := Resolve(s, reader); return err },
+			"Encode": func() error {
+				// The zero value where every field has a default, and an
+				// error where one has none.
+				b, err := s.Encode(map[string]any{})
+				if err != nil {
+					return nil
+				}
+				var v any
+				_, err = s.Decode(b, &v)
+				return err
+			},
+		} {
+			wantAccept(t, name+"/"+op, run)
+		}
+	}
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5181,8 +5408,10 @@ type raceRelaxation struct {
 // `// ---------- x ----------` banner still names which original file a consult
 // sits in, so a row covering more than one says so and splits its count.
 var raceRelaxations = []raceRelaxation{
-	{file: "internal_nets_test.go", sites: 3, kind: "authority",
-		why: "the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
+	{file: "deser_test.go", sites: 1, kind: "skip",
+		why: "TestKeptMemory measures what stays allocated. Under the race detector sync.Pool drops a part of what it is given, so decodes keep more slabs than they do otherwise, and the measure says nothing about us"},
+	{file: "internal_nets_test.go", sites: 4, kind: "authority, and one case size",
+		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
 	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
 		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
 }
@@ -5947,7 +6176,8 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 		data []byte
 	}
 	seeds := []seed{
-		{0, []byte{}}, // null is zero bytes
+		{0, []byte{}},            // null is zero bytes
+		{40, []byte("00000000")}, // a 19-digit decimal, past the precision of 18
 		{1, fuzzSeed(fuzzSchemas[1], true)},
 		{2, fuzzSeed(fuzzSchemas[2], int32(42))},
 		{3, fuzzSeed(fuzzSchemas[3], int64(99))},
@@ -6017,8 +6247,12 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 			return
 		}
 
-		// Every value Decode puts in an any must encode again.
+		// Every value Decode puts in an any must encode again, except a decimal
+		// past its precision, which only Encode rejects.
 		encoded, err := s.Encode(v1)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return
+		}
 		if err != nil {
 			t.Fatalf("re-encode of decoded value failed: %v\n  v1: %#v", err, v1)
 		}
@@ -6163,38 +6397,29 @@ func FuzzSingleObject(f *testing.F) {
 	})
 }
 
-// checkDiscard reads doc as s with discardValue, as DecodeJSON reads a field
-// your struct lacks, and compares that with a decode into a new any without
-// custom types: the same error or none, at the same offset, with nothing left
-// on the slab.
-func checkDiscard(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
+// checkSkipped decodes doc as s, and where that succeeds, skips it as DecodeJSON
+// skips a field that your struct lacks. The skip must succeed too and stop at
+// the same place, whatever the schema makes of the value.
+func checkSkipped(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
 	t.Helper()
 	if s.resolveWriter != nil {
 		return
 	}
 	cfg := parseOpts(opts)
-	read := func(with func(ctx *jsonDecoder) error) (string, int, *slab) {
-		ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, rejectKeys: cfg.rejectKeys,
-			slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, skipUnknown: true}}
-		return fmt.Sprint(with(ctx)), ctx.scanner.pos, ctx.slab
+	ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, bypassCustom: true}}
+	var v any
+	if err := ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node); err != nil {
+		return
 	}
-	want, wantPos, _ := read(func(ctx *jsonDecoder) error {
-		ctx.slab.bypassCustom = true
-		var v any
-		return ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node)
-	})
-	got, pos, sl := read(func(ctx *jsonDecoder) error { return ctx.discardValue(s.node) })
-	if got != want || pos != wantPos {
-		t.Errorf("schema %s, JSON %q:\n  discarded: %s at %d\n  into any:  %s at %d", s, doc, got, pos, want, wantPos)
-	}
-	if sl.sink != nil || sl.depth != 0 || sl.bypassCustom {
-		t.Errorf("schema %s, JSON %q: the slab keeps sink %v, depth %d, bypassCustom %v", s, doc, sl.sink, sl.depth, sl.bypassCustom)
+	skip := jsonScanner{data: doc}
+	if err := skip.skipValue(0); err != nil || skip.pos != ctx.scanner.pos {
+		t.Errorf("schema %s, JSON %q decodes to %d, and a skip stops at %d: %v", s, doc, ctx.scanner.pos, skip.pos, err)
 	}
 }
 
 // FuzzDecodeJSON feeds random JSON strings into the streaming JSON decoder.
 // It exercises the byte scanner, schema-guided parsing, and error paths. A
-// short input also goes to checkDiscard, with every schema, cut short at each
+// short input also goes to checkSkipped, with every schema, cut short at each
 // byte, and with each byte replaced.
 func FuzzDecodeJSON(f *testing.F) {
 	seeds := []struct {
@@ -6250,18 +6475,18 @@ func FuzzDecodeJSON(f *testing.F) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
 		var v any
 		s.DecodeJSON([]byte(input), &v)
-		checkDiscard(t, s, []byte(input), RejectUnknownKeys())
+		checkSkipped(t, s, []byte(input))
 		if len(input) > 80 {
 			return
 		}
 		for _, s := range fuzzSchemas {
-			checkDiscard(t, s, []byte(input))
-			checkDiscard(t, s, []byte(input), TaggedUnions())
+			checkSkipped(t, s, []byte(input))
+			checkSkipped(t, s, []byte(input), TaggedUnions())
 		}
 		for i := range len(input) {
-			checkDiscard(t, s, []byte(input[:i]))
+			checkSkipped(t, s, []byte(input[:i]))
 			for _, c := range `"\\{[]},:nt0.-x` + "\xff\x01" {
-				checkDiscard(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
+				checkSkipped(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
 			}
 		}
 	})
@@ -6292,6 +6517,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		{42, `"\u0001\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0003\u0000\u0000\u0000"`},
 		{43, `-5`}, {44, `100000000000`}, {45, `1700000000000000`}, {46, `-1`},
 		{47, `0`}, {48, `1700000000000000`}, {49, `9223372036854775807`},
+		{89, `NaN`},
 		{50, `null`}, {50, `{"array":[1,2]}`}, {50, `{"x":4}`}, {50, `{"UR":{"x":1}}`}, {50, `[3]`},
 	}
 	for _, s := range seeds {
@@ -6300,7 +6526,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, idx uint8, input string) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
-		checkDiscard(t, s, []byte(input))
+		checkSkipped(t, s, []byte(input))
 		// Decode tolerates non-canonical-but-valid input (any boolean
 		// byte, bare unions, whole-number floats, etc.). Invalid input
 		// is skipped via the return below. Re-encoding produces canonical
@@ -6331,7 +6557,9 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 				t.Fatalf("Decode of Encode is not what DecodeJSON returned:\n  v1: %#v\n  v3: %#v\n  input: %s", v1, v3, input)
 			}
 		}
-		encoded1, err := s.EncodeJSON(v1)
+		// Tagged, since a bare union can read back as another branch: a double
+		// NaN is the string "NaN", which an earlier string branch takes.
+		encoded1, err := s.EncodeJSON(v1, TaggedUnions())
 		if err != nil {
 			return
 		}
@@ -6339,7 +6567,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		if err := s.DecodeJSON(encoded1, &v2); err != nil {
 			t.Fatalf("re-decode of canonical encoded failed: %v\n  input: %s\n  encoded: %s", err, input, encoded1)
 		}
-		encoded2, err := s.EncodeJSON(v2)
+		encoded2, err := s.EncodeJSON(v2, TaggedUnions())
 		if err != nil {
 			t.Fatalf("re-encode of canonical value failed: %v", err)
 		}
@@ -6376,6 +6604,7 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		// fuzzSchemas had 32 entries, so it targets map<boolean>. A longer
 		// list moves that index, so we name the schema here.
 		{23, []byte("\x02\x0200\x012\x00X\x00")},
+		{40, []byte("00000000")}, // a 19-digit decimal, past the precision of 18
 		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": math.Float64frombits(0x7ff0000000000001)})},
 	}
 	for _, s := range seeds {
@@ -6390,6 +6619,9 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 			return
 		}
 		encoded1, err := s.Encode(tagged1)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return // a decimal past its precision, which only Encode rejects
+		}
 		if err != nil {
 			t.Fatalf("encode of decoded tagged value failed: %v\n  tagged1: %#v", err, tagged1)
 		}
@@ -6998,6 +7230,7 @@ func FuzzResolveBroad(f *testing.F) {
 			f.Add(uint8(i), uint8(j), make([]byte, 64))
 		}
 	}
+	f.Add(uint8(40), uint8(40), []byte("00000000")) // a 19-digit decimal, past the precision of 18
 	f.Fuzz(func(t *testing.T, wIdx, rIdx uint8, data []byte) {
 		w := fuzzSchemas[int(wIdx)%len(fuzzSchemas)]
 		r := fuzzSchemas[int(rIdx)%len(fuzzSchemas)]
@@ -7014,6 +7247,9 @@ func FuzzResolveBroad(f *testing.F) {
 			return
 		}
 		rb, err := r.Encode(v)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return // a decimal past its precision, which only Encode rejects
+		}
 		if err != nil {
 			t.Fatalf("the reader cannot encode what the resolution decoded: %v\nvalue: %#v", err, v)
 		}

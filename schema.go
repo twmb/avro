@@ -2,6 +2,7 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -119,6 +120,8 @@ type customWiring struct {
 	// with the node as a branch replaces a value of one of these types when
 	// another branch arrives.
 	goTypes []reflect.Type
+	// encodeTypes is the GoType of each matching CustomType with an Encode.
+	encodeTypes []reflect.Type
 }
 
 // schemaNode preserves full schema metadata that canonical form strips:
@@ -161,12 +164,6 @@ type schemaNode struct {
 	// count the schema's author chooses.
 	tags      *unionTags     // union: see unionTags
 	symbolIdx map[string]int // enum: symbol to ordinal; nil below enumIndexMin
-
-	// unknownLogical preserves the original logicalType when it failed
-	// validateLogical. Only rejectCachedRefIfCustomTypeWouldMatch consults
-	// it, so a later Parse registering a CustomType for this logical can
-	// detect the silent drop and error.
-	unknownLogical string
 
 	// rootLogical is the logical type a CustomType callback's SchemaNode
 	// reports, the one [Schema.Root] reports here, as written; logical is
@@ -260,7 +257,6 @@ func MustParse(schema string, opts ...SchemaOpt) *Schema {
 func Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	b := &builder{
 		named:      make(map[string]*namedType),
-		building:   make(map[*schemaNode]struct{}),
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
 		minBytes:   newMinBytesWalk(),
@@ -298,6 +294,7 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 	// append to b.customTypes after this point; that is what makes the memo
 	// correct (see customMatchInSubtree).
 	if len(b.customTypes) > 0 {
+		b.custom = make(map[*schemaNode]*customWiring)
 		b.customMatch = make(map[*schemaNode]string)
 		b.overlayDone = make(map[*schemaNode]bool)
 	}
@@ -592,7 +589,7 @@ type afield struct {
 	Precision *int   `json:"precision,omitempty"`
 
 	// hasDefault is true if the field has a default value. We set it in
-	// canonical afields (which strip Default) so validateDefault can check
+	// canonical afields (which strip Default) so resolveDefault can check
 	// whether nested record fields have defaults.
 	hasDefault bool
 }
@@ -943,8 +940,6 @@ type recordFieldFixup struct {
 	name       string
 	parentName string   // enclosing record fullname, for the namespace-qualified retry
 	canon      *aschema // the field's canonical type, the name as written until finalize binds it
-	defaultVal any      // parsed JSON default; valid only when hasDefault is true
-	hasDefault bool     // whether the field had a "default" in the schema
 	// props are the extra keys of a wrapped reference, which only this
 	// field's custom types get.
 	props map[string]any
@@ -976,17 +971,12 @@ type containerFixup struct {
 	props map[string]any
 }
 
-// defaultFixup defers a record field's default-value encoding to finalize,
-// for a field whose outer type resolved at build time but whose type tree
-// contains a forward-referenced descendant. encodeDefault dereferences each
-// child's kind, so running it against a not-yet-wired child panics.
-// recordFieldFixup handles the case where the whole field type is a forward
-// reference.
+// defaultFixup is a record field's parsed JSON default. finalize resolves and
+// encodes it.
 type defaultFixup struct {
-	nd         *schemaNode // enclosing record; its serRecord/deserRecord are the field tables
-	idx        int
-	node       *schemaNode // the field's already-built outer node (children wired by other fixups)
-	defaultVal any         // parsed-but-not-yet-coerced JSON default
+	nd  *schemaNode // the record; its serRecord and deserRecord are the field tables
+	idx int
+	val any
 }
 
 // captureFwdRef is the shared boilerplate used by every site that might
@@ -1030,19 +1020,18 @@ type builder struct {
 	ser   serfn
 	deser deserfn
 
-	named    map[string]*namedType
-	building map[*schemaNode]struct{} // record/error nodes whose field loop is in progress (shared across nest, like named)
-	// sites has, for a record in building, the copies siteNodeWith made of it
-	// for references inside its own fields. buildRecord copies the record
-	// into them again once its fields are done. Shared across nest, like
-	// building.
+	named map[string]*namedType
+	// sites has, for a record whose fields are being built, the copies that
+	// siteNodeWith made of it for references inside its own fields.
+	// buildRecord copies the record into them again once its fields are done.
+	// Shared across nest, like named.
 	sites        map[*schemaNode][]*schemaNode
 	definedNamed []*namedType // named types defined by this parse (vs inherited); stamped custom-affected at finalize
 	// definedSet is the membership form of this-parse definitions. Unlike
 	// definedNamed, which merges up only at unnest, it is shared by reference
 	// across nest(), so a guard running in a nested builder can test whether
 	// a reference points at a name this parse defined. A re-registered
-	// cached name's fresh *namedType is here; cachedNames cannot make that
+	// cached name's fresh *namedType is here; cached cannot make that
 	// distinction.
 	definedSet      map[*namedType]bool
 	missing         []unionMissing
@@ -1075,8 +1064,10 @@ type builder struct {
 	// per parse. Sharing is sound because the walk is idempotent: customTypes
 	// is fixed after applySchemaOpts and existing entries are kept.
 	overlayDone map[*schemaNode]bool
-	cachedNames map[string]bool // names inherited from SchemaCache, not from this parse
-	// allowReRegister permits re-defining an inherited (cachedNames) type
+	// cached has the types that earlier parses left in a SchemaCache. It is the
+	// cache's own map, which we only read: named has what this parse defines.
+	cached map[string]*namedType
+	// allowReRegister permits re-defining an inherited (cached) type
 	// instead of erroring "duplicate named type". Set by SchemaCache.Parse only
 	// for parses that skip dedup and re-parse to get fresh CustomType wiring
 	// (custom parses, and re-parses of a previously-custom-parsed schema).
@@ -1125,14 +1116,13 @@ func (b *builder) validFullnameErr(s string) error {
 func (b *builder) nest() *builder {
 	return &builder{
 		named:           b.named,
-		building:        b.building,
 		sites:           b.sites,
 		checkName:       b.checkName,
 		customTypes:     b.customTypes,
 		custom:          b.custom,
 		customMatch:     b.customMatch,
 		overlayDone:     b.overlayDone,
-		cachedNames:     b.cachedNames,
+		cached:          b.cached,
 		definedSet:      b.definedSet,
 		allowReRegister: b.allowReRegister,
 		depth:           b.depth,
@@ -1149,20 +1139,7 @@ func (b *builder) unnest(nest *builder) {
 	b.containerFixups = append(b.containerFixups, nest.containerFixups...)
 	b.minFixups = append(b.minFixups, nest.minFixups...)
 	b.defaultFixups = append(b.defaultFixups, nest.defaultFixups...)
-	if len(nest.custom) > 0 {
-		if b.custom == nil {
-			b.custom = make(map[*schemaNode]*customWiring, len(nest.custom))
-		}
-		maps.Copy(b.custom, nest.custom)
-	}
 	b.sawInheritedCustom = b.sawInheritedCustom || nest.sawInheritedCustom
-}
-
-func (b *builder) putCustomWiring(node *schemaNode, w *customWiring) {
-	if b.custom == nil {
-		b.custom = make(map[*schemaNode]*customWiring)
-	}
-	b.custom[node] = w
 }
 
 // makeCustomSer wraps base with the custom-Encode function ce: apply ce to the
@@ -1282,7 +1259,7 @@ func (b *builder) registerNamed(name string, nt *namedType) {
 	// cached-ref guard can recognize a this-parse definition from inside a
 	// nested builder. Nil only for white-box test builders that construct a
 	// builder literal without the top-level init; those degrade to the
-	// cachedNames-only behavior (the guard's other early return).
+	// cached-only behavior (the guard's other early return).
 	if b.definedSet != nil {
 		b.definedSet[nt] = true
 	}
@@ -1375,8 +1352,22 @@ func lookupScoped[V any](table map[string]V, ref, ns string) (string, V, bool) {
 // forward reference into a namespaced scope resolves the same as the
 // byte-identical backward-ordered schema.
 func (b *builder) resolveNamedRef(name, parentName string) (string, *namedType) {
-	k, nt, _ := lookupScoped(b.named, name, namespaceOf(parentName))
-	return k, nt
+	var keys [2]string
+	for _, k := range scopedRefKeys(&keys, name, namespaceOf(parentName)) {
+		if nt := b.lookup(k); nt != nil {
+			return k, nt
+		}
+	}
+	return "", nil
+}
+
+// lookup returns the named type with this fullname, which this parse or an
+// earlier parse of the SchemaCache defined, or nil.
+func (b *builder) lookup(fullname string) *namedType {
+	if nt := b.named[fullname]; nt != nil {
+		return nt
+	}
+	return b.cached[fullname]
 }
 
 // tryAssignNamedRef resolves a named-type reference, possibly with
@@ -1403,7 +1394,7 @@ func (b *builder) tryAssignNamedRef(name, parentName string) (bool, error) {
 	// resolve-time custom re-application sees the inherited nodes.
 	// b.overlayDone makes repeated references walk the subtree once per
 	// parse.
-	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cachedNames[resolved] {
+	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cached[resolved] != nil {
 		if b.overlayDone == nil {
 			b.overlayDone = make(map[*schemaNode]bool)
 		}
@@ -1465,7 +1456,7 @@ func (b *builder) finalize() error {
 	}
 	// Phase 1: wire every forward-referenced record-field node. We defer
 	// default encoding to phase 2 below so it runs only after every field
-	// and container child node is wired: encodeDefault recurses into a
+	// and container child node is wired: encodeDefaultDepth recurses into a
 	// field's child nodes, and a not-yet-wired child would nil-panic.
 	for _, m := range b.fieldFixups {
 		resolved, nt := b.resolveNamedRef(m.name, m.parentName)
@@ -1510,58 +1501,38 @@ func (b *builder) finalize() error {
 	for _, m := range b.minFixups {
 		m.set(mbw.minBytesOf(m.node))
 	}
-	// Phase 2: deferred field defaults, in two passes. encodeDefault fills
-	// an absent nested record field from its resolved f.defaultVal, so we
-	// record every field's default value before encoding any default's
-	// bytes; otherwise a default nesting into a sibling-defaulted record
-	// reads a nil defaultVal. Both deferral kinds participate.
-	type pendingDefault struct {
-		node      *schemaNode
-		name      string
-		converted any
-		srf       *serRecordField
-	}
-	var pending []pendingDefault
-	// Phase 2a: resolve + record every deferred default's value.
-	for _, m := range b.fieldFixups {
-		if !m.hasDefault {
-			continue
-		}
-		_, nt := b.resolveNamedRef(m.name, m.parentName)
-		if nt == nil {
-			continue
-		}
-		node := nt.node
-		if node == nil {
-			continue
-		}
-		name := m.nd.serRecord.fields[m.idx].name
-		converted, err := resolveFieldDefaultValue(
-			coerceDefault(m.defaultVal, node), node, name,
-			&m.nd.deserRecord.fields[m.idx], &m.nd.fields[m.idx],
-		)
-		if err != nil {
-			return fmt.Errorf("type %q: %w", truncForError(m.name), err)
-		}
-		pending = append(pending, pendingDefault{node, name, converted, &m.nd.serRecord.fields[m.idx]})
-	}
+	// Phase 2: field defaults, in two passes. encodeDefaultDepth fills an
+	// absent nested record field from its resolved f.defaultVal, so we resolve
+	// every field's default before encoding any default's bytes.
+	var r defaultResolver
 	for _, m := range b.defaultFixups {
-		name := m.nd.serRecord.fields[m.idx].name
-		converted, err := resolveFieldDefaultValue(
-			coerceDefault(m.defaultVal, m.node), m.node, name,
-			&m.nd.deserRecord.fields[m.idx], &m.nd.fields[m.idx],
-		)
+		f := &m.nd.fields[m.idx]
+		val, err := r.resolveDefault(m.val, f.node)
 		if err != nil {
-			return err
+			return fmt.Errorf("record field %q: invalid default: %v", truncForError(f.name), err)
 		}
-		pending = append(pending, pendingDefault{m.node, name, converted, &m.nd.serRecord.fields[m.idx]})
+		f.defaultVal = val
 	}
-	// Phase 2b: encode binary default bytes now that every default value
-	// (inline-built and deferred) is recorded on its field node.
-	for _, p := range pending {
-		if err := encodeFieldDefaultBytes(p.converted, p.node, p.name, p.srf); err != nil {
-			return err
+	room := maxDefaultWork
+	for _, m := range b.defaultFixups {
+		f, srf := &m.nd.fields[m.idx], &m.nd.serRecord.fields[m.idx]
+		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node, &room)
+		if err != nil {
+			return fmt.Errorf("record field %q: encoding default: %v", truncForError(f.name), err)
 		}
+		srf.defaultBytes = defaultBytes
+		srf.defaultNest = nest
+		srf.hasDefault = true
+		// Recorded, not returned: a default that cannot be *written* must not
+		// stop the schema parsing, because a reader that drops this field never
+		// writes it and reads such data correctly today. The encode-side
+		// consumers of defaultBytes report this at the moment the default would
+		// reach the wire. The verdict comes from inside the walk, where each
+		// leaf asked the same predicate its serializer asks; asking here
+		// instead would answer for the field's kind and miss every cap nested
+		// inside a container. A default that no bytes are for is one too; see
+		// encodeDefaultCharged.
+		srf.defaultErr = deferred
 	}
 	// We stamp each named type this parse defined as custom-affected iff a
 	// registration matches somewhere in its own subtree, a wildcard only
@@ -1692,6 +1663,67 @@ func (b *builder) hasMatchingCustomType(kind, logical string) bool {
 	return b.hasMatchingCustomTypeCond(kind, logical, false)
 }
 
+// logicalDeser returns the decoder of a node whose plain decoder is raw and
+// whose logical type's is builtin. Where a CustomType replaces the logical
+// type, we decode raw. Where one that does has a Decode, this is what its
+// wrapper decodes a value with that every Decode skips, and a target with a Go
+// type of its own then gets the built-in decoding: the raw value is the same
+// there, is an error, or for a time.Duration is a number of the wrong unit.
+func (b *builder) logicalDeser(kind, logical string, raw, builtin deserfn) deserfn {
+	switch {
+	case !b.hasMatchingCustomType(kind, logical):
+		return builtin
+	case slices.ContainsFunc(b.customTypes, func(ct CustomType) bool { return ct.Decode != nil && ct.matches(kind, logical) }):
+		return rawIntoAny(raw, builtin)
+	}
+	return raw
+}
+
+func rawIntoAny(raw, builtin deserfn) deserfn {
+	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+		if intoAny(v) {
+			return raw(src, v, sl)
+		}
+		return builtin(src, v, sl)
+	}
+}
+
+// unionBranchDeser returns the decoder of a union's branch. A null in a union
+// is no value for a CustomType, so a null branch never has one's decoder.
+func unionBranchDeser(branch *schemaNode, deser deserfn) deserfn {
+	if branch != nil && branch.kind == "null" {
+		return deserNull
+	}
+	return deser
+}
+
+// intoAny reports whether a decode into v ends at an any, through any pointers,
+// rather than at a Go type of its own or an interface with methods.
+func intoAny(v reflect.Value) bool {
+	for range maxIndirectDepth {
+		switch v.Kind() {
+		case reflect.Interface:
+			p := v.Elem()
+			if p.Kind() != reflect.Pointer || p.IsNil() {
+				return v.NumMethod() == 0
+			}
+			v = p
+		case reflect.Pointer:
+			if v.IsNil() {
+				t := v.Type().Elem()
+				for t.Kind() == reflect.Pointer {
+					t = t.Elem()
+				}
+				return t.Kind() == reflect.Interface && t.NumMethod() == 0
+			}
+			v = v.Elem()
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // hasMatchingCustomTypeWithEncode reports whether any matching CustomType
 // has a non-nil Encode callback. We gate suppression of the built-in logical
 // encoder on it. Per [CustomType.Encode], an Encode==nil CustomType leaves
@@ -1714,10 +1746,7 @@ func (b *builder) hasMatchingCustomTypeCond(kind, logical string, requireEncode 
 		if ct.LogicalType == "" && ct.AvroType == "" {
 			continue
 		}
-		if ct.LogicalType != "" && ct.LogicalType != logical {
-			continue
-		}
-		if ct.AvroType != "" && ct.AvroType != kind {
+		if !ct.matches(kind, logical) {
 			continue
 		}
 		if requireEncode && ct.Encode == nil {
@@ -1763,7 +1792,7 @@ func (b *builder) applyCustomTypes(node *schemaNode, props map[string]any) error
 	// The shared node keeps the wiring of the type's own props, and a
 	// wrapped reference's wiring goes only on its copy.
 	if props == nil {
-		b.putCustomWiring(node, wiring)
+		b.custom[node] = wiring
 	}
 	b.node = b.siteNodeWith(node, wiring)
 	b.meta.hasCustomType = true
@@ -1822,13 +1851,12 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	}
 	site := *node
 	site.decodeJSON = fn
-	b.putCustomWiring(&site, w)
+	b.custom[&site] = w
 	// A record that is still being built has only the fields declared so
-	// far, so the copy counts as building, and a default through it waits
-	// for finalize. buildRecord copies the record into it again when the
-	// fields are done.
-	if _, ok := b.building[node]; ok {
-		b.building[&site] = struct{}{}
+	// far. buildRecord copies the record into the copy again when the fields
+	// are done, and until then minBytes answers for both alike.
+	if b.minBytes.path[node] {
+		b.minBytes.path[&site] = true
 		b.sites[node] = append(b.sites[node], &site)
 	}
 	return &site
@@ -1845,14 +1873,17 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	}
 	var encoders []encoder
 	var decoders []func(any, *SchemaNode) (any, error)
-	var goTypes []reflect.Type
+	var goTypes, encodeTypes []reflect.Type
 
 	for _, ct := range b.customTypes {
-		if !ct.matches(node) {
+		if !ct.matches(node.kind, node.logical) {
 			continue
 		}
 		if ct.Encode != nil {
 			encoders = append(encoders, encoder{goType: ct.GoType, fn: ct.Encode})
+			if ct.GoType != nil {
+				encodeTypes = append(encodeTypes, ct.GoType)
+			}
 		}
 		if ct.Decode != nil {
 			decoders = append(decoders, ct.Decode)
@@ -1964,6 +1995,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 		wiring.decoders = decoders
 	}
 	wiring.goTypes = goTypes
+	wiring.encodeTypes = encodeTypes
 	return wiring
 }
 
@@ -1982,7 +2014,7 @@ func (b *builder) overlayInheritedCustom(node *schemaNode, def map[*schemaNode]*
 	visited[node] = true
 	if b.custom[node] == nil {
 		if w := def[node]; w != nil {
-			b.putCustomWiring(node, w)
+			b.custom[node] = w
 		}
 	}
 	for _, f := range node.fields {
@@ -2030,12 +2062,12 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *name
 	// authoritative "defined this parse" test: it holds every definition this
 	// parse registered, a re-registered cached name included, and it is
 	// shared across nest(), so it is populated when the guard runs while
-	// building a self-referential field. cachedNames cannot make either
+	// building a self-referential field. cached cannot make either
 	// distinction.
 	if b.definedSet[nt] {
 		return nil
 	}
-	if !b.cachedNames[refName] {
+	if b.cached[refName] == nil {
 		return nil
 	}
 	// A cached named type and the Parse referencing it must agree on whether
@@ -2121,15 +2153,13 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 		return ""
 	}
 	visited[node] = true
-	// Effective logical: prefer the live logical, fall back to the
-	// preserved-but-cleared unknownLogical. Built-in logicals are
-	// always preserved; only unknown-at-original-Parse logicals end
-	// up in unknownLogical. Either may match a CT registered now.
-	effLogical := node.logical
-	if effLogical == "" {
-		effLogical = node.unknownLogical
-	}
+	// A parse clears a logical type it does not know, which a CustomType
+	// registered now can match, so we match the one the schema has.
+	effLogical := cmp.Or(node.logical, node.rootLogical)
 	for _, ct := range b.customTypes {
+		if node.kind == "union" {
+			break // no CustomType runs on a union, only on its branches
+		}
 		// A wildcard (both empty) with a callback runs on every node,
 		// and its callback converts values there. A cached subtree keeps
 		// those conversions, as it keeps any other custom type's. A
@@ -2143,9 +2173,7 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 			}
 			return node.kind
 		}
-		ltMatch := ct.LogicalType == "" || ct.LogicalType == effLogical
-		atMatch := ct.AvroType == "" || ct.AvroType == node.kind
-		if ltMatch && atMatch && (ct.LogicalType != "" || ct.AvroType != "") {
+		if ct.matches(node.kind, effLogical) {
 			if node.name != "" {
 				return node.name
 			}
@@ -2254,7 +2282,7 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 
 		b.canon.union = append(b.canon.union, u.canon)
 		ser.fns = append(ser.fns, u.ser)
-		deser.fns = append(deser.fns, u.deser)
+		deser.fns = append(deser.fns, unionBranchDeser(u.node, u.deser))
 
 		// Branch names for TaggedUnions wrapping.
 		// u.node may be nil for forward-referenced types; use the
@@ -2276,17 +2304,19 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	// tagged dispatch, and the spec guarantees primitive kinds are unique
 	// within a union. finalizeUnionNames need not rebuild it, since a forward
 	// reference always names a named type.
+	index := make([]int, len(branchNodes)) // the one-branch lists of byKind
 	for i, branch := range branchNodes {
+		index[i] = i
 		if branch == nil {
 			continue
 		}
 		switch branch.kind {
 		case "null", "boolean", "int", "long", "float", "double", "string", "bytes":
 			if tags.byKind == nil {
-				tags.byKind = make(map[string]int, len(branchNodes))
+				tags.byKind = make(map[string][]int, len(branchNodes))
 			}
 			if _, exists := tags.byKind[branch.kind]; !exists {
-				tags.byKind[branch.kind] = i
+				tags.byKind[branch.kind] = index[i : i+1]
 			}
 		}
 	}
@@ -2336,10 +2366,22 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 // every holder must see that rebuild. The methods tolerate a nil receiver
 // for hand-assembled nodes.
 type unionTags struct {
-	byName map[string]int // the tag you write, to branch index
-	byKind map[string]int // primitive branch kind to branch index; first wins
-	emit   []string       // the tag each branch emits under TagLogicalTypes
-	shape  unionShape     // what each branch decodes to in an any
+	byName map[string]int   // the tag you write, to branch index
+	byKind map[string][]int // primitive branch kind to its one branch; first wins
+	emit   []string         // the tag each branch emits under TagLogicalTypes
+	shape  unionShape       // what each branch decodes to in an any
+
+	// records has the branches that are records, where there are several and
+	// no CustomType encodes them; misfit asks them.
+	records []*serRecord
+
+	// byGo has the branches whose logical type or CustomType a Go type is for.
+	// byCarrier has
+	// the bytes and fixed branches for "bytes", and the string and enum
+	// branches for "string", where the union has a fixed or an enum. Both are
+	// in the order that prefer returns.
+	byGo      map[reflect.Type][]int
+	byCarrier map[string][]int
 }
 
 func (t *unionTags) branchByName(name string) (int, bool) {
@@ -2350,12 +2392,91 @@ func (t *unionTags) branchByName(name string) (int, bool) {
 	return i, ok
 }
 
+// logicalGoType returns the Go type that is for n's logical type alone: what a
+// value of it decodes to in an any. It is nil for a logical type whose value is
+// a plain string.
+func logicalGoType(n *schemaNode) reflect.Type {
+	if n == nil {
+		return nil
+	}
+	switch n.logical {
+	case "date", "timestamp-millis", "timestamp-micros", "timestamp-nanos",
+		"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos":
+		return timeType
+	case "time-millis", "time-micros":
+		return durationType
+	case "decimal", "big-decimal":
+		return bigRatType
+	case "duration":
+		return avroDurationType
+	case "uuid":
+		if n.kind == "fixed" {
+			return uuidBytesType
+		}
+	}
+	return nil
+}
+
+// customGoTypes returns the GoTypes of the CustomTypes that w has for n, behind
+// their pointers. It leaves out a type that the language declares, such as a
+// string, which is for the branch of its kind.
+func customGoTypes(n *schemaNode, w *customWiring) (types []reflect.Type) {
+	if n == nil || w == nil {
+		return nil
+	}
+	for _, ts := range [...][]reflect.Type{w.goTypes, w.encodeTypes} {
+		for _, t := range ts {
+			for t.Kind() == reflect.Pointer {
+				t = t.Elem()
+			}
+			if t.PkgPath() != "" && !slices.Contains(types, t) {
+				types = append(types, t)
+			}
+		}
+	}
+	return types
+}
+
+// prefer returns the branches that v's Go type is for, which the encoders try
+// before every other branch. A value of a logical type's own Go type is that
+// logical type, as in Java, fastavro, and hamba. Otherwise v's kind names a
+// primitive, or for bytes a fixed and for a string an enum's symbol.
+//
+// only reports that no other branch may take v: a time.Duration is no plain
+// number, since its int64 is nanoseconds, which no reader of a long knows.
+func (t *unionTags) prefer(v reflect.Value) (first, then []int, only bool) {
+	if t == nil {
+		return nil, nil, false
+	}
+	if t.byGo != nil {
+		p := v
+		for range maxIndirectDepth {
+			if k := p.Kind(); k != reflect.Pointer && k != reflect.Interface {
+				break
+			}
+			p = p.Elem()
+		}
+		if p.IsValid() {
+			first = t.byGo[p.Type()]
+			only = first != nil && p.Type() == durationType
+		}
+	}
+	if name := unionTypeNameForValue(v); name != "" && !only {
+		if then = t.byCarrier[name]; then == nil {
+			then = t.byKind[name]
+		}
+	}
+	return first, then, only
+}
+
 func (t *unionTags) branchByKind(kind string) (int, bool) {
 	if t == nil {
 		return 0, false
 	}
-	i, ok := t.byKind[kind]
-	return i, ok
+	if i := t.byKind[kind]; i != nil {
+		return i[0], true
+	}
+	return 0, false
 }
 
 // fillUnionTagTables builds a union's four tag tables: the two the decoder
@@ -2366,6 +2487,81 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // builds the union's shape, with the custom types of this parse's overlay.
 func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []string) {
 	tags.shape = newUnionShape(branches, custom)
+	tags.byGo, tags.byCarrier = nil, nil
+	isNull := func(n *schemaNode) bool { return n != nil && n.kind == "null" }
+	choice := len(branches) > 2 || len(branches) == 2 && !slices.ContainsFunc(branches, isNull)
+	// A CustomType's GoType is for the branch it matches. Where one claims a
+	// type that other branches are for as well, the order is the union's, since
+	// we cannot say which of them loses nothing.
+	var byCustom map[reflect.Type]bool
+	for _, n := range branches {
+		for _, t := range customGoTypes(n, custom[n]) {
+			if byCustom == nil {
+				byCustom = make(map[reflect.Type]bool)
+			}
+			byCustom[t] = true
+		}
+	}
+	for _, coarse := range []bool{false, true} {
+		for i, n := range branches {
+			if !choice || n == nil {
+				continue
+			}
+			types := customGoTypes(n, custom[n])
+			// A CustomType's Encode replaces a branch's built-in one.
+			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) && (custom[n] == nil || !custom[n].encodeSuppresses) {
+				types = append(types, t)
+			}
+			for _, t := range types {
+				// A time.Time is a timestamp before it is a date, and a
+				// time.Duration has micros before millis, so neither loses
+				// the rest of its value.
+				if last := !byCustom[t] && (n.logical == "date" || n.logical == "time-millis"); last != coarse {
+					continue
+				}
+				if tags.byGo == nil {
+					tags.byGo = make(map[reflect.Type][]int)
+				}
+				tags.byGo[t] = append(tags.byGo[t], i)
+			}
+		}
+	}
+	// Bytes are a plain bytes or fixed before they are the raw form of a
+	// logical one.
+	for _, c := range [...]struct{ kind, named string }{{"bytes", "fixed"}, {"string", "enum"}} {
+		if !choice || !slices.ContainsFunc(branches, func(n *schemaNode) bool { return n != nil && n.kind == c.named }) {
+			continue
+		}
+		var order []int
+		for _, logical := range []bool{false, true} {
+			for _, kind := range []string{c.kind, c.named} {
+				for i, n := range branches {
+					if n != nil && n.kind == kind && (n.logical != "") == logical {
+						order = append(order, i)
+					}
+				}
+			}
+		}
+		if tags.byCarrier == nil {
+			tags.byCarrier = make(map[string][]int, 2)
+		}
+		tags.byCarrier[c.kind] = order
+	}
+	tags.records = nil
+	var records int
+	for i, n := range branches {
+		if n == nil || n.serRecord == nil || custom[n] != nil && custom[n].encode != nil {
+			continue
+		}
+		if tags.records == nil {
+			tags.records = make([]*serRecord, len(branches))
+		}
+		tags.records[i] = n.serRecord
+		records++
+	}
+	if records < 2 {
+		tags.records = nil
+	}
 	deser.branchNames = append(deser.branchNames[:0], standard...)
 	deser.logicalNames = deser.logicalNames[:0]
 	for i, ln := range logical {
@@ -2504,7 +2700,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	}
 
 	if ser, isPrimitive := serPrimitive[o.Type]; isPrimitive {
-		return b.buildPrimitiveObject(o, ser, origLogical)
+		return b.buildPrimitiveObject(o, ser)
 	}
 
 	// A named-type reference wrapped in an object, {"type":"Node"} with no
@@ -2575,9 +2771,9 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	case "enum":
 		return b.buildEnum(o)
 	case "array":
-		return b.buildArray(parentName, o, canonObj)
+		return b.buildArray(parentName, o)
 	case "map":
-		return b.buildMap(parentName, o, canonObj)
+		return b.buildMap(parentName, o)
 	case "fixed":
 		return b.buildFixed(o)
 	}
@@ -2587,7 +2783,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 // buildPrimitiveObject builds a primitive written in object form,
 // {"type":"int",...}: the base ser/deser, or the logical-type pair where
 // the logical is valid for the kind and no CustomType suppresses it.
-func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string) error {
+func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 	// "bytes" is the only primitive underlying validateLogical permits for
 	// decimal; fixed is built on the named-type path. The gate matters
 	// because the CustomType resurrection above can restore a dropped
@@ -2609,11 +2805,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		} else {
 			b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
 		}
-		if b.hasMatchingCustomType(o.Type, o.Logical) {
-			b.deser = deserPrimitive[o.Type]
-		} else {
-			b.deser = (&deserBytesDecimal{scale: scale}).deser
-		}
+		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBytesDecimal{scale: scale}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
@@ -2634,11 +2826,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		} else {
 			b.ser = (&serBigDecimal{}).ser
 		}
-		if b.hasMatchingCustomType(o.Type, o.Logical) {
-			b.deser = deserPrimitive[o.Type]
-		} else {
-			b.deser = (&deserBigDecimal{}).deser
-		}
+		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBigDecimal{}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
 		nd := &schemaNode{
@@ -2664,10 +2852,8 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 	if logSer := logicalSers[o.Logical]; logSer != nil && logicalUnderlyingAcceptsObject(o) {
 		b.ser = logSer
 	}
-	if !b.hasMatchingCustomType(o.Type, o.Logical) && logicalUnderlyingAcceptsObject(o) {
-		if logDeser := logicalDesers[o.Logical]; logDeser != nil {
-			b.deser = logDeser
-		}
+	if logDeser := logicalDesers[o.Logical]; logDeser != nil && logicalUnderlyingAcceptsObject(o) {
+		b.deser = b.logicalDeser(o.Type, o.Logical, b.deser, logDeser)
 	}
 	b.canon = aschema{primitive: o.Type}
 	b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -2677,9 +2863,6 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn, origLogical string
 		rootLogical: o.rootLogical,
 		ser:         b.ser,
 		deser:       b.deser,
-	}
-	if o.Logical == "" && origLogical != "" {
-		nd.unknownLogical = origLogical
 	}
 	// o.Precision/o.Scale are not copied here: the node
 	// fields hold validated decimal parameters only (the bytes-decimal
@@ -2734,12 +2917,10 @@ func (b *builder) bindDefinitionName(o *aobject, parentName string, canonObj *ao
 	}
 	o.Namespace = nil      // canonical form omits namespace
 	canonObj.Name = o.Name // use fully-qualified name
-	if _, exists := b.named[o.Name]; exists {
-		if !(b.cachedNames[o.Name] && b.allowReRegister) {
-			return fmt.Errorf("duplicate named type %q", truncForError(o.Name))
-		}
-		// Inherited name re-registered by a custom (re-)parse, allowed so
-		// it gets fresh CustomType wiring.
+	// A custom (re-)parse can register an inherited name again, so that it gets
+	// fresh CustomType wiring.
+	if b.named[o.Name] != nil || b.cached[o.Name] != nil && !b.allowReRegister {
+		return fmt.Errorf("duplicate named type %q", truncForError(o.Name))
 	}
 	return nil
 }
@@ -2810,17 +2991,6 @@ func (b *builder) buildRecord(o *aobject) error {
 	b.registerNamed(o.Name, &namedType{node: nd})
 	b.node = nd
 
-	// We mark this record as under construction. A field default whose
-	// type subtree references this record must defer its default-encode
-	// to finalize: encodeDefault recurses into the referenced record's
-	// fields, and nd.fields holds only the fields declared so far. The set
-	// is shared through nest so a nested record sees it.
-	if b.building == nil {
-		b.building = make(map[*schemaNode]struct{})
-		b.sites = make(map[*schemaNode][]*schemaNode)
-	}
-	b.building[nd] = struct{}{}
-	defer delete(b.building, nd)
 	// An array inside this record can ask for the record's minimum while the
 	// record has only some of its fields. The record costs at least that
 	// array's one byte, which is what minBytes answers for a node on its path,
@@ -2855,9 +3025,10 @@ func (b *builder) buildRecord(o *aobject) error {
 		if err != nil {
 			return err
 		}
+		*of.Type = bf.canon // a copy, so that the schema does not keep bf
 		o.Fields[i] = afield{
 			Name:       of.Name,
-			Type:       &bf.canon,
+			Type:       of.Type,
 			hasDefault: len(of.Default) > 0,
 		}
 		meta := new(fieldMeta)
@@ -2890,55 +3061,21 @@ func (b *builder) buildRecord(o *aobject) error {
 				idx:        fieldIdx,
 				name:       fwdRefName,
 				parentName: o.Name, // fields build under the record's fullname
-				canon:      &bf.canon,
+				canon:      of.Type,
 				props:      fieldProps,
-			}
-			if len(of.Default) > 0 {
-				fix.defaultVal = unmarshalDefault(of.Default)
-				fix.hasDefault = true
 			}
 			b.fieldFixups = append(b.fieldFixups, fix)
 		}
 		if len(of.Default) > 0 {
-			if isFwdRef {
-				// Forward-ref: signal hasDefault so the dispatch
-				// knows a default exists. finalize() runs the full
-				// pipeline against the resolved schemaNode and
-				// overwrites defaultVal there.
-				drf.hasDefault = true
-				fn.hasDefault = true
-			} else if b.nodeAwaitsForwardRef(bf.node) {
-				// The field's outer type resolved, but a descendant
-				// encodeDefault traverses is not whole; see
-				// nodeAwaitsForwardRef. Defer the resolve+encode to
-				// finalize, after the fixups wire the descendants and every
-				// in-construction record completes. Signal hasDefault so
-				// dispatch knows a default exists; the deferred pass fills
-				// defaultVal/defaultBytes.
-				drf.hasDefault = true
-				fn.hasDefault = true
-				b.defaultFixups = append(b.defaultFixups, defaultFixup{
-					nd:         nd,
-					idx:        fieldIdx,
-					node:       bf.node,
-					defaultVal: unmarshalDefault(of.Default),
-				})
-			} else {
-				defaultVal := unmarshalDefault(of.Default)
-				defaultVal = coerceDefault(defaultVal, bf.node)
-				if err := applyResolvedDefault(
-					defaultVal, bf.node, of.Name,
-					&drf, &fn, &sr.fields[fieldIdx],
-				); err != nil {
-					return err
-				}
-			}
+			// The default can fill a nested record from fields that this parse
+			// has not read yet, so finalize resolves and encodes it.
+			fn.hasDefault = true
+			b.defaultFixups = append(b.defaultFixups, defaultFixup{nd, fieldIdx, unmarshalDefault(of.Default)})
 		} else if bf.canon.isNullableUnion() {
 			// Per the Avro spec, a union whose first branch is "null"
 			// implicitly defaults to null when no explicit default is given.
 			// fn.defaultVal stays nil: the JSON encoder treats a nil
 			// default as the null encoding.
-			drf.hasDefault = true
 			fn.hasDefault = true
 			sr.fields[fieldIdx].defaultBytes = []byte{0} // varint 0 = null branch
 			sr.fields[fieldIdx].defaultNest = 1          // the union
@@ -2974,7 +3111,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		fn := site.decodeJSON
 		*site = *nd
 		site.decodeJSON = fn
-		delete(b.building, site)
+		delete(b.minBytes.path, site)
 	}
 	delete(b.sites, nd)
 	return nil
@@ -3039,7 +3176,7 @@ func (b *builder) buildEnum(o *aobject) error {
 	return nil
 }
 
-func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) error {
+func (b *builder) buildArray(parentName string, o *aobject) error {
 	if o.Items == nil {
 		return errors.New("array is missing items schema")
 	}
@@ -3048,12 +3185,9 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	if err != nil {
 		return err
 	}
-	o.Items = &af.canon
-	// canonObj captured o.Items by value before this recursion ran, so we
-	// repoint it at the canonicalized child, as Java's SchemaNormalization
-	// does. Record fields stay correct via the o.Fields slice alias; only
-	// the Items/Values pointers need the sync.
-	canonObj.Items = &af.canon
+	// In place, since b.canon has the same Items, and a copy, so that the
+	// schema does not keep af.
+	*o.Items = af.canon
 	// One computation feeds every slot that needs the item minimum. The
 	// array readers, safe and unsafe, bound block counts with it, and the
 	// array writers, safe and unsafe, ask whether it is 0. Computing it
@@ -3099,6 +3233,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	da.itemMeta = inner
 	arrayNode := &schemaNode{
 		kind:        "array",
+		logical:     o.Logical,
 		rootLogical: o.rootLogical,
 		items:       af.node,
 		ser:         b.ser,
@@ -3126,7 +3261,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 			deserItem:   &da.deserItem,
 			setMinBytes: setMin,
 			nodeChild:   &arrayNode.items,
-			canon:       &af.canon,
+			canon:       o.Items,
 			name:        fwdRefName,
 			parentName:  parentName,
 			props:       itemProps,
@@ -3136,7 +3271,7 @@ func (b *builder) buildArray(parentName string, o *aobject, canonObj *aobject) e
 	return nil
 }
 
-func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) error {
+func (b *builder) buildMap(parentName string, o *aobject) error {
 	if o.Values == nil {
 		return errors.New("map is missing values schema")
 	}
@@ -3145,12 +3280,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	if err != nil {
 		return err
 	}
-	o.Values = &mf.canon
-	// See the array case above: canonObj.Values still points at the
-	// as-parsed values schema, so we repoint it at the canonicalized
-	// child. Otherwise the canonical form (and fingerprint) diverges for
-	// any map-of-wrapped-or-attribute-bearing-value schema.
-	canonObj.Values = &mf.canon
+	*o.Values = mf.canon // in place and a copy, as in buildArray
 	sm := &serMap{serItem: mf.ser}
 	// minEntryBytes = 1 (empty-key length varint) + values' minimum
 	// wire bytes. Matches deserArray.minItemBytes in spirit; bounds
@@ -3185,6 +3315,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 	b.meta = fieldMeta{avroType: "map"}
 	mapNode := &schemaNode{
 		kind:        "map",
+		logical:     o.Logical,
 		rootLogical: o.rootLogical,
 		values:      mf.node,
 		ser:         b.ser,
@@ -3197,7 +3328,7 @@ func (b *builder) buildMap(parentName string, o *aobject, canonObj *aobject) err
 			deserItem:   &dm.deserItem,
 			setMinBytes: func(n int) { dm.minEntryBytes = mapEntryMinBytes(n) },
 			nodeChild:   &mapNode.values,
-			canon:       &mf.canon,
+			canon:       o.Values,
 			name:        fwdRefName,
 			parentName:  parentName,
 			ctxLabel:    "map",
@@ -3223,7 +3354,6 @@ func (b *builder) buildFixed(o *aobject) error {
 	// built-in decoder. One gate for both would route a Decode-only
 	// CustomType onto raw serSize, which cannot accept *big.Rat.
 	hasEnc := b.hasMatchingCustomTypeWithEncode("fixed", o.Logical)
-	hasAny := b.hasMatchingCustomType("fixed", o.Logical)
 	switch o.Logical {
 	case "duration":
 		// serDuration always emits 12 bytes, and the CustomType
@@ -3239,13 +3369,10 @@ func (b *builder) buildFixed(o *aobject) error {
 		// size-12 fixed. Mirror the ser gate: a wrong-size duration (which
 		// validateLogical soft-drops and a CustomType can resurrect) keeps
 		// the raw deserFixed{size}, matching the plain fixed and the kind/
-		// size-checked JSON decode. hasAny suppresses for a matching custom;
-		// !logicalUnderlyingAccept covers a resurrection whose custom AvroType
-		// names a different kind (so it does not match for suppression).
-		if hasAny || !logicalUnderlyingAccept["duration"](o) {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = deserDuration
+		// size-checked JSON decode.
+		b.deser = (&deserFixed{size}).deser
+		if logicalUnderlyingAccept["duration"](o) {
+			b.deser = b.logicalDeser("fixed", o.Logical, b.deser, deserDuration)
 		}
 	case "decimal":
 		scale := 0
@@ -3257,11 +3384,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		} else {
 			b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
 		}
-		if hasAny {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = (&deserFixedDecimal{size: size, scale: scale}).deser
-		}
+		b.deser = b.logicalDeser("fixed", o.Logical, (&deserFixed{size}).deser, (&deserFixedDecimal{size: size, scale: scale}).deser)
 	case "uuid":
 		// serFixedUUIDReflect always emits 16 bytes, so it is only correct for
 		// a size-16 fixed. validateLogical soft-drops a uuid on a wrong
@@ -3276,12 +3399,10 @@ func (b *builder) buildFixed(o *aobject) error {
 			b.ser = serFixedUUIDReflect
 		}
 		// deserFixedUUIDReflect always reads 16 bytes; mirror the ser gate so a
-		// wrong-size resurrected uuid keeps the raw deserFixed{size} (see the
-		// duration case for the hasAny / !logicalUnderlyingAccept split).
-		if hasAny || !logicalUnderlyingAccept["uuid"](o) {
-			b.deser = (&deserFixed{size}).deser
-		} else {
-			b.deser = deserFixedUUIDReflect
+		// wrong-size resurrected uuid keeps the raw deserFixed{size}.
+		b.deser = (&deserFixed{size}).deser
+		if logicalUnderlyingAccept["uuid"](o) {
+			b.deser = b.logicalDeser("fixed", o.Logical, b.deser, deserFixedUUIDReflect)
 		}
 	default:
 		b.ser = (&serSize{size}).ser
@@ -3519,108 +3640,6 @@ func unmarshalDefault(raw json.RawMessage) any {
 	return dv
 }
 
-// nodeAwaitsForwardRef reports whether node has any child encodeDefault would
-// traverse that is not yet whole: a nil child, an unwired forward reference
-// whose dereference would panic, or a partial record still in b.building,
-// whose fields slice holds only the fields declared so far. True means the
-// caller defers the default pipeline to finalize. A seen set makes the walk
-// cycle-safe.
-func (b *builder) nodeAwaitsForwardRef(node *schemaNode) bool {
-	return nodeAwaitsForwardRefSeen(node, b.building, map[*schemaNode]struct{}{})
-}
-
-func nodeAwaitsForwardRefSeen(node *schemaNode, building, seen map[*schemaNode]struct{}) bool {
-	if node == nil {
-		return true
-	}
-	if _, ok := seen[node]; ok {
-		return false
-	}
-	seen[node] = struct{}{}
-	switch node.kind {
-	case "array":
-		return nodeAwaitsForwardRefSeen(node.items, building, seen)
-	case "map":
-		return nodeAwaitsForwardRefSeen(node.values, building, seen)
-	case "record", "error":
-		if _, ok := building[node]; ok {
-			return true
-		}
-		for i := range node.fields {
-			if nodeAwaitsForwardRefSeen(node.fields[i].node, building, seen) {
-				return true
-			}
-		}
-	case "union":
-		for _, b := range node.branches {
-			if nodeAwaitsForwardRefSeen(b, building, seen) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// resolveFieldDefaultValue runs the validate and convertDefaultBytes half of
-// the default pipeline against a coerced default value and its resolved
-// node, recording the converted default on the field metadata. It does not
-// encode the binary defaultBytes; encodeFieldDefaultBytes must run only after
-// every field's default value is recorded, since encodeDefault fills absent
-// nested record fields from their defaultVal. convertDefaultBytes maps
-// bytes/fixed string defaults to []byte so the JSON encoder's logical arms
-// cannot misinterpret the string.
-func resolveFieldDefaultValue(defaultVal any, node *schemaNode, fieldName string,
-	drf *deserRecordField, fn *fieldNode,
-) (any, error) {
-	if err := validateDefault(defaultVal, node); err != nil {
-		return nil, fmt.Errorf("record field %q: invalid default: %v", truncForError(fieldName), err)
-	}
-	defaultVal = convertDefaultBytes(defaultVal, node)
-	drf.defaultVal = defaultVal
-	drf.hasDefault = true
-	fn.defaultVal = defaultVal
-	fn.hasDefault = true
-	return defaultVal, nil
-}
-
-// encodeFieldDefaultBytes encodes the (already-resolved) default value into
-// the field's pre-encoded binary defaultBytes. Split from
-// resolveFieldDefaultValue so deferred defaults can resolve every field's
-// value first (encodeDefault reads sibling/nested f.defaultVal for absent
-// fields).
-func encodeFieldDefaultBytes(defaultVal any, node *schemaNode, fieldName string, srf *serRecordField) error {
-	defaultBytes, nest, deferred, err := encodeDefaultCharged(defaultVal, node)
-	if err != nil {
-		return fmt.Errorf("record field %q: encoding default: %v", truncForError(fieldName), err)
-	}
-	srf.defaultBytes = defaultBytes
-	srf.defaultNest = nest
-	srf.hasDefault = true
-	// Recorded, not returned: a default that cannot be *written* must not stop
-	// the schema parsing, because a reader that drops this field never writes
-	// it and reads such data correctly today. The encode-side consumers of
-	// defaultBytes report this at the moment the default would reach the wire.
-	// The verdict comes from inside the walk, where each leaf asked the same
-	// predicate its serializer asks; asking here instead would answer for the
-	// field's kind and miss every cap nested inside a container.
-	srf.defaultErr = deferred
-	return nil
-}
-
-// applyResolvedDefault runs the full validate, convert and encode pipeline
-// for a coerced default value against its resolved node. The build-time path
-// uses it for fields with no pending forward reference; the rest defer to
-// finalize through the split pair above.
-func applyResolvedDefault(defaultVal any, node *schemaNode, fieldName string,
-	drf *deserRecordField, fn *fieldNode, srf *serRecordField,
-) error {
-	converted, err := resolveFieldDefaultValue(defaultVal, node, fieldName, drf, fn)
-	if err != nil {
-		return err
-	}
-	return encodeFieldDefaultBytes(converted, node, fieldName, srf)
-}
-
 // unmarshalAnyPreservePrecision parses raw JSON into the same shape as
 // encoding/json's any decode, except integer-valued numbers become int64
 // rather than float64, and integers past int64 stay json.Number. The
@@ -3708,7 +3727,9 @@ func normalizeJSONNumber(n json.Number) any {
 	// Fractional or exponent syntax: parse with arbitrary precision and check
 	// whether the value is an exact integer, so "1.5e1" is int64(15) here as
 	// on the wire.
-	if r, ok, err := boundedRatFromString(s); err == nil && ok && r.IsInt() {
+	if int64ExponentErr(s) != nil {
+		// Too large for int64, or a fraction.
+	} else if r, ok, err := boundedRatFromString(s); err == nil && ok && r.IsInt() {
 		// Negative zero in float syntax ("-0.0", "-0e5") is the one exact
 		// integer whose IEEE sign the int64 collapse would erase (a big.Rat
 		// has no signed zero). The wire encoder parses it via ParseFloat and
@@ -3824,15 +3845,15 @@ func parseFloatAcceptOverflow(s string, bitSize int) (float64, error) {
 // literal fits in ~320 chars, so this leaves comfortable headroom.
 const maxParseFloatLen = 1024
 
-// defaultAsFloat extracts a numeric default for a float or double field. It
-// accepts json.Number, float64, int64 and int32 but not a string: the spec
-// requires a JSON number, and Java's text-to-double carveout for outer
-// float/double fields is applied upstream in coerceDefault. Integers past
-// the mantissa IEEE-round, as in Java and fastavro.
-func defaultAsFloat(val any) (float64, error) {
+// defaultAsFloat extracts a numeric default for a float or double field, of
+// bitSize 32 or 64. It accepts json.Number, float64, int64 and int32 but not a
+// string: the spec requires a JSON number, and Java's text-to-double carveout
+// for outer float/double fields is applied upstream in resolveDefault.
+// Integers past the mantissa IEEE-round, as in Java and fastavro.
+func defaultAsFloat(val any, bitSize int) (float64, error) {
 	switch v := val.(type) {
 	case json.Number:
-		return parseJSONNumberAsFloat(v.String(), 64)
+		return parseJSONNumberAsFloat(v.String(), bitSize)
 	case float64:
 		return v, nil
 	case int64:
@@ -3845,165 +3866,6 @@ func defaultAsFloat(val any) (float64, error) {
 		return float64(v), nil
 	}
 	return 0, fmt.Errorf("expected number, got %T", val)
-}
-
-// firstUnionBranchAcceptingDefault returns the first union branch whose
-// validateDefault accepts val, or nil. coerceDefault and walkDefault share it
-// so both implement the "first matching branch" rule the same way. A string
-// default matches only branches whose permitted JSON type is string (string,
-// bytes, enum, fixed); Java's text-to-double coercion fires only for an
-// outer float/double field, never a union branch.
-func firstUnionBranchAcceptingDefault(val any, node *schemaNode) *schemaNode {
-	for _, branch := range node.branches {
-		// validateDefault coerces in place, so we validate a copy: a failed
-		// branch's partial coercion must not leak into the next branch's
-		// check, or acceptance becomes order-dependent. The caller re-coerces
-		// the original val against the returned branch.
-		if validateDefault(deepCopyTree(val), branch) == nil {
-			return branch
-		}
-	}
-	return nil
-}
-
-// coerceDefault converts a string default to float64 when the field type is
-// literally float or double, an interop carveout for legacy Java-generated
-// schemas modeled on Java's parseField; avro-rs and goavro do not implement
-// it. A direct scalar float/double union branch does not coerce, so
-// ["double"] default "5" rejects and ["double","string"] picks string, as
-// Java does. A float/double field nested in a container does coerce, which
-// is leniency beyond Java; the metadata selector applies the same coercion,
-// so Root().Default reports the branch the wire fills. Walks the resolved
-// node tree so name-referenced nested fields coerce too.
-func coerceDefault(val any, node *schemaNode) any {
-	if node == nil {
-		return val
-	}
-	if node.kind == "union" {
-		// First validateDefault-accepting branch wins; recurse so the coerced
-		// value matches that branch's natural Go type. No numeric branch
-		// accepts a string (defaultAsFloat has no string arm), so a string
-		// default picks string/bytes/enum/fixed or nothing, and parse then
-		// fails via validateDefault.
-		if branch := firstUnionBranchAcceptingDefault(val, node); branch != nil {
-			return coerceDefault(val, branch)
-		}
-		return val
-	}
-	if node.kind != "float" && node.kind != "double" {
-		return val
-	}
-	s, ok := val.(string)
-	if !ok {
-		return val
-	}
-	// parseFloatAcceptOverflow directly, not defaultAsFloat: that one is the
-	// strict validator union branches and the encode arms share, and this
-	// leniency is scoped to this call site alone. On a parse failure keep the
-	// original string so validateDefault produces the canonical error.
-	if f, err := parseFloatAcceptOverflow(s, 64); err == nil {
-		return f
-	}
-	return val
-}
-
-// walkDefault drives the (val, node) recursion shared by the default-tree
-// walkers. visit is called once per non-union node and may mutate val; at a
-// union, walkDefault picks the first validateDefault-accepting branch and
-// recurses into it, returning the "does not match any union branch" error
-// when none accepts. Container arms wrap nested errors with the field, index
-// or key so every walker reports the same path. visit must be idempotent,
-// since the union arm re-invokes it at every node of the matched branch.
-// A nil node returns immediately, so forward-ref-deferred validation is a
-// no-op.
-func walkDefault(val any, node *schemaNode, visit func(any, *schemaNode) (any, error)) (any, error) {
-	if node == nil {
-		return val, nil
-	}
-	if node.kind == "union" {
-		// Per Avro 1.12 a default may match any branch, not only the first
-		// (AVRO-3649). The matcher is validateDefault, shared with
-		// coerceDefault. A structural-only check like "is val a string?"
-		// would pick a fixed:N branch for a string whose rune count does not
-		// fit, mutate it into a length-N []byte no branch can encode, and
-		// fail at encodeDefault on a schema validateDefault accepted.
-		// Re-running validateDefault here is safe: it is idempotent.
-		if branch := firstUnionBranchAcceptingDefault(val, node); branch != nil {
-			return walkDefault(val, branch, visit)
-		}
-		return val, fmt.Errorf("default does not match any union branch: %T(%s)", val, truncValueForError(val))
-	}
-	val, err := visit(val, node)
-	if err != nil {
-		return val, err
-	}
-	switch node.kind {
-	case "record":
-		if m, ok := val.(map[string]any); ok {
-			for _, f := range node.fields {
-				fv, exists := m[f.name]
-				if !exists {
-					continue
-				}
-				fv2, err := walkDefault(fv, f.node, visit)
-				if err != nil {
-					return val, fmt.Errorf("field %q: %w", truncForError(f.name), err)
-				}
-				m[f.name] = fv2
-			}
-		}
-	case "array":
-		if arr, ok := val.([]any); ok && node.items != nil {
-			for i, item := range arr {
-				item2, err := walkDefault(item, node.items, visit)
-				if err != nil {
-					return val, fmt.Errorf("array element %d: %w", i, err)
-				}
-				arr[i] = item2
-			}
-		}
-	case "map":
-		if m, ok := val.(map[string]any); ok && node.values != nil {
-			// We report the bad key that sorts first, so the error is the
-			// same on every run without sorting a map that has no bad key.
-			var badKey string
-			var badErr error
-			for k, v := range m {
-				v2, err := walkDefault(v, node.values, visit)
-				if err != nil {
-					if badErr == nil || k < badKey {
-						badKey, badErr = k, err
-					}
-					continue
-				}
-				m[k] = v2
-			}
-			if badErr != nil {
-				return val, fmt.Errorf("map key %q: %w", truncForError(badKey), badErr)
-			}
-		}
-	}
-	return val, nil
-}
-
-// convertDefaultBytes walks a validated default and converts string defaults
-// to []byte for bytes/fixed nodes, so the JSON encoder's logical-type arms
-// cannot misinterpret the codepoint string and both encode paths agree. For
-// a forward-ref field validation is deferred, so the conversion is
-// best-effort and the union-no-match error is discarded.
-func convertDefaultBytes(val any, node *schemaNode) any {
-	out, _ := walkDefault(val, node, func(val any, node *schemaNode) (any, error) {
-		if node.kind != "bytes" && node.kind != "fixed" {
-			return val, nil
-		}
-		if str, ok := val.(string); ok {
-			if b, err := avroJSONBytesToBytes(str); err == nil {
-				return b, nil
-			}
-		}
-		return val, nil
-	})
-	return out
 }
 
 // validateAvroByteString reports an error when s contains a code point
@@ -4019,22 +3881,13 @@ func validateAvroByteString(s, fieldType string) error {
 	return nil
 }
 
-// validateDefault checks a parsed JSON default against the schema, driving
-// walkDefault with the validateLeaf visit. It coerces record, array and map
-// structures in place. A nil node returns nil; forward refs defer to
-// finalize.
-func validateDefault(val any, node *schemaNode) error {
-	_, err := walkDefault(val, node, validateLeaf)
-	return err
-}
-
 // defaultObjectShape asserts val is a non-null JSON object for an Avro record
 // or map default, returning the canonical "expected object for <kind> default"
-// error. Shared by the parse-time validator (validateLeaf) and the wire
-// encoder (encodeDefault, resolve.go), two cross-path sites for one shape
+// error. Shared by the parse-time validator (resolveDefault) and the wire
+// encoder (encodeDefaultDepth, resolve.go), two cross-path sites for one shape
 // rule, so the error you see cannot drift between them. Only the shape
 // assertion is shared; each caller keeps its own post-assertion work
-// (validateLeaf coerces fields in place, encodeDefault emits wire bytes).
+// (resolveDefault resolves the fields, encodeDefaultDepth emits wire bytes).
 func defaultObjectShape(val any, kind string) (map[string]any, error) {
 	if val == nil {
 		return nil, fmt.Errorf("expected object for %s default, got null", kind)
@@ -4058,106 +3911,240 @@ func defaultArrayShape(val any) ([]any, error) {
 	return arr, nil
 }
 
-// validateLeaf is the per-node visit for validateDefault: primitive
-// kind validation, plus container-shape checks + per-field coercion
-// (walkDefault handles the actual recursion).
-func validateLeaf(val any, node *schemaNode) (any, error) {
+// unionDefault is the value of a default where its schema has a union, with the
+// index of the branch that takes it. A null is nil instead, which only a null
+// branch takes.
+type unionDefault struct {
+	branch int
+	val    any
+}
+
+// pickedBranch returns the branch that resolveDefault chose for val, the value
+// of a default where its schema has union, and the value in that branch.
+func pickedBranch(val any, union *schemaNode) (int, any, error) {
+	if u, ok := val.(unionDefault); ok {
+		return u.branch, u.val, nil
+	}
+	if i := slices.IndexFunc(union.branches, func(b *schemaNode) bool { return b.kind == "null" }); i >= 0 && val == nil {
+		return i, nil, nil
+	}
+	return 0, nil, fmt.Errorf("union default does not match any branch: %T(%s)", val, truncValueForError(val))
+}
+
+// resolveDefault checks a parsed JSON default against node, and returns the
+// copy that every reader of a default takes: a []byte for a bytes or fixed, a
+// float64 for a string that a float or double takes, and a unionDefault for a
+// union.
+//
+// Per Avro 1.12 a default may match any branch of a union, not only the first
+// (AVRO-3649), and the first that accepts it wins. We choose here and nowhere
+// else, so the wire, the JSON, and Root all have the same branch.
+func (r *defaultResolver) resolveDefault(val any, node *schemaNode) (any, error) {
+	val, err := r.resolve(val, node, false)
+	if r.steps > maxDefaultWork {
+		return nil, errDefaultSteps // whatever a union made of it
+	}
+	return val, err
+}
+
+// defaultResolver resolves the defaults of one parse. unions counts the unions
+// around the walk. Inside two, each branch of the outer one walks the same
+// values again, so done keeps what an array or object there gave for a schema.
+//
+// steps counts each schema that a value is tried against, and each field of a
+// record that is. Each item of an array meets every branch of a union, or every
+// field of a record, so a MiB of schema can need billions.
+type defaultResolver struct {
+	unions int
+	done   map[defaultSite]resolvedDefault
+	steps  int
+}
+
+type defaultSite struct {
+	val  uintptr // of an array or object
+	len  int
+	node *schemaNode
+}
+
+type resolvedDefault struct {
+	val any
+	err error
+}
+
+// errDefaultBranch is the error of a branch that does not take the default,
+// which nothing reports.
+var errDefaultBranch = errors.New("default does not match the branch")
+
+func (r *defaultResolver) errorf(format string, args ...any) error {
+	if r.unions > 0 {
+		return errDefaultBranch
+	}
+	return fmt.Errorf(format, args...)
+}
+
+// resolve resolves val at node. inUnion reports whether node is a branch of a
+// union, where a string is never a number.
+func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any, error) {
+	if r.steps++; r.steps > maxDefaultWork {
+		return nil, errDefaultSteps
+	}
 	switch node.kind {
 	case "null":
 		if val != nil {
-			return val, fmt.Errorf("expected null, got %T", val)
+			return nil, r.errorf("expected null, got %T", val)
 		}
 	case "boolean":
 		if _, ok := val.(bool); !ok {
-			return val, fmt.Errorf("expected boolean, got %T", val)
+			return nil, r.errorf("expected boolean, got %T", val)
 		}
 	case "int":
 		if _, err := defaultAsInt32(val); err != nil {
-			return val, fmt.Errorf("int default: %w", err)
+			return nil, r.errorf("int default: %w", err)
 		}
 	case "long":
 		if _, err := defaultAsInt64(val); err != nil {
-			return val, fmt.Errorf("long default: %w", err)
+			return nil, r.errorf("long default: %w", err)
 		}
 	case "float", "double":
-		if _, err := defaultAsFloat(val); err != nil {
-			return val, fmt.Errorf("%s default: %w", node.kind, err)
+		// Schemas that old Java versions wrote can have a string here, as
+		// Java's parseField takes one. As in Java, a string that is a direct
+		// branch of a union is not a number.
+		if s, ok := val.(string); ok && !inUnion {
+			if f, err := parseFloatAcceptOverflow(s, 64); err == nil {
+				return f, nil
+			}
+		}
+		if _, err := defaultAsFloat(val, 64); err != nil {
+			return nil, r.errorf("%s default: %w", node.kind, err)
 		}
 	case "string":
 		if _, ok := val.(string); !ok {
-			return val, fmt.Errorf("expected string, got %T", val)
+			return nil, r.errorf("expected string, got %T", val)
 		}
-	case "bytes":
+	case "bytes", "fixed":
 		s, ok := val.(string)
 		if !ok {
-			return val, fmt.Errorf("expected string for bytes, got %T", val)
+			return nil, r.errorf("expected string for %s default, got %T", node.kind, val)
 		}
-		return val, validateAvroByteString(s, "bytes")
+		if err := validateAvroByteString(s, node.kind); err != nil {
+			return nil, err
+		}
+		b, err := avroJSONBytesToBytes(s)
+		if err != nil {
+			return nil, err
+		}
+		if node.kind == "fixed" && len(b) != node.size {
+			return nil, r.errorf("fixed default length %d does not match size %d", len(b), node.size)
+		}
+		return b, nil
 	case "enum":
 		sym, ok := val.(string)
 		if !ok {
-			return val, fmt.Errorf("expected string for enum default, got %T", val)
+			return nil, r.errorf("expected string for enum default, got %T", val)
 		}
 		// A non-nil enum node always carries its final symbols, so an empty
 		// enum rejects every default. Java and fastavro both accept a
 		// non-member field default; we fail at parse because it can never
 		// encode, and so a union-default selection can skip to a later
 		// branch.
-		if !slices.Contains(node.symbols, sym) {
-			return val, fmt.Errorf("enum default %q is not a member of symbols", truncForError(sym))
+		if _, ok := node.symbolIndex(sym); !ok {
+			return nil, r.errorf("enum default %q is not a member of symbols", truncForError(sym))
 		}
-	case "fixed":
-		s, ok := val.(string)
-		if !ok {
-			return val, fmt.Errorf("expected string for fixed default, got %T", val)
+	case "union":
+		return r.union(val, node)
+	case "record", "array", "map":
+		// Most branches of a wide union end here, so they build no error.
+		_, array := val.([]any)
+		_, object := val.(map[string]any)
+		if r.unions > 0 && (node.kind == "array" && !array || node.kind != "array" && !object) {
+			return nil, errDefaultBranch
 		}
-		if err := validateAvroByteString(s, "fixed"); err != nil {
-			return val, err
-		}
-		if len([]rune(s)) != node.size {
-			return val, fmt.Errorf("fixed default length %d does not match size %d", len([]rune(s)), node.size)
-		}
-	case "record":
-		// null is not a record (Java/fastavro/hamba all reject). Without
-		// this, ["Record","null"] with default null would match the
-		// Record branch, synthesizing an empty map and relying on
-		// per-field defaults, instead of falling through to null.
-		// encodeDefault would then emit Record(field-defaults) wire
-		// bytes where null was intended.
-		m, err := defaultObjectShape(val, "record")
-		if err != nil {
-			return val, err
-		}
-		// Required-field presence check before coercion: a missing
-		// no-default field is an error regardless of per-field types.
-		for _, f := range node.fields {
-			if _, exists := m[f.name]; !exists && !f.hasDefault {
-				return val, fmt.Errorf("record default missing field %q with no default", truncForError(f.name))
+		var at defaultSite
+		if v := reflect.ValueOf(val); r.unions > 1 && (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) {
+			at = defaultSite{v.Pointer(), v.Len(), node}
+			if d, ok := r.done[at]; ok {
+				return d.val, d.err
 			}
 		}
-		// Coerce each present field in-place; walkDefault then recurses
-		// to validate the coerced value at each child node.
-		for _, f := range node.fields {
-			if fv, exists := m[f.name]; exists {
-				m[f.name] = coerceDefault(fv, f.node)
+		out, err := r.container(val, node)
+		if at.node != nil {
+			if r.done == nil {
+				r.done = make(map[defaultSite]resolvedDefault)
 			}
+			r.done[at] = resolvedDefault{out, err}
 		}
-	case "array":
-		arr, err := defaultArrayShape(val)
-		if err != nil {
-			return val, err
-		}
-		for i, item := range arr {
-			arr[i] = coerceDefault(item, node.items)
-		}
-	case "map":
-		m, err := defaultObjectShape(val, "map")
-		if err != nil {
-			return val, err
-		}
-		for k, v := range m {
-			m[k] = coerceDefault(v, node.values)
-		}
+		return out, err
 	}
 	return val, nil
+}
+
+func (r *defaultResolver) union(val any, node *schemaNode) (any, error) {
+	r.unions++
+	defer func() { r.unions-- }()
+	for i, b := range node.branches {
+		switch v, err := r.resolve(val, b, true); {
+		case err != nil:
+		case v == nil:
+			return nil, nil
+		default:
+			return unionDefault{i, v}, nil
+		}
+	}
+	if r.unions > 1 {
+		return nil, errDefaultBranch
+	}
+	return nil, fmt.Errorf("default does not match any union branch: %T(%s)", val, truncValueForError(val))
+}
+
+func (r *defaultResolver) container(val any, node *schemaNode) (any, error) {
+	if node.kind == "array" {
+		arr, err := defaultArrayShape(val)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, len(arr))
+		for i, item := range arr {
+			if out[i], err = r.resolve(item, node.items, false); err != nil {
+				return nil, r.errorf("array element %d: %w", i, err)
+			}
+		}
+		return out, nil
+	}
+	// A null is not an object: ["R","null"] with a null default is the null
+	// branch, not an R of its fields' defaults.
+	m, err := defaultObjectShape(val, node.kind)
+	if err != nil {
+		return nil, err
+	}
+	if node.kind == "map" {
+		// We report the bad key that sorts first, so the error is the
+		// same on every run without sorting a map that has no bad key.
+		var badKey string
+		var badErr error
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if out[k], err = r.resolve(v, node.values, false); err != nil && (badErr == nil || k < badKey) {
+				badKey, badErr = k, err
+			}
+		}
+		if badErr != nil {
+			return nil, r.errorf("map key %q: %w", truncForError(badKey), badErr)
+		}
+		return out, nil
+	}
+	r.steps += len(node.fields)
+	for _, f := range node.fields {
+		if _, exists := m[f.name]; !exists && !f.hasDefault {
+			return nil, r.errorf("record default missing field %q with no default", truncForError(f.name))
+		}
+	}
+	out := maps.Clone(m)
+	for _, f := range node.fields {
+		if fv, exists := m[f.name]; exists {
+			if out[f.name], err = r.resolve(fv, f.node, false); err != nil {
+				return nil, r.errorf("field %q: %w", truncForError(f.name), err)
+			}
+		}
+	}
+	return out, nil
 }

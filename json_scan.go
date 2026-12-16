@@ -523,21 +523,16 @@ func scanAvroJSONBytes(raw []byte) ([]byte, error) {
 	}
 	var buf []byte
 	err := walkJSONEscapes(raw, func(r rune) error {
+		if r > 255 {
+			return fmt.Errorf("avro json: \\u%04X exceeds byte range in bytes field", r)
+		}
 		buf = append(buf, byte(r))
-		return checkJSONByte(r)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
 	return buf, nil
-}
-
-// checkJSONByte checks a code point of the JSON string for bytes or a fixed.
-func checkJSONByte(r rune) error {
-	if r > 255 {
-		return fmt.Errorf("avro json: \\u%04X exceeds byte range in bytes field", r)
-	}
-	return nil
 }
 
 func parseHex4(b []byte) (rune, error) {
