@@ -19082,15 +19082,15 @@ func oraclePython() string {
 	return "python3"
 }
 
-// startOracle launches the fastavro oracle subprocess, or skips the test when
-// python / fastavro is unavailable.
+// startOracle launches the fastavro oracle subprocess. Without fastavro it
+// skips the test, or fails it when AVRO_FASTAVRO_PYTHON asks for the oracle.
 func startOracle(t *testing.T) *oracle {
 	py := oraclePython()
-	if _, err := exec.LookPath(py); err != nil {
-		t.Skipf("python interpreter %q not found; set AVRO_FASTAVRO_PYTHON (skip differential)", py)
-	}
 	if err := exec.Command(py, "-c", "import fastavro").Run(); err != nil {
-		t.Skipf("fastavro not importable via %q (%v); `pip install fastavro` to enable the differential", py, err)
+		if os.Getenv("AVRO_FASTAVRO_PYTHON") != "" {
+			t.Fatalf("AVRO_FASTAVRO_PYTHON is %q, which cannot import fastavro: %v", py, err)
+		}
+		t.Skipf("fastavro not importable via %q (%v); `pip install fastavro`, or set AVRO_FASTAVRO_PYTHON, to enable the differential", py, err)
 	}
 	cmd := exec.Command(py, "testdata/oracle/fastavro_oracle.py")
 	in, err := cmd.StdinPipe()

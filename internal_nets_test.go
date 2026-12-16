@@ -6395,6 +6395,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		{42, `"\u0001\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0003\u0000\u0000\u0000"`},
 		{43, `-5`}, {44, `100000000000`}, {45, `1700000000000000`}, {46, `-1`},
 		{47, `0`}, {48, `1700000000000000`}, {49, `9223372036854775807`},
+		{89, `NaN`},
 		{50, `null`}, {50, `{"array":[1,2]}`}, {50, `{"x":4}`}, {50, `{"UR":{"x":1}}`}, {50, `[3]`},
 	}
 	for _, s := range seeds {
@@ -6434,7 +6435,9 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 				t.Fatalf("Decode of Encode is not what DecodeJSON returned:\n  v1: %#v\n  v3: %#v\n  input: %s", v1, v3, input)
 			}
 		}
-		encoded1, err := s.EncodeJSON(v1)
+		// Tagged, since a bare union can read back as another branch: a double
+		// NaN is the string "NaN", which an earlier string branch takes.
+		encoded1, err := s.EncodeJSON(v1, TaggedUnions())
 		if err != nil {
 			return
 		}
@@ -6442,7 +6445,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 		if err := s.DecodeJSON(encoded1, &v2); err != nil {
 			t.Fatalf("re-decode of canonical encoded failed: %v\n  input: %s\n  encoded: %s", err, input, encoded1)
 		}
-		encoded2, err := s.EncodeJSON(v2)
+		encoded2, err := s.EncodeJSON(v2, TaggedUnions())
 		if err != nil {
 			t.Fatalf("re-encode of canonical value failed: %v", err)
 		}
