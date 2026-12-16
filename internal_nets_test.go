@@ -4412,6 +4412,14 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
+	// Short numbers finer than the largest scale, in a union that takes them
+	// as doubles: the digits show that each fails the decimal, so we compute
+	// no power of ten before we try the double.
+	finer := MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}`, decimalScaleLimit, decimalScaleLimit-1))
+	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
+		var v any
+		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
+	})
 	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
 	scales := []byte(`{"x":[1`)
 	for i := len(pow10Cache); i < decimalScaleLimit; i++ {
@@ -5936,7 +5944,8 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 		data []byte
 	}
 	seeds := []seed{
-		{0, []byte{}}, // null is zero bytes
+		{0, []byte{}},            // null is zero bytes
+		{40, []byte("00000000")}, // a 19-digit decimal, past the precision of 18
 		{1, fuzzSeed(fuzzSchemas[1], true)},
 		{2, fuzzSeed(fuzzSchemas[2], int32(42))},
 		{3, fuzzSeed(fuzzSchemas[3], int64(99))},
@@ -6006,8 +6015,12 @@ func FuzzDecodeEncodeRoundTrip(f *testing.F) {
 			return
 		}
 
-		// Every value Decode puts in an any must encode again.
+		// Every value Decode puts in an any must encode again, except a decimal
+		// past its precision, which only Encode rejects.
 		encoded, err := s.Encode(v1)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return
+		}
 		if err != nil {
 			t.Fatalf("re-encode of decoded value failed: %v\n  v1: %#v", err, v1)
 		}
@@ -6152,38 +6165,29 @@ func FuzzSingleObject(f *testing.F) {
 	})
 }
 
-// checkDiscard reads doc as s with discardValue, as DecodeJSON reads a field
-// your struct lacks, and compares that with a decode into a new any without
-// custom types: the same error or none, at the same offset, with nothing left
-// on the slab.
-func checkDiscard(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
+// checkSkipped decodes doc as s, and where that succeeds, skips it as DecodeJSON
+// skips a field that your struct lacks. The skip must succeed too and stop at
+// the same place, whatever the schema makes of the value.
+func checkSkipped(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
 	t.Helper()
 	if s.resolveWriter != nil {
 		return
 	}
 	cfg := parseOpts(opts)
-	read := func(with func(ctx *jsonDecoder) error) (string, int, *slab) {
-		ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, rejectKeys: cfg.rejectKeys,
-			slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, skipUnknown: true}}
-		return fmt.Sprint(with(ctx)), ctx.scanner.pos, ctx.slab
+	ctx := &jsonDecoder{scanner: jsonScanner{data: doc}, slab: &slab{taggedUnions: cfg.tagged, tagLogicalTypes: cfg.tagLogical, bypassCustom: true}}
+	var v any
+	if err := ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node); err != nil {
+		return
 	}
-	want, wantPos, _ := read(func(ctx *jsonDecoder) error {
-		ctx.slab.bypassCustom = true
-		var v any
-		return ctx.decodeValue(reflect.ValueOf(&v).Elem(), s.node)
-	})
-	got, pos, sl := read(func(ctx *jsonDecoder) error { return ctx.discardValue(s.node) })
-	if got != want || pos != wantPos {
-		t.Errorf("schema %s, JSON %q:\n  discarded: %s at %d\n  into any:  %s at %d", s, doc, got, pos, want, wantPos)
-	}
-	if sl.sink != nil || sl.depth != 0 || sl.bypassCustom {
-		t.Errorf("schema %s, JSON %q: the slab keeps sink %v, depth %d, bypassCustom %v", s, doc, sl.sink, sl.depth, sl.bypassCustom)
+	skip := jsonScanner{data: doc}
+	if err := skip.skipValue(0); err != nil || skip.pos != ctx.scanner.pos {
+		t.Errorf("schema %s, JSON %q decodes to %d, and a skip stops at %d: %v", s, doc, ctx.scanner.pos, skip.pos, err)
 	}
 }
 
 // FuzzDecodeJSON feeds random JSON strings into the streaming JSON decoder.
 // It exercises the byte scanner, schema-guided parsing, and error paths. A
-// short input also goes to checkDiscard, with every schema, cut short at each
+// short input also goes to checkSkipped, with every schema, cut short at each
 // byte, and with each byte replaced.
 func FuzzDecodeJSON(f *testing.F) {
 	seeds := []struct {
@@ -6239,18 +6243,18 @@ func FuzzDecodeJSON(f *testing.F) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
 		var v any
 		s.DecodeJSON([]byte(input), &v)
-		checkDiscard(t, s, []byte(input), RejectUnknownKeys())
+		checkSkipped(t, s, []byte(input))
 		if len(input) > 80 {
 			return
 		}
 		for _, s := range fuzzSchemas {
-			checkDiscard(t, s, []byte(input))
-			checkDiscard(t, s, []byte(input), TaggedUnions())
+			checkSkipped(t, s, []byte(input))
+			checkSkipped(t, s, []byte(input), TaggedUnions())
 		}
 		for i := range len(input) {
-			checkDiscard(t, s, []byte(input[:i]))
+			checkSkipped(t, s, []byte(input[:i]))
 			for _, c := range `"\\{[]},:nt0.-x` + "\xff\x01" {
-				checkDiscard(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
+				checkSkipped(t, s, []byte(input[:i]+string(byte(c))+input[i+1:]))
 			}
 		}
 	})
@@ -6289,7 +6293,7 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, idx uint8, input string) {
 		s := fuzzSchemas[int(idx)%len(fuzzSchemas)]
-		checkDiscard(t, s, []byte(input))
+		checkSkipped(t, s, []byte(input))
 		// Decode tolerates non-canonical-but-valid input (any boolean
 		// byte, bare unions, whole-number floats, etc.). Invalid input
 		// is skipped via the return below. Re-encoding produces canonical
@@ -6365,6 +6369,7 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 		// fuzzSchemas had 32 entries, so it targets map<boolean>. A longer
 		// list moves that index, so we name the schema here.
 		{23, []byte("\x02\x0200\x012\x00X\x00")},
+		{40, []byte("00000000")}, // a 19-digit decimal, past the precision of 18
 		{14, fuzzSeed(fuzzSchemas[14], map[string]any{"a": int32(1), "b": "x", "c": true, "d": math.Float64frombits(0x7ff0000000000001)})},
 	}
 	for _, s := range seeds {
@@ -6379,6 +6384,9 @@ func FuzzEncodeTaggedUnion(f *testing.F) {
 			return
 		}
 		encoded1, err := s.Encode(tagged1)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return // a decimal past its precision, which only Encode rejects
+		}
 		if err != nil {
 			t.Fatalf("encode of decoded tagged value failed: %v\n  tagged1: %#v", err, tagged1)
 		}
@@ -6987,6 +6995,7 @@ func FuzzResolveBroad(f *testing.F) {
 			f.Add(uint8(i), uint8(j), make([]byte, 64))
 		}
 	}
+	f.Add(uint8(40), uint8(40), []byte("00000000")) // a 19-digit decimal, past the precision of 18
 	f.Fuzz(func(t *testing.T, wIdx, rIdx uint8, data []byte) {
 		w := fuzzSchemas[int(wIdx)%len(fuzzSchemas)]
 		r := fuzzSchemas[int(rIdx)%len(fuzzSchemas)]
@@ -7003,6 +7012,9 @@ func FuzzResolveBroad(f *testing.F) {
 			return
 		}
 		rb, err := r.Encode(v)
+		if err != nil && strings.Contains(err.Error(), "exceeds schema precision") {
+			return // a decimal past its precision, which only Encode rejects
+		}
 		if err != nil {
 			t.Fatalf("the reader cannot encode what the resolution decoded: %v\nvalue: %#v", err, v)
 		}

@@ -190,9 +190,6 @@ type jsonDecoder struct {
 	// would fill from the default, which Encode then writes from the
 	// default's binary form.
 	wire bool
-	// discard makes every node read its value, and return the error that the
-	// value decodes to, without building the value. See discardValue.
-	discard bool
 }
 
 var errLookAhead = errors.New("avro json: union object decoded again with look-ahead")
@@ -232,9 +229,6 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 		// A null sets the target itself to its zero value, a pointer and
 		// an any that has one included, as the binary decoder does.
 		return ctx.decodeNull(v)
-	}
-	if ctx.discard {
-		return ctx.discardKind(v, node, raw)
 	}
 
 	v = indirectAlloc(v)
@@ -276,141 +270,6 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 	default:
 		return fmt.Errorf("avro json: unsupported schema kind %q", node.kind)
 	}
-}
-
-// discardValue reads the next JSON value as node, for a field your struct
-// lacks. It returns the error that a decode into a new any returns, so which
-// fields your struct has does not decide whether a document is valid. It
-// keeps no value and runs no custom type, as the binary decoder runs none for
-// a field it skips.
-func (ctx *jsonDecoder) discardValue(node *schemaNode) error {
-	discard, bypass := ctx.discard, ctx.slab.bypassCustom
-	ctx.discard, ctx.slab.bypassCustom = true, true
-	err := ctx.decodeValue(reflect.ValueOf(&ctx.slab.sink).Elem(), node)
-	ctx.discard, ctx.slab.bypassCustom = discard, bypass
-	return err
-}
-
-// discardKind is decodeKind under ctx.discard, for every kind but a null and a
-// union. v is slab.sink, which the values inside an array, map, or record are
-// read into in turn, and which stays nil.
-func (ctx *jsonDecoder) discardKind(v reflect.Value, node *schemaNode, raw bool) error {
-	switch node.kind {
-	case "boolean":
-		_, err := ctx.scanner.consumeBool()
-		return err
-	case "int":
-		_, err := jsonReadInt32(ctx)
-		return err
-	case "long":
-		n, err := jsonReadInt64(ctx)
-		if err == nil && !raw && node.logical == "time-micros" {
-			_, err = timeMicrosToDuration(n)
-		}
-		return err
-	case "float":
-		_, err := ctx.decodeJSONFloat(32, "float")
-		return err
-	case "double":
-		_, err := ctx.decodeJSONFloat(64, "double")
-		return err
-	case "string":
-		return ctx.discardString()
-	case "enum":
-		s, err := ctx.scanner.consumeStringZeroCopy()
-		if err == nil {
-			_, err = symbolOrdinal(node, s)
-		}
-		return err
-	case "bytes", "fixed":
-		return ctx.discardBytes(v, node, raw)
-	case "array", "map":
-		opens, closes, each := byte('['), byte(']'), node.items
-		if node.kind == "map" {
-			opens, closes, each = '{', '}', node.values
-		}
-		if err := ctx.scanner.expect(opens); err != nil {
-			return err
-		}
-		for more := ctx.scanner.peek() != closes; more; {
-			if node.kind == "map" {
-				if err := ctx.discardString(); err != nil {
-					return err
-				}
-				if err := ctx.scanner.expect(':'); err != nil {
-					return err
-				}
-			}
-			if err := ctx.decodeValue(v, each); err != nil {
-				return err
-			}
-			if more = ctx.scanner.peek() == ','; more {
-				ctx.scanner.pos++
-			}
-		}
-		return ctx.scanner.expect(closes)
-	case "record":
-		if err := ctx.scanner.expect('{'); err != nil {
-			return err
-		}
-		return ctx.iterateRecordFields(node, func(idx int, _ string) error {
-			f := &node.fields[idx]
-			if err := ctx.decodeValue(v, f.node); err != nil {
-				return recordFieldError(nil, f.name, err)
-			}
-			return nil
-		}, nil)
-	default:
-		return fmt.Errorf("avro json: unsupported schema kind %q", node.kind)
-	}
-}
-
-// discardString reads a string and checks its escapes.
-func (ctx *jsonDecoder) discardString() error {
-	start, end, hasEscapes, err := ctx.scanner.consumeStringRaw()
-	if err == nil && hasEscapes {
-		err = walkJSONEscapes(ctx.scanner.data[start:end], func(rune) error { return nil })
-	}
-	return err
-}
-
-// discardBytes is discardKind for bytes and fixed. We build only a big-decimal
-// written as a string, whose bytes have a form of their own, and a number that
-// bareDecimalFits cannot decide.
-func (ctx *jsonDecoder) discardBytes(v reflect.Value, node *schemaNode, raw bool) error {
-	if !raw && hasDecimalBareNumberArm(node) {
-		if handled, err := ctx.decodeBareDecimal(v, node, true); handled {
-			v.SetZero()
-			return err
-		}
-	}
-	start, end, _, err := ctx.scanner.consumeStringRaw()
-	if err != nil {
-		return err
-	}
-	if !raw && node.kind == "bytes" && node.logical == "big-decimal" {
-		b, err := scanAvroJSONBytes(ctx.scanner.data[start:end])
-		if err == nil {
-			_, _, err = parseBigDecimalPayload(b)
-		}
-		return err
-	}
-	n := 0
-	if err := walkJSONEscapes(ctx.scanner.data[start:end], func(r rune) error {
-		n++
-		return checkJSONByte(r)
-	}); err != nil {
-		return err
-	}
-	if node.kind == "fixed" {
-		if err := checkJSONFixedLen(n, node); err != nil {
-			return err
-		}
-	}
-	if !raw && node.logical == "decimal" {
-		return checkDecimalUnscaledSize(n)
-	}
-	return nil
 }
 
 // decodeIntoTarget decodes into old, the map or slice that the interface v
@@ -771,29 +630,11 @@ func (ctx *jsonDecoder) decodeEnum(v reflect.Value, node *schemaNode) error {
 	if err != nil {
 		return err
 	}
-	idx, err := symbolOrdinal(node, s)
-	if err != nil {
-		return err
-	}
-	return setEnumTarget(v, idx, s)
-}
-
-// symbolOrdinal returns the ordinal of the symbol s of the enum node.
-func symbolOrdinal(node *schemaNode, s string) (int, error) {
 	idx, ok := node.symbolIndex(s)
 	if !ok {
-		return 0, fmt.Errorf("avro json: unknown enum symbol %q", truncForError(s))
+		return fmt.Errorf("avro json: unknown enum symbol %q", truncForError(s))
 	}
-	return idx, nil
-}
-
-// checkJSONFixedLen checks n, the code points of the JSON string for the fixed
-// node, which must be its size; Java enforces this too.
-func checkJSONFixedLen(n int, node *schemaNode) error {
-	if n != node.size {
-		return fmt.Errorf("avro json: fixed value has %d bytes, schema declares %d", n, node.size)
-	}
-	return nil
+	return setEnumTarget(v, idx, s)
 }
 
 // consumeByteString reads the JSON form of a bytes or fixed value: a
@@ -839,9 +680,11 @@ func (ctx *jsonDecoder) decodeFixed(v reflect.Value, node *schemaNode, toAny, ra
 	if handled || err != nil {
 		return err
 	}
-	if err := checkJSONFixedLen(len(b), node); err != nil {
-		return err
+	// Java enforces this too.
+	if len(b) != node.size {
+		return fmt.Errorf("avro json: fixed value has %d bytes, schema declares %d", len(b), node.size)
 	}
+
 	if !raw && node.logical == "decimal" {
 		// decodeLogicalFixed has no error return, so the unscaled bound goes
 		// here.
@@ -937,10 +780,13 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	}
 	// Neither function below writes or retains the string.
 	lit := unsafe.String(unsafe.SliceData(nb), len(nb))
-	fits := bareDecimalFits(lit, node)
-	if fits && ctx.discard {
-		return true, nil
+	fit := bareDecimalFits(lit, node)
+	// boundedRatFromString checks the number's grammar, so we check it where
+	// we skip that call.
+	if fit == bareFiner && isJSONNumber(lit) {
+		return true, &bareFinerError{lit: strings.Clone(lit), scale: node.scale}
 	}
+	fits := fit == bareFits
 	r, ok, perr := boundedRatFromString(lit)
 	if perr != nil {
 		return true, fmt.Errorf("avro json: %s %q: %w", node.logical, truncBytesForError(nb), perr)
@@ -982,17 +828,47 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	return true, &SemanticError{GoType: v.Type(), AvroType: node.kind}
 }
 
-// bareDecimalFits reports whether the digits of the JSON number lit alone show
-// that bareDecimalUnscaled accepts it for node. An unscaled value can need a
-// power of ten of 6.8 KB for a number of a few bytes, and reading the digits
-// avoids computing one for each number in a document. False means that we must
-// compute the unscaled value to know.
-func bareDecimalFits(lit string, node *schemaNode) bool {
+// bareFit is what the digits of a bare JSON number show about its unscaled
+// value.
+type bareFit uint8
+
+const (
+	bareUnknown bareFit = iota // we must compute the unscaled value to know
+	bareFits                   // bareDecimalUnscaled accepts it
+	bareFiner                  // it is finer than the scale, which ratToUnscaled rejects
+)
+
+// bareFinerError is the error for a bare number finer than the decimal's
+// scale, as bareDecimalUnscaled words it. We format the number only when
+// asked: a union tries its next branch without reading the error, and
+// formatting the number computes a power of ten as large as its exponent.
+type bareFinerError struct {
+	lit   string
+	scale int
+}
+
+func (e *bareFinerError) Error() string {
+	v := truncForError(e.lit)
+	if r, _, _ := boundedRatFromString(e.lit); r != nil {
+		v = truncRatForError(r)
+	}
+	return fmt.Sprintf("avro json: decimal value %s cannot be represented at scale %d without rounding", v, e.scale)
+}
+
+// bareDecimalFits reports what the digits of the JSON number lit alone show
+// about bareDecimalUnscaled for node. An unscaled value can need a power of
+// ten of 6.8 KB for a number of a few bytes, and reading the digits avoids
+// computing one for each number in a document. We read only digits, so the
+// caller checks that lit is a JSON number.
+func bareDecimalFits(lit string, node *schemaNode) bareFit {
+	if len(lit) > maxRatInputLen {
+		return bareUnknown // boundedRatFromString returns an error
+	}
 	exp := 0
 	if i := strings.IndexAny(lit, "eE"); i >= 0 {
 		var err error
 		if exp, err = strconv.Atoi(lit[i+1:]); err != nil {
-			return false
+			return bareUnknown
 		}
 		lit = lit[:i]
 	}
@@ -1016,8 +892,8 @@ func bareDecimalFits(lit string, node *schemaNode) bool {
 			frac++
 		}
 	}
-	if len(lit) > maxRatInputLen || exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit {
-		return false // boundedRatFromString returns an error
+	if digits > 0 && (exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit) {
+		return bareUnknown // boundedRatFromString returns an error
 	}
 	// lit is its digits as an integer, times 10^exp, and the last digit is not
 	// zero, so lit needs a scale of -exp.
@@ -1029,7 +905,7 @@ func bareDecimalFits(lit string, node *schemaNode) bool {
 	n := 1
 	if digits > 0 {
 		if -exp > scale {
-			return false
+			return bareFiner
 		}
 		// The unscaled value is below 10^(digits+exp+scale), and 3.322 is
 		// above the 3.3219 bits that a decimal digit takes.
@@ -1037,11 +913,14 @@ func bareDecimalFits(lit string, node *schemaNode) bool {
 	}
 	if node.kind == "fixed" {
 		if n > node.size {
-			return false
+			return bareUnknown
 		}
 		n = node.size
 	}
-	return checkDecimalUnscaledSize(n) == nil
+	if checkDecimalUnscaledSize(n) != nil {
+		return bareUnknown
+	}
+	return bareFits
 }
 
 // bareDecimalUnscaled returns the unscaled value of the bare number r at
@@ -1733,7 +1612,9 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 		func(idx int, key string) error {
 			f := &node.fields[idx]
 			if mapping.unmapped(idx) {
-				if err := ctx.discardValue(f.node); err != nil {
+				// Its JSON must be valid. We do not check it as f's type, as
+				// the binary decoder cannot for a field it skips.
+				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
 					return recordFieldError(v.Type(), f.name, err)
 				}
 				return nil

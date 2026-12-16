@@ -79,8 +79,8 @@ func (skipUnknown) opt() {}
 // decode only: encoding from a struct that does not cover the record still
 // errors, since the missing fields would go out as zero values.
 //
-// DecodeJSON still checks a field it skips, and returns an error for a value
-// that does not decode as the field's type.
+// DecodeJSON checks only that a field it skips is valid JSON, and not that the
+// value decodes as the field's type.
 //
 // Note that an ambiguous field name (two fields at the same depth with that
 // name) still errors. Your type has fields for the name, so there is nothing

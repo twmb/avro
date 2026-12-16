@@ -98,10 +98,6 @@ type slab struct {
 	// re-decode O(subtree). Skipping the chain is faithful because no
 	// custom matched in the subtree.
 	bypassCustom bool
-	// sink is the nil any that DecodeJSON reads a field into when your struct
-	// has no field for it; see discardValue. A pooled slab has it, so that the
-	// any is not an allocation per field.
-	sink any
 }
 
 // slabSize is the slab batch: short decoded strings and byte slices are
@@ -295,7 +291,6 @@ func (sl *slab) put() {
 	sl.alias = false
 	sl.customMatches = 0
 	sl.bypassCustom = false
-	sl.sink = nil
 	slabPool.Put(sl)
 }
 
@@ -1492,7 +1487,8 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		}
 		netExp -= fracLen
 	}
-	if netExp > decimalScaleLimit || netExp < -decimalScaleLimit {
+	// A zero has no magnitude, and SetString computes no power of ten for it.
+	if (netExp > decimalScaleLimit || netExp < -decimalScaleLimit) && strings.Trim(body, "-0.") != "" {
 		return nil, false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
 	}
 	r, ok := new(big.Rat).SetString(s)

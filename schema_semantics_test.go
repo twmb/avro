@@ -11029,8 +11029,8 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 			func(x string) string { return `{"k1":` + ok + `,"k2":` + x + `}` }, []target{anyT}, nil},
 		{"bare union", `["null",` + in + `]`, func(x string) string { return x }, []target{anyT}, nil},
 		{"tagged union", `["null",` + in + `]`, func(x string) string { return `{"In":` + x + `}` }, []target{anyT}, nil},
-		// A struct without the field still decodes the field's value, so
-		// RejectUnknownKeys reaches the keys in it, as for an any.
+		// A struct without the field skips the field's value, so
+		// RejectUnknownKeys does not reach the keys in it.
 		{"field a struct lacks", `{"type":"record","name":"Out","fields":[{"name":"k","type":"long"},{"name":"f","type":` + in + `}]}`,
 			func(x string) string { return `{"k":1,"f":` + x + `}` },
 			[]target{anyT, {"partial struct", func() any { return new(Partial) }}}, []avro.Opt{avro.SkipUnknown()}},
@@ -11055,7 +11055,7 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 					}
 					strict := tg.new()
 					err := s.DecodeJSON(doc, strict, append(p.opts, avro.RejectUnknownKeys())...)
-					if k.unknown {
+					if k.unknown && tg.name != "partial struct" {
 						if err == nil || !strings.Contains(err.Error(), wantErr) {
 							t.Fatalf("with the option, %s returned %v, want an error containing %q", doc, err, wantErr)
 						}
