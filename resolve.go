@@ -42,7 +42,9 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	if err := CheckCompatibility(writer, reader); err != nil {
 		return nil, err
 	}
-	if bytes.Equal(reader.Canonical(), writer.Canonical()) {
+	// A text that names a type it does not define can have the canonical form
+	// of a schema that names another type there.
+	if bytes.Equal(reader.Canonical(), writer.Canonical()) && (writer == reader || !writer.danglingText && !reader.danglingText) {
 		return reader, nil
 	}
 	ctx := &resolveCtx{
@@ -50,7 +52,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 		custom:   reader.custom,
 		minBytes: newMinBytesWalk(),
 	}
-	resolved, err := resolveNode(reader.node, writer.node, "", ctx)
+	resolved, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +204,7 @@ func (ctx *resolveCtx) applyCustomToNode(nd, r *schemaNode) {
 // closure (calls n.deser through the pointer). After the real resolution
 // completes we copy the resolved node's contents into the placeholder, so
 // every holder of the placeholder pointer gets the real implementation.
-func resolveNode(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveNode(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	pair := nodePair{r, w}
 	if n, ok := ctx.seen[pair]; ok {
 		if n == nil {
@@ -229,7 +231,7 @@ func resolveNode(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, e
 	return resolved, nil
 }
 
-func doResolve(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func doResolve(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	if w.kind == "union" && r.kind != "union" {
 		return resolveWriterUnion(r, w, path, ctx)
 	}
@@ -283,14 +285,14 @@ func doResolve(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, err
 	}
 
 	return nil, &CompatibilityError{
-		Path:       pathOrRoot(path),
+		Path:       path.String(),
 		ReaderType: r.kind,
 		WriterType: w.kind,
 		Detail:     "incompatible types",
 	}
 }
 
-func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	// One lookup for the whole record, asked once per writer field below.
 	readerByName := newReaderFieldLookup(r)
 
@@ -326,7 +328,7 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		// lose data on every decode.
 		if readerMatched[ri] {
 			return nil, &CompatibilityError{
-				Path:       pathOrRoot(path),
+				Path:       path.String(),
 				ReaderType: "record",
 				WriterType: "record",
 				Detail: fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
@@ -336,7 +338,7 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		readerMatched[ri] = true
 		matchedByWriterName[ri] = wf.name
 		rf := &r.fields[ri]
-		resolved, err := resolveNode(rf.node, wf.node, fieldPath(path, rf.name), ctx)
+		resolved, err := resolveNode(rf.node, wf.node, path.to(rf.name), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -353,7 +355,7 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		}
 		encoded, err := encodeDefault(nil, rf.defaultVal, rf.node)
 		if err != nil {
-			return nil, fmt.Errorf("field %s: %w", truncForError(fieldPath(path, rf.name)), err)
+			return nil, fmt.Errorf("field %s: %w", truncForError(path.to(rf.name).String()), err)
 		}
 		deser := rf.node.deser
 		if w := ctx.custom[rf.node]; w != nil && len(w.decoders) > 0 {
@@ -728,8 +730,8 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 	return nd, nil
 }
 
-func resolveArray(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
-	resolved, err := resolveNode(r.items, w.items, path+".items", ctx)
+func resolveArray(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
+	resolved, err := resolveNode(r.items, w.items, path.to(".items"), ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -750,8 +752,8 @@ func resolveArray(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, 
 	return nd, nil
 }
 
-func resolveMap(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
-	resolved, err := resolveNode(r.values, w.values, path+".values", ctx)
+func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
+	resolved, err := resolveNode(r.values, w.values, path.to(".values"), ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -777,7 +779,7 @@ func resolveMap(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, er
 // failures to decode time; we require every branch compatible at resolve
 // time, so a producer that narrowed during evolution must update its schema
 // and you see the mismatch at config time rather than mid-stream.
-func resolveWriterUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
 	bnames := make([]string, len(w.branches))
 	lnames := make([]string, len(w.branches))
@@ -807,11 +809,11 @@ func resolveWriterUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schema
 // like Java's Resolver.firstMatchingBranch, exact match first and numeric
 // promotion only if no exact match exists; single-pass would give float64
 // for an int writer against ["double","int"].
-func resolveReaderUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	rb := newReaderBranchLookup(r).match(w)
 	if rb == nil {
 		return nil, &CompatibilityError{
-			Path:       pathOrRoot(path),
+			Path:       path.String(),
 			ReaderType: "union",
 			WriterType: w.kind,
 			Detail:     detailWriterTypeNoReaderBranch,
@@ -846,7 +848,7 @@ func resolveReaderUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schema
 
 // resolveUnionUnion: both reader and writer are unions. We map each writer
 // branch to its best matching reader branch.
-func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
 	bnames := make([]string, len(w.branches))
 	lnames := make([]string, len(w.branches))
@@ -859,7 +861,7 @@ func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaN
 		matched[i] = rb
 		if rb == nil {
 			return nil, &CompatibilityError{
-				Path:       pathOrRoot(path),
+				Path:       path.String(),
 				ReaderType: "union",
 				WriterType: fmt.Sprintf("union[%d]:%s", i, wb.kind),
 				Detail:     detailWriterBranchNoReaderBranch,

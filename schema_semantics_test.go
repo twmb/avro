@@ -12519,6 +12519,12 @@ func capRows() []capRow {
 				"so a tree this package renders cannot exceed what it will re-read",
 		},
 		{
+			konst:         "maxPathDepth",
+			applicability: capWireValue,
+			reason: "bounds how deep CheckCompatibility and Resolve pair up two schemas, not a value: no encoder writes " +
+				"a pair of schemas, and a pair past it ends the process without it",
+		},
+		{
 			konst:         "maxJSONValueNesting",
 			applicability: capWireValue,
 			reason: "bounds how deep the schema-text decoder descends, charged per CONTAINER so the boundary is the one a decode " +
@@ -13737,7 +13743,7 @@ func TestMatrix_SchemaCacheCustomBoundaryGuard(t *testing.T) {
 // re-parse re-defines the name, so its self-reference resolves to this parse's
 // fresh node. rejectCachedRefIfCustomTypeWouldMatch must *not* fire. The guard
 // keys "defined this parse" on definedSet, shared by reference across the
-// nested builders. Keying on cachedNames instead false-rejects, and does so
+// nested builders. Keying on builder.cached instead false-rejects, and does so
 // depending on field order. The genuine cross-parse hazard must still reject,
 // asserted below.
 func TestMatrix_SchemaCacheSelfRefReParseWithCustom(t *testing.T) {

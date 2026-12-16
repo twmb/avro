@@ -182,8 +182,7 @@ var censusRegistry = []censusQuestion{
 			{pattern: `+ "." +`, files: []string{
 				"schema_for.go", // SchemaFor composition
 				"schema.go",     // resolveScope, the one definition-side join; the logical key join is not this question
-				// Not answerers: an error field-path join, not a schema name.
-				"compat.go",
+				// Not an answerer: an error field-path join, not a schema name.
 				"errors.go",
 				// Not an answerer: a kind.logicalType lookup key.
 				"json_codec.go",
@@ -4428,6 +4427,27 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 	scales = append(scales, "]}"...)
 	wantTerminate(t, "DecodeJSON/skipped-big-decimals-of-many-scales", func() error {
 		return bigDec.DecodeJSON(scales, new(struct{}), SkipUnknown())
+	})
+
+	// Short numbers whose exponent says they are no int64, where each power of
+	// ten has 16,384 digits: in a property, in a default that a union's int
+	// refuses, and in the value of an int or long.
+	const many = 50_000
+	tiny := strings.Repeat("1e16384,", many) + strings.Repeat("1e-16384,", many)
+	wantTerminate(t, "Parse+Root/huge-exponents-in-a-property", func() error {
+		s, err := Parse(`{"type":"int","p":[` + tiny + `1]}`)
+		if err == nil {
+			s.Root()
+		}
+		return err
+	})
+	wantTerminate(t, "Parse/huge-exponents-in-a-default", func() error {
+		_, err := Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":["int","long","double"]},"default":[` + tiny + `1]}]}`)
+		return err
+	})
+	wantTerminate(t, "Encode/huge-exponents-in-json.Numbers", func() error {
+		_, err := MustParse(`{"type":"array","items":["long","double"]}`).Encode(slices.Repeat([]any{json.Number("1e16384")}, many))
+		return err
 	})
 
 	// Encode of a megabyte json.Number against numeric/decimal schemas:

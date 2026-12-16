@@ -65,33 +65,47 @@ type skipRecordFields struct {
 	mbw    *minBytesWalk
 }
 
+// skipRecord returns the skipper of the record w, of which mbw keeps one: a
+// record that refers to itself would otherwise compile another, and keep it,
+// for each distinct path through the data we skip.
 func skipRecord(w *schemaNode, mbw *minBytesWalk) skipfn {
-	s := &skipRecordFields{node: w, mbw: mbw}
-	return func(src []byte, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
-		s.once.Do(func() {
-			// We use the operation's walk, threaded down from Resolve, not a
-			// fresh one: the schema chooses how many records a dropped
-			// subtree references, and a per-record walk would multiply the
-			// per-walk allowance by that count. This runs at decode time on
-			// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
-			s.fields = make([]skipfn, len(s.node.fields))
-			for i := range s.node.fields {
-				s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
-			}
-		})
-		var err error
-		for _, f := range s.fields {
-			if src, err = f(src, sl); err != nil {
-				return nil, err
-			}
-		}
-		return src, nil
+	mbw.mu.Lock()
+	defer mbw.mu.Unlock()
+	if skip := mbw.skips[w]; skip != nil {
+		return skip
 	}
+	s := &skipRecordFields{node: w, mbw: mbw}
+	if mbw.skips == nil {
+		mbw.skips = make(map[*schemaNode]skipfn)
+	}
+	mbw.skips[w] = s.skip
+	return s.skip
+}
+
+func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
+	if sl.depth >= maxDepth {
+		return nil, errTooDeep
+	}
+	sl.depth++
+	defer func() { sl.depth-- }()
+	s.once.Do(func() {
+		// We use the operation's walk, threaded down from Resolve, not a
+		// fresh one: the schema chooses how many records a dropped
+		// subtree references, and a per-record walk would multiply the
+		// per-walk allowance by that count. This runs at decode time on
+		// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
+		s.fields = make([]skipfn, len(s.node.fields))
+		for i := range s.node.fields {
+			s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
+		}
+	})
+	var err error
+	for _, f := range s.fields {
+		if src, err = f(src, sl); err != nil {
+			return nil, err
+		}
+	}
+	return src, nil
 }
 
 // skipBlocks iterates Avro block-framed data, calling inner once per item or

@@ -585,6 +585,9 @@ func parseInt64Lenient(s string) (int64, error) {
 	if errors.Is(err, strconv.ErrRange) && !strings.ContainsAny(s, ".eE") {
 		return 0, fmt.Errorf("integer literal overflows int64: %q", s)
 	}
+	if err := int64ExponentErr(s); err != nil {
+		return 0, err
+	}
 	r, ok, perr := boundedRatFromString(s)
 	if perr != nil {
 		return 0, perr

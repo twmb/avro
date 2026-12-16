@@ -3533,7 +3533,9 @@ func normalizeJSONNumber(n json.Number) any {
 	// Fractional or exponent syntax: parse with arbitrary precision and check
 	// whether the value is an exact integer, so "1.5e1" is int64(15) here as
 	// on the wire.
-	if r, ok, err := boundedRatFromString(s); err == nil && ok && r.IsInt() {
+	if int64ExponentErr(s) != nil {
+		// Too large for int64, or a fraction.
+	} else if r, ok, err := boundedRatFromString(s); err == nil && ok && r.IsInt() {
 		// Negative zero in float syntax ("-0.0", "-0e5") is the one exact
 		// integer whose IEEE sign the int64 collapse would erase (a big.Rat
 		// has no signed zero). The wire encoder parses it via ParseFloat and
@@ -3749,9 +3751,8 @@ func resolveDefault(val any, node *schemaNode) (any, error) {
 }
 
 // defaultResolver is the state of one resolveDefault. unions counts the unions
-// around the walk. Inside one, we try a branch after another, so done keeps
-// what each array and object gave for a schema, and the work below it is not
-// repeated.
+// around the walk. Inside two, each branch of the outer one walks the same
+// values again, so done keeps what an array or object there gave for a schema.
 type defaultResolver struct {
 	unions int
 	done   map[defaultSite]resolvedDefault
@@ -3848,7 +3849,7 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		return r.union(val, node)
 	case "record", "array", "map":
 		var at defaultSite
-		if v := reflect.ValueOf(val); r.unions > 0 && (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) {
+		if v := reflect.ValueOf(val); r.unions > 1 && (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) {
 			at = defaultSite{v.Pointer(), v.Len(), node}
 			if d, ok := r.done[at]; ok {
 				return d.val, d.err

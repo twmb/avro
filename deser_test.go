@@ -5913,6 +5913,39 @@ func TestBuildSkipUnknownType(t *testing.T) {
 	}
 }
 
+// A record that refers to itself twice has a path for each shape of a value, and
+// a schema that decodes for months skips many shapes. The skipper compiles once
+// for the record and not once for a path, which would keep memory for each.
+func TestSkipRecursiveRecordCompilesOnce(t *testing.T) {
+	tree := mustParse(t, `{"type":"record","name":"T","fields":[{"name":"l","type":["null","T"]},{"name":"r","type":["null","T"]}]}`)
+	// One path of 12 nodes for each bit pattern.
+	var shapes [][]byte
+	for bits := range 3 {
+		var v any
+		for i := range 12 {
+			n := map[string]any{"l": nil, "r": nil}
+			n[string("lr"[bits>>(i%2)&1])] = v
+			v = n
+		}
+		wire, err := tree.Encode(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shapes = append(shapes, wire)
+	}
+	skip := buildSkip(tree.node, newMinBytesWalk())
+	next := 0
+	// AllocsPerRun skips the first shape before it counts, which compiles.
+	if n := testing.AllocsPerRun(len(shapes)-1, func() {
+		if rest, err := skip(shapes[next], &slab{}); err != nil || len(rest) > 0 {
+			t.Errorf("shape %d: %d bytes left, err %v", next, len(rest), err)
+		}
+		next++
+	}); n > 1 {
+		t.Errorf("skipping a shape we have not seen allocates %v times, so it compiled again", n)
+	}
+}
+
 func TestSkipRecordFieldError(t *testing.T) {
 	// A record with an int field, but truncated data.
 	node := &schemaNode{
@@ -6330,7 +6363,7 @@ func TestDoResolveIncompatible(t *testing.T) {
 	// Call doResolve directly for incompatible types.
 	r := &schemaNode{kind: "int"}
 	w := &schemaNode{kind: "string"}
-	_, err := doResolve(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := doResolve(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible types")
 	}
@@ -6340,7 +6373,7 @@ func TestResolveNodeError(t *testing.T) {
 	// Call resolveNode directly to trigger the doResolve error path.
 	r := &schemaNode{kind: "int"}
 	w := &schemaNode{kind: "boolean"}
-	_, err := resolveNode(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveNode(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible types")
 	}
@@ -6360,7 +6393,7 @@ func TestResolveRecordFieldError(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		},
 	}
-	_, err := resolveRecord(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible field types")
 	}
@@ -6378,7 +6411,7 @@ func TestResolveRecordDefaultError(t *testing.T) {
 		kind: "record", name: "R",
 		fields: nil,
 	}
-	_, err := resolveRecord(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for bad default value")
 	}
@@ -6408,7 +6441,7 @@ func TestResolveArrayError(t *testing.T) {
 	// Call resolveArray directly with incompatible items.
 	r := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
 	w := &schemaNode{kind: "array", items: &schemaNode{kind: "boolean"}}
-	_, err := resolveArray(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveArray(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible array items")
 	}
@@ -6418,7 +6451,7 @@ func TestResolveMapError(t *testing.T) {
 	// Call resolveMap directly with incompatible values.
 	r := &schemaNode{kind: "map", values: &schemaNode{kind: "int"}}
 	w := &schemaNode{kind: "map", values: &schemaNode{kind: "boolean"}}
-	_, err := resolveMap(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveMap(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible map values")
 	}
@@ -6432,7 +6465,7 @@ func TestResolveWriterUnionError(t *testing.T) {
 	w := &schemaNode{kind: "union", branches: []*schemaNode{
 		{kind: "boolean"},
 	}}
-	_, err := resolveWriterUnion(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveWriterUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error when a writer branch is incompatible")
 	}
@@ -6445,7 +6478,7 @@ func TestResolveReaderUnionError(t *testing.T) {
 		{kind: "int"},
 	}}
 	w := &schemaNode{kind: "boolean"}
-	_, err := resolveReaderUnion(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for no matching reader union branch")
 	}
@@ -6461,7 +6494,7 @@ func TestResolveReaderUnionBranchError(t *testing.T) {
 	w := &schemaNode{kind: "record", name: "R", fields: []fieldNode{
 		{name: "a", node: &schemaNode{kind: "boolean"}},
 	}}
-	_, err := resolveReaderUnion(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible record in reader union")
 	}
@@ -6476,7 +6509,7 @@ func TestResolveUnionUnionNoMatch(t *testing.T) {
 	w := &schemaNode{kind: "union", branches: []*schemaNode{
 		{kind: "boolean"},
 	}}
-	_, err := resolveUnionUnion(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveUnionUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for unmatched writer union branch")
 	}
@@ -6494,7 +6527,7 @@ func TestResolveUnionUnionBranchError(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		}},
 	}}
-	_, err := resolveUnionUnion(r, w, "", &resolveCtx{seen: make(map[nodePair]*schemaNode)})
+	_, err := resolveUnionUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for incompatible records in union-union")
 	}

@@ -3947,11 +3947,11 @@ func TestNodeKind(t *testing.T) {
 
 func TestCheckCompatNilSchema(t *testing.T) {
 	seen := make(map[nodePair]bool)
-	err := checkCompat(nil, &schemaNode{kind: "int"}, "", seen)
+	err := checkCompat(nil, &schemaNode{kind: "int"}, nil, seen)
 	if err == nil {
 		t.Fatal("expected error for nil reader")
 	}
-	err = checkCompat(&schemaNode{kind: "int"}, nil, "", seen)
+	err = checkCompat(&schemaNode{kind: "int"}, nil, nil, seen)
 	if err == nil {
 		t.Fatal("expected error for nil writer")
 	}
@@ -3963,10 +3963,35 @@ func TestCheckCompatCycleDetection(t *testing.T) {
 	w := &schemaNode{kind: "record", name: "R", fields: nil}
 	seen := make(map[nodePair]bool)
 	seen[nodePair{r, w}] = true
-	err := checkCompat(r, w, "", seen)
+	err := checkCompat(r, w, nil, seen)
 	if err != nil {
 		t.Fatalf("expected nil for cycle, got %v", err)
 	}
+
+	// Two rings of records, each naming the next, pair up at every step for
+	// as many steps as the product of their lengths. A pair that nests past
+	// maxPathDepth is an error, where the recursion would end the process,
+	// and a pair just inside it resolves.
+	ring := func(n int) *Schema {
+		text := fmt.Sprintf(`["null","ns0.N"]`)
+		for i := n - 1; i >= 0; i-- {
+			text = fmt.Sprintf(`{"type":"record","name":"ns%d.N","fields":[{"name":"next","type":%s}]}`, i, `["null",`+strings.TrimPrefix(text, `["null",`))
+			if i > 0 {
+				text = `["null",` + text + `]`
+			}
+		}
+		return MustParse(text)
+	}
+	for _, c := range []struct {
+		w, r int
+		ok   bool
+	}{{401, 400, false}, {300, 299, true}} {
+		_, err := Resolve(ring(c.w), ring(c.r))
+		if ce := (*CompatibilityError)(nil); (err == nil) != c.ok || !c.ok && !errors.As(err, &ce) {
+			t.Errorf("rings of %d and %d records: %v, want ok = %v", c.w, c.r, err, c.ok)
+		}
+	}
+
 }
 
 func TestCompatibilityErrorFormat(t *testing.T) {
@@ -4175,7 +4200,7 @@ func TestInvariant_EnumSymbolIndexMatchesTheScan(t *testing.T) {
 func resolveSynthesizedNode(t *testing.T, writer, reader *Schema) *schemaNode {
 	t.Helper()
 	ctx := &resolveCtx{seen: make(map[nodePair]*schemaNode), custom: reader.custom}
-	nd, err := resolveNode(reader.node, writer.node, "", ctx)
+	nd, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
 		t.Fatalf("resolveNode: %v", err)
 	}

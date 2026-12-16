@@ -1443,6 +1443,41 @@ func isJSONNumber(s string) bool {
 	return json.Valid(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
+// numberExponent splits s, a JSON number, into its digits, with their sign and
+// decimal point, and the power of ten that they are times as a whole number.
+func numberExponent(s string) (digits string, exp int64, err error) {
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		if exp, err = strconv.ParseInt(s[i+1:], 10, 64); err != nil {
+			// The grammar is valid, so ParseInt can fail only on range.
+			return "", 0, fmt.Errorf("decimal exponent %s overflows int64", truncForError(s[i+1:]))
+		}
+		s = s[:i]
+	}
+	if i := strings.IndexByte(s, '.'); i >= 0 {
+		fracLen := int64(len(s) - i - 1)
+		if exp < math.MinInt64+fracLen {
+			return "", 0, errors.New("decimal exponent overflow")
+		}
+		exp -= fracLen
+	}
+	return s, exp, nil
+}
+
+// int64ExponentErr returns an error for a JSON number whose exponent alone says
+// it is no int64, which spares the power of ten that big.Rat computes for it.
+func int64ExponentErr(s string) error {
+	digits, exp, err := numberExponent(s)
+	switch {
+	case err != nil || strings.Trim(digits, "-0.") == "":
+		return nil
+	case exp > 18:
+		return fmt.Errorf("value %s overflows int64", s)
+	case exp < -int64(len(digits)):
+		return fmt.Errorf("value %s is not a whole number", s)
+	}
+	return nil
+}
+
 // boundedRatFromString parses s into a *big.Rat, gating on isJSONNumber and
 // rejecting decimal forms whose net exponent exceeds decimalScaleLimit,
 // since SetString materializes 10^|exp| eagerly. It returns (rat, true, nil)
@@ -1467,25 +1502,9 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		}
 		return nil, false, nil
 	}
-	netExp := int64(0)
-	body := s
-	if i := strings.IndexAny(body, "eE"); i >= 0 {
-		exp, err := strconv.ParseInt(body[i+1:], 10, 64)
-		if err != nil {
-			// isJSONNumber already accepted the grammar, so ParseInt can fail
-			// only on range. That is the "numeric but rejected" lane, not the
-			// "non-numeric" lane you may fall back to raw bytes on.
-			return nil, false, fmt.Errorf("decimal exponent %s overflows int64", truncForError(body[i+1:]))
-		}
-		netExp = exp
-		body = body[:i]
-	}
-	if i := strings.IndexByte(body, '.'); i >= 0 {
-		fracLen := int64(len(body) - i - 1)
-		if netExp < math.MinInt64+fracLen {
-			return nil, false, fmt.Errorf("decimal exponent overflow")
-		}
-		netExp -= fracLen
+	body, netExp, err := numberExponent(s)
+	if err != nil {
+		return nil, false, err
 	}
 	// A zero has no magnitude, and SetString computes no power of ten for it.
 	if (netExp > decimalScaleLimit || netExp < -decimalScaleLimit) && strings.Trim(body, "-0.") != "" {
@@ -1598,16 +1617,17 @@ const minBytesUnknown = -1
 // test can see, since a wrong memo is faster, so a parity check against an
 // unmemoized walk settles it.
 type minBytesWalk struct {
-	// mu guards the three fields below. The skip path's share of an operation
+	// mu guards the fields below. The skip path's share of an operation
 	// runs at decode time, inside a record's sync.Once, so two records of one
 	// resolved schema can compile concurrently on one walk. It is uncontended
 	// in steady state. Drain order is nondeterministic and need not be
 	// otherwise: an exhausted allowance yields minBytesUnknown, so which record
 	// drains the walk can only loosen a later bound.
 	mu        sync.Mutex
-	path      map[*schemaNode]bool // the nodes currently being computed
-	done      map[*schemaNode]int  // results for nodes whose subtree has no cycle
-	allowance int                  // children left to examine; see maxMinBytesWork
+	path      map[*schemaNode]bool   // the nodes currently being computed
+	done      map[*schemaNode]int    // results for nodes whose subtree has no cycle
+	allowance int                    // children left to examine; see maxMinBytesWork
+	skips     map[*schemaNode]skipfn // the skipper of each record; see skipRecord
 }
 
 // take charges n children about to be examined, reporting false once the
