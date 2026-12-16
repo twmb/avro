@@ -11671,10 +11671,6 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "distinct nodes",
 		binds:         "the visited memo (mark on entry, return on hit)",
 		reachingPaths: "one: visited created per applyCustomTypes pass at build"},
-	{fn: "nodeAwaitsForwardRefSeen", file: "schema.go", class: schemaDAG,
-		factors:       "distinct nodes",
-		binds:         "the seen map[*schemaNode]struct{} memo (mark on entry, return on hit); the separate building set is defer-delete cycle detection",
-		reachingPaths: "one: seen created per nodeAwaitsForwardRef call at build"},
 
 	// ---- goTypeDAG: bound is compile-time fixedness + per-type sync.Map ----
 	{fn: "walkPromotedFields", file: "reflect.go", class: goTypeDAG,
@@ -11687,17 +11683,13 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "one: seen created per SchemaFor, per Go type"},
 
 	// ---- valueTree / wire / textTree: node count is input size ----
-	{fn: "walkDefault", file: "schema.go", class: valueTree,
-		factors:       "default value nodes",
-		binds:         "the walk follows the concrete default VALUE (a finite JSON tree), linear in it",
-		reachingPaths: "one: per default-encode pass, following the value"},
-	{fn: "coerceDefault", file: "schema.go", class: valueTree,
-		factors:       "default value nodes, bounded by depth",
-		binds:         "value-guided recursion + the depth>=maxDepth cap",
-		reachingPaths: "one: per default coercion at parse, following the value"},
+	{fn: "resolve", file: "schema.go", class: valueTree,
+		factors:       "default value nodes x the union branches and schema nodes that take each",
+		binds:         "the walk follows the concrete default VALUE (a finite JSON tree), and inside a union `done` keeps the answer for each (value, schema) pair, so nested unions do not multiply",
+		reachingPaths: "one: one defaultResolver per field default at parse"},
 	{fn: "metadataDefault", file: "schema_node.go", class: valueTree,
 		factors:       "default value nodes",
-		binds:         "value-guided recursion over the concrete default the parse already validated; a union re-asks the wire's own branch selection, which validates a copy per branch and is what the parse paid",
+		binds:         "value-guided recursion over the concrete default the parse already validated; a union takes the branch that the parse recorded",
 		reachingPaths: "one: per Root() field default, following the value"},
 	{fn: "encodeDefaultDepth", file: "resolve.go", class: valueTree,
 		factors:       "default value nodes, bounded by depth",

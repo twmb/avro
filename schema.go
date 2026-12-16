@@ -587,7 +587,7 @@ type afield struct {
 	Precision *int   `json:"precision,omitempty"`
 
 	// hasDefault is true if the field has a default value. We set it in
-	// canonical afields (which strip Default) so validateDefault can check
+	// canonical afields (which strip Default) so resolveDefault can check
 	// whether nested record fields have defaults.
 	hasDefault bool
 }
@@ -938,8 +938,6 @@ type recordFieldFixup struct {
 	name       string
 	parentName string   // enclosing record fullname, for the namespace-qualified retry
 	canon      *aschema // the field's canonical type, the name as written until finalize binds it
-	defaultVal any      // parsed JSON default; valid only when hasDefault is true
-	hasDefault bool     // whether the field had a "default" in the schema
 	// props are the extra keys of a wrapped reference, which only this
 	// field's custom types get.
 	props map[string]any
@@ -971,17 +969,12 @@ type containerFixup struct {
 	props map[string]any
 }
 
-// defaultFixup defers a record field's default-value encoding to finalize,
-// for a field whose outer type resolved at build time but whose type tree
-// contains a forward-referenced descendant. encodeDefault dereferences each
-// child's kind, so running it against a not-yet-wired child panics.
-// recordFieldFixup handles the case where the whole field type is a forward
-// reference.
+// defaultFixup is a record field's parsed JSON default. finalize resolves and
+// encodes it.
 type defaultFixup struct {
-	nd         *schemaNode // enclosing record; its serRecord/deserRecord are the field tables
-	idx        int
-	node       *schemaNode // the field's already-built outer node (children wired by other fixups)
-	defaultVal any         // parsed-but-not-yet-coerced JSON default
+	nd  *schemaNode // the record; its serRecord and deserRecord are the field tables
+	idx int
+	val any
 }
 
 // captureFwdRef is the shared boilerplate used by every site that might
@@ -1505,58 +1498,35 @@ func (b *builder) finalize() error {
 	for _, m := range b.minFixups {
 		m.set(mbw.minBytesOf(m.node))
 	}
-	// Phase 2: deferred field defaults, in two passes. encodeDefault fills
-	// an absent nested record field from its resolved f.defaultVal, so we
-	// record every field's default value before encoding any default's
-	// bytes; otherwise a default nesting into a sibling-defaulted record
-	// reads a nil defaultVal. Both deferral kinds participate.
-	type pendingDefault struct {
-		node      *schemaNode
-		name      string
-		converted any
-		srf       *serRecordField
-	}
-	var pending []pendingDefault
-	// Phase 2a: resolve + record every deferred default's value.
-	for _, m := range b.fieldFixups {
-		if !m.hasDefault {
-			continue
-		}
-		_, nt := b.resolveNamedRef(m.name, m.parentName)
-		if nt == nil {
-			continue
-		}
-		node := nt.node
-		if node == nil {
-			continue
-		}
-		name := m.nd.serRecord.fields[m.idx].name
-		converted, err := resolveFieldDefaultValue(
-			coerceDefault(m.defaultVal, node), node, name,
-			&m.nd.deserRecord.fields[m.idx], &m.nd.fields[m.idx],
-		)
+	// Phase 2: field defaults, in two passes. encodeDefault fills an absent
+	// nested record field from its resolved f.defaultVal, so we resolve every
+	// field's default before encoding any default's bytes.
+	for _, m := range b.defaultFixups {
+		f := &m.nd.fields[m.idx]
+		val, err := resolveDefault(m.val, f.node)
 		if err != nil {
-			return fmt.Errorf("type %q: %w", truncForError(m.name), err)
+			return fmt.Errorf("record field %q: invalid default: %v", truncForError(f.name), err)
 		}
-		pending = append(pending, pendingDefault{node, name, converted, &m.nd.serRecord.fields[m.idx]})
+		f.defaultVal = val
 	}
 	for _, m := range b.defaultFixups {
-		name := m.nd.serRecord.fields[m.idx].name
-		converted, err := resolveFieldDefaultValue(
-			coerceDefault(m.defaultVal, m.node), m.node, name,
-			&m.nd.deserRecord.fields[m.idx], &m.nd.fields[m.idx],
-		)
+		f, srf := &m.nd.fields[m.idx], &m.nd.serRecord.fields[m.idx]
+		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node)
 		if err != nil {
-			return err
+			return fmt.Errorf("record field %q: encoding default: %v", truncForError(f.name), err)
 		}
-		pending = append(pending, pendingDefault{m.node, name, converted, &m.nd.serRecord.fields[m.idx]})
-	}
-	// Phase 2b: encode binary default bytes now that every default value
-	// (inline-built and deferred) is recorded on its field node.
-	for _, p := range pending {
-		if err := encodeFieldDefaultBytes(p.converted, p.node, p.name, p.srf); err != nil {
-			return err
-		}
+		srf.defaultBytes = defaultBytes
+		srf.defaultNest = nest
+		srf.hasDefault = true
+		// Recorded, not returned: a default that cannot be *written* must not
+		// stop the schema parsing, because a reader that drops this field never
+		// writes it and reads such data correctly today. The encode-side
+		// consumers of defaultBytes report this at the moment the default would
+		// reach the wire. The verdict comes from inside the walk, where each
+		// leaf asked the same predicate its serializer asks; asking here
+		// instead would answer for the field's kind and miss every cap nested
+		// inside a container.
+		srf.defaultErr = deferred
 	}
 	// We stamp each named type this parse defined as custom-affected iff a
 	// registration matches somewhere in its own subtree, a wildcard only
@@ -2879,46 +2849,14 @@ func (b *builder) buildRecord(o *aobject) error {
 				canon:      &bf.canon,
 				props:      fieldProps,
 			}
-			if len(of.Default) > 0 {
-				fix.defaultVal = unmarshalDefault(of.Default)
-				fix.hasDefault = true
-			}
 			b.fieldFixups = append(b.fieldFixups, fix)
 		}
 		if len(of.Default) > 0 {
-			if isFwdRef {
-				// Forward-ref: signal hasDefault so the dispatch
-				// knows a default exists. finalize() runs the full
-				// pipeline against the resolved schemaNode and
-				// overwrites defaultVal there.
-				drf.hasDefault = true
-				fn.hasDefault = true
-			} else if b.nodeAwaitsForwardRef(bf.node) {
-				// The field's outer type resolved, but a descendant
-				// encodeDefault traverses is not whole; see
-				// nodeAwaitsForwardRef. Defer the resolve+encode to
-				// finalize, after the fixups wire the descendants and every
-				// in-construction record completes. Signal hasDefault so
-				// dispatch knows a default exists; the deferred pass fills
-				// defaultVal/defaultBytes.
-				drf.hasDefault = true
-				fn.hasDefault = true
-				b.defaultFixups = append(b.defaultFixups, defaultFixup{
-					nd:         nd,
-					idx:        fieldIdx,
-					node:       bf.node,
-					defaultVal: unmarshalDefault(of.Default),
-				})
-			} else {
-				defaultVal := unmarshalDefault(of.Default)
-				defaultVal = coerceDefault(defaultVal, bf.node)
-				if err := applyResolvedDefault(
-					defaultVal, bf.node, of.Name,
-					&drf, &fn, &sr.fields[fieldIdx],
-				); err != nil {
-					return err
-				}
-			}
+			// The default can fill a nested record from fields that this parse
+			// has not read yet, so finalize resolves and encodes it.
+			drf.hasDefault = true
+			fn.hasDefault = true
+			b.defaultFixups = append(b.defaultFixups, defaultFixup{nd, fieldIdx, unmarshalDefault(of.Default)})
 		} else if bf.canon.isNullableUnion() {
 			// Per the Avro spec, a union whose first branch is "null"
 			// implicitly defaults to null when no explicit default is given.
@@ -3508,108 +3446,6 @@ func unmarshalDefault(raw json.RawMessage) any {
 	return dv
 }
 
-// nodeAwaitsForwardRef reports whether node has any child encodeDefault would
-// traverse that is not yet whole: a nil child, an unwired forward reference
-// whose dereference would panic, or a partial record still in b.building,
-// whose fields slice holds only the fields declared so far. True means the
-// caller defers the default pipeline to finalize. A seen set makes the walk
-// cycle-safe.
-func (b *builder) nodeAwaitsForwardRef(node *schemaNode) bool {
-	return nodeAwaitsForwardRefSeen(node, b.building, map[*schemaNode]struct{}{})
-}
-
-func nodeAwaitsForwardRefSeen(node *schemaNode, building, seen map[*schemaNode]struct{}) bool {
-	if node == nil {
-		return true
-	}
-	if _, ok := seen[node]; ok {
-		return false
-	}
-	seen[node] = struct{}{}
-	switch node.kind {
-	case "array":
-		return nodeAwaitsForwardRefSeen(node.items, building, seen)
-	case "map":
-		return nodeAwaitsForwardRefSeen(node.values, building, seen)
-	case "record", "error":
-		if _, ok := building[node]; ok {
-			return true
-		}
-		for i := range node.fields {
-			if nodeAwaitsForwardRefSeen(node.fields[i].node, building, seen) {
-				return true
-			}
-		}
-	case "union":
-		for _, b := range node.branches {
-			if nodeAwaitsForwardRefSeen(b, building, seen) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// resolveFieldDefaultValue runs the validate and convertDefaultBytes half of
-// the default pipeline against a coerced default value and its resolved
-// node, recording the converted default on the field metadata. It does not
-// encode the binary defaultBytes; encodeFieldDefaultBytes must run only after
-// every field's default value is recorded, since encodeDefault fills absent
-// nested record fields from their defaultVal. convertDefaultBytes maps
-// bytes/fixed string defaults to []byte so the JSON encoder's logical arms
-// cannot misinterpret the string.
-func resolveFieldDefaultValue(defaultVal any, node *schemaNode, fieldName string,
-	drf *deserRecordField, fn *fieldNode,
-) (any, error) {
-	if err := validateDefault(defaultVal, node); err != nil {
-		return nil, fmt.Errorf("record field %q: invalid default: %v", truncForError(fieldName), err)
-	}
-	defaultVal = convertDefaultBytes(defaultVal, node)
-	drf.defaultVal = defaultVal
-	drf.hasDefault = true
-	fn.defaultVal = defaultVal
-	fn.hasDefault = true
-	return defaultVal, nil
-}
-
-// encodeFieldDefaultBytes encodes the (already-resolved) default value into
-// the field's pre-encoded binary defaultBytes. Split from
-// resolveFieldDefaultValue so deferred defaults can resolve every field's
-// value first (encodeDefault reads sibling/nested f.defaultVal for absent
-// fields).
-func encodeFieldDefaultBytes(defaultVal any, node *schemaNode, fieldName string, srf *serRecordField) error {
-	defaultBytes, nest, deferred, err := encodeDefaultCharged(defaultVal, node)
-	if err != nil {
-		return fmt.Errorf("record field %q: encoding default: %v", truncForError(fieldName), err)
-	}
-	srf.defaultBytes = defaultBytes
-	srf.defaultNest = nest
-	srf.hasDefault = true
-	// Recorded, not returned: a default that cannot be *written* must not stop
-	// the schema parsing, because a reader that drops this field never writes
-	// it and reads such data correctly today. The encode-side consumers of
-	// defaultBytes report this at the moment the default would reach the wire.
-	// The verdict comes from inside the walk, where each leaf asked the same
-	// predicate its serializer asks; asking here instead would answer for the
-	// field's kind and miss every cap nested inside a container.
-	srf.defaultErr = deferred
-	return nil
-}
-
-// applyResolvedDefault runs the full validate, convert and encode pipeline
-// for a coerced default value against its resolved node. The build-time path
-// uses it for fields with no pending forward reference; the rest defer to
-// finalize through the split pair above.
-func applyResolvedDefault(defaultVal any, node *schemaNode, fieldName string,
-	drf *deserRecordField, fn *fieldNode, srf *serRecordField,
-) error {
-	converted, err := resolveFieldDefaultValue(defaultVal, node, fieldName, drf, fn)
-	if err != nil {
-		return err
-	}
-	return encodeFieldDefaultBytes(converted, node, fieldName, srf)
-}
-
 // unmarshalAnyPreservePrecision parses raw JSON into the same shape as
 // encoding/json's any decode, except integer-valued numbers become int64
 // rather than float64, and integers past int64 stay json.Number. The
@@ -3816,7 +3652,7 @@ const maxParseFloatLen = 1024
 // defaultAsFloat extracts a numeric default for a float or double field. It
 // accepts json.Number, float64, int64 and int32 but not a string: the spec
 // requires a JSON number, and Java's text-to-double carveout for outer
-// float/double fields is applied upstream in coerceDefault. Integers past
+// float/double fields is applied upstream in resolveDefault. Integers past
 // the mantissa IEEE-round, as in Java and fastavro.
 func defaultAsFloat(val any) (float64, error) {
 	switch v := val.(type) {
@@ -3836,165 +3672,6 @@ func defaultAsFloat(val any) (float64, error) {
 	return 0, fmt.Errorf("expected number, got %T", val)
 }
 
-// firstUnionBranchAcceptingDefault returns the first union branch whose
-// validateDefault accepts val, or nil. coerceDefault and walkDefault share it
-// so both implement the "first matching branch" rule the same way. A string
-// default matches only branches whose permitted JSON type is string (string,
-// bytes, enum, fixed); Java's text-to-double coercion fires only for an
-// outer float/double field, never a union branch.
-func firstUnionBranchAcceptingDefault(val any, node *schemaNode) *schemaNode {
-	for _, branch := range node.branches {
-		// validateDefault coerces in place, so we validate a copy: a failed
-		// branch's partial coercion must not leak into the next branch's
-		// check, or acceptance becomes order-dependent. The caller re-coerces
-		// the original val against the returned branch.
-		if validateDefault(deepCopyTree(val), branch) == nil {
-			return branch
-		}
-	}
-	return nil
-}
-
-// coerceDefault converts a string default to float64 when the field type is
-// literally float or double, an interop carveout for legacy Java-generated
-// schemas modeled on Java's parseField; avro-rs and goavro do not implement
-// it. A direct scalar float/double union branch does not coerce, so
-// ["double"] default "5" rejects and ["double","string"] picks string, as
-// Java does. A float/double field nested in a container does coerce, which
-// is leniency beyond Java; the metadata selector applies the same coercion,
-// so Root().Default reports the branch the wire fills. Walks the resolved
-// node tree so name-referenced nested fields coerce too.
-func coerceDefault(val any, node *schemaNode) any {
-	if node == nil {
-		return val
-	}
-	if node.kind == "union" {
-		// First validateDefault-accepting branch wins; recurse so the coerced
-		// value matches that branch's natural Go type. No numeric branch
-		// accepts a string (defaultAsFloat has no string arm), so a string
-		// default picks string/bytes/enum/fixed or nothing, and parse then
-		// fails via validateDefault.
-		if branch := firstUnionBranchAcceptingDefault(val, node); branch != nil {
-			return coerceDefault(val, branch)
-		}
-		return val
-	}
-	if node.kind != "float" && node.kind != "double" {
-		return val
-	}
-	s, ok := val.(string)
-	if !ok {
-		return val
-	}
-	// parseFloatAcceptOverflow directly, not defaultAsFloat: that one is the
-	// strict validator union branches and the encode arms share, and this
-	// leniency is scoped to this call site alone. On a parse failure keep the
-	// original string so validateDefault produces the canonical error.
-	if f, err := parseFloatAcceptOverflow(s, 64); err == nil {
-		return f
-	}
-	return val
-}
-
-// walkDefault drives the (val, node) recursion shared by the default-tree
-// walkers. visit is called once per non-union node and may mutate val; at a
-// union, walkDefault picks the first validateDefault-accepting branch and
-// recurses into it, returning the "does not match any union branch" error
-// when none accepts. Container arms wrap nested errors with the field, index
-// or key so every walker reports the same path. visit must be idempotent,
-// since the union arm re-invokes it at every node of the matched branch.
-// A nil node returns immediately, so forward-ref-deferred validation is a
-// no-op.
-func walkDefault(val any, node *schemaNode, visit func(any, *schemaNode) (any, error)) (any, error) {
-	if node == nil {
-		return val, nil
-	}
-	if node.kind == "union" {
-		// Per Avro 1.12 a default may match any branch, not only the first
-		// (AVRO-3649). The matcher is validateDefault, shared with
-		// coerceDefault. A structural-only check like "is val a string?"
-		// would pick a fixed:N branch for a string whose rune count does not
-		// fit, mutate it into a length-N []byte no branch can encode, and
-		// fail at encodeDefault on a schema validateDefault accepted.
-		// Re-running validateDefault here is safe: it is idempotent.
-		if branch := firstUnionBranchAcceptingDefault(val, node); branch != nil {
-			return walkDefault(val, branch, visit)
-		}
-		return val, fmt.Errorf("default does not match any union branch: %T(%s)", val, truncValueForError(val))
-	}
-	val, err := visit(val, node)
-	if err != nil {
-		return val, err
-	}
-	switch node.kind {
-	case "record":
-		if m, ok := val.(map[string]any); ok {
-			for _, f := range node.fields {
-				fv, exists := m[f.name]
-				if !exists {
-					continue
-				}
-				fv2, err := walkDefault(fv, f.node, visit)
-				if err != nil {
-					return val, fmt.Errorf("field %q: %w", truncForError(f.name), err)
-				}
-				m[f.name] = fv2
-			}
-		}
-	case "array":
-		if arr, ok := val.([]any); ok && node.items != nil {
-			for i, item := range arr {
-				item2, err := walkDefault(item, node.items, visit)
-				if err != nil {
-					return val, fmt.Errorf("array element %d: %w", i, err)
-				}
-				arr[i] = item2
-			}
-		}
-	case "map":
-		if m, ok := val.(map[string]any); ok && node.values != nil {
-			// We report the bad key that sorts first, so the error is the
-			// same on every run without sorting a map that has no bad key.
-			var badKey string
-			var badErr error
-			for k, v := range m {
-				v2, err := walkDefault(v, node.values, visit)
-				if err != nil {
-					if badErr == nil || k < badKey {
-						badKey, badErr = k, err
-					}
-					continue
-				}
-				m[k] = v2
-			}
-			if badErr != nil {
-				return val, fmt.Errorf("map key %q: %w", truncForError(badKey), badErr)
-			}
-		}
-	}
-	return val, nil
-}
-
-// convertDefaultBytes walks a validated default and converts string defaults
-// to []byte for bytes/fixed nodes, so the JSON encoder's logical-type arms
-// cannot misinterpret the codepoint string and both encode paths agree. For
-// a forward-ref field validation is deferred, so the conversion is
-// best-effort and the union-no-match error is discarded.
-func convertDefaultBytes(val any, node *schemaNode) any {
-	out, _ := walkDefault(val, node, func(val any, node *schemaNode) (any, error) {
-		if node.kind != "bytes" && node.kind != "fixed" {
-			return val, nil
-		}
-		if str, ok := val.(string); ok {
-			if b, err := avroJSONBytesToBytes(str); err == nil {
-				return b, nil
-			}
-		}
-		return val, nil
-	})
-	return out
-}
-
 // validateAvroByteString reports an error when s contains a code point
 // > 0xFF: the Avro JSON-bytes / JSON-fixed default form maps each
 // codepoint to one byte, so values outside that range are not
@@ -4008,22 +3685,13 @@ func validateAvroByteString(s, fieldType string) error {
 	return nil
 }
 
-// validateDefault checks a parsed JSON default against the schema, driving
-// walkDefault with the validateLeaf visit. It coerces record, array and map
-// structures in place. A nil node returns nil; forward refs defer to
-// finalize.
-func validateDefault(val any, node *schemaNode) error {
-	_, err := walkDefault(val, node, validateLeaf)
-	return err
-}
-
 // defaultObjectShape asserts val is a non-null JSON object for an Avro record
 // or map default, returning the canonical "expected object for <kind> default"
-// error. Shared by the parse-time validator (validateLeaf) and the wire
+// error. Shared by the parse-time validator (resolveDefault) and the wire
 // encoder (encodeDefault, resolve.go), two cross-path sites for one shape
 // rule, so the error you see cannot drift between them. Only the shape
 // assertion is shared; each caller keeps its own post-assertion work
-// (validateLeaf coerces fields in place, encodeDefault emits wire bytes).
+// (resolveDefault resolves the fields, encodeDefault emits wire bytes).
 func defaultObjectShape(val any, kind string) (map[string]any, error) {
 	if val == nil {
 		return nil, fmt.Errorf("expected object for %s default, got null", kind)
@@ -4047,45 +3715,126 @@ func defaultArrayShape(val any) ([]any, error) {
 	return arr, nil
 }
 
-// validateLeaf is the per-node visit for validateDefault: primitive
-// kind validation, plus container-shape checks + per-field coercion
-// (walkDefault handles the actual recursion).
-func validateLeaf(val any, node *schemaNode) (any, error) {
+// unionDefault is the value of a default where its schema has a union, with the
+// index of the branch that takes it. A null is nil instead, which only a null
+// branch takes.
+type unionDefault struct {
+	branch int
+	val    any
+}
+
+// pickedBranch returns the branch that resolveDefault chose for val, the value
+// of a default where its schema has union, and the value in that branch.
+func pickedBranch(val any, union *schemaNode) (int, any, error) {
+	if u, ok := val.(unionDefault); ok {
+		return u.branch, u.val, nil
+	}
+	if i := slices.IndexFunc(union.branches, func(b *schemaNode) bool { return b.kind == "null" }); i >= 0 && val == nil {
+		return i, nil, nil
+	}
+	return 0, nil, fmt.Errorf("union default does not match any branch: %T(%s)", val, truncValueForError(val))
+}
+
+// resolveDefault checks a parsed JSON default against node, and returns the
+// copy that every reader of a default takes: a []byte for a bytes or fixed, a
+// float64 for a string that a float or double takes, and a unionDefault for a
+// union.
+//
+// Per Avro 1.12 a default may match any branch of a union, not only the first
+// (AVRO-3649), and the first that accepts it wins. We choose here and nowhere
+// else, so the wire, the JSON, and Root all have the same branch.
+func resolveDefault(val any, node *schemaNode) (any, error) {
+	var r defaultResolver
+	return r.resolve(val, node, false)
+}
+
+// defaultResolver is the state of one resolveDefault. unions counts the unions
+// around the walk. Inside one, we try a branch after another, so done keeps
+// what each array and object gave for a schema, and the work below it is not
+// repeated.
+type defaultResolver struct {
+	unions int
+	done   map[defaultSite]resolvedDefault
+}
+
+type defaultSite struct {
+	val  uintptr // of an array or object
+	len  int
+	node *schemaNode
+}
+
+type resolvedDefault struct {
+	val any
+	err error
+}
+
+// errDefaultBranch is the error of a branch that does not take the default,
+// which nothing reports.
+var errDefaultBranch = errors.New("default does not match the branch")
+
+func (r *defaultResolver) errorf(format string, args ...any) error {
+	if r.unions > 0 {
+		return errDefaultBranch
+	}
+	return fmt.Errorf(format, args...)
+}
+
+// resolve resolves val at node. inUnion reports whether node is a branch of a
+// union, where a string is never a number.
+func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any, error) {
 	switch node.kind {
 	case "null":
 		if val != nil {
-			return val, fmt.Errorf("expected null, got %T", val)
+			return nil, r.errorf("expected null, got %T", val)
 		}
 	case "boolean":
 		if _, ok := val.(bool); !ok {
-			return val, fmt.Errorf("expected boolean, got %T", val)
+			return nil, r.errorf("expected boolean, got %T", val)
 		}
 	case "int":
 		if _, err := defaultAsInt32(val); err != nil {
-			return val, fmt.Errorf("int default: %w", err)
+			return nil, r.errorf("int default: %w", err)
 		}
 	case "long":
 		if _, err := defaultAsInt64(val); err != nil {
-			return val, fmt.Errorf("long default: %w", err)
+			return nil, r.errorf("long default: %w", err)
 		}
 	case "float", "double":
+		// Schemas that old Java versions wrote can have a string here, as
+		// Java's parseField takes one. As in Java, a string that is a direct
+		// branch of a union is not a number.
+		if s, ok := val.(string); ok && !inUnion {
+			if f, err := parseFloatAcceptOverflow(s, 64); err == nil {
+				return f, nil
+			}
+		}
 		if _, err := defaultAsFloat(val); err != nil {
-			return val, fmt.Errorf("%s default: %w", node.kind, err)
+			return nil, r.errorf("%s default: %w", node.kind, err)
 		}
 	case "string":
 		if _, ok := val.(string); !ok {
-			return val, fmt.Errorf("expected string, got %T", val)
+			return nil, r.errorf("expected string, got %T", val)
 		}
-	case "bytes":
+	case "bytes", "fixed":
 		s, ok := val.(string)
 		if !ok {
-			return val, fmt.Errorf("expected string for bytes, got %T", val)
+			return nil, r.errorf("expected string for %s default, got %T", node.kind, val)
 		}
-		return val, validateAvroByteString(s, "bytes")
+		if err := validateAvroByteString(s, node.kind); err != nil {
+			return nil, err
+		}
+		b, err := avroJSONBytesToBytes(s)
+		if err != nil {
+			return nil, err
+		}
+		if node.kind == "fixed" && len(b) != node.size {
+			return nil, r.errorf("fixed default length %d does not match size %d", len(b), node.size)
+		}
+		return b, nil
 	case "enum":
 		sym, ok := val.(string)
 		if !ok {
-			return val, fmt.Errorf("expected string for enum default, got %T", val)
+			return nil, r.errorf("expected string for enum default, got %T", val)
 		}
 		// A non-nil enum node always carries its final symbols, so an empty
 		// enum rejects every default. Java and fastavro both accept a
@@ -4093,60 +3842,96 @@ func validateLeaf(val any, node *schemaNode) (any, error) {
 		// encode, and so a union-default selection can skip to a later
 		// branch.
 		if !slices.Contains(node.symbols, sym) {
-			return val, fmt.Errorf("enum default %q is not a member of symbols", truncForError(sym))
+			return nil, r.errorf("enum default %q is not a member of symbols", truncForError(sym))
 		}
-	case "fixed":
-		s, ok := val.(string)
-		if !ok {
-			return val, fmt.Errorf("expected string for fixed default, got %T", val)
-		}
-		if err := validateAvroByteString(s, "fixed"); err != nil {
-			return val, err
-		}
-		if len([]rune(s)) != node.size {
-			return val, fmt.Errorf("fixed default length %d does not match size %d", len([]rune(s)), node.size)
-		}
-	case "record":
-		// null is not a record (Java/fastavro/hamba all reject). Without
-		// this, ["Record","null"] with default null would match the
-		// Record branch, synthesizing an empty map and relying on
-		// per-field defaults, instead of falling through to null.
-		// encodeDefault would then emit Record(field-defaults) wire
-		// bytes where null was intended.
-		m, err := defaultObjectShape(val, "record")
-		if err != nil {
-			return val, err
-		}
-		// Required-field presence check before coercion: a missing
-		// no-default field is an error regardless of per-field types.
-		for _, f := range node.fields {
-			if _, exists := m[f.name]; !exists && !f.hasDefault {
-				return val, fmt.Errorf("record default missing field %q with no default", truncForError(f.name))
+	case "union":
+		return r.union(val, node)
+	case "record", "array", "map":
+		var at defaultSite
+		if v := reflect.ValueOf(val); r.unions > 0 && (v.Kind() == reflect.Map || v.Kind() == reflect.Slice) {
+			at = defaultSite{v.Pointer(), v.Len(), node}
+			if d, ok := r.done[at]; ok {
+				return d.val, d.err
 			}
 		}
-		// Coerce each present field in-place; walkDefault then recurses
-		// to validate the coerced value at each child node.
-		for _, f := range node.fields {
-			if fv, exists := m[f.name]; exists {
-				m[f.name] = coerceDefault(fv, f.node)
+		out, err := r.container(val, node)
+		if at.node != nil {
+			if r.done == nil {
+				r.done = make(map[defaultSite]resolvedDefault)
 			}
+			r.done[at] = resolvedDefault{out, err}
 		}
-	case "array":
-		arr, err := defaultArrayShape(val)
-		if err != nil {
-			return val, err
-		}
-		for i, item := range arr {
-			arr[i] = coerceDefault(item, node.items)
-		}
-	case "map":
-		m, err := defaultObjectShape(val, "map")
-		if err != nil {
-			return val, err
-		}
-		for k, v := range m {
-			m[k] = coerceDefault(v, node.values)
-		}
+		return out, err
 	}
 	return val, nil
+}
+
+func (r *defaultResolver) union(val any, node *schemaNode) (any, error) {
+	r.unions++
+	defer func() { r.unions-- }()
+	for i, b := range node.branches {
+		switch v, err := r.resolve(val, b, true); {
+		case err != nil:
+		case v == nil:
+			return nil, nil
+		default:
+			return unionDefault{i, v}, nil
+		}
+	}
+	if r.unions > 1 {
+		return nil, errDefaultBranch
+	}
+	return nil, fmt.Errorf("default does not match any union branch: %T(%s)", val, truncValueForError(val))
+}
+
+func (r *defaultResolver) container(val any, node *schemaNode) (any, error) {
+	if node.kind == "array" {
+		arr, err := defaultArrayShape(val)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, len(arr))
+		for i, item := range arr {
+			if out[i], err = r.resolve(item, node.items, false); err != nil {
+				return nil, r.errorf("array element %d: %w", i, err)
+			}
+		}
+		return out, nil
+	}
+	// A null is not an object: ["R","null"] with a null default is the null
+	// branch, not an R of its fields' defaults.
+	m, err := defaultObjectShape(val, node.kind)
+	if err != nil {
+		return nil, err
+	}
+	if node.kind == "map" {
+		// We report the bad key that sorts first, so the error is the
+		// same on every run without sorting a map that has no bad key.
+		var badKey string
+		var badErr error
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			if out[k], err = r.resolve(v, node.values, false); err != nil && (badErr == nil || k < badKey) {
+				badKey, badErr = k, err
+			}
+		}
+		if badErr != nil {
+			return nil, r.errorf("map key %q: %w", truncForError(badKey), badErr)
+		}
+		return out, nil
+	}
+	for _, f := range node.fields {
+		if _, exists := m[f.name]; !exists && !f.hasDefault {
+			return nil, r.errorf("record default missing field %q with no default", truncForError(f.name))
+		}
+	}
+	out := maps.Clone(m)
+	for _, f := range node.fields {
+		if fv, exists := m[f.name]; exists {
+			if out[f.name], err = r.resolve(fv, f.node, false); err != nil {
+				return nil, r.errorf("field %q: %w", truncForError(f.name), err)
+			}
+		}
+	}
+	return out, nil
 }

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -8489,7 +8490,7 @@ func TestMatrix_EnumDefaultTokenClassElimination(t *testing.T) {
 }
 
 // Field-level enum defaults go through the record default pipeline, whose
-// enum arm requires a string (validateLeaf) and validates membership at
+// enum arm requires a string (resolveDefault) and validates membership at
 // parse. That is deliberately stricter than the references, since a
 // non-member default can never encode: fastavro parses non-member field
 // defaults outright, and Java's isValidDefault enum arm is isTextual-only.
@@ -8627,11 +8628,10 @@ func TestDifferentialFastavroEnumDefaultToken(t *testing.T) {
 // is anyMatch over an immutable JsonNode (Schema.java:1786), strictly
 // order-independent.
 //
-// The branch matcher selects via validateDefault, whose container arms coerce
-// record/array/map fields in place (the documented outer-float carveout). If
-// each branch trial observes the same value a prior failed branch already
-// coerced, a later string-typed branch rejects a float64 it should never have
-// seen, making acceptance order-dependent. Here we pin order-independence
+// resolveDefault turns a string in a container into the float its schema takes
+// (the documented outer-float carveout). If a branch saw the value that a prior
+// failed branch converted, a later string-typed branch would reject a float64
+// it should never have seen, making acceptance order-dependent. Here we pin order-independence
 // of both the parse result and the selected branch. Generative: cross every
 // branch-order permutation with leak shapes whose earlier record branch coerces
 // a field and then fails.
@@ -9517,34 +9517,193 @@ func TestMatrix_SelfRefContainerDefaultEncodes(t *testing.T) {
 }
 
 // A default with no finite encoding, a required field whose default recurses
-// into its own type, must be rejected at Parse. It must not stack-overflow and
-// must not silently produce truncated bytes. encodeDefault fills absent nested
-// fields from their own defaults, unlike validateDefault, which skips absent
-// fields and terminates vacuously. So without a recursion bound such a default
-// recurses until the goroutine stack overflows and the process dies. The
-// maxDepth ceiling turns it into an errTooDeep parse error instead.
+// into its own type, must be rejected at Parse: encodeDefault fills absent
+// nested fields from their own defaults, unlike resolveDefault, which skips
+// them. Without a bound that recursion overflows the goroutine stack and the
+// process dies, and where each level tries another branch of a union, it never
+// returns. A default that nests through unions and ends must parse, in work
+// that grows with its text: a walk that repeats the work below each union, or
+// for each branch, does not finish at this depth.
 func TestMatrix_InfiniteRecursiveDefaultRejected(t *testing.T) {
-	cases := []struct{ name, schema string }{
+	nested := strings.Repeat(`{"n":`, 200) + `%s` + strings.Repeat(`}`, 200)
+	for _, c := range []struct {
+		name, schema string
+		ok           bool
+	}{
 		{"self_record", `{"type":"record","name":"R","fields":[
-			{"name":"self","type":"R","default":{}}]}`},
+			{"name":"self","type":"R","default":{}}]}`, false},
 		{"self_array", `{"type":"record","name":"R","fields":[
-			{"name":"kids","type":{"type":"array","items":"R"},"default":[{}]}]}`},
+			{"name":"kids","type":{"type":"array","items":"R"},"default":[{}]}]}`, false},
 		{"self_map", `{"type":"record","name":"R","fields":[
-			{"name":"m","type":{"type":"map","values":"R"},"default":{"k":{}}}]}`},
+			{"name":"m","type":{"type":"map","values":"R"},"default":{"k":{}}}]}`, false},
 		{"mutual", `{"type":"record","name":"A","fields":[
 			{"name":"b","type":{"type":"record","name":"B","fields":[
-				{"name":"a","type":"A","default":{}}]},"default":{}}]}`},
-	}
-	for _, c := range cases {
+				{"name":"a","type":"A","default":{}}]},"default":{}}]}`, false},
+		{"union, both branches", `{"type":"record","name":"R","fields":[
+			{"name":"f","type":["R",{"type":"record","name":"S","fields":[
+				{"name":"g","type":"R","default":{}}]}],"default":{}}]}`, false},
+		{"union, both branches through unions", `{"type":"record","name":"R","fields":[
+			{"name":"a","type":["R",{"type":"record","name":"S","fields":[
+				{"name":"a","type":["R","S"],"default":{}}]}],"default":{}}]}`, false},
+		{"union, a later branch ends", `{"type":"record","name":"R","fields":[
+			{"name":"f","type":["R",{"type":"map","values":"int"}],"default":{}}]}`, false},
+		{"union, the first branch lacks a field", `{"type":"record","name":"R","fields":[
+			{"name":"f","type":["R",{"type":"map","values":"int"}],"default":{}},{"name":"g","type":"int"}]}`, true},
+		{"union, null ends it", `{"type":"record","name":"R","fields":[
+			{"name":"f","type":["null","R"],"default":{}}]}`, false},
+		{"union, a null default ends it", `{"type":"record","name":"R","fields":[
+			{"name":"f","type":["null","R"],"default":null}]}`, true},
+		{"nested 200 deep", `{"type":"record","name":"T","fields":[{"name":"f","type":{"type":"record","name":"N","fields":[
+			{"name":"n","type":["null","N"]}]},"default":` + fmt.Sprintf(nested, "null") + `}]}`, true},
+		{"nested 200 deep, and the first branch fails at the end", `{"type":"record","name":"T","fields":[{"name":"f","type":[
+			{"type":"record","name":"A","fields":[{"name":"n","type":["int","A",{"type":"record","name":"B","fields":[{"name":"n","type":["string","A","B"]}]}]}]},"B"],
+			"default":` + fmt.Sprintf(nested, `"x"`) + `}]}`, true},
+	} {
 		t.Run(c.name, func(t *testing.T) {
-			// The recursion is infinite by construction, so an unbounded
-			// encodeDefault does not run slowly here. It overflows the
-			// goroutine stack and takes the process with it. Reaching a
-			// rejection at all is the whole property.
-			if _, err := avro.Parse(c.schema); err == nil {
-				t.Fatalf("Parse accepted a default with no finite encoding; want rejection")
+			s, err := avro.Parse(c.schema)
+			if (err == nil) != c.ok {
+				t.Fatalf("Parse: %v, want ok = %v", err, c.ok)
+			}
+			if !c.ok {
+				return
+			}
+			v := map[string]any{"g": 1}
+			bin := avrotest.MustAppendEncode(t, s, nil, v)
+			js := avrotest.MustAppendEncodeJSON(t, s, nil, v, avro.TaggedUnions())
+			var fromBin, fromJSON any
+			if _, err := s.Decode(bin, &fromBin); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.DecodeJSON(js, &fromJSON); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(fromBin, fromJSON) {
+				t.Errorf("the default is %v in binary and %v in JSON", fromBin, fromJSON)
 			}
 		})
+	}
+}
+
+// defaultGen writes random types and defaults for TestGenerative_Defaults.
+// Records refer to each other and to themselves, and their fields have
+// defaults, so a default can fill itself in without end.
+type defaultGen struct {
+	*rand.Rand
+
+	used [3]bool // whether each named record is defined already
+}
+
+func (g *defaultGen) typ(depth int, inUnion bool) string {
+	if n := g.IntN(10); depth > 0 && n < 4 {
+		i := g.IntN(len(g.used))
+		if g.used[i] {
+			return fmt.Sprintf(`"R%d"`, i)
+		}
+		g.used[i] = true
+		fields := make([]string, g.IntN(3))
+		for k := range fields {
+			fields[k] = g.field(string(rune('a'+k)), depth-1)
+		}
+		return fmt.Sprintf(`{"type":"record","name":"R%d","fields":[%s]}`, i, strings.Join(fields, ","))
+	} else if depth > 0 && n == 4 {
+		return `{"type":"array","items":` + g.typ(depth-1, false) + `}`
+	} else if depth > 0 && n == 5 {
+		return `{"type":"map","values":` + g.typ(depth-1, false) + `}`
+	} else if depth > 0 && n < 9 && !inUnion {
+		b := make([]string, 2+g.IntN(2))
+		for k := range b {
+			b[k] = g.typ(depth-1, true)
+		}
+		return "[" + strings.Join(b, ",") + "]"
+	}
+	return []string{`"null"`, `"int"`, `"long"`, `"float"`, `"double"`, `"string"`, `"bytes"`, `"boolean"`}[g.IntN(8)]
+}
+
+func (g *defaultGen) field(name string, depth int) string {
+	f := fmt.Sprintf(`{"name":%q,"type":%s`, name, g.typ(depth, false))
+	if g.IntN(4) > 0 {
+		f += `,"default":` + g.value(3)
+	}
+	return f + "}"
+}
+
+func (g *defaultGen) value(depth int) string {
+	switch n := g.IntN(12); {
+	case depth > 0 && n < 5:
+		kv := make([]string, g.IntN(3))
+		for k := range kv {
+			kv[k] = fmt.Sprintf(`"%c":%s`, 'a'+k, g.value(depth-1))
+		}
+		return "{" + strings.Join(kv, ",") + "}"
+	case depth > 0 && n == 5:
+		return "[" + g.value(depth-1) + "]"
+	}
+	return []string{"null", "null", "5", "5.5", "3000000000", `"x"`, `"5"`, "true"}[g.IntN(8)]
+}
+
+// Each random schema parses or is refused, and never runs on. Where it parses,
+// the binary default, the JSON default, and the default that Root reports and
+// Schema writes back are one value. Where the field is a union, that value is
+// in the first branch that takes the default, so a field of an earlier branch
+// alone refuses it.
+func TestGenerative_Defaults(t *testing.T) {
+	parsed, unions := 0, 0
+	for seed := range uint64(30000) {
+		g := &defaultGen{Rand: rand.New(rand.NewPCG(seed, 0xdef))}
+		def := g.value(3)
+		branches := []string{g.typ(3, false)}
+		if strings.HasPrefix(branches[0], "[") {
+			continue // the branches below are the top union
+		}
+		for range g.IntN(3) {
+			branches = append(branches, g.typ(3, true))
+		}
+		typ := branches[0]
+		if len(branches) > 1 {
+			typ = "[" + strings.Join(branches, ",") + "]"
+		}
+		schema := func(typ string) string {
+			return `{"type":"record","name":"T","fields":[{"name":"f","type":` + typ + `,"default":` + def + `}]}`
+		}
+		s, err := avro.Parse(schema(typ))
+		if err != nil {
+			continue
+		}
+		parsed++
+		empty := map[string]any{}
+		bin := avrotest.MustAppendEncode(t, s, nil, empty)
+		js := avrotest.MustAppendEncodeJSON(t, s, nil, empty, avro.TaggedUnions())
+		var fromBin, fromJSON any
+		if _, err := s.Decode(bin, &fromBin); err != nil {
+			t.Fatalf("seed %d: %s: decoding the default: %v", seed, s, err)
+		}
+		if err := s.DecodeJSON(js, &fromJSON); err != nil {
+			t.Fatalf("seed %d: %s: decoding the JSON default %s: %v", seed, s, js, err)
+		}
+		if !reflect.DeepEqual(fromBin, fromJSON) {
+			t.Errorf("seed %d: %s: binary default %v, JSON default %s", seed, s, fromBin, js)
+		}
+		var fromRebuilt any
+		if rebuilt, err := s.Root().Schema(); err != nil {
+			t.Errorf("seed %d: %s: Root().Schema(): %v", seed, s, err)
+		} else if _, err := s.Decode(avrotest.MustAppendEncode(t, rebuilt, nil, empty), &fromRebuilt); err != nil || !reflect.DeepEqual(fromBin, fromRebuilt) {
+			t.Errorf("seed %d: %s: the default is %v, and after Root().Schema() %v: %v", seed, s, fromBin, fromRebuilt, err)
+		}
+		if len(branches) == 1 {
+			continue
+		}
+		unions++
+		for i, b := range branches[:bin[0]/2] {
+			// A branch can name a record that another defines, and a string
+			// is a float only outside a union.
+			alone, err := avro.Parse(schema(b))
+			if err == nil && !(strings.HasPrefix(def, `"`) && (b == `"float"` || b == `"double"`)) {
+				t.Errorf("seed %d: %s: the default is in branch %d, and branch %d alone takes it: %s", seed, s, bin[0]/2, i, alone)
+			}
+		}
+	}
+	if parsed < 2000 || unions < 1000 {
+		t.Errorf("only %d schemas parsed, %d with a union", parsed, unions)
 	}
 }
 

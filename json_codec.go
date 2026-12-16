@@ -678,7 +678,7 @@ func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, cus
 			return nil, err
 		}
 		// A Go string is raw UTF-8 bytes, as in serBytes. Defaults never
-		// reach this arm, since convertDefaultBytes already turned them
+		// reach this arm, since resolveDefault already turned them
 		// into []byte. appendAvroJSONBytes iterates without retaining, so
 		// we alias the string data.
 		s := v.String()
@@ -1088,27 +1088,15 @@ func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) 
 }
 
 // appendJSONDefaultUnion encodes a union value that is part of a field's
-// default. It walks the branches in declaration order and takes the first
-// that binary encodeDefault accepts, so the tagged form names the branch the
-// binary defaultBytes encode against. The runtime type-name fast path would
-// name a different one: a default "A" for [enum, string] is a Go string, and
-// a default for [fixed, bytes] is a []byte.
+// default, in the branch that the binary default has. The runtime type-name
+// fast path would name a different one: a default "A" for [enum, string] is a
+// Go string, and a default for [fixed, bytes] is a []byte.
 func appendJSONDefaultUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, depth int) ([]byte, error) {
-	val := v.Interface()
-	for _, branch := range node.branches {
-		// appendAvroJSON success alone is too lenient: its bytes/fixed arm
-		// writes a default string as raw UTF-8, so it would claim a
-		// codepoint>255 default that binary passes to a later branch.
-		if _, err := encodeDefault(nil, val, branch); err != nil {
-			continue
-		}
-		out, err := appendUnionBranch(buf, v, node, branch, cfg, nil, depth)
-		if err != nil {
-			return nil, err
-		}
-		return out, nil
+	branch, val, err := pickedBranch(v.Interface(), node)
+	if err != nil {
+		return nil, fmt.Errorf("avro json: %w", err)
 	}
-	return nil, fmt.Errorf("avro json: union default %s does not match any branch", truncValueForError(val))
+	return appendUnionBranch(buf, reflect.ValueOf(val), node, node.branches[branch], cfg, nil, depth)
 }
 
 func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {

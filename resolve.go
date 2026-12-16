@@ -895,27 +895,10 @@ func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaN
 	}, nil
 }
 
-// extractDefaultBytes converts the encodeDefault "bytes"/"fixed" arm's
-// raw default value into the wire-form []byte. A literal []byte passes
-// through; a string is codepoint-mapped via avroJSONBytesToBytes (the
-// fwd-ref fixup path that bypasses convertDefaultBytes); other types
-// yield a typed error. typeLabel is "bytes" or "fixed".
-func extractDefaultBytes(val any, typeLabel string) ([]byte, error) {
-	switch v := val.(type) {
-	case []byte:
-		return v, nil
-	case string:
-		return avroJSONBytesToBytes(v)
-	}
-	return nil, fmt.Errorf("expected []byte or string for %s default, got %T", typeLabel, val)
-}
-
 // defaultChargeSink collects producer-compliance verdicts raised while a
 // field default is pre-encoded, without failing the walk. A default that
 // cannot be written is still a schema that must parse, since a reader
-// dropping the field never writes it, and in the union try-each an error
-// means "this branch does not accept the value", so a compliance verdict
-// there would select a different branch. The encode-side consumers of the
+// dropping the field never writes it. The encode-side consumers of the
 // pre-encoded bytes report the verdict.
 type defaultChargeSink struct {
 	err error
@@ -939,14 +922,7 @@ func (s *defaultChargeSink) nests(depth int) {
 	}
 }
 
-// merge takes the verdict and the nesting of the union branch that won.
-func (s *defaultChargeSink) merge(won *defaultChargeSink) {
-	s.record(won.err)
-	if s != nil && won.nest > s.nest {
-		s.nest = won.nest
-	}
-}
-
+// encodeDefault encodes a default that resolveDefault returned.
 func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
 	return encodeDefaultDepth(dst, val, node, 0, nil, false)
 }
@@ -1026,9 +1002,9 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		dst = appendVarlong(dst, int64(len(s)))
 		return append(dst, s...), nil
 	case "bytes":
-		b, err := extractDefaultBytes(val, "bytes")
-		if err != nil {
-			return nil, err
+		b, ok := val.([]byte)
+		if !ok {
+			return nil, fmt.Errorf("expected []byte for bytes default, got %T", val)
 		}
 		sink.record(chargeDecimalLeaf(b, node.logical))
 		dst = appendVarlong(dst, int64(len(b)))
@@ -1045,9 +1021,9 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		}
 		return nil, fmt.Errorf("unknown enum symbol %q in default", truncForError(s))
 	case "fixed":
-		b, err := extractDefaultBytes(val, "fixed")
-		if err != nil {
-			return nil, err
+		b, ok := val.([]byte)
+		if !ok {
+			return nil, fmt.Errorf("expected []byte for fixed default, got %T", val)
 		}
 		if len(b) != node.size {
 			return nil, fmt.Errorf("fixed default length %d != size %d", len(b), node.size)
@@ -1057,7 +1033,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 	case "array":
 		// null is not an array: a [Array,null] union with default null
 		// would otherwise match the Array branch as an empty array. Mirrors
-		// validateDefault.
+		// resolveDefault.
 		arr, err := defaultArrayShape(val)
 		if err != nil {
 			return nil, err
@@ -1118,32 +1094,12 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		}
 		return dst, nil
 	case "union":
-		// Avro 1.12 relaxed the union-default rule (AVRO-3649): the default
-		// may match any branch, not only the first. We walk in declaration
-		// order and pick the first that accepts, the same walk
-		// firstUnionBranchAcceptingDefault runs at parse time, so the wire
-		// index agrees with the branch the metadata reports. The runtime
-		// dispatchers' type-name shortcut would pick differently: an
-		// [enum, string] default "A" is the enum branch here, not string.
-		if len(node.branches) == 0 {
-			return nil, fmt.Errorf("empty union")
+		branch, val, err := pickedBranch(val, node)
+		if err != nil {
+			return nil, err
 		}
 		sink.nests(depth)
-		base := len(dst)
-		for i, branch := range node.branches {
-			attempt := appendVarlong(dst[:base], int64(i))
-			// Each attempt charges into its own sink and only the winner's
-			// verdict is merged: err alone decides selection, so a compliance
-			// verdict, which says the payload is too large to read back and
-			// not that the branch rejects the value, can never move the
-			// branch index.
-			var attemptSink defaultChargeSink
-			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink, sorted); err == nil {
-				sink.merge(&attemptSink)
-				return encoded, nil
-			}
-		}
-		return nil, fmt.Errorf("union default does not match any branch: %T(%s)", val, truncValueForError(val))
+		return encodeDefaultDepth(appendVarlong(dst, int64(branch)), val, node.branches[branch], depth+1, sink, sorted)
 	default:
 		return nil, fmt.Errorf("unsupported default encoding for type %q", node.kind)
 	}

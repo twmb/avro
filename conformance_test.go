@@ -2865,7 +2865,7 @@ func TestMatrix_JsonNumberOverflowToInfFloatEncodeParity(t *testing.T) {
 // TestMatrix_SchemaDefaultOverflowToInfParity is the
 // schema-default-parse-time sibling of the encode-side net. The encode
 // side accepts (±Inf, ErrRange), so we must apply the same predicate at
-// defaultAsFloat64's two arms and at coerceDefault. Pattern 1b: a
+// defaultAsFloat64's two arms and at resolveDefault. Pattern 1b: a
 // stdlib-parser predicate change at the encode arm must propagate to
 // every parse-time arm. Both upstream impls accept: Java's parseField
 // uses Double.parseDouble, which returns +Inf without throwing, and
@@ -2913,7 +2913,7 @@ func TestMatrix_SchemaDefaultOverflowToInfParity(t *testing.T) {
 		},
 		{
 			// "Known intentional divergence": string-form float defaults
-			// against a single-type field route through coerceDefault's
+			// against a single-type field route through resolveDefault's
 			// string-to-float64 ParseFloat. The overflow subcase must accept
 			// for the divergence to be coherent: rejecting would strand
 			// string-form overflow callers between encode-side acceptance
@@ -5224,7 +5224,7 @@ func TestRegression_DecimalJSONExpDoS(t *testing.T) {
 // TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip pins that
 // Schema.Root().Fields[].Default for bytes/fixed fields materializes as
 // []byte, the wire-encode pipeline's own defaultVal form produced by
-// convertDefaultBytes, rather than the raw JSON codepoint string. Without
+// resolveDefault, rather than the raw JSON codepoint string. Without
 // it, the natural pattern
 //
 //	defs := map[string]any{}
@@ -5902,7 +5902,7 @@ func TestMatrix_BytesFixedDefaultParityNumericString(t *testing.T) {
 	t.Run("nested bytes-decimal in union branch", func(t *testing.T) {
 		// Union-branch default: per Avro 1.12 the default matches the
 		// first compatible branch. The bytes-decimal branch matches the
-		// string default; convertDefaultBytes must walk into the union
+		// string default; resolveDefault must walk into the union
 		// and recurse on the matching branch.
 		roundTripBoth(t, `{"type":"record","name":"R","fields":[
 			{"name":"d","type":[{"type":"bytes","logicalType":"decimal","precision":4,"scale":2},"null"],"default":"0.33"}
@@ -5972,7 +5972,7 @@ func TestMatrix_BytesFixedDefaultParityNumericString(t *testing.T) {
 
 // TestMatrix_NamedTypeRefDefaultParity locks parity for record fields whose type
 // is a named-type reference, forward or backward, to a bytes/fixed schema.
-// convertDefaultBytes must follow name-ref canon through the cache so the string
+// resolveDefault must follow name-ref canon through the cache so the string
 // default reaches the JSON encoder pre-converted. Otherwise the JSON encoder's
 // logical-aware arms misinterpret the codepoint string. Sibling sweep: every
 // shape producing a named-type reference, both directions reaching the same
@@ -6027,7 +6027,7 @@ func TestMatrix_NamedTypeRefDefaultParity(t *testing.T) {
 	t.Run("backward name-ref nested record bytes-decimal default", func(t *testing.T) {
 		// Inner declared first, then referenced. Goes through the
 		// backward name-ref path (no fixup), which also produces a
-		// canon{primitive: "Inner"} that convertDefaultBytes must
+		// canon{primitive: "Inner"} that resolveDefault must
 		// recurse into.
 		roundTripBoth(t, `{"type":"record","name":"R","fields":[
 			{"name":"def","type":{"type":"record","name":"Inner","fields":[
@@ -6062,7 +6062,7 @@ func TestMatrix_NamedTypeRefDefaultParity(t *testing.T) {
 
 // TestMatrix_NamedTypeRefDefaultValidation locks validation for record fields
 // whose type is a name-reference. The aschema-canon `{primitive: <Name>}` must
-// resolve to its referenced schema before validateDefault checks the default.
+// resolve to its referenced schema before resolveDefault checks the default.
 // Otherwise validateDefaultPrimitive falls through with no case for arbitrary
 // names, and schemas with invalid name-ref defaults slip through parse. They
 // then fail later at encode, or produce silently-wrong wire bytes.
@@ -6107,11 +6107,11 @@ func TestMatrix_NamedTypeRefDefaultValidation(t *testing.T) {
 		]}`, "int")
 	})
 
-	// Floats defaulted from string need coerceDefault to convert at parse time so
+	// Floats defaulted from string need resolveDefault to convert at parse time so
 	// the JSON encoder's jsonCoerceToFloat64, which rejects string inputs, sees
-	// float64. validateDefault must recurse into the resolved record so
-	// coerceDefault fires on the nested field. Without that recursion the JSON
-	// encoder hits jsonCoerceToFloat64 with a reflect.String at fill time.
+	// float64. It must recurse into the record to reach the nested field, or
+	// the JSON encoder hits jsonCoerceToFloat64 with a reflect.String at fill
+	// time.
 	t.Run("name-ref record with user-supplied float-from-string nested default", func(t *testing.T) {
 		s := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[
 			{"name":"def","type":{"type":"record","name":"Inner","fields":[
@@ -6409,12 +6409,10 @@ func TestMatrix_OmitzeroJSONEncodeValueFieldNullUnion(t *testing.T) {
 }
 
 // TestRegression_UnionBytesFixedDefaultMisroutedToWrongBranch locks the
-// parse-time branch selection convertDefaultBytes uses when a default lands on a
-// union: it reuses validateDefault as the selector so the two agree on which
-// branch a bytes/fixed default routes to. A structural-only matcher that ignored
-// fixed-size constraints would misroute [fixed:8,"string"] with default "abcd"
-// into the fixed:8 branch. encodeDefault's try-each loop then errors, where
-// validateDefault cleanly picked the string branch.
+// parse-time branch selection when a bytes/fixed default lands on a union. A
+// structural-only matcher that ignored fixed-size constraints would misroute
+// [fixed:8,"string"] with default "abcd" into the fixed:8 branch, and
+// encodeDefault then errors on it.
 func TestRegression_UnionBytesFixedDefaultMisroutedToWrongBranch(t *testing.T) {
 	cases := []struct {
 		name, schema string
@@ -6851,7 +6849,7 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch(t *testing.T) {
 // This pins the DRY contract: branchAcceptsDefault must delegate to the
 // wire-side defaultAsInt32 / defaultAsInt64 / defaultAsFloat so the metadata and
 // wire branch matchers cannot drift. TestRegression_UnionFloatStringDefaultCoerce
-// covers the wire side using validateDefault as the selector; this covers the
+// covers the wire side using resolveDefault as the selector; this covers the
 // metadata side. One set of per-value predicates drives both surfaces,
 // so adding a numeric Avro type or tightening a precision check at the
 // wire arm propagates automatically.
@@ -6904,7 +6902,7 @@ func TestRegression_UnionDefaultMetadataMatchesWireBranch_BranchAcceptsDelegates
 // cross-surface parity contract for the record / array / map branches of a union
 // default. The numeric and bytes/fixed arms already delegate to the wire-side
 // predicates; the structural arms must apply the same per-element checks
-// walkDefault enforces:
+// resolveDefault enforces:
 //
 //   - record/error: required-field-no-default presence plus recursion into
 //     present values. A type-only `_, ok := val.(map[string]any)` would pick the
@@ -6921,9 +6919,7 @@ func TestRegression_UnionDefaultMetadataMatchesWireBranch_BranchAcceptsDelegates
 //
 // Java's Schema.isValidValue (Schema.java:1785-1797) walks per-field/element/
 // value and fastavro's _default_matches_schema is structurally identical.
-// Neither can drift, having one predicate. Our dual namespace
-// (validateDefault on *schemaNode vs branchAcceptsDefault on *SchemaNode) is
-// what introduced it.
+// Neither can drift, having one predicate, as resolveDefault is ours.
 func TestMatrix_UnionDefaultMetadataMatchesWireBranch_StructuralArms(t *testing.T) {
 	cases := []struct {
 		name string
@@ -6966,7 +6962,7 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch_StructuralArms(t *testing.
 		{
 			// Record arm boundary: same union shape, but the default
 			// supplies the required field, so the first record branch's
-			// validateLeaf now accepts. Wire picks branch 0; metadata
+			// resolveDefault now accepts. Wire picks branch 0; metadata
 			// must too. Verifies the required-field check does not
 			// reject defaults that legitimately satisfy the first
 			// branch.
@@ -7121,7 +7117,7 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch_StructuralArms(t *testing.
 }
 
 // TestRegression_UnionDefaultMetadataMatchesWireBranch_EnumArm locks the
-// enum arm between branchAcceptsDefault (metadata) and validateLeaf
+// enum arm between branchAcceptsDefault (metadata) and resolveDefault
 // (wire). The wire side rejects an enum default not in node.symbols, so
 // the metadata side must reject the same string. Lumping enum with string
 // would accept any. Union [enum:{A,B}, bytes] default "Z": the wire side
@@ -7205,7 +7201,7 @@ func TestRegression_UnionDefaultMetadataMatchesWireBranch_EnumArm(t *testing.T) 
 // that the metadata branch selector coerces a *container* branch's nested
 // float/double string child the way the wire selector does, so both pick
 // the same branch. The wire selector rewrites each nested child via
-// coerceDefault before the accept-check, so "5" in a nested double field
+// resolveDefault before the accept-check, so "5" in a nested double field
 // becomes float64(5). The metadata selector left it a string, rejected
 // that branch, and picked a later string branch. Root().Default then
 // reported a different branch and Go type than the wire auto-fill
@@ -7554,11 +7550,10 @@ func TestMatrix_UnionContainerNestedIntDefaultOverflowMatchesWire(t *testing.T) 
 
 // TestMatrix_UnionDefaultEncodeMatchesValidateBranch pins that the wire branch
 // encoded for an auto-filled union default matches the branch
-// firstUnionBranchAcceptingDefault picked at parse time. validateDefault,
-// coerceDefault, convertDefaultBytes, walkDefault and branchAcceptsDefault all
-// take the first accepting branch in declaration order. encodeDefault's union
-// arm and the JSON dispatcher must agree, or the wire bytes name a different
-// branch than the parse-time picker chose.
+// resolveDefault picked at parse time, which is the first accepting branch in
+// declaration order. encodeDefault's union arm and the JSON dispatcher must
+// agree, or the wire bytes name a different branch than the parse-time picker
+// chose.
 //
 // The runtime dispatcher's type-name fast path (unionTypeNameForValue ->
 // branch.kind) is right for user-supplied values, where the Go type names the
@@ -8169,7 +8164,7 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		]}`, ""},
 
 		// ── invalid defaults: name-ref'd types (regression for the
-		//    validateDefault name-ref gap from this branch) ──────────
+		//    resolveDefault name-ref gap from this branch) ──────────
 		{"name-ref fixed default wrong length", `{"type":"record","name":"R","fields":[
 			{"name":"def","type":{"type":"fixed","name":"F","size":4}},
 			{"name":"f","type":"F","default":"abc"}
@@ -10306,7 +10301,7 @@ func TestMatrix_SingleObjectRoundTrip(t *testing.T) {
 // a field default fills in the same logical value when binary-encoded
 // and when JSON-encoded for an input missing that field. Defaults are
 // JSON-parsed at schema parse time and converted via
-// convertDefaultBytes. Both encoders re-emit them, so any divergence
+// resolveDefault. Both encoders re-emit them, so any divergence
 // in re-emit (e.g., codepoint vs UTF-8 for bytes defaults, sign-
 // extension for decimal defaults) would surface here. We cover each
 // backing kind: primitive, bytes (the recent UTF-8 fix), fixed, enum,
@@ -13834,7 +13829,7 @@ func TestMatrix_SchemaMetadataExponentOverflowNormalizesToInf(t *testing.T) {
 		// Sibling to the ±Inf case above with a different inverse shape.
 		// jsonSerializableValue converts float64(NaN) to the JSON string
 		// "NaN", the same form appendJSONFloat emits for runtime NaN.
-		// coerceDefault's single-field float/double arm re-parses it back
+		// resolveDefault's single-field float/double arm re-parses it back
 		// to float64(NaN), Java parity with parseField's text-to-DoubleNode
 		// coercion scoped to outer FLOAT/DOUBLE field types only. ±Inf uses
 		// a JSON number literal; NaN uses a string because no number
@@ -15068,7 +15063,7 @@ func TestMatrix_DefaultFillMatrix(t *testing.T) {
 }
 
 // TestMatrix_DefaultFillLogicalTypes covers logical-type defaults
-// (date/timestamp/uuid/decimal), which exercise the convertDefaultBytes
+// (date/timestamp/uuid/decimal), which exercise the resolveDefault
 // path (bytes/fixed defaults become []byte) and the logical decoder's
 // default arm. Bugs in this surface have included UUID-fixed defaults
 // rejected as "invalid UUID". The stored codepoint-string form (16 chars)
@@ -17526,12 +17521,12 @@ func TestMatrix_JSONNumberSliceMapElementRejected(t *testing.T) {
 //
 //   - truncForError: tryCoerceToRat (json.Number and string arms), serEnum.ser
 //     (reflect.String and TextMarshaler), JSON appendAvroJSON enum (both),
-//     JSON decodeEnum, parseSpecialFloat, validateLeaf enum default, parse-time
+//     JSON decodeEnum, parseSpecialFloat, resolveDefault enum default, parse-time
 //     enum default, rejectJSONNumberStringTarget, setDecimalRat overflow,
 //     buildBigDecimalPayload, ratToUnscaled, big-decimal JSON decode.
 //   - truncBytesForError: parseUUIDBytes's 6 echo sites, JSON decode
 //     logical-bytes boundedRatFromString-wrap.
-//   - truncValueForError: walkDefault and encodeDefault union no-match.
+//   - truncValueForError: resolveDefault and encodeDefault union no-match.
 //
 // Each subtest also confirms a short hostile input still produces a useful
 // message, so truncation only fires for hostile length.
@@ -17635,7 +17630,7 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 		mustHaveBoundedErr(t, "DecodeJSON 1MiB enum symbol", err)
 	})
 
-	t.Run("validateLeaf enum default", func(t *testing.T) {
+	t.Run("resolveDefault enum default", func(t *testing.T) {
 		huge := strings.Repeat("z", huge1MiB)
 		schema := `{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"enum","name":"E","symbols":["A","B"]},"default":"` + huge + `"}]}`
 		_, err := avro.Parse(schema)
@@ -17646,15 +17641,15 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 		mustHaveInformativeErr(t, "Parse short bad enum default", err, "NotASymbol")
 	})
 
-	t.Run("walkDefault union no-match", func(t *testing.T) {
+	t.Run("resolveDefault union no-match", func(t *testing.T) {
 		huge := strings.Repeat("a", huge1MiB)
 		schema := `{"type":"record","name":"R","fields":[{"name":"f","type":["int","long"],"default":"` + huge + `"}]}`
 		_, err := avro.Parse(schema)
 		mustHaveBoundedErr(t, "Parse hostile union default", err)
 	})
 
-	t.Run("walkDefault map-key wrap", func(t *testing.T) {
-		// Per-key error wrap at walkDefault's map arm interpolates the
+	t.Run("resolveDefault map-key wrap", func(t *testing.T) {
+		// Per-key error wrap at resolveDefault's map arm interpolates the
 		// JSON-decoded map key, which can be a hostile 1MiB string from
 		// the schema default.
 		hugeKey := strings.Repeat("k", huge1MiB)

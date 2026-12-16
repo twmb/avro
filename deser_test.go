@@ -3365,7 +3365,7 @@ func TestTimestampMicrosInRecord(t *testing.T) {
 
 // ---- omitzero slow path (non-addressable struct) ----
 
-// ---- validateDefault extra coverage ----
+// ---- resolveDefault extra coverage ----
 
 func TestSchemaDefaultsInvalidExtra(t *testing.T) {
 	tests := []struct {
@@ -5433,7 +5433,7 @@ func TestRegression_DecodeJSONDecimalRecordFloatField(t *testing.T) {
 // TestRegression_UnionDefaultStringMatchesStringBranchNotFloat locks that a
 // textual union default matches the string branch first when the union contains
 // both string and float in that order, matching Java/fastavro/hamba:
-// coerceDefault must consult branch order, so a string default against
+// resolveDefault must consult branch order, so a string default against
 // ["string","float"] picks branch 0, not the float branch via string-to-float
 // coercion. Per the spec, "default values for union fields correspond to the
 // first schema that matches in the union"; Java's isCompatible(STRING, TextNode)

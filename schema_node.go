@@ -3731,12 +3731,8 @@ func metadataDefault(val any, node *schemaNode) any {
 			return bytes.Clone(b)
 		}
 	case "union":
-		// val is already coerced, so we ask the encoder rather than
-		// validateDefault, which wants the JSON form of a bytes or fixed.
-		for _, branch := range node.branches {
-			if _, err := encodeDefault(nil, val, branch); err == nil {
-				return metadataDefault(val, branch)
-			}
+		if branch, v, err := pickedBranch(val, node); err == nil {
+			return metadataDefault(v, node.branches[branch])
 		}
 	case "record":
 		if m, ok := val.(map[string]any); ok {

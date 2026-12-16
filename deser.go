@@ -957,7 +957,6 @@ type deserRecordField struct {
 	fn         deserfn
 	fnIface    deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
 	meta       *fieldMeta
-	defaultVal any
 	hasDefault bool
 }
 
