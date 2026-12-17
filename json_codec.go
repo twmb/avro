@@ -79,8 +79,8 @@ func (skipUnknown) opt() {}
 // decode only: encoding from a struct that does not cover the record still
 // errors, since the missing fields would go out as zero values.
 //
-// DecodeJSON still checks a field it skips, and returns an error for a value
-// that does not decode as the field's type.
+// DecodeJSON checks only that a field it skips is valid JSON, and not that the
+// value decodes as the field's type.
 //
 // Note that an ambiguous field name (two fields at the same depth with that
 // name) still errors. Your type has fields for the name, so there is nothing
@@ -461,14 +461,14 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	case "long":
 		return appendAvroJSONLong(buf, v, node)
 	case "float":
-		f, err := jsonCoerceToFloat64(v, "float")
+		f, err := jsonCoerceToFloat64(v, "float", 32)
 		if err != nil {
 			return nil, err
 		}
 		return appendJSONFloat(buf, f, 32, cfg), nil
 
 	case "double":
-		f, err := jsonCoerceToFloat64(v, "double")
+		f, err := jsonCoerceToFloat64(v, "double", 64)
 		if err != nil {
 			return nil, err
 		}
@@ -678,7 +678,7 @@ func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, cus
 			return nil, err
 		}
 		// A Go string is raw UTF-8 bytes, as in serBytes. Defaults never
-		// reach this arm, since convertDefaultBytes already turned them
+		// reach this arm, since resolveDefault already turned them
 		// into []byte. appendAvroJSONBytes iterates without retaining, so
 		// we alias the string data.
 		s := v.String()
@@ -1061,7 +1061,7 @@ func appendAvroJSONNativeArray(buf []byte, v reflect.Value, kind string, cfg *op
 // for a nil defaultVal, otherwise recursive appendAvroJSON, so encoder
 // options apply to defaults too. It errors when the field has no default.
 // The recursion passes a nil custom map, bypassing CustomType.Encode as the
-// binary encodeDefault does, since defaults are already Avro-native. It
+// binary encodeDefaultDepth does, since defaults are already Avro-native. It
 // also marks the encode as inside a default, so a union at any depth of the
 // default picks its branch as appendJSONDefaultUnion does.
 func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) ([]byte, error) {
@@ -1079,8 +1079,8 @@ func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) 
 		}
 		return append(buf, "null"...), nil
 	}
-	// Binary's encodeDefault takes no custom parameter for the same reason;
-	// matching that keeps Encode/EncodeJSON parity for default-fill.
+	// Binary's encodeDefaultDepth takes no custom parameter for the same
+	// reason; matching that keeps Encode/EncodeJSON parity for default-fill.
 	cfg.inDefault++
 	buf, err := appendAvroJSON(buf, reflect.ValueOf(f.defaultVal), f.node, cfg, nil, depth+1)
 	cfg.inDefault--
@@ -1088,27 +1088,15 @@ func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) 
 }
 
 // appendJSONDefaultUnion encodes a union value that is part of a field's
-// default. It walks the branches in declaration order and takes the first
-// that binary encodeDefault accepts, so the tagged form names the branch the
-// binary defaultBytes encode against. The runtime type-name fast path would
-// name a different one: a default "A" for [enum, string] is a Go string, and
-// a default for [fixed, bytes] is a []byte.
+// default, in the branch that the binary default has. The runtime type-name
+// fast path would name a different one: a default "A" for [enum, string] is a
+// Go string, and a default for [fixed, bytes] is a []byte.
 func appendJSONDefaultUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, depth int) ([]byte, error) {
-	val := v.Interface()
-	for _, branch := range node.branches {
-		// appendAvroJSON success alone is too lenient: its bytes/fixed arm
-		// writes a default string as raw UTF-8, so it would claim a
-		// codepoint>255 default that binary passes to a later branch.
-		if _, err := encodeDefault(nil, val, branch); err != nil {
-			continue
-		}
-		out, err := appendUnionBranch(buf, v, node, branch, cfg, nil, depth)
-		if err != nil {
-			return nil, err
-		}
-		return out, nil
+	branch, val, err := pickedBranch(v.Interface(), node)
+	if err != nil {
+		return nil, fmt.Errorf("avro json: %w", err)
 	}
-	return nil, fmt.Errorf("avro json: union default %s does not match any branch", truncValueForError(val))
+	return appendUnionBranch(buf, reflect.ValueOf(val), node, node.branches[branch], cfg, nil, depth)
 }
 
 func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
@@ -1331,23 +1319,20 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 		}
 	}
 
-	// Type-name dispatch, for parity with Java, fastavro and hamba: if v's Go
-	// type has a canonical Avro primitive name and exactly one branch matches,
-	// we prefer it over try-each, mirroring serUnion.ser. We fall through to
-	// try-each on no-match or on encode failure, such as a numeric value that
-	// needs promotion via the encoder's lenient arms, since try-each preserves
-	// those paths.
-	if name := unionTypeNameForValue(v); name != "" {
-		if branch := unionBranchOfKind(node, name); branch != nil {
-			// Only one branch has this kind, so there is nothing to fall
-			// through *to*: a failure here goes straight to try-each.
-			out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
-			if err == nil {
-				return out, nil
+	// The branches that v's Go type is for, as in serUnion.ser.
+	if first, then, only := node.tags.prefer(v); first != nil || then != nil {
+		var lastErr error
+		for _, branches := range [...][]int{first, then} {
+			for _, idx := range branches {
+				out, err := appendUnionBranch(buf, v, node, node.branches[idx], cfg, custom, depth)
+				if err == nil || errors.Is(err, errTooDeep) {
+					return out, err
+				}
+				lastErr = err
 			}
-			if errors.Is(err, errTooDeep) {
-				return nil, err
-			}
+		}
+		if only {
+			return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
 		}
 	}
 
@@ -1360,8 +1345,12 @@ tryAll:
 	// keep the last concrete error so the final message names the closest
 	// reason.
 	var lastErr error
-	for _, branch := range node.branches {
+	for i, branch := range node.branches {
 		if len(node.branches) == 2 && branch.kind == "null" {
+			continue
+		}
+		if err := node.tags.misfit(i, v, depth); err != nil {
+			lastErr = err
 			continue
 		}
 		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
@@ -1385,13 +1374,7 @@ tryAll:
 		lastErr != nil {
 		return nil, lastErr
 	}
-	e := &SemanticError{GoType: v.Type(), AvroType: "union"}
-	if lastErr != nil {
-		e.Err = &causeError{"avro json: no union branch matched", lastErr}
-	} else {
-		e.Err = errors.New("avro json: no union branch matched")
-	}
-	return nil, e
+	return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
 }
 
 // unionBranchName returns the Avro JSON type name for a union branch: a
@@ -1412,7 +1395,7 @@ func unionBranchNames(node *schemaNode) (standard, logical string) {
 	standard = unionBranchName(node)
 	// standard != node.kind exactly when the branch is a named type
 	// (record/enum/fixed), whose name supersedes any logical qualifier.
-	if node.logical != "" && standard == node.kind {
+	if node.logical != "" && standard == node.kind && !isComplexKind(node.kind) {
 		logical = node.kind + "." + node.logical
 	} else {
 		logical = standard
@@ -1581,7 +1564,7 @@ func unionBranchOfKind(union *schemaNode, kind string) *schemaNode {
 	// Same shape as findUnionBranch: a table, when present, *is* the answer.
 	// A miss there is a miss, not a reason to scan.
 	if union.tags != nil {
-		i, ok := union.tags.byKind[kind]
+		i, ok := union.tags.branchByKind(kind)
 		if !ok {
 			return nil
 		}
@@ -1787,7 +1770,7 @@ func appendJSONFloat(buf []byte, f float64, bits int, cfg *optConfig) []byte {
 // int, uint and json.Number. Encoding into a float schema is lossy by
 // destination, as in Java and fastavro. avroType tags failures as a
 // SemanticError carrying the field path, as the binary encoder does.
-func jsonCoerceToFloat64(v reflect.Value, avroType string) (float64, error) {
+func jsonCoerceToFloat64(v reflect.Value, avroType string, bitSize int) (float64, error) {
 	switch {
 	case v.CanFloat():
 		return v.Float(), nil
@@ -1799,7 +1782,7 @@ func jsonCoerceToFloat64(v reflect.Value, avroType string) (float64, error) {
 		// Route through the shared json.Number to float64 helper, the
 		// same predicate binary encode (jsonNumberToFloat) and
 		// schema-parse default validation (defaultAsFloat) use.
-		f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), 64)
+		f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), bitSize)
 		if err != nil {
 			return 0, semErrW(v, avroType, err)
 		}

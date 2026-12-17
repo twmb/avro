@@ -42,7 +42,9 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	if err := CheckCompatibility(writer, reader); err != nil {
 		return nil, err
 	}
-	if bytes.Equal(reader.Canonical(), writer.Canonical()) {
+	// A text that names a type it does not define can have the canonical form
+	// of a schema that names another type there.
+	if bytes.Equal(reader.Canonical(), writer.Canonical()) && (writer == reader || !writer.danglingText && !reader.danglingText) {
 		return reader, nil
 	}
 	ctx := &resolveCtx{
@@ -50,7 +52,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 		custom:   reader.custom,
 		minBytes: newMinBytesWalk(),
 	}
-	resolved, err := resolveNode(reader.node, writer.node, "", ctx)
+	resolved, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +204,7 @@ func (ctx *resolveCtx) applyCustomToNode(nd, r *schemaNode) {
 // closure (calls n.deser through the pointer). After the real resolution
 // completes we copy the resolved node's contents into the placeholder, so
 // every holder of the placeholder pointer gets the real implementation.
-func resolveNode(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveNode(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	pair := nodePair{r, w}
 	if n, ok := ctx.seen[pair]; ok {
 		if n == nil {
@@ -229,7 +231,7 @@ func resolveNode(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, e
 	return resolved, nil
 }
 
-func doResolve(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func doResolve(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	if w.kind == "union" && r.kind != "union" {
 		return resolveWriterUnion(r, w, path, ctx)
 	}
@@ -264,13 +266,15 @@ func doResolve(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, err
 		// The bare promotion deser drops the reader's logical type, so a
 		// writer int against a reader long with timestamp-millis would give
 		// int64 instead of time.Time; Java applies the conversion after the
-		// widening the same way. A CustomType that suppresses the reader's
-		// built-in logical decoder must keep suppressing through promotion,
-		// so the custom decoder sees the raw value on a promoted wire as on a
-		// direct one.
+		// widening the same way. A CustomType that replaces the reader's
+		// logical type replaces it on a promoted wire as on a direct one; see
+		// builder.logicalDeser.
 		if pdLogical := promotionDeserForLogical(w.kind, r); pdLogical != nil {
-			if cw := ctx.custom[r]; cw == nil || !cw.suppressLogical {
+			switch cw := ctx.custom[r]; {
+			case cw == nil || !cw.suppressLogical:
 				deser = pdLogical
+			case len(cw.decoders) > 0:
+				deser = rawIntoAny(deser, pdLogical)
 			}
 		}
 		nd := &schemaNode{
@@ -283,14 +287,14 @@ func doResolve(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, err
 	}
 
 	return nil, &CompatibilityError{
-		Path:       pathOrRoot(path),
+		Path:       path.String(),
 		ReaderType: r.kind,
 		WriterType: w.kind,
 		Detail:     "incompatible types",
 	}
 }
 
-func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	// One lookup for the whole record, asked once per writer field below.
 	readerByName := newReaderFieldLookup(r)
 
@@ -326,7 +330,7 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		// lose data on every decode.
 		if readerMatched[ri] {
 			return nil, &CompatibilityError{
-				Path:       pathOrRoot(path),
+				Path:       path.String(),
 				ReaderType: "record",
 				WriterType: "record",
 				Detail: fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
@@ -336,7 +340,7 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		readerMatched[ri] = true
 		matchedByWriterName[ri] = wf.name
 		rf := &r.fields[ri]
-		resolved, err := resolveNode(rf.node, wf.node, fieldPath(path, rf.name), ctx)
+		resolved, err := resolveNode(rf.node, wf.node, path.to(rf.name), ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -351,9 +355,9 @@ func resolveRecord(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode,
 		if readerMatched[i] {
 			continue
 		}
-		encoded, err := encodeDefault(nil, rf.defaultVal, rf.node)
+		encoded, err := r.serRecord.fields[i].readDefault()
 		if err != nil {
-			return nil, fmt.Errorf("field %s: %w", truncForError(fieldPath(path, rf.name)), err)
+			return nil, fmt.Errorf("field %s: %w", truncForError(path.to(rf.name).String()), err)
 		}
 		deser := rf.node.deser
 		if w := ctx.custom[rf.node]; w != nil && len(w.decoders) > 0 {
@@ -728,8 +732,8 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 	return nd, nil
 }
 
-func resolveArray(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
-	resolved, err := resolveNode(r.items, w.items, path+".items", ctx)
+func resolveArray(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
+	resolved, err := resolveNode(r.items, w.items, path.to(".items"), ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -750,8 +754,8 @@ func resolveArray(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, 
 	return nd, nil
 }
 
-func resolveMap(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
-	resolved, err := resolveNode(r.values, w.values, path+".values", ctx)
+func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
+	resolved, err := resolveNode(r.values, w.values, path.to(".values"), ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -777,7 +781,7 @@ func resolveMap(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, er
 // failures to decode time; we require every branch compatible at resolve
 // time, so a producer that narrowed during evolution must update its schema
 // and you see the mismatch at config time rather than mid-stream.
-func resolveWriterUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
 	bnames := make([]string, len(w.branches))
 	lnames := make([]string, len(w.branches))
@@ -807,11 +811,11 @@ func resolveWriterUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schema
 // like Java's Resolver.firstMatchingBranch, exact match first and numeric
 // promotion only if no exact match exists; single-pass would give float64
 // for an int writer against ["double","int"].
-func resolveReaderUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	rb := newReaderBranchLookup(r).match(w)
 	if rb == nil {
 		return nil, &CompatibilityError{
-			Path:       pathOrRoot(path),
+			Path:       path.String(),
 			ReaderType: "union",
 			WriterType: w.kind,
 			Detail:     detailWriterTypeNoReaderBranch,
@@ -829,7 +833,7 @@ func resolveReaderUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schema
 	// may own the logical spelling.
 	bn, _ := unionBranchNames(rb)
 	wrap := &deserUnion{branchNames: []string{bn}, logicalNames: []string{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
-	inner := resolved.deser
+	inner := unionBranchDeser(rb, resolved.deser)
 	deser := func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 		return wrap.branch(src, v, sl, 0, inner)
 	}
@@ -846,7 +850,7 @@ func resolveReaderUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schema
 
 // resolveUnionUnion: both reader and writer are unions. We map each writer
 // branch to its best matching reader branch.
-func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaNode, error) {
+func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
 	bnames := make([]string, len(w.branches))
 	lnames := make([]string, len(w.branches))
@@ -859,7 +863,7 @@ func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaN
 		matched[i] = rb
 		if rb == nil {
 			return nil, &CompatibilityError{
-				Path:       pathOrRoot(path),
+				Path:       path.String(),
 				ReaderType: "union",
 				WriterType: fmt.Sprintf("union[%d]:%s", i, wb.kind),
 				Detail:     detailWriterBranchNoReaderBranch,
@@ -869,7 +873,7 @@ func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaN
 		if err != nil {
 			return nil, err
 		}
-		branchDesers[i] = resolved.deser
+		branchDesers[i] = unionBranchDeser(rb, resolved.deser)
 		// Tag name comes from the reader branch, what the consumer's schema
 		// declares, not the writer's. Otherwise a promoted int-to-long branch
 		// decoded with TaggedUnions would emit {"int": ...} against a reader
@@ -895,27 +899,10 @@ func resolveUnionUnion(r, w *schemaNode, path string, ctx *resolveCtx) (*schemaN
 	}, nil
 }
 
-// extractDefaultBytes converts the encodeDefault "bytes"/"fixed" arm's
-// raw default value into the wire-form []byte. A literal []byte passes
-// through; a string is codepoint-mapped via avroJSONBytesToBytes (the
-// fwd-ref fixup path that bypasses convertDefaultBytes); other types
-// yield a typed error. typeLabel is "bytes" or "fixed".
-func extractDefaultBytes(val any, typeLabel string) ([]byte, error) {
-	switch v := val.(type) {
-	case []byte:
-		return v, nil
-	case string:
-		return avroJSONBytesToBytes(v)
-	}
-	return nil, fmt.Errorf("expected []byte or string for %s default, got %T", typeLabel, val)
-}
-
 // defaultChargeSink collects producer-compliance verdicts raised while a
 // field default is pre-encoded, without failing the walk. A default that
 // cannot be written is still a schema that must parse, since a reader
-// dropping the field never writes it, and in the union try-each an error
-// means "this branch does not accept the value", so a compliance verdict
-// there would select a different branch. The encode-side consumers of the
+// dropping the field never writes it. The encode-side consumers of the
 // pre-encoded bytes report the verdict.
 type defaultChargeSink struct {
 	err error
@@ -923,7 +910,24 @@ type defaultChargeSink struct {
 	// default back: its deepest record, array, map, or union, counting the
 	// default's own node as level one. Zero for a default that is a leaf.
 	nest int
+	// union is whether the default has a value in a union.
+	union bool
+	// room is how many more values and bytes the defaults of this parse may
+	// take; see maxDefaultWork.
+	room int
 }
+
+// maxDefaultWork bounds the bytes that a schema's defaults encode to, with each
+// value inside them counting as one more. A default of {} takes every field
+// from its own default, so each record that has two fields of the record before
+// it doubles what it encodes, and a few KiB of schema encode to GiBs. It bounds
+// the steps of finding the branches of those defaults too; see defaultResolver.
+const maxDefaultWork = 16 << 20
+
+var (
+	errDefaultsTooLarge = fmt.Errorf("the schema's defaults encode to more than %d bytes", maxDefaultWork)
+	errDefaultSteps     = fmt.Errorf("the schema's defaults take more than %d steps to check", maxDefaultWork)
+)
 
 func (s *defaultChargeSink) record(err error) {
 	if s != nil && err != nil && s.err == nil {
@@ -939,36 +943,32 @@ func (s *defaultChargeSink) nests(depth int) {
 	}
 }
 
-// merge takes the verdict and the nesting of the union branch that won.
-func (s *defaultChargeSink) merge(won *defaultChargeSink) {
-	s.record(won.err)
-	if s != nil && won.nest > s.nest {
-		s.nest = won.nest
-	}
-}
-
-func encodeDefault(dst []byte, val any, node *schemaNode) ([]byte, error) {
-	return encodeDefaultDepth(dst, val, node, 0, nil, false)
-}
-
-// encodeDefaultCharged is encodeDefault for the one caller that installs the
-// result as a field's pre-encoded default: it additionally reports how deep
-// the payload nests and the producer-compliance verdict for it.
-func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error) {
-	var sink defaultChargeSink
+// encodeDefaultCharged encodes a default that resolveDefault returned. It
+// additionally reports how deep the payload nests and the producer-compliance
+// verdict for it. It takes what the default uses off room.
+//
+// A default with no end that goes through a union is a verdict too. It leaves
+// a record's field out, and the field can still have a value in the data, so a
+// reader must parse the schema.
+func encodeDefaultCharged(val any, node *schemaNode, room *int) ([]byte, int, error, error) {
+	sink := defaultChargeSink{room: *room}
 	b, err := encodeDefaultDepth(nil, val, node, 0, &sink, false)
-	if err != nil || sink.err != nil {
+	if err != nil && err != errDefaultsTooLarge || sink.err != nil {
 		// Which key of a map fails first, or gets the verdict, depends on
 		// map order, so we encode again in key order and report what that
 		// order meets.
-		sink = defaultChargeSink{}
+		sink = defaultChargeSink{room: *room}
 		b, err = encodeDefaultDepth(nil, val, node, 0, &sink, true)
+	}
+	*room = sink.room - len(b)
+	if err == errTooDeep && sink.union {
+		return nil, 0, err, nil
 	}
 	return b, sink.nest, sink.err, err
 }
 
-// encodeDefaultDepth bounds the recursion encodeDefault performs while
-// filling absent nested record fields from their own defaults. A default
+// encodeDefaultDepth bounds the recursion of encoding a default, which fills
+// absent nested record fields from their own defaults. A default
 // with no finite encoding, because a required field recurses into its own
 // type (record R{ R self = {} }), would otherwise recurse forever; the wire
 // codec's maxDepth turns that into an errTooDeep parse error, and a finite
@@ -976,6 +976,11 @@ func encodeDefaultCharged(val any, node *schemaNode) ([]byte, int, error, error)
 func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink, sorted bool) ([]byte, error) {
 	if depth >= maxDepth {
 		return nil, errTooDeep
+	}
+	if sink != nil {
+		if sink.room--; sink.room < len(dst) {
+			return nil, errDefaultsTooLarge
+		}
 	}
 	switch node.kind {
 	case "null":
@@ -1005,7 +1010,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		}
 		return appendVarlong(dst, n), nil
 	case "float":
-		f, err := defaultAsFloat(val)
+		f, err := defaultAsFloat(val, 32)
 		if err != nil {
 			return nil, fmt.Errorf("float default: %w", err)
 		}
@@ -1013,7 +1018,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		// accepted at encode (matches appendAvroFloat32 / Java).
 		return appendUint32(dst, math.Float32bits(float32(f))), nil
 	case "double":
-		f, err := defaultAsFloat(val)
+		f, err := defaultAsFloat(val, 64)
 		if err != nil {
 			return nil, fmt.Errorf("double default: %w", err)
 		}
@@ -1026,9 +1031,9 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		dst = appendVarlong(dst, int64(len(s)))
 		return append(dst, s...), nil
 	case "bytes":
-		b, err := extractDefaultBytes(val, "bytes")
-		if err != nil {
-			return nil, err
+		b, ok := val.([]byte)
+		if !ok {
+			return nil, fmt.Errorf("expected []byte for bytes default, got %T", val)
 		}
 		sink.record(chargeDecimalLeaf(b, node.logical))
 		dst = appendVarlong(dst, int64(len(b)))
@@ -1038,16 +1043,14 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		if !ok {
 			return nil, fmt.Errorf("expected string for enum default, got %T", val)
 		}
-		for i, sym := range node.symbols {
-			if sym == s {
-				return appendVarint(dst, int32(i)), nil
-			}
+		if i, ok := node.symbolIndex(s); ok {
+			return appendVarint(dst, int32(i)), nil
 		}
 		return nil, fmt.Errorf("unknown enum symbol %q in default", truncForError(s))
 	case "fixed":
-		b, err := extractDefaultBytes(val, "fixed")
-		if err != nil {
-			return nil, err
+		b, ok := val.([]byte)
+		if !ok {
+			return nil, fmt.Errorf("expected []byte for fixed default, got %T", val)
 		}
 		if len(b) != node.size {
 			return nil, fmt.Errorf("fixed default length %d != size %d", len(b), node.size)
@@ -1057,7 +1060,7 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 	case "array":
 		// null is not an array: a [Array,null] union with default null
 		// would otherwise match the Array branch as an empty array. Mirrors
-		// validateDefault.
+		// resolveDefault.
 		arr, err := defaultArrayShape(val)
 		if err != nil {
 			return nil, err
@@ -1118,32 +1121,15 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		}
 		return dst, nil
 	case "union":
-		// Avro 1.12 relaxed the union-default rule (AVRO-3649): the default
-		// may match any branch, not only the first. We walk in declaration
-		// order and pick the first that accepts, the same walk
-		// firstUnionBranchAcceptingDefault runs at parse time, so the wire
-		// index agrees with the branch the metadata reports. The runtime
-		// dispatchers' type-name shortcut would pick differently: an
-		// [enum, string] default "A" is the enum branch here, not string.
-		if len(node.branches) == 0 {
-			return nil, fmt.Errorf("empty union")
+		branch, val, err := pickedBranch(val, node)
+		if err != nil {
+			return nil, err
 		}
 		sink.nests(depth)
-		base := len(dst)
-		for i, branch := range node.branches {
-			attempt := appendVarlong(dst[:base], int64(i))
-			// Each attempt charges into its own sink and only the winner's
-			// verdict is merged: err alone decides selection, so a compliance
-			// verdict, which says the payload is too large to read back and
-			// not that the branch rejects the value, can never move the
-			// branch index.
-			var attemptSink defaultChargeSink
-			if encoded, err := encodeDefaultDepth(attempt, val, branch, depth+1, &attemptSink, sorted); err == nil {
-				sink.merge(&attemptSink)
-				return encoded, nil
-			}
+		if sink != nil {
+			sink.union = true
 		}
-		return nil, fmt.Errorf("union default does not match any branch: %T(%s)", val, truncValueForError(val))
+		return encodeDefaultDepth(appendVarlong(dst, int64(branch)), val, node.branches[branch], depth+1, sink, sorted)
 	default:
 		return nil, fmt.Errorf("unsupported default encoding for type %q", node.kind)
 	}

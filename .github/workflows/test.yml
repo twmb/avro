@@ -116,9 +116,15 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.x"
-      - run: pip install fastavro
+      # cramjam is fastavro's snappy codec. Its zstd codec is in python itself
+      # from 3.14.
+      - run: pip install fastavro cramjam "backports.zstd; python_version < '3.14'"
+      # With AVRO_FASTAVRO_PYTHON set, a test that cannot reach fastavro fails
+      # rather than skips.
       - name: fastavro differential
-        run: go test -count=1 -run 'TestDifferentialFastavro|TestDifferentialMatrix|TestDifferentialAcceptance|TestApacheSchemaTestsVectors' -v .
+        env:
+          AVRO_FASTAVRO_PYTHON: python3
+        run: go test -count=1 -run 'Fastavro|TestDifferentialMatrix|TestDifferentialAcceptance|TestApacheSchemaTestsVectors' -v . ./ocf
 
   # CI-only Java differential (heavy: JVM + avro-tools fat jar). Cross-checks
   # twmb's Parsing Canonical Form + Rabin fingerprint against the reference

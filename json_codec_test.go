@@ -2524,8 +2524,7 @@ func TestGenerative_UnionObjectLookAhead(t *testing.T) {
 }
 
 // BenchmarkDecodeJSONSkippedField decodes a document into a struct that lacks
-// its field x. We check x against its schema, and build no value to do so
-// except for a big-decimal written as a string.
+// its field x. We check only the JSON syntax of x, whatever its schema.
 func BenchmarkDecodeJSONSkippedField(b *testing.B) {
 	const rec = `{"type":"record","name":"In","fields":[{"name":"a","type":"string"},{"name":"b","type":["null","long"],"default":null},{"name":"c","type":{"type":"array","items":"double"}}]}`
 	for _, c := range []struct{ name, typ, val string }{
@@ -2569,9 +2568,11 @@ func BenchmarkDecodeJSONSkippedField(b *testing.B) {
 
 // TestGenerative_BareDecimalFits checks what bareDecimalFits reads off a
 // number's digits against the unscaled value itself, over random numbers,
-// scales, and sizes. A number it accepts must have an unscaled value that the
-// binary form carries, and one it does not accept has an unscaled value that is
-// an error, or is within a byte of the limit.
+// scales, and sizes, some of which JSON rejects. A number it accepts must have
+// an unscaled value that the binary form carries, a number finer than the
+// scale must have the error bareFinerError words, and a number it cannot
+// decide has an unscaled value that is an error, or is within a byte of the
+// limit.
 func TestGenerative_BareDecimalFits(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 7))
 	digits := func(n int) string {
@@ -2581,7 +2582,7 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 		}
 		return string(b)
 	}
-	accepted, near := 0, 0
+	accepted, near, finer := 0, 0, 0
 	for i := range 20_000 {
 		big := i%40 == 0 // up to the limits, where the powers take long to compute
 		lit := []string{"", "-"}[rng.IntN(2)]
@@ -2613,11 +2614,21 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 				node.size = rng.IntN(maxDecimalUnscaledBytes + 100)
 			}
 		}
-		fits := bareDecimalFits(lit, node)
+		if rng.IntN(8) == 0 { // a number-like literal that JSON may reject
+			b := []byte(lit)
+			for range 1 + rng.IntN(2) {
+				b = slices.Insert(b, rng.IntN(len(b)+1), "+-.eE0"[rng.IntN(6)])
+			}
+			lit = string(b)
+		}
+		fit := bareDecimalFits(lit, node)
 		r, ok, err := boundedRatFromString(lit)
+		if mantissa, _, _ := strings.Cut(strings.ToLower(lit), "e"); (err != nil || !ok) && isJSONNumber(lit) && len(lit) < 64 && strings.Trim(mantissa, "-0.") == "" {
+			t.Fatalf("%s is zero, and does not parse: %v", lit, err)
+		}
 		if err != nil || !ok {
-			if fits {
-				t.Fatalf("%s fits %s(%d) %s, and does not parse: %v", lit, node.kind, node.size, node.logical, err)
+			if fit != bareUnknown && isJSONNumber(lit) {
+				t.Fatalf("%s: verdict %d for %s(%d) %s, and does not parse: %v", lit, fit, node.kind, node.size, node.logical, err)
 			}
 			continue
 		}
@@ -2629,9 +2640,14 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 		}
 		unscaled, err := bareDecimalUnscaled(r, scale, node)
 		switch {
-		case fits && err != nil:
+		case fit == bareFiner:
+			if want := (&bareFinerError{lit, node.scale}).Error(); err == nil || err.Error() != want {
+				t.Fatalf("%s is finer than scale %d, and bareDecimalUnscaled returns %v, not %s", lit, node.scale, err, want)
+			}
+			finer++
+		case fit == bareFits && err != nil:
 			t.Fatalf("%s fits %s(%d) %s scale %d, and its unscaled value does not: %v", lit, node.kind, node.size, node.logical, node.scale, err)
-		case fits:
+		case fit == bareFits:
 			accepted++
 		case err == nil:
 			limit := maxDecimalUnscaledBytes
@@ -2644,14 +2660,14 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 			near++
 		}
 	}
-	if accepted < 5000 || near == 0 {
-		t.Errorf("%d numbers accepted and %d near a limit; the check barely ran", accepted, near)
+	if accepted < 5000 || near == 0 || finer < 1000 {
+		t.Errorf("%d numbers accepted, %d near a limit, and %d finer than the scale; the check barely ran", accepted, near, finer)
 	}
 }
 
 // TestDecodeJSONSkippedFieldCustomType: a custom type never runs for a field
-// your struct lacks, as in Decode, and a CustomType without a Decode, which
-// makes a decimal its raw bytes, still rejects a decimal written as a number.
+// your struct lacks, as in Decode, and neither does anything else that the
+// field's type asks of a value. Only a field that is not JSON is an error.
 func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
 	const dec = `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`
 	schema := `{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":` + dec + `}]}`
@@ -2672,16 +2688,26 @@ func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
 		t.Errorf("Decode: got %v, %v, with %d custom decodes", p, err, ran)
 	}
 
-	raw := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes"})
 	for _, c := range []struct {
-		val string
-		ok  bool
-	}{{`"\u0001"`, true}, {`1.5`, false}} {
-		doc := []byte(`{"k":7,"x":` + c.val + `}`)
-		var full any
-		ferr, perr := raw.DecodeJSON(doc, &full), raw.DecodeJSON(doc, new(partial), SkipUnknown())
-		if (ferr == nil) != c.ok || (perr == nil) != c.ok {
-			t.Errorf("%s: into an any: %v; into a struct without x: %v; want both to succeed: %v", doc, ferr, perr, c.ok)
+		typ, val string
+		ok       bool
+	}{
+		{dec, `"\u0001"`, true},
+		{dec, `"\u0100"`, true}, // past a byte
+		{`{"type":"long","logicalType":"time-micros"}`, `9223372036854775807`, true}, // past a time.Duration
+		{`"long"`, `9223372036854775808`, true},
+		{`"int"`, `"a"`, true},
+		{`{"type":"enum","name":"E","symbols":["A"]}`, `"Z"`, true},
+		{`{"type":"fixed","name":"F","size":2}`, `"abc"`, true},
+		{`{"type":"map","values":"int"}`, `{"a":[{"b":null}]}`, true},
+		{`{"type":"map","values":"int"}`, `{"a":}`, false},
+		{`"string"`, `"\q"`, false},
+		{`"int"`, `01`, false},
+	} {
+		s := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":`+c.typ+`}]}`)
+		var p partial
+		if err := s.DecodeJSON([]byte(`{"x":`+c.val+`,"k":7}`), &p, SkipUnknown()); (err == nil) != c.ok || c.ok && p.K != 7 {
+			t.Errorf("skipping %s for a %s: got %v, %v, want ok = %v", c.val, c.typ, p, err, c.ok)
 		}
 	}
 }

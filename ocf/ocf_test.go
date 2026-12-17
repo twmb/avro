@@ -3,6 +3,7 @@ package ocf
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/flate"
 	"encoding/binary"
 	"encoding/hex"
@@ -16,11 +17,13 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -318,11 +321,11 @@ func TestStickyWriteError(t *testing.T) {
 		t.Fatal("expected error")
 	}
 	// Subsequent calls should return the sticky error.
-	if err2 := w.Encode(&v); err2 == nil {
-		t.Fatal("expected sticky error on second encode")
+	if err2 := w.Encode(&v); err2 != err {
+		t.Fatalf("second encode: got %v, want the first error again: %v", err2, err)
 	}
-	if err3 := w.Close(); err3 == nil {
-		t.Fatal("expected sticky error on close")
+	if err3 := w.Close(); err3 != err {
+		t.Fatalf("close: got %v, want the first error again: %v", err3, err)
 	}
 }
 
@@ -1720,6 +1723,126 @@ func TestZstdCodecShared(t *testing.T) {
 	}
 }
 
+// WithSchema takes a text that spells the Writer's schema in any way that the
+// parser reads as the same types, and refuses one that differs in a logical
+// type. The name, namespace, and reference spellings of a fixed decimal are
+// crossed with each other, for schemas from a parse, a Root tree, and a
+// SchemaCache, and each file reads back.
+func TestGenerative_WithSchemaSpellings(t *testing.T) {
+	t.Parallel()
+	anyName := avro.WithLaxNames(func(string) error { return nil })
+	// spellings writes a record in namespace outer that defines and refers to
+	// the fixed N of namespace ns, in either order.
+	spellings := func(outer, ns string, scale int) (out []string) {
+		full := strings.TrimPrefix(ns+".N", ".")
+		logical := fmt.Sprintf(`"logicalType":"decimal","precision":4,"scale":%d`, scale)
+		names := []string{fmt.Sprintf(`"name":"N","namespace":%q`, ns)}
+		refs := []string{strconv.Quote(full), fmt.Sprintf(`{"type":%q,"doc":"x"}`, full)}
+		if ns == outer {
+			names, refs = append(names, `"name":"N"`), append(refs, `"N"`)
+		}
+		if ns == "" {
+			names, refs = append(names, `"name":".N"`), append(refs, `".N"`)
+		} else {
+			names = append(names, fmt.Sprintf(`"name":%q`, full), fmt.Sprintf(`"name":%q,"namespace":"zz"`, full))
+		}
+		for _, name := range names {
+			for _, def := range []string{
+				`"type":{"type":"fixed",` + name + `,"size":2,` + logical + `}`,
+				`"type":{"type":"fixed",` + name + `,"size":2},` + logical,
+			} {
+				for _, ref := range refs {
+					for _, f := range []string{`{"name":"a",` + def + `},{"name":"b","type":` + ref + `}`, `{"name":"a","type":` + ref + `},{"name":"b",` + def + `}`} {
+						out = append(out, fmt.Sprintf(`{"type":"record","name":"R","namespace":%q,"fields":[%s]}`, outer, f))
+					}
+				}
+			}
+		}
+		return out
+	}
+	sources := map[string]func(text string) (*avro.Schema, error){
+		"Parse": func(text string) (*avro.Schema, error) { return avro.Parse(text, anyName) },
+		"Root": func(text string) (*avro.Schema, error) {
+			s, err := avro.Parse(text, anyName)
+			if err != nil {
+				return nil, err
+			}
+			return s.Root().Schema(anyName)
+		},
+		"SchemaCache": func(text string) (*avro.Schema, error) {
+			s, err := avro.Parse(text, anyName)
+			if err != nil {
+				return nil, err
+			}
+			// The fixed first, and then a record that only refers to it.
+			root := s.Root()
+			def := root.Fields[0].Type
+			if def.Type != "fixed" {
+				def = root.Fields[1].Type
+			}
+			d, err := def.Schema(anyName)
+			if err != nil {
+				return nil, err
+			}
+			var c avro.SchemaCache
+			if _, err := c.Parse(d.String(), anyName); err != nil {
+				return nil, err
+			}
+			ref := strconv.Quote(d.Root().Name)
+			if ns := d.Root().Namespace; ns != "" {
+				ref = strconv.Quote(ns + "." + d.Root().Name)
+			}
+			return c.Parse(fmt.Sprintf(`{"type":"record","name":"R","namespace":%q,"fields":[{"name":"a","type":%s},{"name":"b","type":%[2]s}]}`, root.Namespace, ref), anyName)
+		},
+	}
+	pairs := map[string]int{}
+	for source, parse := range sources {
+		for _, outer := range []string{"", "o"} {
+			for _, ns := range []string{"", "o", "x"} {
+				for _, from := range spellings(outer, ns, 2) {
+					s, err := parse(from)
+					if err != nil {
+						continue // a spelling that this source cannot read
+					}
+					for _, scale := range []int{2, 1} {
+						for _, text := range spellings(outer, ns, scale) {
+							hs, err := avro.Parse(text, anyName)
+							if err != nil || !bytes.Equal(hs.Canonical(), s.Canonical()) {
+								continue
+							}
+							pairs[source]++
+							var buf bytes.Buffer
+							w, err := NewWriter(&buf, s, WithSchema(text))
+							if (err == nil) != (scale == 2) {
+								t.Fatalf("%s: NewWriter with a text of scale %d: %v\n  schema %s\n  text   %s", source, scale, err, from, text)
+							}
+							if err != nil {
+								continue
+							}
+							v := map[string]any{"a": big.NewRat(5, 4), "b": big.NewRat(1, 2)}
+							if err := w.Encode(v); err != nil {
+								t.Fatal(err)
+							}
+							mustClose(t, w)
+							r := mustNewReader(t, &buf, WithSchemaOpts(anyName))
+							var got map[string]any
+							if err := r.Decode(&got); err != nil || got["a"].(*big.Rat).Cmp(v["a"].(*big.Rat)) != 0 || got["b"].(*big.Rat).Cmp(v["b"].(*big.Rat)) != 0 {
+								t.Fatalf("%s: read back %v, %v\n  schema %s\n  text   %s", source, got, err, from, text)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for source := range sources {
+		if pairs[source] < 1000 {
+			t.Errorf("%s: only %d pairs", source, pairs[source])
+		}
+	}
+	t.Logf("pairs: %v", pairs)
+}
+
 // TestWithSchema writes header text that describes the writer's schema, and
 // is refused text that does not: a reader decodes with the header text, so
 // text that does not parse wrote a file no reader opens, and text with the
@@ -1735,6 +1858,7 @@ func TestWithSchema(t *testing.T) {
 	enumSchema := `{"type":"record","name":"person","fields":[{"name":"name","type":"string"},{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B"]}}]}`
 	laxSchema := `{"type":"record","name":"per-son","fields":[{"name":"name","type":"string"},{"name":"age","type":"int"}]}`
 	lax := avro.WithLaxNames(nil)
+	anyName := avro.WithLaxNames(func(string) error { return nil })
 	millis := `{"type":"long","logicalType":"timestamp-millis"}`
 	micros := `{"type":"long","logicalType":"timestamp-micros"}`
 	decimal := func(precision, scale int) string {
@@ -1775,6 +1899,7 @@ func TestWithSchema(t *testing.T) {
 		{"decimal precision 10 under a precision 12 text", decimal(10, 2), nil, decimal(12, 2), true, nil, nil},
 		{"a logical type in a union, array, and map differs", deep(millis), nil, deep(micros), true, nil, nil},
 		{"a text that adds a logical type", `"long"`, nil, millis, true, nil, nil},
+		{"a text that adds an unknown logical type", `"long"`, nil, `{"type":"long","logicalType":"nope"}`, false, int64(7), nil},
 		{"a text that drops the logical type", millis, nil, `"long"`, false, ts, ts.UnixMilli()},
 		{
 			"the canonical form of a forward reference", fwdRecord, nil, string(avro.MustParse(fwdRecord).Canonical()), false,
@@ -1792,6 +1917,22 @@ func TestWithSchema(t *testing.T) {
 			forward("", strings.Replace(plain, `"N"`, `"array"`, 1), `"array"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
 		{"a reference to a type named map", forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), nil,
 			forward("", strings.Replace(plain, `"N"`, `"map"`, 1), `"map"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named record in a namespace", forward("n", strings.Replace(plain, `"N"`, `"record"`, 1), `"n.record"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"record"`, 1), `"record"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named error in a namespace", forward("n", strings.Replace(plain, `"N"`, `"error"`, 1), `"n.error"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"error"`, 1), `"error"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named enum in a namespace", forward("n", strings.Replace(plain, `"N"`, `"enum"`, 1), `"n.enum"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"enum"`, 1), `"enum"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a short reference to a type named fixed in a namespace", forward("n", strings.Replace(plain, `"N"`, `"fixed"`, 1), `"n.fixed"`), nil,
+			forward("n", strings.Replace(plain, `"N"`, `"fixed"`, 1), `"fixed"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a logical type on a reference to a type named union", forward("", strings.Replace(plain, `"N"`, `"union"`, 1), `"union"`), nil,
+			forward("", strings.Replace(plain, `"N"`, `"union"`, 1), `{"type":"union","logicalType":"decimal","precision":4}`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a name with a leading dot", forward("", strings.Replace(plain, `"N"`, `".N"`, 1), `".N"`), []avro.SchemaOpt{anyName},
+			forward("", plain, `"N"`), false, map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
+		{"a nameless decimal fixed at another scale", forward("", strings.Replace(dec(2), `"N"`, `""`, 1), `"int"`), []avro.SchemaOpt{anyName},
+			forward("", strings.Replace(dec(1), `"N"`, `""`, 1), `"int"`), true, nil, nil},
+		{"a decimal a CustomType returns raw", decimal(10, 2), []avro.SchemaOpt{avro.CustomType{LogicalType: "decimal"}}, decimal(10, 2), false, []byte{1}, nil},
+		{"a decimal a CustomType returns raw, at another scale", decimal(10, 2), []avro.SchemaOpt{avro.CustomType{LogicalType: "decimal"}}, decimal(10, 4), true, nil, nil},
 		{"a logical type on a reference", forward("", `"N"`, plain), nil, forward("", `{"type":"N","logicalType":"decimal","precision":4}`, plain), false,
 			map[string]any{"a": nil, "b": []byte{1, 2}}, nil},
 		{
@@ -2839,6 +2980,14 @@ func TestAppendWriterIgnoresHeaderOptions(t *testing.T) {
 	if err := aw.Encode(map[string]any{"f": "two"}); err != nil {
 		t.Fatalf("append Encode: %v", err)
 	}
+	// A Reset starts a file with the header that the appended one has.
+	var next bytes.Buffer
+	if err := aw.Reset(&next); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if err := aw.Encode(map[string]any{"f": "three"}); err != nil {
+		t.Fatalf("Encode after Reset: %v", err)
+	}
 	if err := aw.Close(); err != nil {
 		t.Fatalf("append Close: %v", err)
 	}
@@ -2867,6 +3016,10 @@ func TestAppendWriterIgnoresHeaderOptions(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
 		t.Errorf("file datums: got %v, want [one two]", got)
+	}
+	nextMeta := mustNewReader(t, &next).Metadata()
+	if len(nextMeta) != len(meta) || string(nextMeta["orig"]) != "yes" || string(nextMeta["avro.schema"]) != string(meta["avro.schema"]) {
+		t.Errorf("metadata after Reset: got %q, want %q", nextMeta, meta)
 	}
 }
 
@@ -4000,6 +4153,48 @@ func runNilSpellingCell(t *testing.T, sp nilSpelling, layout offerLayout, header
 // names a codec no built-in provides. Nothing can decompress that file, so the
 // constructor must say so: an unknown-codec error, not a crash and not a
 // silent read of nothing.
+// NopCloser takes any codec: none at all, which is a nil offer, and one that
+// Go cannot compare, which the constructors must not use as a map key though
+// its wrapper's type is comparable. So is a wrapper of the caller's own.
+func TestWrappedCodecOffers(t *testing.T) {
+	s := avrotest.MustParse(t, `"int"`)
+	type wrapped struct{ Codec }
+	for _, c := range []struct {
+		name  string
+		codec Codec
+		want  string // the codec that the file has
+	}{
+		{"NopCloser(nil)", NopCloser(nil), "null"},
+		{"NopCloser of a typed nil", NopCloser((*derefCodec)(nil)), "null"},
+		{"NopCloser of an uncomparable codec", NopCloser(mapKindCodec{"name": "odd"}), "odd"},
+		{"the caller's wrapper of an uncomparable codec", wrapped{mapKindCodec{"name": "odd"}}, "odd"},
+		{"NopCloser of both", NopCloser(NopCloser(mapKindCodec{"name": "odd"})), "odd"},
+	} {
+		var buf bytes.Buffer
+		w := mustNewWriter(t, &buf, s, WithCodec(c.codec), WithCodec(c.codec))
+		if err := w.Encode(int32(7)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		mustClose(t, w)
+		f := newMemFile(buf.Bytes())
+		aw := mustNewAppendWriter(t, f, WithCodec(c.codec), WithCodec(c.codec))
+		if err := aw.Encode(int32(8)); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		mustClose(t, aw)
+		r := mustNewReader(t, bytes.NewReader(f.data), WithCodec(c.codec), WithCodec(c.codec))
+		if got := cmp.Or(string(r.Metadata()["avro.codec"]), "null"); got != c.want {
+			t.Errorf("%s: the file has codec %q, want %q", c.name, got, c.want)
+		}
+		for _, want := range []int32{7, 8} {
+			var v int32
+			if err := r.Decode(&v); err != nil || v != want {
+				t.Errorf("%s: read back %d, %v, want %d", c.name, v, err, want)
+			}
+		}
+	}
+}
+
 func TestRegression_NilCodecOfferUnknownCodecRatherThanPanic(t *testing.T) {
 	for _, sp := range nilSpellings() {
 		t.Run(sp.label, func(t *testing.T) {
@@ -5212,7 +5407,7 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 		{"custom BoundedDecompressor at the cap", ocfWith(`"null"`, "bnd", 1, zeros), []ReaderOpt{WithCodec(boundedRawCodec{rawCodec{"bnd"}})}, cap, true, nil},
 		{"custom codec without the interface is unbounded", ocfWith(`"null"`, "unb", 1, zeros), []ReaderOpt{WithCodec(rawCodec{"unb"})}, cap, false, nil},
 		{"deflate file under a MaxInt64 cap", written(DeflateCodec(1), `"string"`, hello), nil, math.MaxInt64, false, hello},
-		{"deflate file under cap 0, unlimited", written(DeflateCodec(1), `"string"`, hello), nil, 0, false, hello},
+		{"deflate file under cap 0, the default cap", written(DeflateCodec(1), `"string"`, hello), nil, 0, false, hello},
 		{"deflate file under a 64 MiB cap", written(DeflateCodec(1), `"string"`, hello), nil, 64 << 20, false, hello},
 		{"deflate file under the default cap", written(DeflateCodec(1), `"string"`, "hello"), nil, -1, false, "hello"},
 		{"512 KiB zstd block under a 256 KiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, 256 << 10, true, nil},
@@ -5264,6 +5459,11 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 			if c.reject {
 				if !over {
 					t.Fatalf("want the over-limit rejection, got %v", err)
+				}
+				// The package doc promises that a built-in codec's error
+				// names the option to raise.
+				if !strings.HasPrefix(c.name, "custom") && !strings.Contains(err.Error(), "WithMaxDecompressedBlockBytes") {
+					t.Fatalf("the over-limit rejection does not name the option to raise: %v", err)
 				}
 				return
 			}
@@ -5832,16 +6032,9 @@ func readAllStrings(t *testing.T, file []byte) []string {
 // AVRO_FASTAVRO_PYTHON to point at an interpreter with fastavro installed.
 func fastavroOCFReader(t *testing.T) func(file []byte) ([]string, string) {
 	t.Helper()
-	py := os.Getenv("AVRO_FASTAVRO_PYTHON")
+	py := fastavroPython(t)
 	if py == "" {
-		py = "python3"
-	}
-	if _, err := exec.LookPath(py); err != nil {
-		t.Logf("python %q not found; fastavro cross-checks skipped (set AVRO_FASTAVRO_PYTHON)", py)
-		return nil
-	}
-	if err := exec.Command(py, "-c", "import fastavro").Run(); err != nil {
-		t.Logf("%q has no fastavro; cross-checks skipped (set AVRO_FASTAVRO_PYTHON)", py)
+		t.Log("no fastavro; cross-checks skipped (set AVRO_FASTAVRO_PYTHON)")
 		return nil
 	}
 	cmd := exec.Command(py, filepath.Join("..", "testdata", "oracle", "fastavro_oracle.py"))
@@ -6106,19 +6299,29 @@ type foreignOracleResp struct {
 	Records []string `json:"records"`
 }
 
+// fastavroPython returns a python that has fastavro, or "". When
+// AVRO_FASTAVRO_PYTHON names one without it, the test fails.
+func fastavroPython(t *testing.T) string {
+	t.Helper()
+	env := os.Getenv("AVRO_FASTAVRO_PYTHON")
+	py := cmp.Or(env, "python3")
+	err := exec.Command(py, "-c", "import fastavro").Run()
+	if err != nil && env != "" {
+		t.Fatalf("AVRO_FASTAVRO_PYTHON is %q, which cannot import fastavro: %v", py, err)
+	}
+	if err != nil {
+		return ""
+	}
+	return py
+}
+
 // startForeignOracle skips the calling test when no fastavro interpreter is
 // available; set AVRO_FASTAVRO_PYTHON to run the differential.
 func startForeignOracle(t *testing.T) *foreignOracle {
 	t.Helper()
-	py := os.Getenv("AVRO_FASTAVRO_PYTHON")
+	py := fastavroPython(t)
 	if py == "" {
-		py = "python3"
-	}
-	if _, err := exec.LookPath(py); err != nil {
-		t.Skipf("python %q not found; set AVRO_FASTAVRO_PYTHON to run the foreign-writer differential", py)
-	}
-	if err := exec.Command(py, "-c", "import fastavro").Run(); err != nil {
-		t.Skipf("%q has no fastavro; set AVRO_FASTAVRO_PYTHON to run the foreign-writer differential", py)
+		t.Skip("no fastavro; set AVRO_FASTAVRO_PYTHON to run the foreign-writer differential")
 	}
 	cmd := exec.Command(py, filepath.Join("..", "testdata", "oracle", "fastavro_oracle.py"))
 	in, err := cmd.StdinPipe()
@@ -6176,7 +6379,7 @@ func (o *foreignOracle) requireOK(t *testing.T, resp foreignOracleResp, what str
 	}
 	if codecUnsupportedByFastavro(resp.Err) {
 		if os.Getenv("AVRO_FASTAVRO_PYTHON") != "" {
-			t.Fatalf("%s: fastavro is missing an optional dependency with AVRO_FASTAVRO_PYTHON set (%s) - `pip install cramjam zstandard` into that interpreter so the cells execute", what, resp.Err)
+			t.Fatalf("%s: fastavro is missing an optional dependency with AVRO_FASTAVRO_PYTHON set (%s) - `pip install cramjam backports.zstd` into that interpreter so the cells execute", what, resp.Err)
 		}
 		t.Skipf("%s: fastavro missing optional dependency (%s)", what, resp.Err)
 	}
@@ -7880,8 +8083,76 @@ func TestMatrix_TruncationTerminalErrorIdentity(t *testing.T) {
 					t.Fatalf("boundary L=%d: terminal error must be bare io.EOF, got %v", L, term)
 				}
 			}
+
+			// The same cuts by a reader that fails once and then goes on: no
+			// error of a reader is the end of the file, one that wraps io.EOF
+			// included. At a boundary no byte of the next block is read yet,
+			// so reading on gives the rest of the file. Inside a block the
+			// place in the file is lost, so every later Decode returns the
+			// same error and never a value from the middle of a block.
+			for _, cause := range []error{errors.New("flaky"), &url.Error{Op: "Get", URL: "x", Err: io.EOF}} {
+				for L := headerEnd; L < len(file); L++ {
+					r := mustNewReader(t, &failOnceReader{data: file, at: L, err: cause})
+					var n int
+					var first error
+					for first == nil {
+						var v int32
+						if first = r.Decode(&v); first == nil {
+							n++
+						}
+					}
+					if errors.Is(first, io.EOF) {
+						t.Fatalf("a reader that fails with %v at %d reads as a clean end after %d records: %v", cause, L, n, first)
+					}
+					total, boundary := recordsAt[L]
+					if boundary && n != total {
+						t.Fatalf("a reader that fails at the boundary %d: %d records, want %d", L, n, total)
+					}
+					for range 3 {
+						var v int32
+						err := r.Decode(&v)
+						switch {
+						case boundary && L != len(file) && err != nil:
+							t.Fatalf("reading on from the boundary %d: %v", L, err)
+						case !boundary && err != first:
+							t.Fatalf("reading on from the middle of a block, at %d: value %d, error %v, want the first error again: %v", L, v, err, first)
+						}
+					}
+				}
+			}
 		})
 	}
+
+	// A header whose schema is empty is not a clean end either.
+	if _, err := NewReader(bytes.NewReader(ocfWith("", "null", 1, nil))); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("NewReader of an empty avro.schema: %v", err)
+	}
+}
+
+// failOnceReader returns err once, at offset at, and otherwise reads data.
+type failOnceReader struct {
+	data []byte
+	at   int
+	off  int
+	err  error
+}
+
+func (r *failOnceReader) Read(p []byte) (int, error) {
+	if r.off == r.at && r.err != nil {
+		err := r.err
+		r.err = nil
+		return 0, err
+	}
+	end := len(r.data)
+	if r.err != nil && r.off < r.at {
+		end = r.at
+	}
+	if r.off == end {
+		return 0, io.EOF
+	}
+	n := copy(p, r.data[r.off:end])
+	r.off += n
+	return n, nil
 }
 
 // ---------- zero_byte_block_test.go ----------

@@ -916,10 +916,10 @@ func TestFieldLevelLogicalType_MismatchSoftDrops(t *testing.T) {
 }
 
 // TestFieldLevelLogicalType_LiftedUnknownLogicalPreserved pins the composition
-// of the flat-form lift with the unknownLogical preservation path. A flat-form
+// of the flat-form lift with the rootLogical preservation path. A flat-form
 // schema whose logicalType has no built-in handler must parse successfully:
 // validateLogical clears unrecognized logicals instead of erroring. It must
-// also preserve the original string in node.unknownLogical, so a later Parse
+// also preserve the original string in node.rootLogical, so a later Parse
 // registering a CustomType for the same logical can detect the silent-drop
 // scenario via rejectCachedRefIfCustomTypeWouldMatch. Pre-lift this test could
 // not exist: the flat-form annotation was dropped at JSON-parse time, before
@@ -939,26 +939,26 @@ func TestFieldLevelLogicalType_LiftedUnknownLogicalPreserved(t *testing.T) {
 	if node.logical != "" {
 		t.Fatalf("node.logical: want \"\" after validateLogical strips unknown, got %q", node.logical)
 	}
-	// ...but preserves them in unknownLogical for the cache check.
-	if node.unknownLogical != "io.debezium.time.Timestamp" {
-		t.Fatalf("node.unknownLogical: want %q, got %q", "io.debezium.time.Timestamp", node.unknownLogical)
+	// ...but preserves them in rootLogical for the cache check.
+	if node.rootLogical != "io.debezium.time.Timestamp" {
+		t.Fatalf("node.rootLogical: want %q, got %q", "io.debezium.time.Timestamp", node.rootLogical)
 	}
 }
 
 // TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm pins that
 // rejectCachedRefIfCustomTypeWouldMatch fires when a Parse references a cached
-// named type whose subtree contains a flat-form-lifted unknownLogical and the
+// named type whose subtree contains a flat-form-lifted unknown logical and the
 // current Parse registers a CustomType that would have matched it. The
 // composition matters because the lift happens at JSON-parse time. By the time
 // caching runs, the lifted logical is indistinguishable from a nested one, and
-// the rejection check correctly consults unknownLogical as a fallback. Without
+// the rejection check correctly consults rootLogical as a fallback. Without
 // the lift this scenario silently succeeds and the user's CustomType never
 // fires on cached fields.
 func TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm(t *testing.T) {
 	var cache SchemaCache
 	// Parse 1: cache a record with a flat-form unknown logical. No
 	// CustomType registered; the logical is stripped from `logical`
-	// but preserved in `unknownLogical` on the field's node.
+	// but preserved in `rootLogical` on the field's node.
 	_, err := cache.Parse(`{"type":"record","name":"DebeziumRow","fields":[
 		{"name":"ts","type":"long","logicalType":"money"}
 	]}`)
@@ -977,6 +977,57 @@ func TestFieldLevelLogicalType_CacheRejectionAcrossFlatForm(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "DebeziumRow") || !strings.Contains(err.Error(), "money") {
 		t.Fatalf("rejection error should mention both the cached type and the matching logical, got: %v", err)
+	}
+
+	// The same on every kind that can carry a logicalType, and a CustomType
+	// for "union", which runs on no node, matches none.
+	for kind, def := range map[string]string{
+		"fixed":  `{"type":"fixed","name":"F","size":1,"logicalType":"money"}`,
+		"enum":   `{"type":"enum","name":"F","symbols":["A"],"logicalType":"money"}`,
+		"record": `{"type":"record","name":"F","logicalType":"money","fields":[]}`,
+		"array":  `{"type":"record","name":"F","fields":[{"name":"a","type":{"type":"array","items":"int","logicalType":"money"}}]}`,
+		"map":    `{"type":"record","name":"F","fields":[{"name":"a","type":{"type":"map","values":"int","logicalType":"money"}}]}`,
+		"union":  `{"type":"record","name":"F","fields":[{"name":"a","type":["null","int"]}]}`,
+	} {
+		var cache SchemaCache
+		mustCacheParse := func(text string, opts ...SchemaOpt) error { _, err := cache.Parse(text, opts...); return err }
+		if err := mustCacheParse(def); err != nil {
+			t.Fatal(err)
+		}
+		ran := false
+		ct := CustomType{LogicalType: "money", Decode: func(v any, _ *SchemaNode) (any, error) { ran = true; return v, nil }}
+		if kind == "union" {
+			ct.LogicalType, ct.AvroType = "", "union"
+		}
+		// Parsed directly, the CustomType runs: one zero byte is each kind's
+		// empty value.
+		var v any
+		if _, err := MustParse(def, ct).Decode([]byte{0}, &v); err != nil || ran != (kind != "union") {
+			t.Errorf("%s: a CustomType for its logicalType ran: %v, err %v", kind, ran, err)
+		}
+		if err := mustCacheParse(`{"type":"array","items":"F"}`, ct); (err != nil) != (kind != "union") {
+			t.Errorf("%s: a reference to the cached type with a CustomType that matches it: %v", kind, err)
+		}
+	}
+
+	// The logicalType of an array or a map is in no union tag, since no
+	// decoder reads one like "array.money" back.
+	for kind, text := range map[string]string{"array": `{"type":"array","items":"int","logicalType":"money"}`, "map": `{"type":"map","values":"int","logicalType":"money"}`} {
+		s := MustParse(`["null",`+text+`]`, CustomType{LogicalType: "money"})
+		var v any
+		if _, err := s.Decode([]byte{2, 0}, &v, TaggedUnions(), TagLogicalTypes()); err != nil {
+			t.Fatal(err)
+		}
+		if m, _ := v.(map[string]any); m[kind] == nil {
+			t.Errorf("a tagged %s with a logicalType: got %v, want the tag %q", kind, v, kind)
+		}
+		j, err := s.EncodeJSON(v, TaggedUnions(), TagLogicalTypes())
+		if err == nil {
+			err = s.DecodeJSON(j, new(any))
+		}
+		if err != nil {
+			t.Errorf("a tagged %s with a logicalType does not round trip %s: %v", kind, j, err)
+		}
 	}
 }
 
@@ -1726,6 +1777,9 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		{"items", func(u SchemaNode) SchemaNode { return SchemaNode{Type: "array", Items: &u} }},
 		{"values", func(u SchemaNode) SchemaNode { return SchemaNode{Type: "map", Values: &u} }},
 	}
+	// splits put the type the copies name in one CustomType, and both copies
+	// in another, whose render does not know that name.
+	var splits []row
 	for _, p := range pairs {
 		for _, w := range wraps {
 			x := func(u SchemaNode) SchemaNode {
@@ -1737,8 +1791,21 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 			}
 			fields = append(fields, SchemaField{Name: "a", Type: x(p.u1)}, SchemaField{Name: "b", Type: x(p.u2)})
 			rows = append(rows, row{p.name + "/" + w.name, fields, p.conflict})
+			if p.def != "" {
+				splits = append(splits, row{p.name + "/" + w.name, fields, p.conflict})
+			}
 		}
 	}
+	// The same property beside two copies of X, the second of which defines
+	// the M that the first names, so that we walk the tree a second time.
+	xm := func(f SchemaNode) SchemaNode {
+		return SchemaNode{Type: "record", Name: "X", Fields: []SchemaField{{Name: "f", Type: f}}}
+	}
+	rows = append(rows, row{"empty-union-props-json-cannot-write-beside-a-second-walk", []SchemaField{
+		{Name: "u", Type: props("union", map[bool]string{true: "x"})},
+		{Name: "a", Type: xm(SchemaNode{Type: "M"})},
+		{Name: "c", Type: xm(SchemaNode{Type: "fixed", Name: "M", Size: 1})},
+	}, false})
 
 	// Two unions that share one Branches slice, with a decimal beside one of
 	// them: D is a decimal in one and not in the other.
@@ -1857,6 +1924,22 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 			fmt.Fprintf(&b, "%s:%q/%d/%d ", fn, table[fn].LogicalType, table[fn].Precision, table[fn].Scale)
 		}
 		return b.String()
+	}
+	for _, r := range splits {
+		copies := SchemaNode{Type: "record", Name: "C", Fields: r.fields[1:]}
+		_, err := schemaForScopeCell(t, []reflect.StructField{
+			{Name: "D", Type: reflect.TypeFor[[0]rowValue](), Tag: `avro:"d"`},
+			{Name: "C", Type: reflect.TypeFor[[1]rowValue](), Tag: `avro:"c"`},
+		}, "", []CustomType{
+			{GoType: reflect.TypeFor[[0]rowValue](), Schema: &r.fields[0].Type},
+			{GoType: reflect.TypeFor[[1]rowValue](), Schema: &copies},
+		}, WithName("r"))
+		switch {
+		case r.conflict && (err == nil || !strings.Contains(err.Error(), "conflicting definitions for named type")):
+			t.Errorf("%s: SchemaFor with the copies in one CustomType: want a conflict, got %v", r.name, err)
+		case !r.conflict && err != nil:
+			t.Errorf("%s: SchemaFor with the copies in one CustomType: %v", r.name, err)
+		}
 	}
 	for _, r := range rows {
 		node := SchemaNode{Type: "record", Name: "r", Fields: r.fields}
@@ -2039,21 +2122,24 @@ func TestMatrix_SchemaNodeSchemaDeepValueBounded(t *testing.T) {
 		}
 	})
 
-	// Boundary-1: a value nested well below the cap must still build and
-	// survive the round-trip. The bound must not false-reject or silently
-	// drop a legitimately structured property.
+	// A value nested just below the cap must still build and survive the
+	// round-trip. The bound must not false-reject or silently drop a
+	// legitimately structured property.
 	t.Run("usable depth builds and round-trips", func(t *testing.T) {
 		var v any = "leaf"
-		for range 500 {
+		for range maxSchemaJSONDepth - 10 {
 			v = map[string]any{"k": v}
 		}
 		node := &SchemaNode{Type: "int", Props: map[string]any{"x": v}}
 		s, err := node.Schema()
 		if err != nil {
-			t.Fatalf("a 500-deep Props value should build, got %v", err)
+			t.Fatalf("a Props value just below the cap should build, got %v", err)
 		}
 		if got := s.Root().Props["x"]; got == nil {
 			t.Fatal("the usable-depth Props value was dropped")
+		}
+		if _, err := s.Root().Schema(); err != nil {
+			t.Fatalf("Root().Schema() of the schema that Schema wrote: %v", err)
 		}
 	})
 
@@ -2430,7 +2516,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 						t.Errorf("collectTreeNames met %d nodes of %d", len(seen), len(genReach(n)))
 					}
 					x.markCycles(n)
-					if x.sizeOf(n, "", 0) <= maxExpandedNodes {
+					if x.sizeOf(n, "", 0) <= maxExpandedNodes && !x.cut {
 						t.Fatalf("the 2^depth expansion fits the ceiling; this cell measures nothing")
 					}
 					return x.calls
@@ -3580,6 +3666,48 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			}}}}
 		}, ""},
 	}
+	// Many null-namespace types that the walk writes where b.R defines them,
+	// and a stamped reference to a record whose definition names b.N before
+	// a use of N inside b, convert as their definitions do.
+	t.Run("many-stamped-defined-inside", func(t *testing.T) {
+		var rf, tf []string
+		for i := range 400 {
+			rf = append(rf, fmt.Sprintf(`{"name":"n%d","type":{"type":"fixed","name":"N%d","size":1}},{"name":"x%d","type":{"type":"enum","name":"N%d","namespace":"","symbols":["A"]}}`, i, i, i, i))
+			tf = append(tf, fmt.Sprintf(`{"name":"q%d","type":"N%d"}`, i, i))
+		}
+		tf = append(tf, `{"name":"r","type":"b.R"}`)
+		for i := range 2000 {
+			tf = append(tf, fmt.Sprintf(`{"name":"z%d","type":"int"}`, i))
+		}
+		top := MustParse(`{"type":"record","name":"S","namespace":"b","fields":[{"name":"r","type":{"type":"record","name":"R","fields":[` + strings.Join(rf, ",") +
+			`]}},{"name":"t","type":{"type":"record","name":"Top","namespace":"","fields":[` + strings.Join(tf, ",") + `]}}]}`).Root().Fields[1].Type
+		if _, err := top.Schema(); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("stamped-reference-to-a-forward-definition", func(t *testing.T) {
+		r := MustParse(`{"type":"record","name":"H","fields":[{"name":"M","type":{"type":"record","name":"Top","fields":[{"name":"f0","type":{"type":"record","name":"R","namespace":"b","fields":[
+			{"name":"f0","type":["null","N"]},{"name":"f1","type":{"type":"record","name":"N","namespace":"","fields":[{"name":"v","type":"int"}]}},
+			{"name":"f2","type":{"type":"array","items":"N"}},{"name":"f5","type":{"type":"fixed","name":"N","size":1}}]}}]}},{"name":"M2","type":"Top"}]}`).Root()
+		def, err := r.Fields[0].Type.Schema()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, run := range map[string]func() (*Schema, error){
+			"Schema": func() (*Schema, error) { return r.Fields[1].Type.Schema() },
+			"SchemaFor": func() (*Schema, error) {
+				return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: &r.Fields[1].Type})
+			},
+		} {
+			s, err := run()
+			switch {
+			case err != nil:
+				t.Errorf("%s: %v", name, err)
+			case name == "Schema" && string(s.Canonical()) != string(def.Canonical()):
+				t.Errorf("%s: %s, want %s", name, s.Canonical(), def.Canonical())
+			}
+		}
+	})
 	walkers := []struct {
 		name string
 		run  func(*SchemaNode) (*Schema, error)
@@ -3589,6 +3717,20 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 		{"SchemaFor", func(n *SchemaNode) (*Schema, error) {
 			return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})
 		}},
+	}
+	// Two references from Root trees whose b.N differ, or do not. The first
+	// is written before the definition, which the null-namespace reference
+	// beside it keeps where the second tree has it.
+	for _, size := range []string{"1", "2"} {
+		far := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"fixed","name":"b.N","size":` + size + `}},{"name":"b","type":"b.N"}]}`).Root()
+		near := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"record","name":"b.R","fields":[
+			{"name":"x","type":{"type":"enum","name":"N","namespace":"","symbols":["A"]}},{"name":"y","type":["null","N"]},{"name":"z","type":{"type":"fixed","name":"N","size":1}}]}},{"name":"b","type":"b.R"}]}`).Root()
+		n := &SchemaNode{Type: "record", Name: "H", Fields: []SchemaField{{Name: "a", Type: far.Fields[1].Type}, {Name: "b", Type: near.Fields[1].Type}}}
+		for _, w := range walkers {
+			if _, err := w.run(n); (err != nil) != (size == "2") || err != nil && !strings.Contains(err.Error(), "conflicting definitions") {
+				t.Errorf("%s of a reference to a b.N of size %s before b.R defines one of size 1: %v", w.name, size, err)
+			}
+		}
 	}
 	// refKinds returns the kinds the parse gave the fields x and y of b.R,
 	// with their names.
@@ -3828,11 +3970,11 @@ func TestNodeKind(t *testing.T) {
 
 func TestCheckCompatNilSchema(t *testing.T) {
 	seen := make(map[nodePair]bool)
-	err := checkCompat(nil, &schemaNode{kind: "int"}, "", seen)
+	err := checkCompat(nil, &schemaNode{kind: "int"}, nil, seen)
 	if err == nil {
 		t.Fatal("expected error for nil reader")
 	}
-	err = checkCompat(&schemaNode{kind: "int"}, nil, "", seen)
+	err = checkCompat(&schemaNode{kind: "int"}, nil, nil, seen)
 	if err == nil {
 		t.Fatal("expected error for nil writer")
 	}
@@ -3844,10 +3986,35 @@ func TestCheckCompatCycleDetection(t *testing.T) {
 	w := &schemaNode{kind: "record", name: "R", fields: nil}
 	seen := make(map[nodePair]bool)
 	seen[nodePair{r, w}] = true
-	err := checkCompat(r, w, "", seen)
+	err := checkCompat(r, w, nil, seen)
 	if err != nil {
 		t.Fatalf("expected nil for cycle, got %v", err)
 	}
+
+	// Two rings of records, each naming the next, pair up at every step for
+	// as many steps as the product of their lengths. A pair that nests past
+	// maxPathDepth is an error, where the recursion would end the process,
+	// and a pair just inside it resolves.
+	ring := func(n int) *Schema {
+		text := fmt.Sprintf(`["null","ns0.N"]`)
+		for i := n - 1; i >= 0; i-- {
+			text = fmt.Sprintf(`{"type":"record","name":"ns%d.N","fields":[{"name":"next","type":%s}]}`, i, `["null",`+strings.TrimPrefix(text, `["null",`))
+			if i > 0 {
+				text = `["null",` + text + `]`
+			}
+		}
+		return MustParse(text)
+	}
+	for _, c := range []struct {
+		w, r int
+		ok   bool
+	}{{401, 400, false}, {300, 299, true}} {
+		_, err := Resolve(ring(c.w), ring(c.r))
+		if ce := (*CompatibilityError)(nil); (err == nil) != c.ok || !c.ok && !errors.As(err, &ce) {
+			t.Errorf("rings of %d and %d records: %v, want ok = %v", c.w, c.r, err, c.ok)
+		}
+	}
+
 }
 
 func TestCompatibilityErrorFormat(t *testing.T) {
@@ -4056,7 +4223,7 @@ func TestInvariant_EnumSymbolIndexMatchesTheScan(t *testing.T) {
 func resolveSynthesizedNode(t *testing.T, writer, reader *Schema) *schemaNode {
 	t.Helper()
 	ctx := &resolveCtx{seen: make(map[nodePair]*schemaNode), custom: reader.custom}
-	nd, err := resolveNode(reader.node, writer.node, "", ctx)
+	nd, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
 		t.Fatalf("resolveNode: %v", err)
 	}
@@ -5459,16 +5626,14 @@ func cvHostileValues() []cvHostile {
 		{name: "invalidRawMessage", val: json.RawMessage("{oops")},
 		{name: "nonNumericJSONNumber", val: json.Number("notanumber")},
 		{name: "hugeString", val: strings.Repeat("x", 1<<20)},
-		// The depth pair straddles the documented walk budget,
-		// measured rather than assumed. An earlier draft used 2000 and
-		// expected a refusal, but the bound sits above that, so the
-		// cell asserted a rejection that correctly never came.
+		// The depth pair straddles the documented walk budget of
+		// maxSchemaJSONDepth levels of JSON.
 		{
-			name: "deepNest-underBudget", val: cvDeep(2000),
+			name: "deepNest-underBudget", val: cvDeep(maxSchemaJSONDepth - 100),
 			// no override: the stdlib marshals it and so does this package
 		},
 		{
-			name: "deepNest-overBudget", val: cvDeep(3000), override: "error",
+			name: "deepNest-overBudget", val: cvDeep(maxSchemaJSONDepth + 100), override: "error",
 			why: "the stdlib marshals it; this package's documented walk DEPTH budget refuses it first",
 		},
 		{
@@ -8351,6 +8516,42 @@ func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
 	}
 }
 
+// Two SchemaCache schemas can have one canonical form and differ: no text names
+// the null-namespace T from beside a.T, so both write it as they write a.T.
+// Resolve must not take the one for the other.
+func TestResolveSchemasWhoseTextDangles(t *testing.T) {
+	build := func(first string) *Schema {
+		var c SchemaCache
+		var s *Schema
+		for _, text := range []string{
+			first,
+			`{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}`,
+			`{"type":"record","name":"R","fields":[{"name":"p","type":".T"},{"name":"q","type":"a.T"}]}`,
+		} {
+			var err error
+			if s, err = c.Parse(text); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return s
+	}
+	w := build(`{"type":"record","name":"T","fields":[{"name":"a","type":"int"}]}`)
+	r := build(`{"type":"record","name":"T","fields":[{"name":"b","type":"string","default":"d"},{"name":"a","type":"int"}]}`)
+	if !bytes.Equal(w.Canonical(), r.Canonical()) {
+		t.Fatal("the canonical forms differ, so this tests nothing")
+	}
+	wire := mustEncode(t, w, map[string]any{"p": map[string]any{"a": 1}, "q": map[string]any{"g": map[string]any{"a": 3}, "n": 5}})
+	var got any
+	mustDecode(t, mustResolve(t, w, r), wire, &got)
+	want := map[string]any{
+		"p": map[string]any{"a": int32(1), "b": "d"},
+		"q": map[string]any{"g": map[string]any{"a": int32(3), "b": "d"}, "n": int32(5)},
+	}
+	if !reflect.DeepEqual(got, any(want)) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
 func TestSchemaCacheUnresolvedRef(t *testing.T) {
 	cache := &SchemaCache{}
 
@@ -8420,6 +8621,28 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 	got := decoded.(map[string]any)["hash"].([]byte)
 	if got[0] != 0xAB {
 		t.Errorf("hash[0]: got %x", got[0])
+	}
+
+	// A schema that names the types nested in a cached definition splices the
+	// outer definition, and writes a reference where it already wrote an inner
+	// one. The cache's definitions stay as they were, in either order.
+	if _, err := cache.Parse(`{"type":"record","name":"Out","fields":[{"name":"m","type":{"type":"record","name":"Mid","fields":[{"name":"i","type":{"type":"record","name":"In","fields":[{"name":"h","type":"Hash"}]}}]}}]}`); err != nil {
+		t.Fatal(err)
+	}
+	before := deepCopyTree(cache.defs).(map[string]any)
+	for i, order := range [][3]string{{"In", "Mid", "Out"}, {"Out", "Mid", "In"}} {
+		s, err := cache.Parse(fmt.Sprintf(`{"type":"record","name":"Use%d","fields":[{"name":"a","type":%q},{"name":"b","type":%q},{"name":"c","type":%q}]}`, i, order[0], order[1], order[2]))
+		if err != nil {
+			t.Fatalf("%v: %v", order, err)
+		}
+		if _, err := Parse(s.String()); err != nil {
+			t.Errorf("%v: the spliced text does not parse on its own: %v", order, err)
+		}
+		for name, def := range before {
+			if !reflect.DeepEqual(def, cache.defs[name]) {
+				t.Fatalf("%v: the splice changed the cache's definition of %s", order, name)
+			}
+		}
 	}
 }
 
@@ -11530,10 +11753,6 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "distinct nodes",
 		binds:         "the visited memo (mark on entry, return on hit)",
 		reachingPaths: "one: visited created per applyCustomTypes pass at build"},
-	{fn: "nodeAwaitsForwardRefSeen", file: "schema.go", class: schemaDAG,
-		factors:       "distinct nodes",
-		binds:         "the seen map[*schemaNode]struct{} memo (mark on entry, return on hit); the separate building set is defer-delete cycle detection",
-		reachingPaths: "one: seen created per nodeAwaitsForwardRef call at build"},
 
 	// ---- goTypeDAG: bound is compile-time fixedness + per-type sync.Map ----
 	{fn: "walkPromotedFields", file: "reflect.go", class: goTypeDAG,
@@ -11546,17 +11765,13 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "one: seen created per SchemaFor, per Go type"},
 
 	// ---- valueTree / wire / textTree: node count is input size ----
-	{fn: "walkDefault", file: "schema.go", class: valueTree,
-		factors:       "default value nodes",
-		binds:         "the walk follows the concrete default VALUE (a finite JSON tree), linear in it",
-		reachingPaths: "one: per default-encode pass, following the value"},
-	{fn: "coerceDefault", file: "schema.go", class: valueTree,
-		factors:       "default value nodes, bounded by depth",
-		binds:         "value-guided recursion + the depth>=maxDepth cap",
-		reachingPaths: "one: per default coercion at parse, following the value"},
+	{fn: "resolve", file: "schema.go", class: valueTree,
+		factors:       "default value nodes x the union branches and schema nodes that take each",
+		binds:         "the walk follows the concrete default VALUE (a finite JSON tree), and inside a union `done` keeps the answer for each (value, schema) pair, so nested unions do not multiply",
+		reachingPaths: "one: one defaultResolver per parse"},
 	{fn: "metadataDefault", file: "schema_node.go", class: valueTree,
 		factors:       "default value nodes",
-		binds:         "value-guided recursion over the concrete default the parse already validated; a union re-asks the wire's own branch selection, which validates a copy per branch and is what the parse paid",
+		binds:         "value-guided recursion over the concrete default the parse already validated; a union takes the branch that the parse recorded",
 		reachingPaths: "one: per Root() field default, following the value"},
 	{fn: "encodeDefaultDepth", file: "resolve.go", class: valueTree,
 		factors:       "default value nodes, bounded by depth",

@@ -8,10 +8,15 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/twmb/avro/internal/dangling"
+	"github.com/twmb/avro/internal/headertext"
 )
 
-func init() { dangling.Text = func(s any) bool { return s.(*Schema).danglingText } }
+func init() {
+	headertext.Dangles = func(s any) bool { return s.(*Schema).danglingText }
+	headertext.Describes = func(text, s any) bool {
+		return sameCompiledTypes(text.(*Schema).node, s.(*Schema).node, sameHeaderLogical, make(map[[2]*schemaNode]bool))
+	}
+}
 
 // SchemaCache accumulates named types across multiple [SchemaCache.Parse]
 // calls, so that a schema can reference types defined in previously parsed
@@ -52,6 +57,10 @@ func init() { dangling.Text = func(s any) bool { return s.(*Schema).danglingText
 // Parse returns an error when only one of the two Parses registers a custom
 // type that matches inside the type. Register the same custom types on every
 // Parse that shares types.
+//
+// Note that a name has one definition in a cache. A schema registry has many
+// versions of one type, so use a cache for a schema and the schemas it
+// references, and not one for the whole registry.
 //
 // The zero value is ready to use. A SchemaCache is safe for concurrent use.
 type SchemaCache struct {
@@ -102,11 +111,10 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	}
 
 	schema = cacheNormalizeSchema(schema)
-	// Clone the cache's map so a failed parse doesn't corrupt the cache.
-	cloned := maps.Clone(c.named)
+	// The parse only reads the cache's map, so a failed parse leaves it as is.
 	b := &builder{
-		named:      cloned,
-		building:   make(map[*schemaNode]struct{}),
+		named:      make(map[string]*namedType),
+		cached:     c.named,
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
 		minBytes:   newMinBytesWalk(),
@@ -127,20 +135,6 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		}
 	}
 
-	// cachedNames marks every name inherited from the cache. It cannot by
-	// itself tell an inherited reference from a name this parse re-defines,
-	// since a re-registered name is in both, so
-	// rejectCachedRefIfCustomTypeWouldMatch keys "defined this parse" on
-	// definedSet and reads cachedNames only to recognize a cross-parse
-	// reference. We populate it for every parse with inherited names: the
-	// cross-parse custom-boundary guard must fire even for a plain parse that
-	// references a custom-built cached type.
-	if len(cloned) > 0 {
-		b.cachedNames = make(map[string]bool, len(cloned))
-		for name := range cloned {
-			b.cachedNames[name] = true
-		}
-	}
 	// allowReRegister lets a parse re-define an inherited name, granted only
 	// when the cache has already seen this exact schema string: such a
 	// re-parse re-registers the names it defined itself, which is not a
@@ -172,9 +166,9 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// binds any reference elsewhere, keeps the original text, whose
 	// references dangle.
 	selfContained := s.full
-	if len(cloned) > 0 {
+	if len(c.named) > 0 {
 		if tree, terr := unmarshalAnyPreservePrecision(s.full); terr == nil {
-			sp := &cacheSplice{defs: c.defs, named: b.named, seen: make(map[string]bool)}
+			sp := &cacheSplice{defs: c.defs, lookup: b.lookup, seen: make(map[string]bool)}
 			tree = sp.inlineTreeDefs(tree, s.node, "")
 			if sp.spliced {
 				s.danglingText = true // until we adopt the rebuild below
@@ -192,7 +186,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 						laxOpts[len(opts)] = internalReparseNames
 						s2, rerr = Parse(string(marshaled), laxOpts...)
 					}
-					if rerr == nil && sameCompiledTypes(s.node, s2.node, make(map[[2]*schemaNode]bool)) {
+					if rerr == nil && sameCompiledTypes(s.node, s2.node, sameLogical, make(map[[2]*schemaNode]bool)) {
 						selfContained = s2.full
 						// Adopting s2's canonical form also adopts its SOE
 						// header: it is hashed from c on first use, and
@@ -223,7 +217,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// Named types are safe to cache unconditionally: applyCustomTypes
 	// wraps b.ser/b.deser without mutating the node's ser/deser, so
 	// cached named type nodes keep their unwrapped functions.
-	c.named = b.named
+	maps.Copy(c.named, b.named)
 	// The condition that decided whether to consult dedup decides which side
 	// to record on.
 	if skipDedup {
@@ -347,14 +341,18 @@ func liftFieldLogicalOntoDef(fo map[string]any, tv any) any {
 // from.
 type cacheSplice struct {
 	defs map[string]any // the cache's definitions, by fullname
-	// named holds every type the parse knows. A definition in the text, as
+	// lookup returns a type the parse knows. A definition in the text, as
 	// written or spliced, has one of these fullnames.
-	named map[string]*namedType
+	lookup func(fullname string) *namedType
 	// seen holds the fullnames the rebuild Parse has registered when it
 	// reaches the walk's position.
 	seen map[string]bool
 	// spliced is set once we write a definition in place of a reference.
 	spliced bool
+	// inDef counts the cached definitions we are inside. There, we copy each
+	// map and slice as we enter it, so that we never write to defs, and we
+	// copy no subtree that the walk replaces with a reference.
+	inDef int
 }
 
 // inlineTreeDefs splices cache-inherited definitions into v, the schema text
@@ -375,11 +373,17 @@ func (sp *cacheSplice) inlineTreeDefs(v any, node *schemaNode, ns string) any {
 		}
 		return sp.ref(t, node, ns)
 	case []any:
+		if sp.inDef > 0 {
+			t = slices.Clone(t)
+		}
 		for i := range t {
 			t[i] = sp.inlineTreeDefs(t[i], wireBranch(node, i), ns)
 		}
 		return t
 	case map[string]any:
+		if sp.inDef > 0 {
+			t = maps.Clone(t)
+		}
 		// A wrapped name reference, {"type":"X"} plus optional non-structural
 		// keys, is the bare "X" plus its props. Recursing into the "type"
 		// value would emit {"type":{X-def}} when X splices, which the rebuild
@@ -446,7 +450,9 @@ func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 	if !sp.seen[fullname] {
 		if def, ok := sp.defs[fullname]; ok {
 			sp.spliced = true
-			return sp.inlineTreeDefs(deepCopyTree(def), node, ns)
+			sp.inDef++
+			defer func() { sp.inDef-- }()
+			return sp.inlineTreeDefs(def, node, ns)
 		}
 	}
 	if sp.binds(ref, fullname, ns) {
@@ -461,7 +467,7 @@ func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 // binds reports whether the rebuild Parse binds ref, at a position in
 // namespace ns, to fullname. The parser binds the first of ref's keys that it
 // has read by then. With none read, it binds the first key that the text
-// defines anywhere. The text may define any key in sp.named after this
+// defines anywhere. The text may define any key that sp.lookup has after this
 // position, so when such a key comes before fullname, binds returns false.
 func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 	var keys [2]string
@@ -475,7 +481,7 @@ func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 		if k == fullname {
 			return true
 		}
-		if sp.named[k] != nil {
+		if sp.lookup(k) != nil {
 			return false
 		}
 	}
@@ -490,6 +496,15 @@ func (sp *cacheSplice) binds(ref, fullname, ns string) bool {
 // already-seen name, is rewritten to the normal-form reference field, since a
 // field object cannot be replaced by a bare string.
 func (sp *cacheSplice) inlineNodeChildren(v map[string]any, node *schemaNode, ns string) {
+	if fs, ok := v["fields"].([]any); ok && sp.inDef > 0 {
+		fs = slices.Clone(fs)
+		for i, f := range fs {
+			if fo, ok := f.(map[string]any); ok {
+				fs[i] = maps.Clone(fo)
+			}
+		}
+		v["fields"] = fs
+	}
 	walkNodeChildren(v, nodeChildScope(v, ns), nodeChildVisitor{
 		field: func(i int, fo map[string]any, typeKey, scope string) {
 			_, _, lifted := fieldLogicalLift(fo, fo[typeKey])
@@ -526,10 +541,10 @@ func (sp *cacheSplice) inlineNodeChildren(v map[string]any, node *schemaNode, ns
 
 // sameCompiledTypes reports whether a and b, two compiled schemas, describe
 // the same types: each pair of nodes has the same kind, fullname, size,
-// symbols, logical type, and field names in the same order, and their
-// children pair up alike. seen holds the pairs compared so far, so a cycle
-// ends.
-func sameCompiledTypes(a, b *schemaNode, seen map[[2]*schemaNode]bool) bool {
+// symbols, and field names in the same order, logical accepts their logical
+// types, and their children pair up alike. seen holds the pairs compared so
+// far, so a cycle ends.
+func sameCompiledTypes(a, b *schemaNode, logical func(a, b *schemaNode) bool, seen map[[2]*schemaNode]bool) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -538,22 +553,31 @@ func sameCompiledTypes(a, b *schemaNode, seen map[[2]*schemaNode]bool) bool {
 		return true
 	}
 	seen[pair] = true
-	if a.kind != b.kind || a.name != b.name || a.size != b.size || a.logical != b.logical ||
-		a.precision != b.precision || a.scale != b.scale || !slices.Equal(a.symbols, b.symbols) ||
+	if a.kind != b.kind || a.name != b.name || a.size != b.size || !logical(a, b) || !slices.Equal(a.symbols, b.symbols) ||
 		len(a.fields) != len(b.fields) || len(a.branches) != len(b.branches) {
 		return false
 	}
 	for i := range a.fields {
-		if a.fields[i].name != b.fields[i].name || !sameCompiledTypes(a.fields[i].node, b.fields[i].node, seen) {
+		if a.fields[i].name != b.fields[i].name || !sameCompiledTypes(a.fields[i].node, b.fields[i].node, logical, seen) {
 			return false
 		}
 	}
 	for i := range a.branches {
-		if !sameCompiledTypes(a.branches[i], b.branches[i], seen) {
+		if !sameCompiledTypes(a.branches[i], b.branches[i], logical, seen) {
 			return false
 		}
 	}
-	return sameCompiledTypes(a.items, b.items, seen) && sameCompiledTypes(a.values, b.values, seen)
+	return sameCompiledTypes(a.items, b.items, logical, seen) && sameCompiledTypes(a.values, b.values, logical, seen)
+}
+
+func sameLogical(a, b *schemaNode) bool {
+	return a.logical == b.logical && a.precision == b.precision && a.scale == b.scale
+}
+
+// sameHeaderLogical reports whether a header with a's logical type describes
+// b. The header may leave the logical type out, as the canonical form does.
+func sameHeaderLogical(a, b *schemaNode) bool {
+	return a.logical == "" || sameLogical(a, b)
 }
 
 // dupDefRef returns the reference spelling that replaces a second definition
