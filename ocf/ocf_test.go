@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -635,11 +636,144 @@ func TestTruncatedMetadata(t *testing.T) {
 	}
 }
 
-func TestDeflateInvalidLevel(t *testing.T) {
-	c := DeflateCodec(999) // invalid flate level
-	_, err := c.Compress([]byte("data"))
-	if err == nil {
-		t.Fatal("expected error for invalid deflate level")
+// TestMatrix_DeflatePool crosses each level with each level after it, and at each
+// level, each call that can leave something in a pooled writer or reader with
+// each call after it, and each size around flate's window and blocks with each
+// limit. Every call returns what a new flate writer or reader gives for its input
+// alone, and leaves the outputs of earlier calls and its own input as they were.
+// A level that flate does not have is an error, and never an empty block.
+func TestMatrix_DeflatePool(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	noise := make([]byte, 70<<10) // past flate's 32 KiB window and its 64 KiB block
+	rng.Read(noise)
+	inputs := map[string][]byte{
+		"nil":   nil,
+		"a":     []byte("a"),
+		"text":  bytes.Repeat([]byte("avro-deflate-"), 300),
+		"other": bytes.Repeat([]byte("another-block"), 301),
+		"long":  bytes.Repeat([]byte("0123456789abcdef"), 5<<10),
+		"noise": noise,
+	}
+	type result struct {
+		out []byte
+		err string
+	}
+	fresh := func(level int, in []byte) result {
+		var buf bytes.Buffer
+		w, err := flate.NewWriter(&buf, level)
+		if err != nil {
+			return result{nil, fmt.Sprintf("ocf: invalid deflate level %d, want -2 to 9", level)}
+		}
+		w.Write(in)
+		w.Close()
+		return result{buf.Bytes(), ""}
+	}
+	inflate := func(in []byte, limit int64) result {
+		out, err := io.ReadAll(flate.NewReader(bytes.NewReader(in)))
+		if limit > 0 && int64(len(out)) > limit {
+			return result{nil, fmt.Sprintf("ocf: decompressed block exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", limit)}
+		}
+		if err != nil {
+			if limit > 0 {
+				out = nil
+			}
+			return result{out, err.Error()} // without a limit, what came before the error
+		}
+		return result{out, ""}
+	}
+	// The two calls of a pair run one after the other: a garbage collection
+	// between them can empty the pool, so we have what we want beforehand.
+	wants := make(map[int]result)
+	for level := flate.HuffmanOnly - 1; level <= flate.BestCompression+1; level++ {
+		wants[level] = fresh(level, inputs["text"])
+	}
+	wants[math.MinInt], wants[math.MaxInt] = fresh(math.MinInt, nil), fresh(math.MaxInt, nil)
+	for before := range wants {
+		for after, want := range wants {
+			DeflateCodec(before).Compress(inputs["other"])
+			out, err := DeflateCodec(after).Compress(inputs["text"])
+			if !bytes.Equal(out, want.out) || (err != nil) != (want.err != "") {
+				t.Fatalf("level %d, then level %d: %d bytes, %v, want %d bytes, %q", before, after, len(out), err, len(want.out), want.err)
+			}
+		}
+	}
+	for level, want := range wants {
+		c := DeflateCodec(level)
+		for _, n := range []int{0, 1, 32, 33, 127, 128, 32<<10 - 1, 32 << 10, 32<<10 + 1, 64<<10 - 1, 64 << 10, 64<<10 + 1} {
+			for name, from := range map[string][]byte{"noise": noise, "long": inputs["long"]} {
+				in := from[:n]
+				out, err := c.Compress(in)
+				if want.err != "" {
+					if err == nil || out != nil {
+						t.Fatalf("level %d: %d bytes, %v, want an error", level, len(out), err)
+					}
+					continue
+				}
+				if z := fresh(level, in); err != nil || !bytes.Equal(out, z.out) {
+					t.Fatalf("level %d, %d bytes of %s: %d bytes, %v, want %d", level, n, name, len(out), err, len(z.out))
+				}
+				for _, limit := range []int64{math.MinInt64, -1, 0, 1, int64(n) - 1, int64(n), int64(n) + 1, math.MaxInt64} {
+					got, err := c.(BoundedDecompressor).DecompressBounded(out, limit)
+					if over := limit > 0 && int64(n) > limit; over != (err != nil) || over && got != nil || !over && !bytes.Equal(got, in) {
+						t.Fatalf("level %d, %d bytes of %s within %d: %d bytes, %v", level, n, name, limit, len(got), err)
+					}
+				}
+			}
+		}
+	}
+	// One level out of range on each side, and one for each way that flate
+	// compresses: Huffman only, store, fast, and its lazy matching at both ends.
+	for _, level := range []int{-3, flate.HuffmanOnly, flate.NoCompression, flate.BestSpeed, flate.DefaultCompression, flate.BestCompression, 10} {
+		c := DeflateCodec(level)
+		type call struct {
+			name string
+			in   []byte
+			do   func([]byte) ([]byte, error)
+			want result
+		}
+		var calls []call
+		for name, in := range inputs {
+			z := fresh(level, in)
+			calls = append(calls, call{"compress " + name, in, c.Compress, z})
+			if z.err != "" {
+				z = fresh(flate.DefaultCompression, in)
+			}
+			bounded := func(limit int64) func([]byte) ([]byte, error) {
+				return func(b []byte) ([]byte, error) { return c.(BoundedDecompressor).DecompressBounded(b, limit) }
+			}
+			n := int64(len(in))
+			calls = append(calls,
+				call{"decompress " + name, z.out, c.Decompress, result{in, ""}},
+				call{"decompress within a limit " + name, z.out, bounded(max(n, 1)), result{in, ""}},
+				call{"decompress with the largest limit " + name, z.out, bounded(math.MaxInt64), result{in, ""}},
+				call{"decompress a cut " + name, z.out[:len(z.out)/2], c.Decompress, inflate(z.out[:len(z.out)/2], 0)},
+			)
+			if n > 1 {
+				calls = append(calls, call{"decompress past a limit " + name, z.out, bounded(n - 1), inflate(z.out, n-1)})
+			}
+		}
+		for _, in := range [][]byte{{}, {0xff, 0xff, 0xff}} {
+			calls = append(calls, call{fmt.Sprintf("decompress %x, no deflate", in), in, c.Decompress, inflate(in, 0)})
+		}
+		for _, before := range calls {
+			for _, after := range calls {
+				cell := fmt.Sprintf("level %d: %s, then %s", level, before.name, after.name)
+				in := bytes.Clone(after.in)
+				first, _ := before.do(before.in)
+				kept := bytes.Clone(first)
+				out, err := after.do(after.in)
+				got := result{out, ""}
+				if err != nil {
+					got.err = err.Error()
+				}
+				if !bytes.Equal(got.out, after.want.out) || got.err != after.want.err {
+					t.Fatalf("%s: %d bytes, %q, want %d bytes, %q", cell, len(got.out), got.err, len(after.want.out), after.want.err)
+				}
+				if !bytes.Equal(first, kept) || !bytes.Equal(after.in, in) {
+					t.Fatalf("%s: wrote over the first output or the input", cell)
+				}
+			}
+		}
 	}
 }
 
@@ -8709,6 +8843,64 @@ func TestGenerative_OCFWriterOptions(t *testing.T) {
 				}
 				mustClose(t, aw)
 				check("appended file", mf.data, datums)
+			}
+		})
+	}
+}
+
+func TestDeflateCodecConcurrent(t *testing.T) {
+	c := DeflateCodec(flate.DefaultCompression)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 32 {
+				src := bytes.Repeat(fmt.Appendf(nil, "g=%d,i=%d;", g, i), 32+i)
+				out, err := c.Compress(src)
+				if err == nil {
+					out, err = c.(BoundedDecompressor).DecompressBounded(out, int64(len(src)))
+				}
+				if err == nil && !bytes.Equal(out, src) {
+					err = errors.New("round trip mismatch")
+				}
+				if err != nil {
+					t.Errorf("goroutine %d call %d: %v", g, i, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func BenchmarkDeflateCodec(b *testing.B) {
+	codec := DeflateCodec(flate.DefaultCompression)
+	for _, size := range []int{4 << 10, 64 << 10} {
+		name := fmt.Sprintf("%dKiB", size>>10)
+		pattern := []byte(`{"id":12345,"name":"alice","region":"us-east-1","active":true,"score":98.5}` + "\n")
+		payload := make([]byte, size)
+		for off := 0; off < len(payload); off += copy(payload[off:], pattern) {
+		}
+		compressed, err := codec.Compress(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		b.Run("Compress/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, err := codec.Compress(payload); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("DecompressBounded/"+name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(payload)))
+			for b.Loop() {
+				if _, err := codec.(BoundedDecompressor).DecompressBounded(compressed, int64(len(payload))); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
