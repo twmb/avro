@@ -670,3 +670,89 @@ func TestRegression_OCFLargeDatumReaderCap(t *testing.T) {
 		t.Fatalf("round-trip mismatch: len=%d sentinels=%x,%x", len(got2), got2[0], got2[n-1])
 	}
 }
+
+// BenchmarkSmallFile writes and reads a file of one small record, where what a
+// file or a block costs by itself shows, with each codec. A new codec for each
+// file is what WithCodec(MustZstdCodec(nil, nil)) in a loop makes, and a shared
+// one has NopCloser around it.
+func BenchmarkSmallFile(b *testing.B) {
+	type row struct {
+		A int32  `avro:"a"`
+		B string `avro:"b"`
+	}
+	schema := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"}]}`)
+	in := &row{1, "x"}
+	zstd := ocf.MustZstdCodec(nil, nil)
+	defer zstd.Close()
+	for _, c := range []struct {
+		name  string
+		codec func() ocf.Codec
+	}{
+		{"null", func() ocf.Codec { return nil }},
+		{"deflate", func() ocf.Codec { return ocf.DeflateCodec(-1) }},
+		{"snappy", ocf.SnappyCodec},
+		{"zstd", func() ocf.Codec { return ocf.MustZstdCodec(nil, nil) }},
+		{"zstd-shared", func() ocf.Codec { return ocf.NopCloser(zstd) }},
+	} {
+		var buf bytes.Buffer
+		write := func(b *testing.B) {
+			buf.Reset()
+			w, err := ocf.NewWriter(&buf, schema, ocf.WithCodec(c.codec()))
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := w.Encode(in); err != nil {
+				b.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		write(b)
+		file := bytes.Clone(buf.Bytes())
+		b.Run("write/"+c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				write(b)
+			}
+		})
+		b.Run("write-a-block/"+c.name, func(b *testing.B) {
+			w, err := ocf.NewWriter(&buf, schema, ocf.WithCodec(c.codec()))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer w.Close()
+			b.ReportAllocs()
+			for b.Loop() {
+				buf.Reset()
+				if err := w.Encode(in); err != nil {
+					b.Fatal(err)
+				}
+				if err := w.Flush(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		for name, opts := range map[string][]ocf.ReaderOpt{
+			"read/":               nil,
+			"read-cached-schema/": {ocf.WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return schema, nil })},
+		} {
+			b.Run(name+c.name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					r, err := ocf.NewReader(bytes.NewReader(file), opts...)
+					if err != nil {
+						b.Fatal(err)
+					}
+					var out row
+					if err := r.Decode(&out); err != nil || out != *in {
+						b.Fatalf("got %v, %v", out, err)
+					}
+					if err := r.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}

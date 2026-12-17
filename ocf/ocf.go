@@ -368,9 +368,10 @@ func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
 // WithParseSchema sets the function we parse the header's schema with,
 // overriding the default of [avro.Parse]. We pass fn the schema text and the
 // [WithSchemaOpts] options, and fn must return a schema that avro.Parse made
-// from that text, such as one you cached by it. We return an error for any
-// other schema, including one that [avro.SchemaCache.Parse] or [avro.Resolve]
-// made. A nil fn restores the default.
+// from that text, such as a schema from a cache that has the text as its key.
+// We return an error for any other schema, including one that
+// [avro.SchemaCache.Parse] or [avro.Resolve] made. A nil fn restores the
+// default.
 //
 // We cannot see which options a schema was parsed with, so use one cache for
 // each set of options: a cached schema keeps its [avro.CustomType] conversions.
