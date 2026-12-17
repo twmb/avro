@@ -2590,7 +2590,7 @@ func (s *serBigDecimal) serRat(dst []byte, r *big.Rat, srcType reflect.Type) ([]
 func buildBigDecimalPayload(r *big.Rat) ([]byte, error) {
 	scale, ok := finiteScale(r)
 	if !ok {
-		return nil, fmt.Errorf("big.Rat %s has no finite decimal expansion; big-decimal cannot encode this value", truncRatForError(r))
+		return nil, fmt.Errorf("big.Rat %s has no finite decimal expansion within %d places; big-decimal cannot encode this value", truncRatForError(r), decimalScaleLimit)
 	}
 	num := new(big.Int).Mul(r.Num(), pow10(scale))
 	unscaled, _ := new(big.Int).QuoRem(num, r.Denom(), new(big.Int))
