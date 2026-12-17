@@ -210,6 +210,12 @@ type optSchemaOpts []avro.SchemaOpt
 func (optSchemaOpts) readerOpt() {}
 func (optSchemaOpts) writerOpt() {}
 
+type optParseSchema struct {
+	fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)
+}
+
+func (optParseSchema) readerOpt() {}
+
 type optDecodeOpts []avro.Opt
 
 func (optDecodeOpts) readerOpt() {}
@@ -349,7 +355,7 @@ const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompressedBytes{n} }
 
 // WithSchemaOpts passes [avro.SchemaOpt] values, such as [avro.CustomType] or
-// [avro.WithLaxNames], to the [avro.Parse] of the header's embedded schema.
+// [avro.WithLaxNames], to the parse of the header's embedded schema.
 // [NewReader] uses it to register custom type conversions and to accept
 // lax-named header schemas. [NewAppendWriter] needs it whenever the header
 // schema requires an option to parse at all. [NewWriter] ignores
@@ -358,6 +364,21 @@ func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompresse
 // With [WithReaderSchema] or [WithReaderSchemaFunc] we decode with your reader
 // schema's custom types. Parse that schema with them as well.
 func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
+
+// WithParseSchema sets the function we parse the header's schema with,
+// overriding the default of [avro.Parse]. We pass fn the schema text and the
+// [WithSchemaOpts] options, and fn must return a schema that avro.Parse made
+// from that text, such as one you cached by it. We return an error for any
+// other schema, including one that [avro.SchemaCache.Parse] or [avro.Resolve]
+// made. A nil fn restores the default.
+//
+// We cannot see which options a schema was parsed with, so use one cache for
+// each set of options: a cached schema keeps its [avro.CustomType] conversions.
+// We call fn once for each Reader, from the goroutine that calls NewReader, so
+// a cache that goroutines share needs a lock.
+func WithParseSchema(fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)) ReaderOpt {
+	return optParseSchema{fn}
+}
 
 // WithDecodeOpts passes [avro.Opt] values to the [avro.Schema.Decode] behind
 // every [Reader.Decode], overriding the default of no options. Without it you
@@ -475,30 +496,18 @@ func (wr *Writer) Schema() *avro.Schema { return wr.schema }
 
 // NewWriter creates a Writer that writes an OCF to w. We write the file
 // header immediately.
-func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (_ *Writer, err error) {
+func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (ret *Writer, err error) {
 	wr := &Writer{
 		w:      w,
 		schema: s,
 		codec:  nullCodec{},
 	}
-	// Any error return from here on must release whatever codec wr holds: a
-	// failing constructor returns no Writer, and the codec is commonly built
-	// inline in the call, leaving no handle to close. We register the defer
-	// before the option loop so it covers the codec whenever the loop adopts
-	// it. NewReader carries the same defer.
-	defer func() {
-		if err != nil {
-			wr.codec.Close()
-		}
-	}()
-
-	// The other half of the same rule: WithCodec written more than once
-	// adopts the last and drops the rest, and a dropped codec has no owner;
-	// see releaseUnadopted. An error return inside the loop leaves adopted
-	// at -1, which releases every codec collected so far.
+	// We register the defer before the option loop so it covers every codec that
+	// the loop collects. WithCodec written more than once adopts the last and
+	// drops the rest. adopted is -1 until then, so an exit before closes all.
 	var supplied []Codec
 	adopted := -1
-	defer func() { releaseUnadopted(supplied, adopted) }()
+	defer func() { closeCodecs(supplied, adopted, wr.codec, ret != nil) }()
 
 	for _, o := range opts {
 		switch o := o.(type) {
@@ -858,15 +867,15 @@ func (w *Writer) Reset(dst io.Writer) error {
 // always come from the existing file. Java's DataFileWriter.appendTo and
 // fastavro's append mode behave the same. We likewise ignore any other
 // option.
-func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error) {
+func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (ret *Writer, err error) {
 	var schemaOpts []avro.SchemaOpt
 	var customCodecs []Codec
 	adopted := -1
 	// The header names one codec, so every other supplied codec is an offer
-	// this constructor declines and nothing else will ever close; see
-	// releaseUnadopted. Collected and deferred before the header read so a
-	// failure there, which adopts nothing, still releases all of them.
-	defer func() { releaseUnadopted(customCodecs, adopted) }()
+	// this constructor declines. Collected and deferred before the header read so
+	// a failure there, which adopts nothing, still closes all of them.
+	var codec Codec
+	defer func() { closeCodecs(customCodecs, adopted, codec, ret != nil) }()
 	for _, o := range opts {
 		switch o := o.(type) {
 		case optSchemaOpts:
@@ -877,7 +886,7 @@ func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error)
 	}
 	src := &checkedReader{r: rws}
 	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts)
+	schema, meta, sync, err := readHeader(br, src, schemaOpts, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -888,14 +897,12 @@ func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (*Writer, error)
 	}
 	// The append-writer compresses new data and never decompresses untrusted
 	// blocks, so the read-side decompression cap does not apply here.
-	var codec Codec
 	codec, adopted, err = resolveCodec(codecName, customCodecs)
 	if err != nil {
 		return nil, err
 	}
 
 	if _, err := rws.Seek(0, io.SeekEnd); err != nil {
-		codec.Close()
 		return nil, fmt.Errorf("ocf: seeking to end of file: %w", err)
 	}
 
@@ -1057,22 +1064,40 @@ func allocDeclared(n int64, src *checkedReader, br *bufio.Reader) bool {
 	return n <= ocfEagerBlockAllocLimit
 }
 
-// noEOF converts a bare io.EOF from a mid-structure read into
-// io.ErrUnexpectedEOF. io.EOF is Decode's end-of-stream sentinel, so it must
-// be reachable only from the Peek at the top of readBlock; the
-// stdlib readers return bare io.EOF for any other cut, and a %w wrap would
-// make the idiomatic termination check read a truncated file as complete.
+// noEOF returns err with io.ErrUnexpectedEOF in the place of io.EOF. io.EOF is
+// Decode's end-of-stream sentinel, so it must be reachable only from the Peek
+// at the top of readBlock: the stdlib readers return bare io.EOF for any other
+// cut, and a %w wrap would make the idiomatic termination check read a
+// truncated file as complete. Every error that your code gives us (a reader, a
+// codec, a callback, a custom type) passes through here on its way out of
+// NewReader and Decode.
 func noEOF(err error) error {
-	if errors.Is(err, io.EOF) {
+	switch {
+	case err == io.EOF:
 		return io.ErrUnexpectedEOF
+	case errors.Is(err, io.EOF):
+		return &cutError{err}
 	}
 	return err
 }
 
+// cutError is an error that wraps io.EOF, and matches io.ErrUnexpectedEOF and
+// not io.EOF. It keeps the text of the error, and everything else in it. We
+// return a pointer, which errors.Is can compare whatever err is.
+type cutError struct{ err error }
+
+func (e *cutError) Error() string { return e.err.Error() }
+
+func (e *cutError) Is(target error) bool {
+	return target == io.ErrUnexpectedEOF || target != io.EOF && errors.Is(e.err, target)
+}
+
+func (e *cutError) As(target any) bool { return errors.As(e.err, target) }
+
 // readHeader never returns a bare io.EOF: NewReader has no end-of-stream
 // sentinel, since a stream that ends anywhere inside the header is truncated.
 // We normalize every read error through noEOF, for uniformity with readBlock.
-func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOpt) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
+func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOpt, parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
 	var m [4]byte
 	if _, err = io.ReadFull(br, m[:]); err != nil {
 		return nil, nil, sync, fmt.Errorf("ocf: reading magic: %w", noEOF(err))
@@ -1092,7 +1117,12 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 	if !ok {
 		return nil, nil, sync, errors.New("ocf: missing avro.schema in metadata")
 	}
-	schema, err = avro.Parse(string(schemaBytes), schemaOpts...)
+	text := string(schemaBytes)
+	if parseSchema == nil {
+		schema, err = avro.Parse(text, schemaOpts...)
+	} else if schema, err = parseSchema(text, schemaOpts...); err == nil && (schema == nil || !headertext.Parsed(schema) || schema.String() != text) {
+		err = errors.New("WithParseSchema must return a schema that avro.Parse made from the header's text")
+	}
 	if err != nil {
 		return nil, nil, sync, fmt.Errorf("ocf: parsing schema: %w", noEOF(err))
 	}
@@ -1106,22 +1136,23 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 
 // NewReader creates a Reader that decodes an OCF from r. We read the header
 // immediately. Use [WithCodec] if the file uses a non-built-in codec.
-func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
+func NewReader(r io.Reader, opts ...ReaderOpt) (ret *Reader, err error) {
 	var customCodecs []Codec
 	var readerSchema *avro.Schema
 	var readerSchemaFn func(*Reader) (*avro.Schema, error)
 	var maxBlockBytes int64
 	var maxDecompressed int64
 	var schemaOpts []avro.SchemaOpt
+	var parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)
 	var decodeOpts []avro.Opt
 	adopted := -1
 	// The header names one codec; every other supplied codec is an offer this
-	// constructor declines and nothing else will ever close; see
-	// releaseUnadopted. Registered before the option loop so it covers whatever
-	// the loop collected however the constructor exits, including the arms
-	// that return before a codec has been chosen at all (adopted is still -1
-	// there, so all of them are released).
-	defer func() { releaseUnadopted(customCodecs, adopted) }()
+	// constructor declines. Registered before the option loop so it covers
+	// whatever the loop collected however the constructor exits, including the
+	// arms that return before a codec has been chosen at all (adopted is still
+	// -1 there, so all of them are closed).
+	var codec Codec
+	defer func() { closeCodecs(customCodecs, adopted, codec, ret != nil) }()
 	for _, o := range opts {
 		switch o := o.(type) {
 		case optCodec:
@@ -1136,6 +1167,8 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 			maxDecompressed = o.n
 		case optSchemaOpts:
 			schemaOpts = append(schemaOpts, o...)
+		case optParseSchema:
+			parseSchema = o.fn
 		case optDecodeOpts:
 			decodeOpts = append(decodeOpts, o...)
 		}
@@ -1152,7 +1185,7 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 
 	src := &checkedReader{r: r}
 	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts)
+	schema, meta, sync, err := readHeader(br, src, schemaOpts, parseSchema)
 	if err != nil {
 		return nil, err
 	}
@@ -1161,19 +1194,10 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 	if c, ok := meta["avro.codec"]; ok {
 		codecName = string(c)
 	}
-	var codec Codec
 	codec, adopted, err = resolveCodec(codecName, customCodecs)
 	if err != nil {
 		return nil, err
 	}
-	// resolveCodec succeeded; from here, any error path must release
-	// the codec's resources (zstd holds goroutines + buffers). Named
-	// return so deferred error handling sees the final err value.
-	defer func() {
-		if err != nil {
-			codec.Close()
-		}
-	}()
 
 	rd := &Reader{
 		r:               br,
@@ -1193,7 +1217,7 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (_ *Reader, err error) {
 		var chosen *avro.Schema
 		chosen, err = readerSchemaFn(rd)
 		if err != nil {
-			return nil, fmt.Errorf("ocf: reader schema func: %w", err)
+			return nil, fmt.Errorf("ocf: reader schema func: %w", noEOF(err))
 		}
 		readerSchema = chosen
 	}
@@ -1617,8 +1641,8 @@ func (c *zstdCodec) Close() error {
 // index into custom that supplied it, or -1 when the name resolved to a
 // built-in. The decompression bound is not injected here; the reader passes
 // it at decode time through BoundedDecompressor, so it governs name-resolved
-// and WithCodec-supplied codecs alike. The index lets releaseUnadopted tell
-// which supplied codecs went unused.
+// and WithCodec-supplied codecs alike. The index lets closeCodecs tell which
+// supplied codecs went unused.
 func resolveCodec(name string, custom []Codec) (Codec, int, error) {
 	for i, c := range custom {
 		// We skip a nil offer rather than ask its Name, since this scan runs
@@ -1645,18 +1669,22 @@ func resolveCodec(name string, custom []Codec) (Codec, int, error) {
 	return nil, -1, fmt.Errorf("ocf: unknown codec %q", truncForError(name))
 }
 
-// releaseUnadopted closes every codec you supplied that the constructor did
-// not adopt, since a dropped codec has no owner and the inline
-// WithCodec(MustZstdCodec(nil, nil)) form leaves no handle. adopted is the
-// index of the taken offer, or -1. We skip the adopted codec by identity
-// rather than index, or WithCodec(c), WithCodec(c) would close c and return
-// a Writer using it, and we close each distinct codec once, since
+// closeCodecs runs last in each constructor. It closes every codec you
+// supplied that the constructor did not adopt, since a dropped codec has no
+// owner and the inline WithCodec(MustZstdCodec(nil, nil)) form leaves no
+// handle. If the constructor returns nothing for you to close, after an error
+// or a panic in your code, it closes used, the codec in use, as well. If a
+// Close panics, the codecs after it stay open.
+//
+// adopted is the index of the taken offer, or -1. We skip the adopted codec by
+// identity rather than index, or WithCodec(c), WithCodec(c) would close c and
+// return a Writer using it, and we close each distinct codec once, since
 // Codec.Close is not documented to be idempotent. Nils are never closed and
 // stay out of the repeat bookkeeping. A comparable codec goes in a map; an
 // uncomparable one is matched by type, which is conservative in the safe
 // direction, since a skipped Close leaks where a wrong Close hands back a
 // Writer built on a released codec.
-func releaseUnadopted(supplied []Codec, adopted int) {
+func closeCodecs(supplied []Codec, adopted int, used Codec, returned bool) {
 	var decided map[Codec]bool      // comparable codecs already accounted for
 	var uncomparable []reflect.Type // the rest, tracked by type
 
@@ -1680,20 +1708,20 @@ func releaseUnadopted(supplied []Codec, adopted int) {
 		return false
 	}
 
-	// The adopted codec is accounted for first and never closed, so a later
-	// offer of it reads as a repeat. The nil test is unreachable today, since
-	// both choosers refuse to adopt a nil, but recording a nil would put its
-	// type in the seen list and leak a later real codec of that type.
+	// The adopted codec is accounted for first and never closed in the loop, so
+	// a later offer of it reads as a repeat. The nil test is unreachable today,
+	// since both choosers refuse to adopt a nil, but recording a nil would put
+	// its type in the seen list and leak a later real codec of that type.
 	if adopted >= 0 && !isNilCodec(supplied[adopted]) {
 		seen(supplied[adopted])
 	}
 	for i, c := range supplied {
-		if isNilCodec(c) || i == adopted {
-			continue
-		}
-		if !seen(c) {
+		if !isNilCodec(c) && i != adopted && !seen(c) {
 			c.Close()
 		}
+	}
+	if !returned && used != nil {
+		used.Close()
 	}
 }
 
