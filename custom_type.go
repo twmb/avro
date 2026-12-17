@@ -51,6 +51,11 @@ type CustomType struct {
 	// unchanged. If nil, we call Encode for all values on matched schema
 	// nodes (those matching LogicalType/AvroType).
 	//
+	// In a union, GoType also picks the branch: we write a value of this type in
+	// the branch this custom type matches, before any other branch that could
+	// take the value. A type that no package declares, such as string or
+	// []byte, does not pick one.
+	//
 	// [SchemaFor] uses GoType to match struct fields: when a field's Go
 	// type equals GoType, we emit AvroType + LogicalType (or Schema)
 	// instead of the default type mapping. Because the custom type

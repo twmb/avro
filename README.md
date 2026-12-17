@@ -624,7 +624,8 @@ The reader caps both the compressed block size it reads off the wire
 (`WithMaxBlockBytes`) and the size a block decompresses to
 (`WithMaxDecompressedBlockBytes`), each 64 MiB by default. The decompressed cap
 is applied before allocating, through the `BoundedDecompressor` interface,
-which all built-in codecs implement. A custom codec that does not implement
+which all built-in codecs implement. The exception is zstandard, which can
+allocate up to 8 MiB under a smaller cap. A custom codec that does not implement
 `BoundedDecompressor` decompresses unbounded, so for untrusted input supply a
 codec that bounds itself.
 

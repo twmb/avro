@@ -350,6 +350,10 @@ func (sl *slab) put() {
 //
 // If you reuse v, copy out what you need before you decode into v again.
 //
+// We limit what a few bytes of src can make us allocate. Array items that take
+// no bytes, such as nulls, are limited to 4,096 in one array and 1,048,576 in
+// one Decode, and a big-decimal's scale is limited to 16,384.
+//
 // To produce JSON from decoded *any data use [Schema.EncodeJSON], not a
 // generic JSON encoder: EncodeJSON is schema-aware and converts decoded values
 // back to their Avro representations (time.Time to epoch integers, []byte to

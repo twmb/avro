@@ -204,7 +204,9 @@ func (parseOptLax) schemaOpt() {}
 // A nil fn requires only non-empty names; otherwise we split dot-separated
 // fullnames and call fn for each name component, and you return an error for
 // the names you reject. In [SchemaFor], fn also sees the Go name of a generic
-// type, such as "Box[int32]", which we otherwise refuse.
+// type, such as "Box[int32]", which we otherwise refuse. If the type argument
+// is a named type, the name has its package, as in "Box[main.Addr]", and we
+// split that name at the dot too.
 func WithLaxNames(fn func(string) error) SchemaOpt { return parseOptLax{fn} }
 
 var errEmptyName = errors.New("name must be non-empty")
@@ -255,6 +257,10 @@ func MustParse(schema string, opts ...SchemaOpt) *Schema {
 // (record, enum, array, map, fixed), or a JSON array (union). Named types
 // may self-reference. We fully validate: unknown types, duplicate names,
 // invalid defaults, and so on all return errors.
+//
+// We limit what a small schema can cost. A decimal's precision and scale are
+// limited to 16,384, and a schema's defaults, which can fill in each other, to
+// 16 MiB once encoded.
 //
 // To parse schemas that reference named types from other schemas, use
 // [SchemaCache].
@@ -2385,10 +2391,9 @@ type unionTags struct {
 	records []*serRecord
 
 	// byGo has the branches whose logical type or CustomType a Go type is for.
-	// byCarrier has
-	// the bytes and fixed branches for "bytes", and the string and enum
-	// branches for "string", where the union has a fixed or an enum. Both are
-	// in the order that prefer returns.
+	// byCarrier has the bytes and fixed branches for "bytes", and the string
+	// and enum branches for "string", where the union has a fixed or an enum.
+	// Both are in the order that prefer returns.
 	byGo      map[reflect.Type][]int
 	byCarrier map[string][]int
 }
