@@ -11290,6 +11290,140 @@ func TestMatrix_JSONNumberPolicy(t *testing.T) {
 	})
 }
 
+// TestMatrix_JSONNumbersFromOtherTools decodes numbers as other tools write
+// them, and encodes what it got. A round trip that starts from EncodeJSON never
+// has a bare number for a decimal, and compares our encoder with our decoder.
+// Here, the number alone says what must decode, and to what: an int or long
+// takes a whole number in its range, and a float or a decimal takes any.
+func TestMatrix_JSONNumbersFromOtherTools(t *testing.T) {
+	t.Parallel()
+	a, b := 0.1, 0.2
+	docs := map[string]bool{"-0": true, "9223372036854775807": true, "9223372036854775808": true, "-9223372036854775808": true, "1.000": true, "1E2": true, "12e-1": true}
+	for _, f := range []float64{0, 1, -1, 1.5, 0.1, a + b, 1.255, 59.97, 1.1 * 1.1, 1e15, 1e16, 1e21, 123456789.125, math.MaxInt32, math.MaxInt32 + 1, math.MinInt32, 1 << 53, 1e-7, -2.5e-9, 1.0 / 3} {
+		marshaled, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, exp := strconv.FormatFloat(f, 'f', -1, 64), strconv.FormatFloat(f, 'e', -1, 64)
+		docs[string(marshaled)] = true       // Go, and JavaScript
+		docs[fmt.Sprintf("%f", f)] = true    // C
+		docs[fmt.Sprintf("%.17g", f)] = true // C, with every digit of a double
+		docs[plain], docs[exp] = true, true  // jq, and Python with an exponent
+		if !strings.Contains(plain, ".") {   // Python, Java, and Ruby
+			docs[plain+".0"] = true
+		}
+		mantissa, e, _ := strings.Cut(exp, "e") // Java with an exponent: 1.0E10
+		if !strings.Contains(mantissa, ".") {
+			mantissa += ".0"
+		}
+		docs[mantissa+"E"+strings.TrimPrefix(e, "+")] = true
+	}
+
+	// leaf returns the number inside what a position holds, as a big.Rat.
+	leaf := func(v reflect.Value) *big.Rat {
+		for {
+			switch x := v.Interface().(type) {
+			case *big.Rat:
+				return x
+			case big.Rat:
+				return &x
+			}
+			switch v.Kind() {
+			case reflect.Pointer, reflect.Interface:
+				v = v.Elem()
+			case reflect.Map:
+				v = v.MapIndex(v.MapKeys()[0])
+			case reflect.Slice:
+				v = v.Index(0)
+			case reflect.Struct:
+				v = v.Field(0)
+			case reflect.Int32, reflect.Int64:
+				return new(big.Rat).SetInt64(v.Int())
+			case reflect.Float32, reflect.Float64:
+				return new(big.Rat).SetFloat64(v.Float())
+			case reflect.String:
+				r, _ := new(big.Rat).SetString(v.String())
+				return r
+			default:
+				t.Fatalf("no number in a %s", v.Type())
+			}
+		}
+	}
+	wraps := map[string][2]string{"field": {`{"f":`, `}`}, "struct-field": {`{"f":`, `}`}, "array-item": {`[`, `]`}, "map-value": {`{"k":`, `}`}}
+	anyType, int64Type := reflect.TypeFor[any](), reflect.TypeFor[int64]()
+	for _, sc := range jnNumericSchemas {
+		targets := []reflect.Type{anyType, reflect.TypeFor[big.Rat](), reflect.TypeFor[string](), reflect.TypeFor[json.Number]()}
+		bits, decimal := 0, false
+		switch sc.label {
+		case "int":
+			bits, targets = 32, []reflect.Type{anyType, int64Type}
+		case "long":
+			bits, targets = 64, []reflect.Type{anyType, int64Type}
+		case "date", "time-millis":
+			bits, targets = 32, []reflect.Type{int64Type}
+		case "timestamp-millis", "timestamp-micros":
+			bits, targets = 64, []reflect.Type{int64Type}
+		case "float", "double":
+			targets = []reflect.Type{anyType, reflect.TypeFor[float64]()}
+		default:
+			decimal = true
+		}
+		for _, pos := range jnPositions {
+			s := avro.MustParse(pos.schema(sc.schema))
+			for doc := range docs {
+				in := []byte(wraps[pos.label][0] + doc + wraps[pos.label][1])
+				want, _ := new(big.Rat).SetString(doc)
+				takes := true
+				switch {
+				case bits > 0:
+					n := new(big.Int).Add(want.Num(), new(big.Int).Lsh(big.NewInt(1), uint(bits-1)))
+					takes = want.IsInt() && n.Sign() >= 0 && n.BitLen() <= bits
+				case sc.label == "float":
+					f, _ := want.Float32()
+					want.SetFloat64(float64(f))
+				case sc.label == "double":
+					f, _ := want.Float64()
+					want.SetFloat64(f)
+				}
+				for _, typ := range targets {
+					got := pos.target(typ)
+					if err := s.DecodeJSON(in, got.Interface()); (err == nil) != takes {
+						t.Errorf("%s, %s: DecodeJSON of %s into %s: got %v, want it to decode: %v", sc.label, pos.label, doc, typ, err, takes)
+						continue
+					} else if !takes {
+						continue
+					}
+					if r := leaf(got); r == nil || r.Cmp(want) != 0 {
+						t.Errorf("%s, %s: DecodeJSON of %s into %s gave %v, want %v", sc.label, pos.label, doc, typ, r, want)
+					}
+					if typ != anyType {
+						continue
+					}
+					// What it gave must encode, and read back the same on
+					// both wires. A decimal takes only what fits its scale
+					// of 0 and precision of 18.
+					fits := !decimal || sc.label == "big-decimal" || want.IsInt() && len(strings.TrimPrefix(want.Num().String(), "-")) <= 18
+					wire, err := s.Encode(got.Elem().Interface())
+					text, jerr := s.EncodeJSON(got.Elem().Interface())
+					if (err == nil) != fits || (jerr == nil) != fits {
+						t.Errorf("%s, %s: Encode of what %s gave: got %v and %v, want it to encode: %v", sc.label, pos.label, doc, err, jerr, fits)
+						continue
+					} else if !fits {
+						continue
+					}
+					again, jagain := pos.target(typ), pos.target(typ)
+					if _, err := s.Decode(wire, again.Interface()); err != nil || leaf(again).Cmp(want) != 0 {
+						t.Errorf("%s, %s: %s came back from Encode as %v, %v", sc.label, pos.label, doc, leaf(again), err)
+					}
+					if err := s.DecodeJSON(text, jagain.Interface()); err != nil || leaf(jagain).Cmp(want) != 0 {
+						t.Errorf("%s, %s: %s came back from EncodeJSON as %v, %v", sc.label, pos.label, doc, leaf(jagain), err)
+					}
+				}
+			}
+		}
+	}
+}
+
 // jnStringSample returns a value the given stringy schema accepts, used to
 // build a valid wire that is then (mis-)decoded into a json.Number target.
 func jnStringSample(label string) any {
