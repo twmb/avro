@@ -1411,58 +1411,51 @@ type deflateCodec struct {
 	level int
 }
 
+// deflateWriters pools a writer for each level from flate.HuffmanOnly to
+// flate.BestCompression, and deflateReaders pools readers.
 var (
-	deflateWriterPools [flate.BestCompression - flate.HuffmanOnly + 1]sync.Pool
-	deflateReaderPool  sync.Pool
+	deflateWriters [flate.BestCompression - flate.HuffmanOnly + 1]sync.Pool
+	deflateReaders sync.Pool
 )
 
-type flateReadResetter interface {
-	io.ReadCloser
-	flate.Resetter
+// deflateWriter is a pooled flate.Writer that writes into buf. Compress takes
+// buf before it puts the writer back, so the pool never keeps the output.
+type deflateWriter struct {
+	w   *flate.Writer
+	buf bytes.Buffer
 }
 
-type pooledFlateReader struct {
+func (d *deflateWriter) Write(p []byte) (int, error) { return d.buf.Write(p) }
+
+// deflateReader is a pooled flate reader that reads from br. DecompressBounded
+// empties br before it puts the reader back, so the pool never keeps the input.
+type deflateReader struct {
 	br bytes.Reader
-	r  flateReadResetter
-	lr io.LimitedReader
+	r  io.Reader
 }
 
 func (deflateCodec) Name() string { return "deflate" }
 func (deflateCodec) Close() error { return nil }
 
 func (c deflateCodec) Compress(src []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	var pool *sync.Pool
-	if c.level >= flate.HuffmanOnly && c.level <= flate.BestCompression {
-		pool = &deflateWriterPools[c.level-flate.HuffmanOnly]
+	if c.level < flate.HuffmanOnly || c.level > flate.BestCompression {
+		return nil, fmt.Errorf("ocf: invalid deflate level %d, want %d to %d", c.level, flate.HuffmanOnly, flate.BestCompression)
 	}
-
-	var w *flate.Writer
-	if pool != nil {
-		if v := pool.Get(); v != nil {
-			w = v.(*flate.Writer)
-			w.Reset(&buf)
-		}
+	pool := &deflateWriters[c.level-flate.HuffmanOnly]
+	d, _ := pool.Get().(*deflateWriter)
+	if d == nil {
+		d = new(deflateWriter)
+		d.w, _ = flate.NewWriter(d, c.level)
+	} else {
+		d.w.Reset(d)
 	}
-	if w == nil {
-		var err error
-		w, err = flate.NewWriter(&buf, c.level)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if _, err := w.Write(src); err != nil {
-		return nil, err
-	}
-	if err := w.Close(); err != nil {
-		return nil, err
-	}
-	if pool != nil {
-		// Detach &buf before returning w to the pool so the pool cannot retain the output slice.
-		w.Reset(io.Discard)
-		pool.Put(w)
-	}
-	return buf.Bytes(), nil
+	// bytes.Buffer.Write never errors, so neither will flate's Write/Close.
+	d.w.Write(src)
+	d.w.Close()
+	out := d.buf.Bytes()
+	d.buf = bytes.Buffer{}
+	pool.Put(d)
+	return out, nil
 }
 
 func (c deflateCodec) Decompress(src []byte) ([]byte, error) {
@@ -1470,29 +1463,22 @@ func (c deflateCodec) Decompress(src []byte) ([]byte, error) {
 }
 
 func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
-	var p *pooledFlateReader
-	if v := deflateReaderPool.Get(); v != nil {
-		p = v.(*pooledFlateReader)
-		p.br.Reset(src)
-		if err := p.r.Reset(&p.br, nil); err != nil {
-			p.r = flate.NewReader(&p.br).(flateReadResetter)
-		}
-	} else {
-		p = &pooledFlateReader{}
-		p.br.Reset(src)
-		p.r = flate.NewReader(&p.br).(flateReadResetter)
+	d, _ := deflateReaders.Get().(*deflateReader)
+	if d == nil {
+		d = new(deflateReader)
+		d.r = flate.NewReader(&d.br)
 	}
+	d.br.Reset(src)
+	d.r.(flate.Resetter).Reset(&d.br, nil)
 	defer func() {
-		_ = p.r.Close()
-		// Clear the input slice reference before returning p to the pool.
-		p.br.Reset(nil)
-		deflateReaderPool.Put(p)
+		d.br.Reset(nil)
+		deflateReaders.Put(d)
 	}()
 	if max <= 0 {
 		// flate.NewReader streams without a header length, so io.ReadAll grows
 		// unbounded: a deflate "zip bomb" decompresses to arbitrary size. A
 		// Reader always has a limit, so only your own call reaches here.
-		return io.ReadAll(p.r)
+		return io.ReadAll(d.r)
 	}
 	// Read at most max+1 bytes: if the stream yields more, it exceeds the limit
 	// and we reject without materializing the whole bomb. We guard the +1
@@ -1503,8 +1489,7 @@ func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	if limit < math.MaxInt64 {
 		limit++
 	}
-	p.lr = io.LimitedReader{R: p.r, N: limit}
-	out, err := io.ReadAll(&p.lr)
+	out, err := io.ReadAll(io.LimitReader(d.r, limit))
 	if err != nil {
 		return nil, err
 	}
