@@ -22,9 +22,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -3818,6 +3820,721 @@ func TestMatrix_ReaderSchemaFuncReturnShapes(t *testing.T) {
 	})
 }
 
+// WithParseSchema takes a schema that we did not parse. This crosses where the
+// schema comes from, the options it was parsed with, the header's text, the
+// options and the reader schema of the Reader, and what fn does. NewReader takes
+// the schema exactly if avro.Parse made it from the header's text. The Reader
+// then reads what it reads without WithParseSchema under the options that the
+// schema was parsed with: we cannot see those options, and fn's doc asks for one
+// cache for each set of them.
+func TestMatrix_WithParseSchema(t *testing.T) {
+	const (
+		text    = `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"int","logicalType":"money"}},{"name":"b","type":"int"}]}`
+		swapped = `{"type":"record","name":"R","fields":[{"name":"b","type":"int"},{"name":"a","type":{"type":"int","logicalType":"money"}}]}`
+		lax     = `{"type":"record","name":"R","fields":[{"name":"a-1","type":"int"},{"name":"b","type":"int"}]}`
+		// No text can define both types where this refers to them, so a SchemaCache
+		// keeps the text as it is, and Parse refuses it.
+		dangling = `{"type":"record","name":"R","fields":[{"name":"p","type":".T"},{"name":"b","type":"a.T"}]}`
+	)
+	type opts = []avro.SchemaOpt
+	options := map[string]opts{
+		"no options": nil,
+		"a CustomType": {avro.CustomType{LogicalType: "money", Decode: func(v any, _ *avro.SchemaNode) (any, error) {
+			return fmt.Sprint("$", v), nil
+		}}},
+		"lax names": {avro.WithLaxNames(nil)},
+	}
+	own := avro.MustParse(text)
+	var cache avro.SchemaCache
+	if _, err := cache.Parse(`{"type":"record","name":"In","fields":[{"name":"a","type":"int"},{"name":"b","type":"int"}]}`); err != nil {
+		t.Fatal(err)
+	}
+	// Parse makes the schema of each of these sources, if only in the end.
+	fromParse := map[string]bool{"Parse": true, "Parse, other whitespace": true, "Parse, the fields moved": true, "Parse, a lax name": true, "Schema of a Root": true, "SchemaFor": true, "Resolve of one schema": true}
+	sources := map[string]func(opts) (*avro.Schema, error){
+		"Parse, other whitespace": func(o opts) (*avro.Schema, error) { return avro.Parse(" "+text, o...) },
+		"Parse":                   func(o opts) (*avro.Schema, error) { return avro.Parse(text, o...) },
+		"Parse, the fields moved": func(o opts) (*avro.Schema, error) { return avro.Parse(swapped, o...) },
+		"Parse, a lax name":       func(o opts) (*avro.Schema, error) { return avro.Parse(lax, o...) },
+		"Schema of a Root":        func(o opts) (*avro.Schema, error) { return own.Root().Schema(o...) },
+		"SchemaFor": func(o opts) (*avro.Schema, error) {
+			return avro.SchemaFor[struct {
+				A int32 `avro:"a"`
+				B int32 `avro:"b"`
+			}](append(opts{avro.WithName("R")}, o...)...)
+		},
+		"Resolve": func(o opts) (*avro.Schema, error) {
+			r, err := avro.Parse(text, o...)
+			if err != nil {
+				return nil, err
+			}
+			return avro.Resolve(avro.MustParse(swapped), r)
+		},
+		"Resolve of one schema": func(o opts) (*avro.Schema, error) {
+			r, err := avro.Parse(text, o...)
+			if err != nil {
+				return nil, err
+			}
+			return avro.Resolve(r, r)
+		},
+		"SchemaCache":                   func(o opts) (*avro.Schema, error) { return new(avro.SchemaCache).Parse(text, o...) },
+		"SchemaCache, its type by name": func(o opts) (*avro.Schema, error) { return cache.Parse(`"In"`, o...) },
+		"SchemaCache, types its text cannot define": func(o opts) (*avro.Schema, error) {
+			var c avro.SchemaCache
+			for _, def := range []string{`{"type":"fixed","name":"T","size":1}`, `{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"}]}`} {
+				if _, err := c.Parse(def, o...); err != nil {
+					return nil, err
+				}
+			}
+			return c.Parse(dangling, o...)
+		},
+		"the zero Schema": func(opts) (*avro.Schema, error) { return new(avro.Schema), nil },
+		"nil":             func(opts) (*avro.Schema, error) { return nil, nil },
+	}
+	readers := map[string][]ReaderOpt{
+		"no reader schema": nil,
+		"a reader schema":  {WithReaderSchema(avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"b","type":"int"}]}`))},
+	}
+
+	// Every header that a source can have the text of, and those that do not
+	// parse: two name types that they do not define, and one is empty.
+	headers := map[string]bool{text: true, swapped: true, lax: true, dangling: true, `"In"`: true, "": true}
+	for _, source := range sources {
+		for _, o := range options {
+			if s, err := source(o); err == nil && s != nil {
+				headers[s.String()] = true
+			}
+		}
+	}
+
+	read := func(cell, header string, ro ...ReaderOpt) (v any, s *avro.Schema, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				t.Errorf("%s: panic: %v", cell, p)
+				err = fmt.Errorf("panic: %v", p)
+			}
+		}()
+		r, err := NewReader(bytes.NewReader(ocfWith(header, "null", 1, []byte{2, 4})), ro...)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer r.Close()
+		err = r.Decode(&v)
+		return v, r.Schema(), err
+	}
+	cells, accepted := 0, 0
+	for parsedName, parsed := range options {
+		for sourceName, source := range sources {
+			s, err := source(parsed)
+			if err != nil {
+				continue // the source refuses these options itself
+			}
+			for header := range headers {
+				for openedName, opened := range options {
+					for readerName, ro := range readers {
+						cells++
+						cell := fmt.Sprintf("%s with %s, header %.60q, opened with %s and %s", sourceName, parsedName, header, openedName, readerName)
+						want, _, wantErr := read(cell+", by default", header, append([]ReaderOpt{WithSchemaOpts(parsed...)}, ro...)...)
+						got, gotSchema, err := read(cell, header, append([]ReaderOpt{WithSchemaOpts(opened...), WithParseSchema(func(text string, o ...avro.SchemaOpt) (*avro.Schema, error) {
+							if text != header || len(o) != len(opened) {
+								t.Errorf("%s: fn got %q and %d options", cell, text, len(o))
+							}
+							return s, nil
+						})}, ro...)...)
+						switch {
+						case (gotSchema != nil) != (fromParse[sourceName] && s.String() == header):
+							t.Errorf("%s: accepted %v, %v", cell, gotSchema != nil, err)
+						case gotSchema == nil:
+						case err != nil || wantErr != nil || !reflect.DeepEqual(got, want) || readerName == "no reader schema" && gotSchema != s:
+							t.Errorf("%s: read %v, %v with fn's schema %v, want %v, %v", cell, got, err, gotSchema == s, want, wantErr)
+						default:
+							accepted++
+						}
+					}
+				}
+			}
+		}
+	}
+	if cells < 1000 || accepted < 18 {
+		t.Errorf("%d cells, %d accepted", cells, accepted)
+	}
+
+	// What fn does, rather than what it returns a schema from. No codec that you
+	// offer stays open, and no error of fn is the end of the file.
+	boom := errors.New("boom")
+	for name, c := range map[string]struct {
+		s     *avro.Schema
+		err   error
+		panic any
+	}{
+		"nothing":                    {},
+		"an error":                   {err: boom},
+		"a schema and an error":      {s: own, err: boom},
+		"io.EOF":                     {err: io.EOF},
+		"an error that wraps io.EOF": {err: fmt.Errorf("fetching: %w", io.EOF)},
+		"a panic":                    {panic: boom},
+	} {
+		closed := false
+		var r *Reader
+		var err error
+		var p any
+		func() {
+			defer func() { p = recover() }()
+			r, err = NewReader(bytes.NewReader(ocfWith(text, "null", 1, []byte{2, 4})), WithCodec(&contractCodec{closed: &closed}),
+				WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+					if c.panic != nil {
+						panic(c.panic)
+					}
+					return c.s, c.err
+				}))
+		}()
+		if p != c.panic || r != nil || !closed || c.panic == nil && (err == nil || errors.Is(err, io.EOF) || c.err == boom && !errors.Is(err, boom)) {
+			t.Errorf("fn returns %s: Reader %v, error %v, panic %v, codec closed %v", name, r != nil, err, p, closed)
+		}
+	}
+
+	// The options in every order, with every option that meets them. The last
+	// WithParseSchema wins, and nothing else changes what the Reader reads.
+	fn := func(s *avro.Schema, err error) ReaderOpt {
+		return WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return s, err })
+	}
+	good, bad, none := fn(own, nil), fn(nil, boom), WithParseSchema(nil)
+	proj := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"b","type":"int"}]}`)
+	for schemasName, schemas := range map[string][]ReaderOpt{
+		"no reader schema":               nil,
+		"another reader schema":          {WithReaderSchema(proj)},
+		"the same reader schema":         {WithReaderSchema(own)},
+		"a schema func, nil":             {WithReaderSchemaFunc(func(*Reader) (*avro.Schema, error) { return nil, nil })},
+		"a schema func, its own":         {WithReaderSchemaFunc(func(r *Reader) (*avro.Schema, error) { return r.Schema(), nil })},
+		"a schema func, another":         {WithReaderSchemaFunc(func(*Reader) (*avro.Schema, error) { return proj, nil })},
+		"tagged unions":                  {WithDecodeOpts(avro.TaggedUnions())},
+		"a codec that the file has not":  {WithCodec(&errCodec{})},
+		"schema options that do nothing": {WithSchemaOpts(avro.WithLaxNames(nil)), WithSchemaOpts()},
+	} {
+		want, _, err := read(schemasName, text, schemas...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for fnsName, c := range map[string]struct {
+			fns []ReaderOpt
+			err error
+		}{
+			"one": {[]ReaderOpt{good}, nil}, "one, then nil": {[]ReaderOpt{bad, none}, nil}, "nil, then one": {[]ReaderOpt{none, good}, nil},
+			"a bad one, then a good one": {[]ReaderOpt{bad, good}, nil}, "a good one, then a bad one": {[]ReaderOpt{good, bad}, boom}, "nil, then a bad one": {[]ReaderOpt{none, bad}, boom},
+		} {
+			for i := range len(schemas) + 1 {
+				ro := slices.Concat(schemas[:i], c.fns, schemas[i:])
+				got, _, err := read(schemasName+", "+fnsName, text, ro...)
+				if !errors.Is(err, c.err) || c.err == nil && (err != nil || !reflect.DeepEqual(got, want)) {
+					t.Errorf("%s, fn %s at %d: read %v, %v, want %v, %v", schemasName, fnsName, i, got, err, want, c.err)
+				}
+			}
+		}
+	}
+
+	// One option, and one cached schema, for Readers on several goroutines.
+	var mu sync.Mutex
+	calls := 0
+	shared := WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		return own, nil
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 20 {
+				for _, ro := range [][]ReaderOpt{{shared}, {shared, WithReaderSchema(proj)}} {
+					if v, _, err := read("shared", text, ro...); err != nil || v.(map[string]any)["b"] != int32(2) {
+						t.Errorf("a shared schema: read %v, %v", v, err)
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if calls != 8*20*2 {
+		t.Errorf("fn ran %d times, want once for each of %d Readers", calls, 8*20*2)
+	}
+
+	// A nil fn restores the default.
+	if _, _, err := read("a nil fn", text, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return nil, boom }), WithParseSchema(nil)); err != nil {
+		t.Errorf("a nil fn after another: %v", err)
+	}
+}
+
+// callerError is an error with a type and fields of its own.
+type callerError struct{ code int }
+
+func (e *callerError) Error() string { return fmt.Sprintf("caller error %d", e.code) }
+
+// sliceError is an error that Go cannot compare, and wraps its errors.
+type sliceError []error
+
+func (e sliceError) Error() string   { return fmt.Sprint([]error(e)) }
+func (e sliceError) Unwrap() []error { return e }
+
+// The errors of code that you give us (your io.Reader or io.Writer, codec,
+// callbacks, and custom types) come back as they are: with their text, and with
+// all that errors.Is and errors.As find in them. The one change is for a Reader,
+// where io.EOF means the clean end of the file, and so is never in an error: an
+// error that has it has io.ErrUnexpectedEOF in its place. This crosses every
+// place that your code can fail in with every way to make an error.
+func TestMatrix_CallerErrors(t *testing.T) {
+	const records = 100 // a count of two bytes, so a reader can fail inside it
+	sentinel := errors.New("sentinel")
+	in := map[string]error{
+		"a sentinel":                      sentinel,
+		"a typed error":                   &callerError{7},
+		"a wrapped sentinel":              fmt.Errorf("reading from store: %w", sentinel),
+		"a wrapped typed error":           fmt.Errorf("reading from store: %w", &callerError{8}),
+		"io.EOF":                          io.EOF,
+		"a wrapped io.EOF":                fmt.Errorf("reading from store: %w", io.EOF),
+		"io.ErrUnexpectedEOF":             io.ErrUnexpectedEOF,
+		"a wrapped io.ErrUnexpectedEOF":   fmt.Errorf("reading from store: %w", io.ErrUnexpectedEOF),
+		"a sentinel and io.EOF":           fmt.Errorf("reading from store: %w: %w", sentinel, io.EOF),
+		"a joined typed error and io.EOF": errors.Join(&callerError{9}, io.EOF),
+		"one that Go cannot compare":      sliceError{sentinel},
+		"one of those with io.EOF":        sliceError{sentinel, io.EOF},
+		"one of those, wrapped":           fmt.Errorf("reading from store: %w", sliceError{&callerError{10}, io.EOF}),
+	}
+	var buf bytes.Buffer
+	money := `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"int","logicalType":"money"}}]}`
+	w, err := NewWriter(&buf, avro.MustParse(money), WithCodec(&errCodec{}), WithSchema(money))
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := buf.Len()
+	for range records {
+		if err := w.Encode(map[string]any{"a": 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := buf.Bytes()
+
+	readAll := func(src io.Reader, codec Codec, opts ...ReaderOpt) error {
+		r, err := NewReader(src, append(opts, WithCodec(codec))...)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		for {
+			var v any
+			if err := r.Decode(&v); err != nil {
+				return err
+			}
+		}
+	}
+	write := func(dst io.Writer, codec Codec, s *avro.Schema) error {
+		w, err := NewWriter(dst, s, WithCodec(codec))
+		if err != nil {
+			return err
+		}
+		for range records {
+			if err := w.Encode(map[string]any{"a": 1}); err != nil {
+				return errors.Join(err, w.Close())
+			}
+		}
+		return w.Close()
+	}
+	custom := func(err error) avro.CustomType {
+		return avro.CustomType{LogicalType: "money", GoType: reflect.TypeFor[int](),
+			Encode: func(any, *avro.SchemaNode) (any, error) { return nil, err },
+			Decode: func(any, *avro.SchemaNode) (any, error) { return nil, err }}
+	}
+	type site struct {
+		name   string
+		reads  bool
+		run    func(error) error
+		at     int // for a reader, the byte that it fails at
+		reader bool
+	}
+	sites := []site{
+		{name: "WithParseSchema", reads: true, run: func(e error) error {
+			return readAll(bytes.NewReader(file), &errCodec{}, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return nil, e }))
+		}},
+		{name: "WithReaderSchemaFunc", reads: true, run: func(e error) error {
+			return readAll(bytes.NewReader(file), &errCodec{}, WithReaderSchemaFunc(func(*Reader) (*avro.Schema, error) { return nil, e }))
+		}},
+		{name: "Codec.DecompressBounded", reads: true, run: func(e error) error { return readAll(bytes.NewReader(file), &errCodec{decompress: e}) }},
+		{name: "Codec.Decompress", reads: true, run: func(e error) error {
+			return readAll(bytes.NewReader(file), struct{ Codec }{&errCodec{decompress: e}})
+		}},
+		{name: "CustomType.Decode", reads: true, run: func(e error) error {
+			return readAll(bytes.NewReader(file), &errCodec{}, WithSchemaOpts(custom(e)))
+		}},
+		{name: "Codec.Close of a Reader", run: func(e error) error {
+			r, err := NewReader(bytes.NewReader(file), WithCodec(&errCodec{close: e}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.Close()
+		}},
+		{name: "Codec.Compress", run: func(e error) error { return write(io.Discard, &errCodec{compress: e}, avro.MustParse(money)) }},
+		{name: "Codec.Close of a Writer", run: func(e error) error { return write(io.Discard, &errCodec{close: e}, avro.MustParse(money)) }},
+		{name: "CustomType.Encode", run: func(e error) error { return write(io.Discard, &errCodec{}, avro.MustParse(money, custom(e))) }},
+		{name: "NewAppendWriter, Seek", run: func(e error) error {
+			_, err := NewAppendWriter(&failingFile{data: file, seek: e}, WithCodec(&errCodec{}))
+			return err
+		}},
+	}
+	for at := range len(file) + 1 {
+		sites = append(sites,
+			site{name: fmt.Sprintf("io.Reader at byte %d", at), reads: true, at: at, reader: true, run: func(e error) error {
+				return readAll(io.MultiReader(bytes.NewReader(file[:at]), &errReader{e}), &errCodec{})
+			}},
+			site{name: fmt.Sprintf("io.Writer at byte %d", at), run: func(e error) error {
+				return write(&failingFile{left: at, write: e}, &errCodec{}, avro.MustParse(money))
+			}},
+		)
+		if at < header {
+			sites = append(sites, site{name: fmt.Sprintf("NewAppendWriter, Read at byte %d", at), reads: true, run: func(e error) error {
+				_, err := NewAppendWriter(&failingFile{data: file[:at], read: e}, WithCodec(&errCodec{}))
+				return err
+			}})
+		}
+	}
+	for _, s := range sites {
+		for name, e := range in {
+			got := s.run(e)
+			cell := fmt.Sprintf("%s fails with %s: got %v", s.name, name, got)
+			if s.reader && e == io.EOF && (s.at == header || s.at == len(file)) {
+				if got != io.EOF {
+					t.Errorf("%s, want the clean end", cell)
+				}
+				continue
+			}
+			if s.name == fmt.Sprintf("io.Writer at byte %d", len(file)) {
+				continue // the whole file fits
+			}
+			if got == nil {
+				t.Errorf("%s, want an error", cell)
+				continue
+			}
+			cut := s.reads && errors.Is(e, io.EOF)
+			if !strings.Contains(got.Error(), e.Error()) {
+				t.Errorf("%s, which lost the text %q", cell, e.Error())
+			}
+			for what, target := range map[string]error{"the sentinel": sentinel, "io.EOF": io.EOF, "io.ErrUnexpectedEOF": io.ErrUnexpectedEOF} {
+				want := errors.Is(e, target)
+				if cut && target == io.EOF {
+					want = false
+				} else if cut && target == io.ErrUnexpectedEOF {
+					want = true
+				}
+				if errors.Is(got, target) != want {
+					t.Errorf("%s, and errors.Is of %s is %v", cell, what, !want)
+				}
+			}
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Errorf("%s, and errors.Is panics: %v", cell, p)
+					}
+				}()
+				for x := got; x != nil; x = errors.Unwrap(x) {
+					if !errors.Is(got, x) && reflect.ValueOf(x).Comparable() {
+						t.Errorf("%s, and errors.Is does not find its own %T", cell, x)
+					}
+				}
+			}()
+			var wantTyped, typed *callerError
+			if errors.As(e, &wantTyped) != errors.As(got, &typed) || typed != wantTyped {
+				t.Errorf("%s, and errors.As finds %v, want %v", cell, typed, wantTyped)
+			}
+		}
+	}
+}
+
+// errCodec stores blocks as they are, and fails where it has an error.
+type errCodec struct{ compress, decompress, close error }
+
+func (c *errCodec) Name() string                        { return "errs" }
+func (c *errCodec) Compress(src []byte) ([]byte, error) { return bytes.Clone(src), c.compress }
+func (c *errCodec) Decompress(src []byte) ([]byte, error) {
+	return bytes.Clone(src), c.decompress
+}
+func (c *errCodec) DecompressBounded(src []byte, _ int64) ([]byte, error) { return c.Decompress(src) }
+func (c *errCodec) Close() error                                          { return c.close }
+
+type errReader struct{ err error }
+
+func (r *errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// failingFile is an io.ReadWriteSeeker whose methods fail with their errors:
+// read once data is read, and write once left bytes are written.
+type failingFile struct {
+	data              []byte
+	left              int
+	read, write, seek error
+}
+
+func (f *failingFile) Read(p []byte) (int, error) {
+	if len(f.data) == 0 {
+		return 0, f.read
+	}
+	n := copy(p, f.data)
+	f.data = f.data[n:]
+	return n, nil
+}
+
+func (f *failingFile) Write(p []byte) (int, error) {
+	if len(p) > f.left {
+		n := f.left
+		f.left = 0
+		return n, f.write
+	}
+	f.left -= len(p)
+	return len(p), nil
+}
+
+func (f *failingFile) Seek(int64, int) (int64, error) { return 0, f.seek }
+
+// A constructor that returns nothing closes each codec that you offered exactly
+// once, and one that returns a Writer or a Reader closes all but the one it
+// uses. This crosses the constructors with the places where each runs your code,
+// the methods of the codecs included, the ways that your code can end, and the
+// codecs that you offer.
+func TestMatrix_ConstructorsCloseCodecs(t *testing.T) {
+	const text = `{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`
+	s := avro.MustParse(text)
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, s, WithCodec(&closeCodec{name: "used"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	file := buf.Bytes()
+	boom := errors.New("boom")
+	ends := map[string]func() error{
+		"returns":   func() error { return nil },
+		"an error":  func() error { return boom },
+		"a panic":   func() error { panic(boom) },
+		"an exit":   func() error { runtime.Goexit(); return nil },
+		"a nil map": func() error { var m map[string]int; m["a"]++; return nil },
+	}
+	offers := map[string][]*closeCodec{
+		"the one used":           {{name: "used"}},
+		"one more":               {{name: "used"}, {name: "other"}},
+		"one more, before":       {{name: "other"}, {name: "used"}},
+		"two more":               {{name: "other"}, {name: "used"}, {name: "third"}},
+		"two of the name":        {{name: "used"}, {name: "used"}},
+		"none that the file has": {{name: "other"}},
+	}
+	type offer struct {
+		codecs []Codec
+		w      []WriterOpt
+		r      []ReaderOpt
+	}
+	sites := map[string]func(offer, func() error) (any, error){
+		"NewWriter, Write": func(o offer, end func() error) (any, error) {
+			w, err := NewWriter(writerFunc(func(p []byte) (int, error) { return len(p), end() }), s, o.w...)
+			return notNil(w), err
+		},
+		"NewAppendWriter, Read": func(o offer, end func() error) (any, error) {
+			w, err := NewAppendWriter(&callingFile{Reader: bytes.NewReader(file), read: end}, o.w...)
+			return notNil(w), err
+		},
+		"NewAppendWriter, Seek": func(o offer, end func() error) (any, error) {
+			w, err := NewAppendWriter(&callingFile{Reader: bytes.NewReader(file), seek: end}, o.w...)
+			return notNil(w), err
+		},
+		"NewReader, Read": func(o offer, end func() error) (any, error) {
+			r, err := NewReader(&callingFile{Reader: bytes.NewReader(file), read: end}, o.r...)
+			return notNil(r), err
+		},
+		"NewReader, WithParseSchema": func(o offer, end func() error) (any, error) {
+			r, err := NewReader(bytes.NewReader(file), append(o.r, WithParseSchema(func(text string, _ ...avro.SchemaOpt) (*avro.Schema, error) {
+				s, _ := avro.Parse(text)
+				return s, end()
+			}))...)
+			return notNil(r), err
+		},
+		"NewReader, WithParseSchema refused": func(o offer, end func() error) (any, error) {
+			r, err := NewReader(bytes.NewReader(file), append(o.r, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return new(avro.Schema), end() }))...)
+			return notNil(r), err
+		},
+		"NewReader, WithReaderSchemaFunc": func(o offer, end func() error) (any, error) {
+			r, err := NewReader(bytes.NewReader(file), append(o.r, WithReaderSchemaFunc(func(*Reader) (*avro.Schema, error) { return nil, end() }))...)
+			return notNil(r), err
+		},
+		"NewReader, WithReaderSchemaFunc refused": func(o offer, end func() error) (any, error) {
+			r, err := NewReader(bytes.NewReader(file), append(o.r, WithReaderSchemaFunc(func(*Reader) (*avro.Schema, error) { return avro.MustParse(`"string"`), end() }))...)
+			return notNil(r), err
+		},
+	}
+	// The codecs' own methods, in each constructor: none of its other sites ends
+	// in any way but a return.
+	methods := map[string]func(c *closeCodec, i int, end func() error){
+		"Name of the first":  func(c *closeCodec, i int, end func() error) { c.endName = when(i == 0, end) },
+		"Name of the last":   func(c *closeCodec, i int, end func() error) { c.endName = when(i == -1, end) },
+		"Name of each":       func(c *closeCodec, _ int, end func() error) { c.endName = end },
+		"Close of the first": func(c *closeCodec, i int, end func() error) { c.endClose = when(i == 0, end) },
+		"Close of the last":  func(c *closeCodec, i int, end func() error) { c.endClose = when(i == -1, end) },
+		"Close of each":      func(c *closeCodec, _ int, end func() error) { c.endClose = end },
+	}
+	type method struct {
+		site func(offer, func() error) (any, error)
+		set  func(c *closeCodec, i int, end func() error)
+		fail bool // the constructor's other code fails as well
+	}
+	cells := make(map[string]method)
+	for name, site := range sites {
+		cells[name] = method{site: site}
+	}
+	for _, name := range []string{"NewWriter, Write", "NewAppendWriter, Seek", "NewReader, WithReaderSchemaFunc"} {
+		for m, set := range methods {
+			constructor, _, _ := strings.Cut(name, ",")
+			cells[constructor+", "+m] = method{sites[name], set, false}
+			cells[constructor+", "+m+", after an error"] = method{sites[name], set, true}
+		}
+	}
+	built := 0
+	for siteName, cell := range cells {
+		for endName, end := range ends {
+			if strings.Contains(siteName, "Close of") && endName != "returns" && endName != "an error" {
+				continue // the codecs after a Close that panics stay open
+			}
+			for offerName, codecs := range offers {
+				var o offer
+				site, siteEnd := cell.site, end
+				if cell.set != nil {
+					siteEnd = ends["returns"]
+					if cell.fail {
+						siteEnd = ends["an error"]
+					}
+				}
+				for i, c := range codecs {
+					*c = closeCodec{name: c.name}
+					if cell.set != nil {
+						if i > 0 && i == len(codecs)-1 {
+							i = -1
+						}
+						cell.set(c, i, end)
+					}
+					o.codecs, o.w, o.r = append(o.codecs, c), append(o.w, WithCodec(c)), append(o.r, WithCodec(c))
+				}
+				var got any
+				returned, ran := false, false
+				done := make(chan struct{})
+				go func() { // of its own, since Goexit ends it
+					defer close(done)
+					defer func() { recover() }()
+					got, _ = site(o, func() error { ran = true; return siteEnd() })
+					returned = true
+				}()
+				<-done
+				open := 0
+				for _, c := range codecs {
+					switch {
+					case c.closed == 0:
+						open++
+					case c.closed > 1:
+						t.Errorf("%s, %s, %s: codec closed %d times", siteName, endName, offerName, c.closed)
+					}
+				}
+				want := 0
+				if got != nil {
+					built++
+					want = 1
+				}
+				// A panic or an exit of any of your code ends the constructor.
+				if cell.set != nil {
+					ran = slices.ContainsFunc(codecs, func(c *closeCodec) bool { return c.ended })
+				}
+				if stops := endName != "returns" && endName != "an error"; stops && ran && returned {
+					t.Errorf("%s, %s, %s: the constructor returned", siteName, endName, offerName)
+				}
+				if open != want {
+					t.Errorf("%s, %s, %s: %d codecs open, want %d", siteName, endName, offerName, open, want)
+				}
+			}
+		}
+	}
+	if built == 0 {
+		t.Error("no constructor returned a Writer or a Reader")
+	}
+}
+
+type closeCodec struct {
+	name              string
+	closed            int
+	endName, endClose func() error
+	ended             bool // endName or endClose ran
+}
+
+func (c *closeCodec) Name() string {
+	if c.endName != nil {
+		c.ended = true
+		c.endName()
+	}
+	return c.name
+}
+
+func (c *closeCodec) Close() error {
+	c.closed++
+	if c.endClose != nil {
+		c.ended = true
+		return c.endClose()
+	}
+	return nil
+}
+
+// when returns end if it is for this codec.
+func when(is bool, end func() error) func() error {
+	if is {
+		return end
+	}
+	return nil
+}
+
+func (c *closeCodec) Compress(src []byte) ([]byte, error)   { return src, nil }
+func (c *closeCodec) Decompress(src []byte) ([]byte, error) { return src, nil }
+
+// notNil returns v in an any, which is nil if v is.
+func notNil[T any](v *T) any {
+	if v == nil {
+		return nil
+	}
+	return v
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// callingFile calls read or seek before it reads or seeks.
+type callingFile struct {
+	*bytes.Reader
+	read, seek func() error
+}
+
+func (f *callingFile) Read(p []byte) (int, error) {
+	if f.read != nil {
+		if err := f.read(); err != nil {
+			return 0, err
+		}
+	}
+	return f.Reader.Read(p)
+}
+
+func (f *callingFile) Seek(off int64, whence int) (int64, error) {
+	if f.seek != nil {
+		if err := f.seek(); err != nil {
+			return 0, err
+		}
+	}
+	return f.Reader.Seek(off, whence)
+}
+
+func (f *callingFile) Write(p []byte) (int, error) { return len(p), nil }
+
 // ---------- codec_nil_spelling_test.go ----------
 
 // ---------------------------------------------------------------------------
@@ -4314,7 +5031,7 @@ func TestInvariant_NilCodecAskedThroughOnePredicate(t *testing.T) {
 	// guard has gone blind rather than the package having gotten simpler.
 	slices2 := append([]string(nil), ranging...)
 	slices.Sort(slices2)
-	want := []string{"NewWriter", "releaseUnadopted", "resolveCodec"}
+	want := []string{"NewWriter", "closeCodecs", "resolveCodec"}
 	if !slices.Equal(slices2, want) {
 		t.Errorf("derivation found %v reaching into caller-supplied codecs, want %v; "+
 			"a site was added or the walk stopped seeing them", slices2, want)
@@ -4628,7 +5345,7 @@ func TestCodecOwningConstructorsAreRowed(t *testing.T) {
 // table cannot hold: whether the *source* actually routes each constructor
 // through the shared release. Rows record which tests drive a constructor. This
 // asks the package which constructors take codec options and which of those
-// call releaseUnadopted, and reds on any that takes offers without releasing
+// call closeCodecs, and reds on any that takes offers without releasing
 // what it declines. Deriving it this way is what makes the guard survive a
 // constructor added later. Scope it cannot see: a release extracted into a
 // helper not named here, a constructor in another package, and one that hands
@@ -4654,7 +5371,7 @@ func TestEveryCodecOfferingConstructorReleasesUnadopted(t *testing.T) {
 				switch id.Name {
 				case "optCodec":
 					fa.offers = true
-				case "releaseUnadopted":
+				case "closeCodecs":
 					fa.releases = true
 				}
 				return true
@@ -4675,7 +5392,7 @@ func TestEveryCodecOfferingConstructorReleasesUnadopted(t *testing.T) {
 		}
 		offering++
 		if !fa.releases {
-			t.Errorf("%s accepts WithCodec but never calls releaseUnadopted: a supplied codec it "+
+			t.Errorf("%s accepts WithCodec but never calls closeCodecs: a supplied codec it "+
 				"declines is dropped with no owner, and the constructor succeeds so nothing tells "+
 				"the caller", c)
 		}
@@ -8712,224 +9429,4 @@ func TestGenerative_OCFWriterOptions(t *testing.T) {
 			}
 		})
 	}
-}
-
-///////////////////////
-// WITH PARSE SCHEMA //
-///////////////////////
-
-func TestWithParseSchema(t *testing.T) {
-	writeOCF := func(t *testing.T, s *avro.Schema, recs ...any) []byte {
-		t.Helper()
-		var buf bytes.Buffer
-		w := mustNewWriter(t, &buf, s)
-		for _, rec := range recs {
-			if err := w.Encode(rec); err != nil {
-				t.Fatalf("Encode: %v", err)
-			}
-		}
-		mustClose(t, w)
-		return buf.Bytes()
-	}
-
-	s1 := avrotest.MustParse(t, recordSchema)
-	s2 := avrotest.MustParse(t, `{"type":"record","name":"item","fields":[{"name":"id","type":"long"}]}`)
-	data1 := writeOCF(t, s1, &person{Name: "Alice", Age: 30}, &person{Name: "Bob", Age: 25})
-	type item struct {
-		ID int64 `avro:"id"`
-	}
-	data2 := writeOCF(t, s2, &item{ID: 42})
-
-	t.Run("cache_reuse_and_distinct_schemas", func(t *testing.T) {
-		cache := map[string]*avro.Schema{}
-		var parses int
-		parse := func(raw string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
-			if s, ok := cache[raw]; ok {
-				return s, nil
-			}
-			parses++
-			s, err := avro.Parse(raw, opts...)
-			if err != nil {
-				return nil, err
-			}
-			cache[raw] = s
-			return s, nil
-		}
-
-		want := []person{{Name: "Alice", Age: 30}, {Name: "Bob", Age: 25}}
-		var first *avro.Schema
-		for range 3 {
-			r := mustNewReader(t, bytes.NewReader(data1), WithParseSchema(parse))
-			if first == nil {
-				first = r.Schema()
-			} else if r.Schema() != first {
-				t.Fatalf("expected cached *avro.Schema pointer reuse")
-			}
-			got := drainAll[person](t, r)
-			mustClose(t, r)
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("got %v, want %v", got, want)
-			}
-		}
-		if parses != 1 {
-			t.Fatalf("parses = %d, want 1", parses)
-		}
-
-		r := mustNewReader(t, bytes.NewReader(data2), WithParseSchema(parse))
-		got := drainAll[item](t, r)
-		mustClose(t, r)
-		if !reflect.DeepEqual(got, []item{{ID: 42}}) {
-			t.Fatalf("got %v, want [{42}]", got)
-		}
-		if parses != 2 {
-			t.Fatalf("parses = %d, want 2", parses)
-		}
-	})
-
-	t.Run("forwards_schema_opts", func(t *testing.T) {
-		lax := avrotest.MustParse(t, `{"type":"record","name":"1bad","fields":[{"name":"a","type":"int"}]}`, avro.WithLaxNames(nil))
-		raw := writeOCF(t, lax, map[string]any{"a": int32(7)})
-		var gotOpts int
-		r := mustNewReader(t, bytes.NewReader(raw),
-			WithSchemaOpts(avro.WithLaxNames(nil)),
-			WithParseSchema(func(s string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
-				gotOpts = len(opts)
-				return avro.Parse(s, opts...)
-			}),
-		)
-		defer mustClose(t, r)
-		if gotOpts != 1 {
-			t.Fatalf("forwarded %d schema opts, want 1", gotOpts)
-		}
-	})
-
-	t.Run("errors_and_nil_fallback", func(t *testing.T) {
-		sentinel := errors.New("boom")
-		_, err := NewReader(bytes.NewReader(data1), WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-			return nil, sentinel
-		}))
-		if !errors.Is(err, sentinel) {
-			t.Fatalf("err = %v, want %v", err, sentinel)
-		}
-
-		_, err = NewReader(bytes.NewReader(data1), WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-			return nil, nil
-		}))
-		if err == nil || !strings.Contains(err.Error(), "nil schema") {
-			t.Fatalf("err = %v, want nil schema error", err)
-		}
-
-		r := mustNewReader(t, bytes.NewReader(data1),
-			WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-				return nil, sentinel
-			}),
-			WithParseSchema(nil),
-		)
-		mustClose(t, r)
-	})
-
-	t.Run("new_writer_ignores", func(t *testing.T) {
-		var buf bytes.Buffer
-		w := mustNewWriter(t, &buf, s1, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-			panic("NewWriter must ignore WithParseSchema")
-		}))
-		mustClose(t, w)
-	})
-
-	t.Run("append_writer", func(t *testing.T) {
-		sentinel := errors.New("boom")
-		if _, err := NewAppendWriter(&seekBuf{data: slices.Clone(data1)}, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-			return nil, sentinel
-		})); !errors.Is(err, sentinel) {
-			t.Fatalf("err = %v, want %v", err, sentinel)
-		}
-		if _, err := NewAppendWriter(&seekBuf{data: slices.Clone(data1)}, WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) {
-			return nil, nil
-		})); err == nil || !strings.Contains(err.Error(), "nil schema") {
-			t.Fatalf("err = %v, want nil schema error", err)
-		}
-		wReset := mustNewAppendWriter(t, &seekBuf{data: slices.Clone(data1)},
-			WithParseSchema(func(string, ...avro.SchemaOpt) (*avro.Schema, error) { return nil, sentinel }),
-			WithParseSchema(nil),
-		)
-		mustClose(t, wReset)
-
-		sb := &seekBuf{data: slices.Clone(data1)}
-		var calls, gotOpts int
-		w := mustNewAppendWriter(t, sb,
-			WithSchemaOpts(avro.WithLaxNames(nil)),
-			WithParseSchema(func(_ string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
-				calls++
-				gotOpts = len(opts)
-				return s1, nil
-			}),
-		)
-		if w.Schema() != s1 {
-			t.Fatalf("w.Schema() != cached s1")
-		}
-		if err := w.Encode(&person{Name: "Carol", Age: 40}); err != nil {
-			t.Fatal(err)
-		}
-		mustClose(t, w)
-		if calls != 1 || gotOpts != 1 {
-			t.Fatalf("calls=%d gotOpts=%d, want 1, 1", calls, gotOpts)
-		}
-
-		r := mustNewReader(t, bytes.NewReader(sb.data))
-		got := drainAll[person](t, r)
-		mustClose(t, r)
-		want := []person{{Name: "Alice", Age: 30}, {Name: "Bob", Age: 25}, {Name: "Carol", Age: 40}}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("got %v, want %v", got, want)
-		}
-	})
-}
-
-func BenchmarkNewReaderCachedSchema(b *testing.B) {
-	const schemaJSON = `{
-		"type":"record","name":"event","fields":[
-			{"name":"id","type":"long"},
-			{"name":"tenant","type":"string"},
-			{"name":"kind","type":"string"},
-			{"name":"ts","type":"long"},
-			{"name":"ok","type":"boolean"},
-			{"name":"score","type":"double"},
-			{"name":"tags","type":{"type":"array","items":"string"}},
-			{"name":"attrs","type":{"type":"map","values":"string"}}
-		]
-	}`
-	s := avrotest.MustParse(b, schemaJSON)
-	var buf bytes.Buffer
-	mustClose(b, mustNewWriter(b, &buf, s))
-	raw := buf.Bytes()
-
-	b.Run("default", func(b *testing.B) {
-		var br bytes.Reader
-		b.ReportAllocs()
-		for b.Loop() {
-			br.Reset(raw)
-			mustClose(b, mustNewReader(b, &br))
-		}
-	})
-
-	b.Run("cached", func(b *testing.B) {
-		cache := map[string]*avro.Schema{s.String(): s}
-		parse := func(src string, opts ...avro.SchemaOpt) (*avro.Schema, error) {
-			if cached, ok := cache[src]; ok {
-				return cached, nil
-			}
-			parsed, err := avro.Parse(src, opts...)
-			if err != nil {
-				return nil, err
-			}
-			cache[src] = parsed
-			return parsed, nil
-		}
-		var br bytes.Reader
-		b.ReportAllocs()
-		for b.Loop() {
-			br.Reset(raw)
-			mustClose(b, mustNewReader(b, &br, WithParseSchema(parse)))
-		}
-	})
 }

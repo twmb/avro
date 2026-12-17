@@ -34,6 +34,10 @@ type Schema struct {
 	// a header with such text, since no reader could parse it.
 	danglingText bool
 
+	// parsed reports that Parse made this schema, so full alone describes what
+	// it decodes. ocf asks before it trusts a schema for a header by its text.
+	parsed bool
+
 	// soe is the single-object encoding header: the 2-byte magic and the
 	// little-endian CRC-64-AVRO fingerprint of the canonical form. It is
 	// computed on first use by soeHeader, never at parse, since hashing was
@@ -262,7 +266,12 @@ func Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		minBytes:   newMinBytesWalk(),
 	}
 	applySchemaOpts(b, opts)
-	return parse(schema, b)
+	s, err := parse(schema, b)
+	if err != nil {
+		return nil, err
+	}
+	s.parsed = true
+	return s, nil
 }
 
 func applySchemaOpts(b *builder, opts []SchemaOpt) {

@@ -13,6 +13,7 @@ import (
 
 func init() {
 	headertext.Dangles = func(s any) bool { return s.(*Schema).danglingText }
+	headertext.Parsed = func(s any) bool { return s.(*Schema).parsed }
 	headertext.Describes = func(text, s any) bool {
 		return sameCompiledTypes(text.(*Schema).node, s.(*Schema).node, sameHeaderLogical, make(map[[2]*schemaNode]bool))
 	}
