@@ -1399,6 +1399,69 @@ func TestMatrix_ExpandReferencesCopy(t *testing.T) {
 		}
 	})
 
+	// The occurrences of one definition share what is below them, and an
+	// append to a slice of one must not show in another, whatever spare
+	// capacity a slice of that length was copied with.
+	t.Run("append", func(t *testing.T) {
+		// grow appends to every slice of n, as a caller does that first gives
+		// n its own copy of what it points at.
+		var grow func(n *SchemaNode, mark string)
+		grow = func(n *SchemaNode, mark string) {
+			fields, branches := len(n.Fields), len(n.Branches)
+			n.Aliases = append(n.Aliases, mark)
+			n.Symbols = append(n.Symbols, mark)
+			n.Fields = append(n.Fields, SchemaField{Name: mark})
+			n.Branches = append(n.Branches, SchemaNode{Type: mark})
+			for i := range fields {
+				n.Fields[i].Aliases = append(n.Fields[i].Aliases, mark)
+				grow(&n.Fields[i].Type, mark)
+			}
+			for i := range branches {
+				grow(&n.Branches[i], mark)
+			}
+			for _, p := range []**SchemaNode{&n.Items, &n.Values} {
+				if *p != nil {
+					own := **p
+					*p = &own
+					grow(*p, mark)
+				}
+			}
+		}
+		for size := 1; size <= 40; size++ {
+			var names, fields, branches []string
+			for i := range size {
+				names = append(names, fmt.Sprintf(`"s%d"`, i))
+				fields = append(fields, fmt.Sprintf(`{"name":"f%d","type":"int"}`, i))
+				branches = append(branches, fmt.Sprintf(`{"type":"fixed","name":"X%d","size":1}`, i))
+			}
+			list := strings.Join(names, ",")
+			e := `{"type":"enum","name":"E","aliases":[` + list + `],"symbols":[` + list + `]}`
+			a := `{"type":"record","name":"A","aliases":[` + strings.ReplaceAll(list, "s", "t") + `],"fields":[` + strings.Join(fields, ",") +
+				`,{"name":"e","aliases":[` + list + `],"type":` + e + `},{"name":"u","type":[` + strings.Join(branches, ",") + `]},{"name":"es","type":{"type":"array","items":"E"}}]}`
+			n := mustParse(t, `{"type":"record","name":"T","fields":[{"name":"def","type":`+a+`},{"name":"ref","type":"A"},
+				{"name":"items","type":{"type":"array","items":"A"}},{"name":"values","type":{"type":"map","values":"A"}},{"name":"branch","type":["null","A"]}]}`).Root()
+			x := n.ExpandReferences()
+			all := map[string]*SchemaNode{
+				"def": &x.Fields[0].Type, "ref": &x.Fields[1].Type, "items": x.Fields[2].Type.Items, "values": x.Fields[3].Type.Values, "branch": &x.Fields[4].Type.Branches[1],
+				"input": &n.Fields[0].Type, "second": &n.ExpandReferences().Fields[0].Type,
+			}
+			for one := range all {
+				for other := range all {
+					if one == other {
+						continue
+					}
+					a, b := *all[one], *all[other] // each pair starts from the slices as we made them
+					grow(&a, "a")
+					before := expandJSON(t, &a)
+					grow(&b, "b")
+					if expandJSON(t, &a) != before {
+						t.Fatalf("size %d: an append to %s changed %s", size, other, one)
+					}
+				}
+			}
+		}
+	})
+
 	// A field's logicalType lifts onto the copy of a named type's definition
 	// only: not onto an int that carries a name, a fixed with no name, or a
 	// fixed in the Branches of a reference, where Schema writes Branches
