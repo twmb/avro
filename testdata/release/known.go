@@ -1,0 +1,32 @@
+package main
+
+import "regexp"
+
+// explained is a deliberate difference from a release.
+type explained struct {
+	release string // entries for a release before the last do nothing
+	differs *regexp.Regexp
+	why     string
+}
+
+// known has each way that this tree deliberately refuses what the last release
+// accepts, or changes what the release gave. Add an entry only for a decision,
+// and match no more than what it decided: a difference looks like
+//
+//	REFUSES DecodeJSON decimal|null <- 1e16385: avro json: ...
+//	CHANGES Encode string|date <- time.Time: string => date
+//	CHANGES DecodeJSON decimal <- 1.255: another &string, exact
+var known = []explained{
+	{"v1.11.0", regexp.MustCompile(`^REFUSES DecodeJSON .*decimal.* <- (1e16385|1\.3{28}\.\.\.): `), "a decimal has at most 16,384 places, and at most 65,536 on v1.11.0"},
+	{"v1.11.0", regexp.MustCompile(`^REFUSES Decode .*big-decimal.* <- scale (16385|1099511627776): .*scale # exceeds # limit$`), "a big-decimal has a scale of at most 16,384"},
+	{"v1.11.0", regexp.MustCompile(`^REFUSES Encode(JSON)? (\S+\|)?time-millis(\|\S+)? <- time\.Duration (1000h0m0s|2562047h47m16\.85\.\.\.): .*overflows int#$`), "a time.Duration is never a plain number in a union that has time-millis"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S+ <- \*?time\.Time: ((int\.)?(date|time-millis)|(long\.)?time-micros|string|uuid|string\.uuid) => (long\.|int\.)?((local-)?timestamp-\S+|date)$`), "a time.Time is a timestamp before it is a date"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S+ <- time\.Duration [^:]+: (double|float|long|enum|E|unknown-logical|(long\.)?(local-)?timestamp-\S+) => (int\.)?time-millis$`), "a time.Duration is for time-millis"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S+ <- \*?big\.Rat: (string|uuid|string\.uuid) => (decimal|decimal-fixed|big-decimal|bytes\.decimal|bytes\.big-decimal|D4)$`), "a big.Rat is for a decimal"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S+ <- \[\d*\]uint8: (array|string|uuid|string\.uuid|bytes|bytes\.\S+|big-decimal|decimal|decimal-fixed|D4) => (fixed|uuid-fixed|decimal-fixed|duration|F4|U16|D4|DU)$`), "bytes of a fixed's size are for the fixed"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S+ <- string: (bytes|uuid|string\.uuid) => (enum|E)$`), "a string that is a symbol of an enum is for the enum"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON .*decimal.* <- (\{"[\w.]+":)?(1\.255|0\.30000000000000004|1255e-3|5e-324|1e-400|1\.3{28}\.\.\.)\}?: another .*(string|MyStr|json\.Number)[,}\]]*, exact$`), "a string or a json.Number gets the exact number, rather than the number rounded to the scale"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON \S+\|\S+ <- (10000000000000000000e-1|0e999999999|1e16385): `), "10000000000000000000e-1 and 0e999999999 are whole numbers that an int, a long, or a decimal refused, and a decimal refuses 1e16385"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON \S*decimal\S* => \S*(bytes|string|uuid)\S* <- "((\\u0000)+})?": another &any:(\[\]uint8|string)$`), "a decimal keeps its bytes through Resolve, rather than the fewest bytes for its number"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Decode(JSON)? \S*decimal\S* custom <- .*: another &(any:&)?string$`), "where every CustomType skips a decimal, a string gets the decimal's number rather than the decimal's bytes"},
+}
