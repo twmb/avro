@@ -770,6 +770,10 @@ func hasDecimalBareNumberArm(node *schemaNode) bool {
 // decodeBareDecimal handles the bare-number JSON arm for decimal and
 // big-decimal. handled is false when the next token is a quoted string, so
 // the caller falls through to the spec form.
+//
+// We accept a number that the schema cannot carry, since JSON from other tools
+// often has one: a float64 of 0.1+0.2 prints as 0.30000000000000004. Every
+// target gets the number exactly.
 func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toAny bool) (handled bool, err error) {
 	c := ctx.scanner.peek()
 	if c == '"' || c == 0 {
@@ -781,13 +785,14 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	}
 	// Neither function below writes or retains the string.
 	lit := unsafe.String(unsafe.SliceData(nb), len(nb))
-	fit := bareDecimalFits(lit, node)
+	// Big-decimal has no schema-level scale, so it takes the number's.
+	scale := bareScale(lit)
+	finer := scale > node.scale && node.logical != "big-decimal"
 	// boundedRatFromString checks the number's grammar, so we check it where
 	// we skip that call.
-	if fit == bareFiner && isJSONNumber(lit) {
+	if ctx.wire && finer && isJSONNumber(lit) {
 		return true, &bareFinerError{lit: strings.Clone(lit), scale: node.scale}
 	}
-	fits := fit == bareFits
 	r, ok, perr := boundedRatFromString(lit)
 	if perr != nil {
 		return true, fmt.Errorf("avro json: %s %q: %w", node.logical, truncBytesForError(nb), perr)
@@ -795,49 +800,26 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	if !ok {
 		return true, fmt.Errorf("avro json: invalid %s number %q", node.logical, truncBytesForError(nb))
 	}
-	if fits && toAny && !ctx.wire {
+	if toAny && !ctx.wire {
 		return true, setIface(v, reflect.ValueOf(r), node.kind)
 	}
-	// Big-decimal has no schema-level scale, so we derive it from the rat.
-	scale := node.scale
-	if node.logical == "big-decimal" {
-		s, ok := finiteScale(r)
-		if !ok {
-			return true, fmt.Errorf("avro json: big-decimal value %s has no finite decimal expansion", truncRatForError(r))
-		}
-		scale = s
-	}
-	var unscaled *big.Int
-	if !fits || ctx.wire {
-		if unscaled, err = bareDecimalUnscaled(r, scale, node); err != nil {
+	scale = max(scale, node.scale)
+	if ctx.wire {
+		unscaled, err := bareDecimalUnscaled(r, scale, node)
+		if err != nil {
 			return true, err
 		}
-	}
-	if ctx.wire {
 		b, err := bareDecimalWire(r, unscaled, node)
 		if err != nil {
 			return true, err
 		}
 		return true, setBytesValue(v, b, node.kind, ctx.slab)
 	}
-	if toAny {
-		return true, setIface(v, reflect.ValueOf(r), node.kind)
-	}
 	if applied, err := setDecimalRat(v, r, scale, node.kind); applied {
 		return true, err
 	}
 	return true, &SemanticError{GoType: v.Type(), AvroType: node.kind}
 }
-
-// bareFit is what the digits of a bare JSON number show about its unscaled
-// value.
-type bareFit uint8
-
-const (
-	bareUnknown bareFit = iota // we must compute the unscaled value to know
-	bareFits                   // bareDecimalUnscaled accepts it
-	bareFiner                  // it is finer than the scale, which ratToUnscaled rejects
-)
 
 // bareFinerError is the error for a bare number finer than the decimal's
 // scale, as bareDecimalUnscaled words it. We format the number only when
@@ -856,27 +838,26 @@ func (e *bareFinerError) Error() string {
 	return fmt.Sprintf("avro json: decimal value %s cannot be represented at scale %d without rounding", v, e.scale)
 }
 
-// bareDecimalFits reports what the digits of the JSON number lit alone show
-// about bareDecimalUnscaled for node. An unscaled value can need a power of
-// ten of 6.8 KB for a number of a few bytes, and reading the digits avoids
-// computing one for each number in a document. We read only digits, so the
-// caller checks that lit is a JSON number.
-func bareDecimalFits(lit string, node *schemaNode) bareFit {
+// bareScale returns the smallest scale that holds the JSON number lit. It
+// reads only digits, where a big.Rat needs a power of ten of 6.8 KB for a
+// number of a few bytes, so the caller checks that lit is a JSON number. It
+// returns 0 for a number that boundedRatFromString refuses.
+func bareScale(lit string) int {
 	if len(lit) > maxRatInputLen {
-		return bareUnknown // boundedRatFromString returns an error
+		return 0
 	}
 	exp := 0
 	if i := strings.IndexAny(lit, "eE"); i >= 0 {
 		var err error
 		if exp, err = strconv.Atoi(lit[i+1:]); err != nil {
-			return bareUnknown
+			return 0
 		}
 		lit = lit[:i]
 	}
-	// We count digits from the first that is not zero to the last that is not
-	// zero, and the zeros after that.
-	var digits, zeros, frac int
-	point := false
+	// lit needs a scale of the digits after its point, less the zeros that
+	// end it and its exponent.
+	var zeros, frac int
+	digits, point := false, false
 	for i := range len(lit) {
 		switch c := lit[i]; {
 		case c == '.':
@@ -885,43 +866,18 @@ func bareDecimalFits(lit string, node *schemaNode) bareFit {
 		case c == '-':
 			continue
 		case c != '0':
-			digits, zeros = digits+zeros+1, 0
-		case digits > 0:
+			digits, zeros = true, 0
+		default:
 			zeros++
 		}
 		if point {
 			frac++
 		}
 	}
-	if digits > 0 && (exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit) {
-		return bareUnknown // boundedRatFromString returns an error
+	if !digits || exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit {
+		return 0
 	}
-	// lit is its digits as an integer, times 10^exp, and the last digit is not
-	// zero, so lit needs a scale of -exp.
-	exp += zeros - frac
-	scale := node.scale
-	if node.logical == "big-decimal" {
-		scale = max(0, -exp)
-	}
-	n := 1
-	if digits > 0 {
-		if -exp > scale {
-			return bareFiner
-		}
-		// The unscaled value is below 10^(digits+exp+scale), and 3.322 is
-		// above the 3.3219 bits that a decimal digit takes.
-		n = ((digits+exp+scale)*3322/1000+1)/8 + 1
-	}
-	if node.kind == "fixed" {
-		if n > node.size {
-			return bareUnknown
-		}
-		n = node.size
-	}
-	if checkDecimalUnscaledSize(n) != nil {
-		return bareUnknown
-	}
-	return bareFits
+	return max(0, frac-zeros-exp)
 }
 
 // bareDecimalUnscaled returns the unscaled value of the bare number r at

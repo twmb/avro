@@ -8463,10 +8463,11 @@ func TestMatrix_BigDecimalFiniteScaleNoFalseReject(t *testing.T) {
 		}
 	}
 
-	// Just past the cap must reject.
+	// Just past the cap must reject, with an error that names the cap, since the
+	// expansion is finite.
 	over := new(big.Rat).SetFrac(big.NewInt(1), new(big.Int).Exp(big.NewInt(5), big.NewInt(16385), nil))
-	if _, err := s.AppendEncode(nil, over); err == nil {
-		t.Error("scale 16385 exceeds decimalScaleLimit but encode accepted it")
+	if _, err := s.AppendEncode(nil, over); err == nil || !strings.Contains(err.Error(), "within 16384 places") {
+		t.Errorf("Encode at scale 16385: got %v, want an error that names the limit of 16384", err)
 	}
 
 	// Non-terminating rationals (denominator has a prime factor other than

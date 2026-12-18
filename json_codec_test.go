@@ -2566,14 +2566,11 @@ func BenchmarkDecodeJSONSkippedField(b *testing.B) {
 	}
 }
 
-// TestGenerative_BareDecimalFits checks what bareDecimalFits reads off a
-// number's digits against the unscaled value itself, over random numbers,
-// scales, and sizes, some of which JSON rejects. A number it accepts must have
-// an unscaled value that the binary form carries, a number finer than the
-// scale must have the error bareFinerError words, and a number it cannot
-// decide has an unscaled value that is an error, or is within a byte of the
-// limit.
-func TestGenerative_BareDecimalFits(t *testing.T) {
+// TestGenerative_BareScale checks the scale that bareScale reads off a number's
+// digits against the number itself, over random numbers, some of which JSON
+// rejects, and that the error for a number finer than a schema's scale says
+// what ratToUnscaled's does.
+func TestGenerative_BareScale(t *testing.T) {
 	rng := rand.New(rand.NewPCG(7, 7))
 	digits := func(n int) string {
 		b := make([]byte, n)
@@ -2582,7 +2579,7 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 		}
 		return string(b)
 	}
-	accepted, near, finer := 0, 0, 0
+	finer, fits := 0, 0
 	for i := range 20_000 {
 		big := i%40 == 0 // up to the limits, where the powers take long to compute
 		lit := []string{"", "-"}[rng.IntN(2)]
@@ -2604,16 +2601,6 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 		if rng.IntN(3) > 0 {
 			lit += fmt.Sprintf("e%d", exp)
 		}
-		node := &schemaNode{kind: "bytes", logical: "decimal", scale: scale}
-		switch rng.IntN(3) {
-		case 0:
-			node.logical, node.scale = "big-decimal", 0
-		case 1:
-			node.kind, node.size = "fixed", rng.IntN(20)
-			if big {
-				node.size = rng.IntN(maxDecimalUnscaledBytes + 100)
-			}
-		}
 		if rng.IntN(8) == 0 { // a number-like literal that JSON may reject
 			b := []byte(lit)
 			for range 1 + rng.IntN(2) {
@@ -2621,47 +2608,35 @@ func TestGenerative_BareDecimalFits(t *testing.T) {
 			}
 			lit = string(b)
 		}
-		fit := bareDecimalFits(lit, node)
+		got := bareScale(lit)
 		r, ok, err := boundedRatFromString(lit)
 		if mantissa, _, _ := strings.Cut(strings.ToLower(lit), "e"); (err != nil || !ok) && isJSONNumber(lit) && len(lit) < 64 && strings.Trim(mantissa, "-0.") == "" {
 			t.Fatalf("%s is zero, and does not parse: %v", lit, err)
 		}
 		if err != nil || !ok {
-			if fit != bareUnknown && isJSONNumber(lit) {
-				t.Fatalf("%s: verdict %d for %s(%d) %s, and does not parse: %v", lit, fit, node.kind, node.size, node.logical, err)
+			if got != 0 && isJSONNumber(lit) {
+				t.Fatalf("%s needs scale %d, and does not parse: %v", lit, got, err)
 			}
 			continue
 		}
-		scale = node.scale
-		if node.logical == "big-decimal" {
-			if scale, ok = finiteScale(r); !ok {
-				t.Fatalf("%s has no finite scale", lit)
-			}
+		if want, ok := finiteScale(r); !ok || got != want {
+			t.Fatalf("%s: bareScale returns %d, want %d, %v", lit, got, want, ok)
 		}
-		unscaled, err := bareDecimalUnscaled(r, scale, node)
-		switch {
-		case fit == bareFiner:
-			if want := (&bareFinerError{lit, node.scale}).Error(); err == nil || err.Error() != want {
-				t.Fatalf("%s is finer than scale %d, and bareDecimalUnscaled returns %v, not %s", lit, node.scale, err, want)
-			}
-			finer++
-		case fit == bareFits && err != nil:
-			t.Fatalf("%s fits %s(%d) %s scale %d, and its unscaled value does not: %v", lit, node.kind, node.size, node.logical, node.scale, err)
-		case fit == bareFits:
-			accepted++
-		case err == nil:
-			limit := maxDecimalUnscaledBytes
-			if node.kind == "fixed" {
-				limit = node.size
-			}
-			if n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0); n < limit-1-limit/10_000 {
-				t.Fatalf("%s does not fit %s(%d) %s scale %d, and its unscaled value takes %d bytes", lit, node.kind, node.size, node.logical, node.scale, n)
-			}
-			near++
+		_, err = ratToUnscaled(r, scale)
+		if (got > scale) != (err != nil) {
+			t.Fatalf("%s needs scale %d, and ratToUnscaled at scale %d returns %v", lit, got, scale, err)
+		}
+		if err == nil {
+			fits++
+			continue
+		}
+		finer++
+		if want := "avro json: " + err.Error(); (&bareFinerError{lit, scale}).Error() != want {
+			t.Fatalf("%s: got %v, want %s", lit, &bareFinerError{lit, scale}, want)
 		}
 	}
-	if accepted < 5000 || near == 0 || finer < 1000 {
-		t.Errorf("%d numbers accepted, %d near a limit, and %d finer than the scale; the check barely ran", accepted, near, finer)
+	if fits < 1000 || finer < 1000 {
+		t.Errorf("%d numbers fit and %d are finer than the scale; the check barely ran", fits, finer)
 	}
 }
 

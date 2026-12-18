@@ -7500,8 +7500,10 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 //
 // Our oracle is the binary decode of the same value into the same Go type. We
 // keep no expectation table, and the wire axis is what it measures. Where
-// both accept, the values must match too. Where Encode rejects the value,
-// every decode of the bare form must reject it as well.
+// both accept, the values must match too. Where Encode rejects the value, no
+// binary form exists, and every decode of the bare form must give the number
+// exactly: v1.10.0 and v1.11.0 accepted such a number, and JSON from other
+// tools has them.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
@@ -7531,8 +7533,11 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"float64-overflow", "1e310", 400, 0, 0, false},
 		// Decode checks no precision, on either wire.
 		{"over-precision", "123456", 4, 2, 0, false},
-		// Encode rejects both of these.
+		// Encode rejects these.
 		{"finer-than-scale", "1.234", 10, 2, 0, false},
+		{"rounds-up", "1.255", 10, 2, 0, false},
+		{"float64-noise", "0.30000000000000004", 18, 2, 0, false},
+		{"negative-exponent", "-1e-3", 10, 0, 0, false},
 		{"wider-than-fixed", "1000", 2, 0, 1, false},
 		// The decoders take an unscaled value of 32768 bytes, and no more.
 		{"unscaled-at-limit", new(big.Int).Sub(unscaledLimit, one).String(), 1 << 14, 0, 32768, true},
@@ -7596,12 +7601,44 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 			}
 			binWire, encErr := wide.AppendEncode(nil, enc)
 			if encErr != nil {
+				inUnion := avro.MustParse(`["null",` + c.schema(size, mag.precision, mag.scale) + `,"double"]`)
 				for _, tgt := range targets {
-					t.Run(mag.name+"/"+c.name+"/"+tgt.name+"/json-bare", func(t *testing.T) {
-						if err := s.DecodeJSON([]byte(mag.lit), tgt.make()); err == nil {
-							t.Fatalf("Encode rejects %s (%v), but DecodeJSON of the bare form accepts it", mag.name, encErr)
-						}
-					})
+					for _, s := range []*avro.Schema{s, inUnion} {
+						t.Run(mag.name+"/"+c.name+"/"+tgt.name+"/json-bare", func(t *testing.T) {
+							dst := tgt.make()
+							err := s.DecodeJSON([]byte(mag.lit), dst)
+							f, _ := r.Float64()
+							_, isF64 := dst.(*float64)
+							_, isF32 := dst.(*float32)
+							if err != nil && (isF64 && math.IsInf(f, 0) || isF32 && math.IsInf(float64(float32(f)), 0)) {
+								return // no float holds it
+							}
+							if err != nil {
+								t.Fatalf("DecodeJSON refuses %.60s: %v", mag.lit, err)
+							}
+							var ok bool
+							switch dst := dst.(type) {
+							case *big.Rat:
+								ok = dst.Cmp(r) == 0
+							case *any:
+								got, isRat := (*dst).(*big.Rat)
+								ok = isRat && got.Cmp(r) == 0
+							case *string:
+								got, parses := new(big.Rat).SetString(*dst)
+								ok = parses && got.Cmp(r) == 0
+							case *json.Number:
+								got, parses := new(big.Rat).SetString(dst.String())
+								ok = parses && got.Cmp(r) == 0
+							case *float64:
+								ok = *dst == f
+							case *float32:
+								ok = *dst == float32(f)
+							}
+							if !ok {
+								t.Errorf("DecodeJSON of %.60s gave %.80v", mag.lit, reflect.ValueOf(dst).Elem())
+							}
+						})
+					}
 				}
 				continue
 			}
@@ -11253,6 +11290,148 @@ func TestMatrix_JSONNumberPolicy(t *testing.T) {
 	})
 }
 
+// TestMatrix_JSONNumbersFromOtherTools decodes numbers as other tools write
+// them, and encodes what DecodeJSON gave. A round trip that starts from
+// EncodeJSON never has a bare number for a decimal, and compares our encoder
+// with our decoder. Here, the number alone says what must decode, and to what:
+// an int or long takes a whole number in its range, and a float, a double, or a
+// decimal takes any number.
+func TestMatrix_JSONNumbersFromOtherTools(t *testing.T) {
+	t.Parallel()
+	a, b := 0.1, 0.2
+	docs := map[string]bool{"-0": true, "9223372036854775807": true, "9223372036854775808": true, "-9223372036854775808": true, "1.000": true, "1E2": true, "12e-1": true}
+	for _, f := range []float64{0, 1, -1, 1.5, a + b, 1.255, 1e15, 1e21, math.MaxInt32, math.MaxInt32 + 1, math.MinInt32, 1e-7, -2.5e-9} {
+		marshaled, err := json.Marshal(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain, exp := strconv.FormatFloat(f, 'f', -1, 64), strconv.FormatFloat(f, 'e', -1, 64)
+		docs[string(marshaled)] = true       // Go, and JavaScript
+		docs[fmt.Sprintf("%f", f)] = true    // C
+		docs[fmt.Sprintf("%.17g", f)] = true // C, with the 17 digits that read a double back
+		docs[plain], docs[exp] = true, true  // jq, and Python with an exponent
+		if !strings.Contains(plain, ".") {   // Python, Java, and Ruby
+			docs[plain+".0"] = true
+		}
+		mantissa, e, _ := strings.Cut(exp, "e") // Java with an exponent: 1.0E-7
+		if !strings.Contains(mantissa, ".") {
+			mantissa += ".0"
+		}
+		power, err := strconv.Atoi(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		docs[mantissa+"E"+strconv.Itoa(power)] = true
+	}
+
+	// leaf returns the number at the leaf of a target, as a *big.Rat.
+	leaf := func(v reflect.Value) *big.Rat {
+		for {
+			switch x := v.Interface().(type) {
+			case *big.Rat:
+				return x
+			case big.Rat:
+				return &x
+			}
+			switch v.Kind() {
+			case reflect.Pointer, reflect.Interface:
+				v = v.Elem()
+			case reflect.Map:
+				v = v.MapIndex(v.MapKeys()[0])
+			case reflect.Slice:
+				v = v.Index(0)
+			case reflect.Struct:
+				v = v.Field(0)
+			case reflect.Int32, reflect.Int64:
+				return new(big.Rat).SetInt64(v.Int())
+			case reflect.Float32, reflect.Float64:
+				return new(big.Rat).SetFloat64(v.Float())
+			case reflect.String:
+				r, _ := new(big.Rat).SetString(v.String())
+				return r
+			default:
+				t.Fatalf("no number in a %s", v.Type())
+			}
+		}
+	}
+	wraps := map[string][2]string{"field": {`{"f":`, `}`}, "struct-field": {`{"f":`, `}`}, "array-item": {`[`, `]`}, "map-value": {`{"k":`, `}`}}
+	anyType, int64Type := reflect.TypeFor[any](), reflect.TypeFor[int64]()
+	for _, sc := range jnNumericSchemas {
+		if t.Failed() {
+			break // one schema's failures are enough to read
+		}
+		targets := []reflect.Type{anyType, reflect.TypeFor[big.Rat](), reflect.TypeFor[string](), reflect.TypeFor[json.Number]()}
+		bits, decimal := 0, false
+		switch sc.label {
+		case "int":
+			bits, targets = 32, []reflect.Type{anyType, int64Type}
+		case "long":
+			bits, targets = 64, []reflect.Type{anyType, int64Type}
+		case "date", "time-millis":
+			bits, targets = 32, []reflect.Type{int64Type}
+		case "timestamp-millis", "timestamp-micros":
+			bits, targets = 64, []reflect.Type{int64Type}
+		case "float", "double":
+			targets = []reflect.Type{anyType, reflect.TypeFor[float64]()}
+		default:
+			decimal = true
+		}
+		for _, pos := range jnPositions {
+			s := avro.MustParse(pos.schema(sc.schema))
+			for doc := range docs {
+				in := []byte(wraps[pos.label][0] + doc + wraps[pos.label][1])
+				want, _ := new(big.Rat).SetString(doc)
+				takes := true
+				switch {
+				case bits > 0:
+					n := new(big.Int).Add(want.Num(), new(big.Int).Lsh(big.NewInt(1), uint(bits-1)))
+					takes = want.IsInt() && n.Sign() >= 0 && n.BitLen() <= bits
+				case sc.label == "float":
+					f, _ := want.Float32()
+					want.SetFloat64(float64(f))
+				case sc.label == "double":
+					f, _ := want.Float64()
+					want.SetFloat64(f)
+				}
+				for _, typ := range targets {
+					got := pos.target(typ)
+					if err := s.DecodeJSON(in, got.Interface()); (err == nil) != takes {
+						t.Errorf("%s, %s: DecodeJSON of %s into %s: got %v, want it to decode: %v", sc.label, pos.label, doc, typ, err, takes)
+						continue
+					} else if !takes {
+						continue
+					}
+					if r := leaf(got); r == nil || r.Cmp(want) != 0 {
+						t.Errorf("%s, %s: DecodeJSON of %s into %s gave %v, want %v", sc.label, pos.label, doc, typ, r, want)
+					}
+					if typ != anyType {
+						continue
+					}
+					// What DecodeJSON gave must encode, and decode to the same
+					// number from both wires. Encode takes for a decimal only
+					// what fits its scale of 0 and precision of 18.
+					fits := !decimal || sc.label == "big-decimal" || want.IsInt() && len(strings.TrimPrefix(want.Num().String(), "-")) <= 18
+					wire, err := s.Encode(got.Elem().Interface())
+					text, jerr := s.EncodeJSON(got.Elem().Interface())
+					if (err == nil) != fits || (jerr == nil) != fits {
+						t.Errorf("%s, %s: Encode and EncodeJSON of what DecodeJSON of %s gave: got %v and %v, want both to encode: %v", sc.label, pos.label, doc, err, jerr, fits)
+						continue
+					} else if !fits {
+						continue
+					}
+					again, jagain := pos.target(typ), pos.target(typ)
+					if _, err := s.Decode(wire, again.Interface()); err != nil || leaf(again).Cmp(want) != 0 {
+						t.Errorf("%s, %s: %s came back from Encode as %v, %v", sc.label, pos.label, doc, leaf(again), err)
+					}
+					if err := s.DecodeJSON(text, jagain.Interface()); err != nil || leaf(jagain).Cmp(want) != 0 {
+						t.Errorf("%s, %s: %s came back from EncodeJSON as %v, %v", sc.label, pos.label, doc, leaf(jagain), err)
+					}
+				}
+			}
+		}
+	}
+}
+
 // jnStringSample returns a value the given stringy schema accepts, used to
 // build a valid wire that is then (mis-)decoded into a json.Number target.
 func jnStringSample(label string) any {
@@ -11586,12 +11765,11 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 	cases := []struct {
 		in           string
 		magnitudeErr bool // true: the ±16384 gate fires; false: it must NOT
-		scaleErr     bool // the gate passes and the value is finer than scale 2
 	}{
-		{"1.5e16386", true, false},  // netExp 16385: one past the limit
-		{"1.5e16385", false, false}, // netExp 16384: at the limit, gate passes
-		{"1.5e-16384", true, false}, // netExp -16385: one past, negative side
-		{"1.5e-16383", false, true}, // netExp -16384: at the limit, negative side
+		{"1.5e16386", true},   // netExp 16385: one past the limit
+		{"1.5e16385", false},  // netExp 16384: at the limit, gate passes
+		{"1.5e-16384", true},  // netExp -16385: one past, negative side
+		{"1.5e-16383", false}, // netExp -16384: at the limit, negative side
 	}
 	for _, c := range cases {
 		t.Run(c.in, func(t *testing.T) {
@@ -11604,20 +11782,15 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 				t.Fatalf("encode %s: magnitude-gate fired=%v want %v (err: %v)", c.in, got, c.magnitudeErr, err)
 			}
 			// JSON-decode caller (bare-number decimal form). Decode has no
-			// precision check on this leniency path. The discriminator is
-			// sharper there: an at-limit value succeeds outright, or fails
-			// only on the scale, and a past-limit value fails with the
-			// gate's error.
+			// precision or scale check on this leniency path. The
+			// discriminator is sharper there: an at-limit value succeeds
+			// outright, and a past-limit value fails with the gate's error.
 			var sink any
 			derr := s.DecodeJSON([]byte(c.in), &sink)
 			switch {
 			case c.magnitudeErr:
 				if derr == nil || !strings.Contains(derr.Error(), "magnitude exceeds") {
 					t.Fatalf("decodeJSON %s: want magnitude-gate error, got %v", c.in, derr)
-				}
-			case c.scaleErr:
-				if derr == nil || !strings.Contains(derr.Error(), "without rounding") {
-					t.Fatalf("decodeJSON %s: want scale error, got %v", c.in, derr)
 				}
 			case derr != nil:
 				t.Fatalf("decodeJSON %s: at-limit value must decode, got %v", c.in, derr)

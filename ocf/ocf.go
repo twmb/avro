@@ -345,9 +345,9 @@ const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 // which refuses an over-cap block before allocating it. The exception is a
 // zstd block, which can allocate up to 8 MiB under a smaller limit, or up to a
 // memory limit pinned in the codec's options; see [ZstdCodec]. The limit
-// applies to every codec that implements
-// BoundedDecompressor: a codec we resolve by name from the file header, and a
-// codec you supply via [WithCodec], including a codec wrapped by [NopCloser].
+// applies to every codec that implements BoundedDecompressor: a codec we
+// resolve by name from the file header, and a codec you supply via [WithCodec],
+// including a codec wrapped by [NopCloser].
 // All four built-in codecs implement it. A codec that does not implement
 // BoundedDecompressor decompresses unbounded, and there is no
 // post-decompression check, since the allocation would already have happened.
@@ -368,9 +368,10 @@ func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
 // WithParseSchema sets the function we parse the header's schema with,
 // overriding the default of [avro.Parse]. We pass fn the schema text and the
 // [WithSchemaOpts] options, and fn must return a schema that avro.Parse made
-// from that text, such as one you cached by it. We return an error for any
-// other schema, including one that [avro.SchemaCache.Parse] or [avro.Resolve]
-// made. A nil fn restores the default.
+// from that text, such as a schema from a cache that has the text as its key.
+// We return an error for any other schema, including one that
+// [avro.SchemaCache.Parse] or [avro.Resolve] made. A nil fn restores the
+// default.
 //
 // We cannot see which options a schema was parsed with, so use one cache for
 // each set of options: a cached schema keeps its [avro.CustomType] conversions.
@@ -1618,7 +1619,7 @@ func (c *zstdCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	out, err := c.dec.DecodeAll(src, nil)
 	switch {
 	case err == nil && max > 0 && int64(len(out)) > max:
-		return nil, fmt.Errorf("ocf: decompressed block %d bytes exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", len(out), max)
+		return nil, fmt.Errorf("ocf: decompressed block %d bytes exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes): %w", len(out), max, zstd.ErrDecoderSizeExceeded)
 	case errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded):
 		raise := "WithMaxDecompressedBlockBytes"
 		if len(c.dopts) > 0 {

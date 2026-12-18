@@ -6315,6 +6315,9 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 				if !strings.HasPrefix(c.name, "custom") && !strings.Contains(err.Error(), "WithMaxDecompressedBlockBytes") {
 					t.Fatalf("the over-limit rejection does not name the option to raise: %v", err)
 				}
+				if strings.HasPrefix(c.name, "zstd") && !errors.Is(err, zstd.ErrDecoderSizeExceeded) && !errors.Is(err, zstd.ErrWindowSizeExceeded) {
+					t.Fatalf("the over-limit rejection is not zstd's own error: %v", err)
+				}
 				return
 			}
 			if over {

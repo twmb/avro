@@ -241,8 +241,12 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 // ExpandReferences returns a copy of n's tree with every name reference
 // replaced by the definition it names, so each occurrence of a repeated named
 // type carries the full body rather than only the first. n is not modified.
-// This is not a deep copy; Props values and field defaults are shared with n,
-// and the occurrences of one named type share their subtrees.
+// This is not a deep copy; Props values and field defaults are shared with n.
+//
+// Note that the occurrences of one named type share their Fields, Symbols,
+// Aliases, and Props, and everything below them. If you change a field of one
+// occurrence, or set a key in its Props, you change every occurrence. To change
+// one alone, first give that occurrence its own copy of what you change.
 //
 // A reference resolves the way [SchemaNode.Schema] resolves it, so a subtree
 // extracted from a [Schema.Root] tree expands even when the definition lives
@@ -827,8 +831,10 @@ func (x *expander) place(t cloneTask) {
 	}
 	n, dst := t.src, t.dst
 	*dst = *n
-	dst.Aliases = slices.Clone(n.Aliases)
-	dst.Symbols = slices.Clone(n.Symbols)
+	// We clip each clone, since every struct copy of dst shares it, and an
+	// append to one occurrence must not write into another's slice.
+	dst.Aliases = slices.Clip(slices.Clone(n.Aliases))
+	dst.Symbols = slices.Clip(slices.Clone(n.Symbols))
 	dst.Props = maps.Clone(n.Props)
 	child := nsForChildren(n, k.ns)
 	if n.Items != nil {
@@ -852,14 +858,14 @@ func (x *expander) cloneFields(in []SchemaField, ns string, follow bool) []Schem
 	if out, ok := x.fields[k]; ok {
 		return out
 	}
-	out := slices.Clone(in)
+	out := slices.Clip(slices.Clone(in))
 	if x.fields == nil {
 		x.fields = map[cloneSliceKey[SchemaField]][]SchemaField{}
 	}
 	x.fields[k] = out
 	for i := len(out) - 1; i >= 0; i-- {
 		f := &out[i]
-		f.Aliases = slices.Clone(f.Aliases)
+		f.Aliases = slices.Clip(slices.Clone(f.Aliases))
 		f.Props = maps.Clone(f.Props)
 		x.dropFieldLift(f, &in[i].Type, ns, follow)
 		if follow {

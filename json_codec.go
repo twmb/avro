@@ -231,6 +231,10 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 //
 // Decoding into v follows the rules of [Schema.Decode].
 //
+// A bare number for a decimal decodes to its exact value, even if the schema
+// cannot carry it, such as 1.255 for a scale of 2. Note that [Schema.Encode]
+// never rounds, so it refuses that value.
+//
 // We accept every input format: tagged and bare unions, the Java and goavro
 // NaN/Infinity conventions, and the linkedin/goavro union branch naming
 // ("long.timestamp-millis" instead of "long"). Pass [TaggedUnions] to wrap

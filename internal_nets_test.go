@@ -4474,10 +4474,17 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
-	// Short numbers finer than the largest scale, in a union that takes them
-	// as doubles: the digits show that each fails the decimal, so we compute
-	// no power of ten before we try the double.
-	finer := MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}`, decimalScaleLimit, decimalScaleLimit-1))
+	// Short numbers finer than the largest scale, for a schema from Resolve,
+	// which refuses them, in a union that takes them as doubles: the digits show
+	// that each fails the decimal, so we compute no power of ten before we try
+	// the double.
+	finerUnion := func(more string) *Schema {
+		return MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"%s]}`, decimalScaleLimit, decimalScaleLimit-1, more))
+	}
+	finer, err := Resolve(finerUnion(""), finerUnion(`,"string"`))
+	if err != nil {
+		t.Fatal(err)
+	}
 	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
 		var v any
 		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
@@ -6537,10 +6544,10 @@ func FuzzDecodeJSONRoundTrip(f *testing.F) {
 			return
 		}
 		// The binary form carries what DecodeJSON returns, except a decimal
-		// past its precision, which only Encode rejects.
+		// past its precision, scale, or size, which only Encode rejects.
 		bin, err := s.Encode(v1)
 		switch {
-		case err != nil && strings.Contains(err.Error(), "exceeds schema precision"):
+		case err != nil && (strings.Contains(err.Error(), "exceeds schema precision") || strings.Contains(err.Error(), "without rounding") || strings.Contains(err.Error(), "exceeds fixed size")):
 		case err != nil:
 			t.Fatalf("Encode of what DecodeJSON returned: %v\n  input: %s\n  v1: %#v", err, input, v1)
 		default:
@@ -8422,18 +8429,9 @@ func FuzzNumberCarriers(f *testing.F) {
 	schemas := []*Schema{floatS, doubleS, longS, intS, decimalS, bigDecimalS, fixedDecimalS}
 
 	// DecodeJSON of a number must accept what Encode of the json.Number
-	// accepts, and decode the same value. DecodeJSON checks no decimal
-	// precision, as Decode does not, so a decimal encodes through a bytes
-	// decimal of the same scale whose precision no literal safeForBigNum
-	// passes reaches. On a fixed, the unscaled value must also fit the size.
-	type oracle struct {
-		s    *Schema
-		size int
-	}
-	oracles := map[*Schema]oracle{
-		decimalS:      {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":4}`, decimalScaleLimit)), 0},
-		fixedDecimalS: {MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":2}`, decimalScaleLimit)), 2},
-	}
+	// accepts, and decode the same value. For a decimal, it must accept every
+	// number, and decode it exactly, whatever the schema can carry.
+	decimals := []*Schema{decimalS, bigDecimalS, fixedDecimalS}
 
 	for sIdx := range schemas {
 		f.Add(uint8(sIdx), "1")
@@ -8474,17 +8472,15 @@ func FuzzNumberCarriers(f *testing.F) {
 		if !safeForBigNum(numStr) {
 			return
 		}
-		if isJSONNumber(numStr) {
-			o, ok := oracles[s]
-			if !ok {
-				o.s = s
+		if isJSONNumber(numStr) && slices.Contains(decimals, s) {
+			var got any
+			err := s.DecodeJSON([]byte(numStr), &got)
+			want, _ := new(big.Rat).SetString(numStr)
+			if r, ok := got.(*big.Rat); err != nil || !ok || r.Cmp(want) != 0 {
+				t.Fatalf("%s: DecodeJSON gave %v, %v", numStr, got, err)
 			}
-			wire, encErr := o.s.Encode(json.Number(numStr))
-			if encErr == nil && o.size > 0 {
-				if n, _ := binary.Varint(wire); n > int64(o.size) {
-					encErr = fmt.Errorf("unscaled value of %d bytes exceeds fixed size %d", n, o.size)
-				}
-			}
+		} else if isJSONNumber(numStr) {
+			wire, encErr := s.Encode(json.Number(numStr))
 			var got any
 			decErr := s.DecodeJSON([]byte(numStr), &got)
 			if (encErr == nil) != (decErr == nil) {
@@ -8492,15 +8488,10 @@ func FuzzNumberCarriers(f *testing.F) {
 			}
 			if encErr == nil {
 				var want any
-				if _, err := o.s.Decode(wire, &want); err != nil {
+				if _, err := s.Decode(wire, &want); err != nil {
 					t.Fatalf("%s: Decode of Encode(json.Number): %v", numStr, err)
 				}
-				same := fuzzEqual(got, want)
-				if gr, ok := got.(*big.Rat); ok {
-					wr, ok := want.(*big.Rat)
-					same = ok && gr.Cmp(wr) == 0
-				}
-				if !same {
+				if !fuzzEqual(got, want) {
 					t.Fatalf("%s: DecodeJSON %#v, Decode of Encode(json.Number) %#v", numStr, got, want)
 				}
 			}

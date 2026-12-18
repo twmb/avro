@@ -43,6 +43,21 @@ var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologi
 //   - string (hex-dash UUID format) for fixed(16) UUID logical types
 //   - Tagged union maps (map[string]any{"typeName": value}) for union types,
 //     as produced by [Schema.Decode] with [TaggedUnions]
+//
+// In a union, we try these branches in order, and write the first that takes v:
+//
+//   - the branch that a tagged union map names
+//   - the null branch, if v is nil
+//   - the branch whose logical type is for v's Go type, such as a decimal for a
+//     [*big.Rat], or whose [CustomType] has v's type as its GoType
+//   - the branch that v's Go type names, such as "long" for an int or an int64,
+//     "int" for an int32, and "bytes" for a []byte
+//   - every branch, in the schema's order
+//
+// A [time.Time] is a timestamp before it is a date, and a [time.Duration] is
+// time-micros before it is time-millis. Note that a time.Duration is never a
+// plain number in a union with either of those two, so a duration too large for
+// time-millis is an error, even if the union has a long.
 func (s *Schema) AppendEncode(dst []byte, v any, opts ...Opt) ([]byte, error) {
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() {
@@ -2590,7 +2605,7 @@ func (s *serBigDecimal) serRat(dst []byte, r *big.Rat, srcType reflect.Type) ([]
 func buildBigDecimalPayload(r *big.Rat) ([]byte, error) {
 	scale, ok := finiteScale(r)
 	if !ok {
-		return nil, fmt.Errorf("big.Rat %s has no finite decimal expansion; big-decimal cannot encode this value", truncRatForError(r))
+		return nil, fmt.Errorf("big.Rat %s has no finite decimal expansion within %d places; big-decimal cannot encode this value", truncRatForError(r), decimalScaleLimit)
 	}
 	num := new(big.Int).Mul(r.Num(), pow10(scale))
 	unscaled, _ := new(big.Int).QuoRem(num, r.Denom(), new(big.Int))
