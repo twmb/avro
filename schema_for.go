@@ -25,6 +25,15 @@ type schemaOpts struct {
 	// or else namespace, or else what the record itself inherits.
 	inherited string
 
+	// top is whether we are inferring T, or the type that a pointer T points
+	// to: the type that WithName names and that SchemaFor's own errors
+	// describe.
+	top bool
+
+	// inRecord is whether a record is around the type we are inferring.
+	// fixedNamespace reads it to pick a fixed's namespace.
+	inRecord bool
+
 	// standIns holds nodes of CustomType Schemas that SchemaFor writes as
 	// stand-ins, for dedupNamedTypes to put back.
 	standIns *standIns
@@ -85,8 +94,9 @@ type withNamespace string
 
 func (withNamespace) schemaOpt() {}
 
-// WithNamespace sets the Avro namespace for the top-level record in
-// [SchemaFor]. [Parse] ignores WithNamespace.
+// WithNamespace sets the Avro namespace of the records that [SchemaFor] infers
+// and of a fixed with no record around it. A record that a dotted [WithName]
+// names has the namespace in that name instead. [Parse] ignores WithNamespace.
 func WithNamespace(ns string) SchemaOpt { return withNamespace(ns) }
 
 type withName string
@@ -94,13 +104,19 @@ type withName string
 func (withName) schemaOpt() {}
 
 // WithName overrides the Avro record name in [SchemaFor], which otherwise uses
-// the Go struct name. [Parse] ignores WithName.
+// the Go struct name. [Parse] ignores WithName, and so does SchemaFor for a T
+// that it makes no record of, such as a slice, an int, time.Time, or a struct
+// with a CustomType.
 func WithName(name string) SchemaOpt { return withName(name) }
 
-// SchemaFor infers an Avro schema from the Go type T. T must be a struct.
+// SchemaFor infers an Avro schema from the Go type T: the schema that a struct
+// field of type T has, as listed below. If T is a pointer and no CustomType
+// is for T, SchemaFor returns the schema of the type T points to, rather than
+// a union of null and that schema. SchemaFor returns an error for a type with
+// no schema as an untagged field, such as a chan or *big.Rat.
 //
-// We take field names from the avro struct tag, falling back to the Go field
-// name. The following tag options are supported:
+// For a struct, we take field names from the avro struct tag, falling back to
+// the Go field name. The following tag options are supported:
 //
 //   - avro:"-" excludes the field
 //   - avro:",inline" flattens a nested struct's fields into the parent
@@ -118,18 +134,26 @@ func WithName(name string) SchemaOpt { return withName(name) }
 // Type inference:
 //   - bool -> boolean
 //   - int8, int16, int32 -> int
-//   - int, int64, uint32 -> long
+//   - int, int64, uint, uint32, uint64 -> long
 //   - uint8, uint16 -> int
 //   - float32 -> float
 //   - float64 -> double
 //   - string -> string
 //   - []byte -> bytes
 //   - [N]byte -> fixed (size N, name from Go type name or "fixed_N")
-//   - *T -> ["null", T] union with default null (a pointer chain of any
-//     depth, **T or ***T, collapses to the same single nullable union)
+//   - *T -> ["null", T] union with default null (a chain of up to five
+//     pointers, such as **T or ***T, collapses to the same single nullable
+//     union, and a longer chain is an error)
 //   - []T -> array
 //   - map[string]T -> map
-//   - struct -> record (recursive)
+//   - a type implementing [encoding.TextMarshaler], [encoding.TextAppender],
+//     or [encoding.TextUnmarshaler] -> string, whatever its kind, except
+//     time.Time, big.Rat, *big.Rat, and an integer type with a logical-type
+//     tag; Encode needs one of the first two and Decode needs the third,
+//     unless the type is a string or a []byte
+//   - struct -> record (recursive); a struct with no exported field, its own
+//     or promoted, such as sync.Mutex or time.Location, is a record with no
+//     fields, and Encode writes nothing for it
 //   - time.Time -> long with timestamp-millis (override with tag)
 //   - time.Duration -> int with time-millis (override with time-micros; a
 //     Duration is a span of time, so date and timestamp-* make no sense for
@@ -138,9 +162,13 @@ func WithName(name string) SchemaOpt { return withName(name) }
 //     by type; it takes no tag and does not accept one)
 //   - *big.Rat -> requires explicit decimal(p,s) tag
 //   - [16]byte with uuid tag -> fixed(16) with uuid logical type
-//   - string (or text marshaler type) with uuid tag -> string with uuid
-//     logical type
+//   - string or a type with a text method, with uuid tag -> string with
+//     uuid logical type
 func SchemaFor[T any](opts ...SchemaOpt) (*Schema, error) {
+	return schemaFor(reflect.TypeFor[T](), opts...)
+}
+
+func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	var o schemaOpts
 	var customTypes []CustomType
 	for _, opt := range opts {
@@ -155,19 +183,11 @@ func SchemaFor[T any](opts ...SchemaOpt) (*Schema, error) {
 			customTypes = append(customTypes, v)
 		}
 	}
-	t := reflect.TypeFor[T]()
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("avro: SchemaFor requires a struct type, got %s", t)
-	}
-	name := o.name
-	if name == "" {
-		name = t.Name()
-		if isGenericName(name) && !o.lax {
-			return nil, fmt.Errorf("avro: SchemaFor: the generic type %s has no valid Avro name; name the record with WithName", t)
-		}
+	// A pointer T counts toward the maxIndirectDepth pointers that Encode
+	// follows.
+	ptrChain := 0
+	if t.Kind() == reflect.Pointer && !slices.ContainsFunc(customTypes, func(ct CustomType) bool { return ct.GoType == t }) {
+		t, ptrChain = t.Elem(), 1
 	}
 	seen := make(map[reflect.Type]seenForm)
 	// applied is threaded globally alongside seen: type-alias dedup keys on
@@ -176,7 +196,8 @@ func SchemaFor[T any](opts ...SchemaOpt) (*Schema, error) {
 	// aliases on a shared type spuriously reject from a second record.
 	applied := make(appliedTypeAliases)
 	o.standIns = newStandIns()
-	s, err := inferRecord(t, name, o, seen, customTypes, applied, nil)
+	o.top = true
+	s, err := inferType(t, "", [2]int{}, o, seen, customTypes, applied, nil, 0, ptrChain)
 	if err != nil {
 		return nil, err
 	}
@@ -385,7 +406,7 @@ func inferRecord(t reflect.Type, name string, o schemaOpts, seen map[reflect.Typ
 		return nil, err
 	}
 
-	o.inherited = namespaceOf(fullName)
+	o.inherited, o.inRecord = namespaceOf(fullName), true
 	avroFields := make([]map[string]any, 0, len(fields))
 	for _, f := range fields {
 		af, err := inferField(f, o, seen, customTypes, applied)
@@ -404,6 +425,17 @@ func inferRecord(t reflect.Type, name string, o schemaOpts, seen map[reflect.Typ
 		record["namespace"] = o.namespace
 	}
 	return record, nil
+}
+
+// fixedNamespace returns the namespace of def, a fixed's definition. Inside a
+// record, def takes the record's namespace. With no record, we put
+// WithNamespace's namespace on def, as we do on a record.
+func (o schemaOpts) fixedNamespace(def map[string]any) string {
+	if o.inRecord || o.namespace == "" {
+		return o.inherited
+	}
+	def["namespace"] = o.namespace
+	return o.namespace
 }
 
 type schemaField struct {
@@ -842,6 +874,8 @@ func baseTypeForLogical(logical, fallback string) string {
 // terminates a cyclic pointer type. typeAlias holds the type-alias values of
 // the field, for the record it defines.
 func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases, typeAlias []string, depth, ptrChain int) (any, error) {
+	top := o.top
+	o.top = false
 	// A recursive non-struct Go type (type S []S) has a cyclic type graph
 	// that registers no name in seen, so the recursion would overflow the
 	// stack. We bound it at maxDepth; depth resets at each field boundary, so
@@ -881,6 +915,9 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 			}
 			if ct.AvroType == "" {
 				return nil, fmt.Errorf("avro: CustomType for %s has no AvroType or Schema; cannot infer schema (set AvroType or Schema for SchemaFor)", t)
+			}
+			if isComplexKind(ct.AvroType) || ct.AvroType == "union" {
+				return nil, fmt.Errorf("avro: CustomType for %s has the AvroType %q and no Schema; cannot infer schema (set Schema for SchemaFor)", t, ct.AvroType)
 			}
 			schema := map[string]any{"type": ct.AvroType}
 			if ct.LogicalType != "" {
@@ -949,12 +986,14 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		if logical != "" {
 			return nil, fmt.Errorf("avro: avro.Duration maps to the duration logical type (a fixed(12)); it does not support logical type %q; remove the tag", logical)
 		}
-		return map[string]any{
+		def := map[string]any{
 			"type":        "fixed",
 			"name":        "duration",
 			"size":        12,
 			"logicalType": "duration",
-		}, nil
+		}
+		o.fixedNamespace(def)
+		return def, nil
 
 	case jsonNumberType:
 		// The Kind switch below would emit "string", the one type the codec
@@ -962,9 +1001,9 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		// CustomType still works, since that loop runs first.
 		return nil, fmt.Errorf("avro: json.Number has no single Avro type for SchemaFor; use a concrete Go numeric type (int32/int64/float64), string, or a CustomType")
 
-	case bigRatPtrType, bigRatValueType:
+	case bigRatValueType:
 		if logical == "" || (logical == "decimal" && decimal == [2]int{}) {
-			return nil, fmt.Errorf("*big.Rat requires explicit decimal(precision,scale) tag")
+			return nil, fmt.Errorf("avro: big.Rat and *big.Rat have a schema only as a struct field with a decimal(precision,scale) tag")
 		}
 		if logical != "decimal" {
 			return nil, fmt.Errorf("avro: *big.Rat / big.Rat does not support logical type %q; use decimal(precision,scale)", logical)
@@ -994,22 +1033,10 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 	if logical == "uuid" {
 		isArr16 := t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 && t.Len() == 16
 		if !isArr16 {
-			enc, dec := implementsTextMarshaler(t), implementsTextUnmarshaler(t)
-			stringKind := t.Kind() == reflect.String
-			byteSlice := t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8
-			switch {
-			case stringKind, byteSlice && (enc || dec), enc && dec:
-				// Round-trips as a uuid string: a string kind; a []byte
-				// slice carrying a text method; or any type implementing both
-				// text directions. Same round-trip rule as the plain string arm.
+			if t.Kind() == reflect.String || implementsTextMarshaler(t) || implementsTextUnmarshaler(t) {
 				return map[string]any{"type": "string", "logicalType": "uuid"}, nil
-			case enc:
-				return nil, fmt.Errorf("avro: uuid logical type on %s: it implements TextMarshaler/AppendText but not TextUnmarshaler, so a uuid string schema could encode it but not decode into it; implement both text directions or use Go string / [16]byte", t)
-			case dec:
-				return nil, fmt.Errorf("avro: uuid logical type on %s: it implements TextUnmarshaler but not TextMarshaler/AppendText, so a uuid string schema could decode into it but not encode it; implement both text directions or use Go string / [16]byte", t)
-			default:
-				return nil, fmt.Errorf("avro: uuid logical type requires Go string, [16]byte, or a text marshaler type; got %s", t)
 			}
+			return nil, fmt.Errorf("avro: uuid logical type requires Go string, [16]byte, or a type with a text method; got %s", t)
 		}
 	}
 
@@ -1039,29 +1066,13 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		}
 	}
 
-	// A type implementing text interfaces is inferred as string only when a
-	// string schema round-trips for it: a string-kind or []byte type
-	// round-trips whatever text methods it has, and any other type needs
-	// both an encode-side method and TextUnmarshaler. A type implementing
-	// one direction would fail at Encode or Decode far from here, so we
-	// refuse. A uuid-tagged [16]byte is a fixed(16) handled by the Array
-	// case, since the codec never consults a text method for it.
+	// A type with a text method is a string. A uuid-tagged [16]byte is a
+	// fixed(16) handled by the Array case, since the codec never consults a
+	// text method for it.
 	uuidArr16 := logical == "uuid" && t.Kind() == reflect.Array &&
 		t.Elem().Kind() == reflect.Uint8 && t.Len() == 16
-	if !uuidArr16 {
-		enc, dec := implementsTextMarshaler(t), implementsTextUnmarshaler(t)
-		if enc || dec {
-			kindFallback := t.Kind() == reflect.String ||
-				(t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8)
-			switch {
-			case kindFallback || (enc && dec):
-				return "string", nil
-			case enc:
-				return nil, fmt.Errorf("avro: type %s implements TextMarshaler/AppendText but not TextUnmarshaler: a string schema could encode it but not decode into it; implement TextUnmarshaler too, use a string/[]byte-based Go type, or define the schema explicitly", t)
-			default:
-				return nil, fmt.Errorf("avro: type %s implements TextUnmarshaler but not TextMarshaler/AppendText: a string schema could decode into it but not encode it; implement an encode-side text method (TextMarshaler/AppendText) too, use a string/[]byte-based Go type, or define the schema explicitly", t)
-			}
-		}
+	if !uuidArr16 && (implementsTextMarshaler(t) || implementsTextUnmarshaler(t)) {
+		return "string", nil
 	}
 
 	// inferArray emits the array schema for a non-byte slice/array element
@@ -1140,14 +1151,14 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 			if prev, ok := seen[t]; ok && prev.uuidForm == isUUIDForm {
 				return prev.name, nil
 			}
-			seen[t] = seenForm{name: avroFullName(o.inherited, name), uuidForm: isUUIDForm}
+			seen[t] = seenForm{name: avroFullName(o.fixedNamespace(def), name), uuidForm: isUUIDForm}
 			return def, nil
 		}
 		return inferArray(t.Elem())
 
 	case reflect.Map:
 		if t.Key().Kind() != reflect.String {
-			return nil, fmt.Errorf("map key must be string, got %s", t.Key())
+			return nil, fmt.Errorf("avro: map key must be string, got %s", t.Key())
 		}
 		// Map value: encoded with a fresh indirect call per entry, so the
 		// pointer chain resets (ptrChain=0).
@@ -1158,19 +1169,28 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return map[string]any{"type": "map", "values": values}, nil
 
 	case reflect.Struct:
+		if top && o.name != "" {
+			return inferRecord(t, o.name, o, seen, customTypes, applied, typeAlias)
+		}
 		name := t.Name()
+		if name == "" && top {
+			return nil, fmt.Errorf("avro: SchemaFor: %s has no Avro name; name the record with WithName", t)
+		}
 		if name == "" {
-			return nil, fmt.Errorf("anonymous struct types are not supported; use a named type")
+			return nil, fmt.Errorf("avro: anonymous struct types are not supported; use a named type")
 		}
 		// A recursive generic top type is in seen under the name WithName
 		// gave it.
 		if _, ok := seen[t]; !ok && isGenericName(name) && !o.lax {
+			if top {
+				return nil, fmt.Errorf("avro: SchemaFor: the generic type %s has no valid Avro name; name the record with WithName", t)
+			}
 			return nil, genericTypeError(t)
 		}
 		return inferRecord(t, name, o, seen, customTypes, applied, typeAlias)
 
 	default:
-		return nil, fmt.Errorf("unsupported Go type %s", t)
+		return nil, fmt.Errorf("avro: unsupported Go type %s", t)
 	}
 }
 
@@ -1181,5 +1201,5 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 func isGenericName(name string) bool { return strings.Contains(name, "[") }
 
 func genericTypeError(t reflect.Type) error {
-	return fmt.Errorf("the generic type %s has no valid Avro name; register a CustomType with a Schema for it", t)
+	return fmt.Errorf("avro: the generic type %s has no valid Avro name; register a CustomType with a Schema for it", t)
 }

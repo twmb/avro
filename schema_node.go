@@ -1367,17 +1367,37 @@ func canonicalByteSliceKind(t reflect.Type) bool {
 	return !p.Implements(jsonMarshalerType) && !p.Implements(textMarshalerType)
 }
 
-// sliceElemMarshalPositionDependent reports whether boxing a t-typed
-// slice/array element into an interface would change its marshal: a
-// pointer-receiver-only marshaler is reachable from an addressable element in
-// place but not from an interface-carried copy. Containers of such elements
-// stay opaque rather than canonicalizing into a different []any.
-func sliceElemMarshalPositionDependent(t reflect.Type) bool {
+// marshalPositionDependent reports whether json marshals a value of type t
+// differently in an interface than in place in a slice, in an array, or
+// behind a pointer. In place the value is addressable, and json calls a
+// method of *t that t lacks only on an addressable value. A struct's fields
+// and an array's elements are addressable where the struct or the array is.
+// Containers of such values stay opaque rather than canonicalizing into a
+// different []any.
+func marshalPositionDependent(t reflect.Type) bool {
+	// json takes the first of these that the value has.
 	p := reflect.PointerTo(t)
-	if !p.Implements(jsonMarshalerType) && !p.Implements(textMarshalerType) {
+	switch {
+	case t.Implements(jsonMarshalerType):
 		return false
+	case p.Implements(jsonMarshalerType):
+		return true
+	case t.Implements(textMarshalerType):
+		return false
+	case p.Implements(textMarshalerType):
+		return true
 	}
-	return !t.Implements(jsonMarshalerType) && !t.Implements(textMarshalerType)
+	switch t.Kind() {
+	case reflect.Array:
+		return marshalPositionDependent(t.Elem())
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if marshalPositionDependent(t.Field(i).Type) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // canonicalStringKeyMap reports whether t's keys canonicalize to plain strings:
@@ -1452,7 +1472,7 @@ func needsJSONFixupKind(v any) bool {
 		}
 		fallthrough
 	case reflect.Array:
-		if sliceElemMarshalPositionDependent(rv.Type().Elem()) {
+		if marshalPositionDependent(rv.Type().Elem()) {
 			return false
 		}
 		for i := range rv.Len() {
@@ -1476,7 +1496,7 @@ func needsJSONFixupKind(v any) bool {
 			}
 		}
 	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
+		if rv.IsNil() || rv.Kind() == reflect.Pointer && marshalPositionDependent(rv.Type().Elem()) {
 			return false
 		}
 		return needsJSONFixup(rv.Elem().Interface())
@@ -1583,7 +1603,7 @@ func applyJSONFixupKind(v any) any {
 		}
 		fallthrough
 	case reflect.Array:
-		if sliceElemMarshalPositionDependent(rv.Type().Elem()) {
+		if marshalPositionDependent(rv.Type().Elem()) {
 			return v
 		}
 		out := make([]any, rv.Len())
@@ -1609,6 +1629,9 @@ func applyJSONFixupKind(v any) any {
 	case reflect.Pointer, reflect.Interface:
 		if rv.IsNil() {
 			return nil
+		}
+		if rv.Kind() == reflect.Pointer && marshalPositionDependent(rv.Type().Elem()) {
+			return v
 		}
 		return applyJSONFixup(rv.Elem().Interface())
 	}
@@ -3487,14 +3510,21 @@ func bareEmissionExempt(n *SchemaNode, field string) bool {
 // are usage-site attributes on a wrapped reference that the splice drops,
 // since a definition cannot carry a second doc per usage site, and Props are
 // the wrapper's custom properties, which the splice merges onto the
-// definition. Every other field blocks, so the node renders as written and
-// the re-parse judges the hybrid. Precision and Scale are not exempt: the
-// parse routes an unconsumed pair to Props, so a value here can only come
-// from you writing the field directly.
-func nameRefUsageSiteExempt(_ *SchemaNode, field string) bool {
+// definition. An empty name, symbols list, or fields list defines nothing, so
+// Parse takes a wrapper with such a key for a reference. Every other field
+// blocks, so the node renders as written and the re-parse judges the hybrid.
+// Precision and Scale are not exempt: the parse routes an unconsumed pair to
+// Props, so a value here can only come from you writing the field directly.
+func nameRefUsageSiteExempt(n *SchemaNode, field string) bool {
 	switch field {
 	case "Doc", "Aliases", "Namespace", "LogicalType", "Props":
 		return true
+	case "Name":
+		return n.Name == ""
+	case "Symbols":
+		return len(n.Symbols) == 0
+	case "Fields":
+		return len(n.Fields) == 0
 	}
 	return false
 }

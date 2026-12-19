@@ -623,7 +623,7 @@ func (ctx *jsonDecoder) decodeString(v reflect.Value, node *schemaNode, toAny, r
 		v.SetBytes([]byte(s))
 		return nil
 	}
-	return semErr(v, "string")
+	return semErrText(v, "string", true)
 }
 
 func (ctx *jsonDecoder) decodeEnum(v reflect.Value, node *schemaNode) error {
@@ -1953,8 +1953,9 @@ func derefNoAlloc(v reflect.Value) reflect.Value {
 }
 
 func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byte) error {
-	// Match by JSON token type against branch kinds. We keep the last
-	// branch's decode error so the final message names the concrete reason.
+	// Match by JSON token type against branch kinds. We keep a branch's
+	// decode error as branchErr does, so the final message names the concrete
+	// reason.
 	var lastErr error
 	for _, branch := range node.branches {
 		// decodeUnion already routed JSON null, so a peek byte of 'n' here is
@@ -1971,7 +1972,7 @@ func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byt
 		} else if errors.Is(err, errTooDeep) {
 			return err
 		} else {
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 			// We commit to the first container branch the token matches, since
 			// backtracking is 2^depth on a recursive union; use the tagged
 			// form to name a later container branch. Scalar branches keep

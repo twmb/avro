@@ -1278,7 +1278,7 @@ func setEnumTarget(v reflect.Value, idx int, symbol string) error {
 		v.SetUint(uint64(idx))
 		return nil
 	}
-	return semErr(v, "enum")
+	return semErrText(v, "enum", true)
 }
 
 func (s *deserEnum) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
@@ -3009,7 +3009,7 @@ func setStringValue(v reflect.Value, src []byte, n int, sl *slab) error {
 		v.SetBytes(sl.bytes(src, n))
 		return nil
 	}
-	return semErr(v, "string")
+	return semErrText(v, "string", true)
 }
 
 // setIntegerWire stores the wire integer into v, handling interface, int,

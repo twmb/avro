@@ -864,7 +864,7 @@ func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, 
 		}
 		return appendJSONString(buf, node.symbols[n]), nil
 	}
-	return nil, semErr(v, "enum")
+	return nil, semErrText(v, "enum", false)
 }
 
 func appendAvroJSONArray(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
@@ -1332,7 +1332,7 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 				if err == nil || errors.Is(err, errTooDeep) {
 					return out, err
 				}
-				lastErr = err
+				lastErr = branchErr(lastErr, err)
 			}
 		}
 		if only {
@@ -1346,15 +1346,15 @@ tryAll:
 	// wildcard custom encode hook fires the same number of times on both
 	// paths: the binary 2-branch fast path never trials null for a non-nil
 	// value, so we skip it too, while the N>=3 try-each does trial it. We
-	// keep the last concrete error so the final message names the closest
-	// reason.
+	// keep an error as branchErr does, so the final message says why a
+	// branch refused v.
 	var lastErr error
 	for i, branch := range node.branches {
 		if len(node.branches) == 2 && branch.kind == "null" {
 			continue
 		}
 		if err := node.tags.misfit(i, v, depth); err != nil {
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 			continue
 		}
 		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
@@ -1367,7 +1367,7 @@ tryAll:
 		if errors.Is(err, errTooDeep) {
 			return nil, err
 		}
-		lastErr = err
+		lastErr = branchErr(lastErr, err)
 	}
 	// No-match identity mirrors the binary dispatch split: a 2-branch null
 	// union returns the value branch's own error unwrapped, as

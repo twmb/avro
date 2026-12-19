@@ -56,14 +56,14 @@ type CustomType struct {
 	// take the value. A type that no package declares, such as string or
 	// []byte, does not pick one.
 	//
-	// [SchemaFor] uses GoType to match struct fields: when a field's Go
-	// type equals GoType, we emit AvroType + LogicalType (or Schema)
-	// instead of the default type mapping. Because the custom type
-	// supplies the whole field schema, a logical-type tag on a matched
-	// field has no effect and is rejected: set LogicalType (or Schema)
-	// here instead. If nil, the custom type does not affect schema
-	// generation, but we still use it in the returned [*Schema] for
-	// encode/decode.
+	// [SchemaFor] uses GoType to match T and the type of each field, item,
+	// map value, and pointer target in T: where one equals GoType, we emit
+	// AvroType + LogicalType (or Schema) instead of the default type
+	// mapping. Because the custom type supplies the whole field schema, a
+	// logical-type tag on a matched field has no effect and is rejected: set
+	// LogicalType (or Schema) here instead. If nil, the custom type does not
+	// affect schema generation, but we still use it in the returned
+	// [*Schema] for encode/decode.
 	//
 	// A union with this custom type on a branch knows from GoType which
 	// values in an any your Decode returned, so the next value of the union

@@ -170,6 +170,26 @@ func (m *darkPtrMarshaler) MarshalJSON() ([]byte, error) {
 	return []byte(fmt.Sprintf(`"pm%d"`, m.V)), nil
 }
 
+// darkMixedMarshaler has a MarshalText on the value and a MarshalJSON on the
+// pointer, so json calls MarshalJSON on a slice element and MarshalText on
+// the element in an interface.
+type darkMixedMarshaler struct{ V int }
+
+func (m darkMixedMarshaler) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("mt%d", m.V)), nil
+}
+
+func (m *darkMixedMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(fmt.Sprintf(`"mj%d"`, m.V)), nil
+}
+
+// darkPtrTextMarshaler has its MarshalText on the pointer alone.
+type darkPtrTextMarshaler struct{ V int }
+
+func (m *darkPtrTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("pt%d", m.V)), nil
+}
+
 type darkSepMarshaler struct{}
 
 // Emits the two JSON line/paragraph separators, which encoding/json's
@@ -211,11 +231,12 @@ type darkNamedBytes []byte
 func TestMatrix_SchemaTreeValueRenderMatchesEncodingJSON(t *testing.T) {
 	t.Parallel()
 
-	carriers := []struct {
+	type carrier struct {
 		name   string
 		v      any
 		refuse string // non-empty: the render must refuse, with this text
-	}{
+	}
+	carriers := []carrier{
 		// Elements whose marshal is reachable only through the addressable
 		// slot. Boxing them into []any would change the output, so the
 		// container has to stay opaque.
@@ -233,6 +254,73 @@ func TestMatrix_SchemaTreeValueRenderMatchesEncodingJSON(t *testing.T) {
 		{name: "int-array", v: [2]int{1, 2}},
 		{name: "float32-plain", v: float32(1.5)},
 		{name: "float64-plain", v: 1.5},
+	}
+
+	// Every nesting of up to three containers around a type that json
+	// marshals by a method of the pointer. json calls such a method only on
+	// an addressable value: one in a slice, one behind a pointer, and one in
+	// an array or a struct that is addressable. reflect returns no value
+	// that it read through an unexported field, and json skips such a field.
+	type shape struct {
+		name  string
+		t     reflect.Type
+		build func() reflect.Value
+	}
+	wrap := func(kind string, s shape) shape {
+		var t reflect.Type
+		switch kind {
+		case "slice":
+			t = reflect.SliceOf(s.t)
+		case "array":
+			t = reflect.ArrayOf(1, s.t)
+		case "pointer":
+			t = reflect.PointerTo(s.t)
+		case "map":
+			t = reflect.MapOf(reflect.TypeFor[string](), s.t)
+		case "struct":
+			t = reflect.StructOf([]reflect.StructField{{Name: "F", Type: s.t}})
+		case "hidden": // a struct with one unexported field, which json skips
+			t = reflect.StructOf([]reflect.StructField{{Name: "f", PkgPath: "github.com/twmb/avro_test", Type: s.t}})
+		case "any":
+			t = reflect.TypeFor[any]()
+		}
+		return shape{kind + "-of-" + s.name, t, func() reflect.Value {
+			in, v := s.build(), reflect.New(t).Elem()
+			switch kind {
+			case "slice":
+				v = reflect.Append(v, in)
+			case "array":
+				v.Index(0).Set(in)
+			case "pointer":
+				v.Set(reflect.New(s.t))
+				v.Elem().Set(in)
+			case "map":
+				v.Set(reflect.MakeMap(t))
+				v.SetMapIndex(reflect.ValueOf("k"), in)
+			case "struct":
+				v.Field(0).Set(in)
+			case "hidden":
+				reflect.NewAt(s.t, v.Field(0).Addr().UnsafePointer()).Elem().Set(in)
+			case "any":
+				v.Set(in)
+			}
+			return v
+		}}
+	}
+	var level []shape
+	for _, leaf := range []any{darkPtrMarshaler{1}, darkMixedMarshaler{1}, darkPtrTextMarshaler{1}} {
+		level = append(level, shape{reflect.TypeOf(leaf).Name(), reflect.TypeOf(leaf), func() reflect.Value { return reflect.ValueOf(leaf) }})
+	}
+	for range 3 {
+		var next []shape
+		for _, s := range level {
+			for _, kind := range []string{"slice", "array", "pointer", "map", "struct", "hidden", "any"} {
+				w := wrap(kind, s)
+				next = append(next, w)
+				carriers = append(carriers, carrier{name: w.name, v: w.build().Interface()})
+			}
+		}
+		level = next
 	}
 
 	// Position axis: alone, or as a sibling of a value that forces the walk

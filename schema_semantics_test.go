@@ -10696,19 +10696,10 @@ func TestRuntimeTagOptionsStillFire(t *testing.T) {
 // ---------- schemafor_oneway_text_test.go ----------
 
 // SchemaFor infers a "string" schema for a Go type that implements a text
-// interface only when a string schema round-trips for that type. A string-kind
-// or []byte-slice type round-trips via its kind, regardless of which text
-// methods it has. Any other type round-trips only if it implements both an
-// encode-side method (TextMarshaler/AppendText) and TextUnmarshaler. A
-// non-string type implementing exactly one direction would yield a one-
-// directional "string" schema whose unsupported direction fails at Encode or
-// Decode, far from the SchemaFor call. SchemaFor cannot guess which direction
-// the caller wants, so it refuses at build time: the same strict-reject posture
-// as logical-type tags on incompatible Go types.
-
-// --- refused: non-string types with exactly one text direction ---
-
-// --- accepted: round-trippable text types ---
+// interface. A string-kind or []byte-slice type round-trips via its kind,
+// regardless of which text methods it has. Any other type round-trips only if
+// it implements both an encode-side method (TextMarshaler/AppendText) and
+// TextUnmarshaler.
 
 type sfTextBoth struct{ S string }
 
@@ -10724,9 +10715,8 @@ type sfBytesDecodeOnly []byte // []byte kind: round-trips via the []byte fallbac
 func (b *sfBytesDecodeOnly) UnmarshalText(t []byte) error { *b = append((*b)[:0], t...); return nil }
 
 func TestMatrix_SchemaForRoundTrippableTextStillBuilds(t *testing.T) {
-	// Boundary-1: every type for which a string schema does round-trip must
-	// still build and encode/decode. These must not regress when the
-	// one-directional refusal above is added.
+	// Every type that round-trips through a string schema must build, encode,
+	// and decode.
 	t.Run("both-directions-struct", func(t *testing.T) {
 		type R struct{ V sfTextBoth }
 		s, err := avro.SchemaFor[R]()
@@ -14733,10 +14723,43 @@ func TestMatrix_InternalReparseBareEmptyName(t *testing.T) {
 	} else if !strings.Contains(err.Error(), "not a primitive") {
 		t.Errorf("in-schema rejection changed shape: %v", err)
 	}
+	// An object with no type is no reference to the empty name either, before
+	// or after the definition, with or without a namespace.
+	const emptyDef = `{"type":"record","name":"","fields":[{"name":"f","type":"long"}]}`
+	for _, ref := range []string{`{}`, `{"type":""}`, `{"type":"","doc":"d"}`} {
+		for _, ns := range []string{``, `"namespace":"ns",`} {
+			for _, fields := range []string{
+				`{"name":"a","type":` + emptyDef + `},{"name":"b","type":` + ref + `}`,
+				`{"name":"b","type":` + ref + `},{"name":"a","type":` + emptyDef + `}`,
+			} {
+				s := `{"type":"record","name":"Top",` + ns + `"fields":[` + fields + `]}`
+				if _, err := avro.Parse(s, avro.WithLaxNames(acceptAll)); err == nil || !strings.Contains(err.Error(), `unknown type ""`) {
+					t.Errorf("Parse(%s) = %v, want unknown type \"\"", s, err)
+				}
+			}
+		}
+	}
+	// A node you build with no Type is no reference either: ExpandReferences
+	// leaves the node as it is, and Schema refuses the tree.
+	for _, ns := range []string{"", "ns"} {
+		top := &avro.SchemaNode{Type: "record", Name: "Top", Namespace: ns, Fields: []avro.SchemaField{
+			{Name: "a", Type: avro.SchemaNode{Type: "record", Namespace: ns, Fields: []avro.SchemaField{{Name: "f", Type: avro.SchemaNode{Type: "long"}}}}},
+			{Name: "b", Type: avro.SchemaNode{}},
+		}}
+		if got := top.ExpandReferences().Fields[1].Type; got.Type != "" || got.Fields != nil {
+			t.Errorf("namespace %q: ExpandReferences wrote %+v for a node with no Type", ns, got)
+		}
+		if _, err := top.Schema(avro.WithLaxNames(acceptAll)); err == nil {
+			t.Errorf("namespace %q: Schema built a tree whose field b has no Type", ns)
+		}
+	}
 	// Reference rejected, cache cross-parse.
 	var c avro.SchemaCache
-	if _, err := c.Parse(`{"type":"record","name":"","fields":[{"name":"f","type":"long"}]}`, avro.WithLaxNames(acceptAll)); err != nil {
+	if _, err := c.Parse(emptyDef, avro.WithLaxNames(acceptAll)); err != nil {
 		t.Fatalf("cache bare empty-name definition: %v", err)
+	}
+	if _, err := c.Parse(`{"type":"record","name":"Outer","fields":[{"name":"i","type":{}}]}`); err == nil || !strings.Contains(err.Error(), `unknown type ""`) {
+		t.Errorf("cache reference {} = %v, want unknown type \"\"", err)
 	}
 	if _, err := c.Parse(`{"type":"record","name":"Outer","fields":[{"name":"i","type":""}]}`); err == nil {
 		t.Error(`reference "" must be structurally rejected (cache cross-parse)`)
@@ -15898,6 +15921,48 @@ func TestRegression_WrappedRefSpellingsCanonicalInvariant(t *testing.T) {
 	props := canonical(`{"type":"R","foo":1}`)
 	if bare != sole || bare != props {
 		t.Errorf("canonical bytes differ across reference spellings:\n bare:  %s\n sole:  %s\n props: %s", bare, sole, props)
+	}
+
+	// A wrapper with one more key is a reference unless the key defines a
+	// type: a key with an empty body defines nothing. Where Parse takes the
+	// wrapper for a reference, Root's node for it is a reference too, and its
+	// own Schema is the definition.
+	wantDef := string(avro.MustParse(def).Canonical())
+	for _, c := range []struct {
+		extra   string
+		defines bool // Parse takes the object for a definition, and refuses it
+	}{
+		{`"doc":""`, false}, {`"doc":"d"`, false}, {`"aliases":[]`, false}, {`"aliases":["q"]`, false},
+		{`"namespace":""`, false}, {`"namespace":"n"`, false}, {`"logicalType":""`, false}, {`"logicalType":"x"`, false},
+		{`"precision":0`, false}, {`"scale":0`, false}, {`"precision":4,"scale":1`, false},
+		{`"default":"A"`, false}, {`"order":"ascending"`, false}, {`"custom":1`, false},
+		{`"name":""`, false}, {`"symbols":[]`, false}, {`"fields":[]`, false}, {`"symbols":null`, false}, {`"fields":null`, false},
+		{`"symbols":[],"fields":[],"name":"","doc":"d","custom":1`, false},
+		{`"symbols":["a"]`, true}, {`"fields":[{"name":"z","type":"int"}]`, true},
+		{`"size":0`, true}, {`"size":4`, true}, {`"items":"int"`, true}, {`"values":"int"`, true},
+	} {
+		ref := `{"type":"R",` + c.extra + `}`
+		s, err := avro.Parse(`{"type":"record","name":"Top","fields":[{"name":"d","type":` + def + `},{"name":"a","type":` + ref + `}]}`)
+		if c.defines {
+			if err == nil {
+				t.Errorf("%s: Parse took a wrapper with a key that defines a type", ref)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: %v", ref, err)
+			continue
+		}
+		if got := canonical(ref); got != bare {
+			t.Errorf("%s: canonical %s, want the bare reference's %s", ref, got, bare)
+		}
+		root := s.Root()
+		if ns, err := root.Fields[1].Type.Schema(); err != nil || string(ns.Canonical()) != wantDef {
+			t.Errorf("%s: the node's Schema is %v, %v; want the definition %s", ref, ns, err, wantDef)
+		}
+		if rs, err := root.Schema(); err != nil || string(rs.Canonical()) != string(s.Canonical()) {
+			t.Errorf("%s: the root's Schema is %v, %v; want %s", ref, rs, err, s.Canonical())
+		}
 	}
 }
 

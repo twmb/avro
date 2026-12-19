@@ -250,7 +250,7 @@ var censusRegistry = []censusQuestion{
 				note: "different-by-design: asks whether a value's JSON form is SELF-DEFINED (so the fixups must leave it alone), not how many bytes it costs. Same authority, different projection of it — a value can be opaque and cheap, or transparent and huge.",
 			},
 			{
-				repr: "caller `any` tree, canonicalization", site: "canonicalByteSliceKind / sliceElemMarshalPositionDependent", file: "schema_node.go",
+				repr: "caller `any` tree, canonicalization", site: "canonicalByteSliceKind / marshalPositionDependent", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's marshal is INDISTINGUISHABLE from its canonical twin's, so the tree can be rewritten without changing the emission. Mirrors newSliceEncoder's byte-slice rule and json's addressability rule respectively.",
 			},
 		},
@@ -348,6 +348,10 @@ var censusRegistry = []censusQuestion{
 				note: "different-by-design: these CANNOT consult the value-level dispatch — they exist to skip it — so they consult the type-level gate at compile time instead, once per type rather than per value. Agreement is therefore a property of the gate's exclusion list, which is what the driver checks by encoding the same value at every position and requiring the same bytes.",
 			},
 			{
+				repr: "error text", site: "semErrText", file: "errors.go",
+				note: "different-by-design: it routes no value. It reads which text directions a type has, to name the missing one in a SemanticError.",
+			},
+			{
 				repr: "uuid raw-bytes exception", site: "isUUIDType + the [16]byte arms", file: "ser.go",
 				note: "different-by-design and documented (#39 rule 1): a [16]byte-shaped uuid TRUSTS its raw bytes and does not consult the text interface at all, because the 16 bytes ARE the uuid and a round trip through a non-canonical text method would diverge binary from JSON.",
 			},
@@ -361,6 +365,7 @@ var censusRegistry = []censusQuestion{
 			{pattern: `implementsTextMarshaler`, files: []string{
 				"reflect.go",
 				"schema_for.go",
+				"errors.go",
 			}},
 			// Rejected tell: `MarshalText()` names the call, not the routing
 			// decision, and spans the schema-tree budget's emission question
@@ -4853,6 +4858,54 @@ func TestDoSBattery_C7_CyclicGoType(t *testing.T) {
 		p = &p
 		if err := union.DecodeJSON([]byte(`7`), &p); err == nil {
 			return errors.New("self-pointing target unexpectedly accepted")
+		}
+		return nil
+	})
+
+	// A string into the cyclic target: semErrText reads the target's text
+	// methods, and the decode must return.
+	wantAccept(t, "Decode/cyclic-pointer-target-string-error", func() error {
+		type P *P
+		var p P
+		_, err := MustParse(`"string"`).Decode([]byte{2, 'x'}, &p)
+		if err == nil || err.Error() == "" {
+			return errors.New("cyclic pointer target unexpectedly accepted")
+		}
+		return nil
+	})
+
+	// A CustomType for the cyclic type, at a union: Parse looks behind the
+	// GoType's pointers for the branch the type is for.
+	wantAccept(t, "Parse/cyclic-pointer-custom-type-at-a-union", func() error {
+		type P *P
+		_, err := Parse(`["null","long"]`, CustomType{GoType: reflect.TypeFor[P](), AvroType: "long",
+			Encode: func(any, *SchemaNode) (any, error) { return int64(1), nil }})
+		return err
+	})
+	// A GoType five pointers over T is for its branch, so a T takes the
+	// int branch. A sixth pointer is past the bound, and a T takes the long
+	// branch its kind names.
+	wantAccept(t, "Parse/custom-type-pointers-at-the-bound", func() error {
+		type T int64
+		for _, c := range []struct {
+			goType reflect.Type
+			index  byte // the encoded union index
+		}{{reflect.TypeFor[*****T](), 0}, {reflect.TypeFor[******T](), 2}} {
+			s, err := Parse(`["int","long"]`, CustomType{GoType: c.goType, AvroType: "int",
+				Encode: func(any, *SchemaNode) (any, error) { return int32(1), nil }})
+			if err != nil {
+				return err
+			}
+			if b, err := s.Encode(T(5)); err != nil || b[0] != c.index {
+				return fmt.Errorf("%v: Encode(T(5)) = % x, %v; want the union index byte %#x", c.goType, b, err, c.index)
+			}
+		}
+		return nil
+	})
+	wantAccept(t, "Decode/nil-cyclic-pointer-is-no-any", func() error {
+		type P *P
+		if intoAny(reflect.Zero(reflect.TypeFor[P]())) {
+			return errors.New("a cyclic pointer is no any")
 		}
 		return nil
 	})

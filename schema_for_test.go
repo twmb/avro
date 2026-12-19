@@ -3,12 +3,14 @@ package avro
 import (
 	"bytes"
 	"cmp"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"math/big"
+	"net/url"
 	"os"
 	"reflect"
 	"runtime/debug"
@@ -252,7 +254,7 @@ func TestSchemaForMustPanics(t *testing.T) {
 			t.Fatal("expected panic")
 		}
 	}()
-	MustSchemaFor[string]()
+	MustSchemaFor[chan int]()
 }
 
 func TestSchemaForWithName(t *testing.T) {
@@ -361,9 +363,57 @@ func TestSchemaForUnexportedFields(t *testing.T) {
 }
 
 func TestSchemaForErrors(t *testing.T) {
-	t.Run("non-struct", func(t *testing.T) {
-		if _, err := SchemaFor[string](); err == nil {
-			t.Fatal("expected error")
+	// T alone has the schema of a field of type T. WithName names a record,
+	// and a CustomType can be for a pointer.
+	t.Run("T alone", func(t *testing.T) {
+		errOf := func(_ *Schema, err error) error { return err }
+		const noDecimal = "big.Rat and *big.Rat have a schema only as a struct field with a decimal(precision,scale) tag"
+		claimed := CustomType{GoType: reflect.TypeFor[rtRecord](), AvroType: "long"}
+		needsSchema := CustomType{GoType: reflect.TypeFor[rtRecord](), AvroType: "record"}
+		for _, c := range []struct {
+			err  error
+			want string
+		}{
+			{errOf(SchemaFor[chan int]()), "avro: unsupported Go type chan int"},
+			{errOf(SchemaFor[map[int]string]()), "avro: map key must be string, got int"},
+			{errOf(SchemaFor[[]struct{ A int }]()), "avro: anonymous struct types are not supported; use a named type"},
+			{errOf(SchemaFor[[]rtBox[int32]]()), "avro: the generic type avro.rtBox[int32] has no valid Avro name; register a CustomType with a Schema for it"},
+			{errOf(SchemaFor[url.URL]()), ""}, // url.URL's User field is a pointer to a struct with no exported field
+			{errOf(SchemaFor[struct{ A int }]()), "avro: SchemaFor: struct { A int } has no Avro name; name the record with WithName"},
+			{errOf(SchemaFor[struct{ A int }](WithName("X"))), ""},
+			{errOf(SchemaFor[rtRecord](WithName("X"))), ""},
+			{errOf(SchemaFor[rtRecord](WithName("A[B]"))), `invalid record name "A[B]": invalid name "A[B]"`},
+			// A big.Rat has no schema where no tag can give its precision
+			// and scale.
+			{errOf(SchemaFor[*big.Rat]()), "avro: " + noDecimal},
+			{errOf(SchemaFor[**big.Rat]()), "avro: " + noDecimal},
+			{errOf(SchemaFor[[]*big.Rat]()), "avro: " + noDecimal},
+			{errOf(SchemaFor[map[string]big.Rat]()), "avro: " + noDecimal},
+			{errOf(SchemaFor[struct{ R *big.Rat }](WithName("X"))), `avro: field "R": ` + noDecimal},
+			// A CustomType with a complex AvroType needs a Schema.
+			{errOf(SchemaFor[rtRecord](needsSchema)), `avro: CustomType for avro.rtRecord has the AvroType "record" and no Schema; cannot infer schema (set Schema for SchemaFor)`},
+			{errOf(SchemaFor[struct{ F rtRecord }](WithName("X"), needsSchema)), `avro: field "F": CustomType for avro.rtRecord has the AvroType "record" and no Schema; cannot infer schema (set Schema for SchemaFor)`},
+			{errOf(SchemaFor[rtRecord](CustomType{GoType: reflect.TypeFor[rtRecord](), AvroType: "union"})), `avro: CustomType for avro.rtRecord has the AvroType "union" and no Schema; cannot infer schema (set Schema for SchemaFor)`},
+			{errOf(SchemaFor[rtRecord](claimed)), ""},
+		} {
+			if c.want == "" && c.err != nil || c.want != "" && (c.err == nil || c.err.Error() != c.want) {
+				t.Errorf("got %v, want %q", c.err, c.want)
+			}
+		}
+		// WithName names the record of a struct T, and SchemaFor ignores it
+		// for a T with no record.
+		if s, err := SchemaFor[rtRecord](WithName("X")); err != nil || s.Root().Name != "X" {
+			t.Errorf("WithName on a struct: got %v, %v, want a record named X", s, err)
+		}
+		if s, err := SchemaFor[[]rtRecord](WithName("X")); err != nil || s.Root().Items.Name != "rtRecord" {
+			t.Errorf("WithName on a slice of a struct: got %v, %v, want an array of rtRecord", s, err)
+		}
+		forPointer := CustomType{GoType: reflect.TypeFor[*rtRecord](), AvroType: "long"}
+		if s, err := SchemaFor[*rtRecord](forPointer); err != nil || s.String() != `"long"` {
+			t.Errorf("a CustomType for *rtRecord: got %v, %v, want long", s, err)
+		}
+		if s, err := SchemaFor[*rtRecord](claimed); err != nil || s.String() != `"long"` {
+			t.Errorf("a CustomType for rtRecord, through a pointer: got %v, %v, want long", s, err)
 		}
 	})
 
@@ -2102,9 +2152,12 @@ func TestMatrix_TypeAliasAliasOwnership(t *testing.T) {
 // The forbidden outcome is the highest-yield SchemaFor bug shape,
 // build-accepts/encode-rejects: the schema "lies" about the Go type and the
 // failure lands far from the SchemaFor call. Every historical SchemaFor bug is
-// an instance: json.Number inferred as "string", a one-directional text type
-// inferred as "string", a pointer chain deeper than we unwrap inferred as
-// ["null",T].
+// an instance: json.Number inferred as "string", a pointer chain deeper than
+// we unwrap inferred as ["null",T].
+//
+// A leaf with one text direction is the exception: it builds as the string
+// that a leaf with both directions is, its direction works on both wires, and
+// the other direction is an error that names the interface the leaf lacks.
 //
 // One generator crosses the four axes those bugs live at, same oracle per cell:
 //
@@ -2125,30 +2178,28 @@ func TestMatrix_TypeAliasAliasOwnership(t *testing.T) {
 // we infer it, and re-parse from its String to the same canonical form, and
 // two fields must build if each builds alone.
 //
-// Reconciliation, not duplication. We reuse schemaForType (the reflect.Type
-// replica of SchemaFor, pinned byte-identical by
-// TestGenerative_SchemaForReplicaParity, since the bulk of the cross is
-// reflect.StructOf types SchemaFor[T] cannot take at run time, and
-// rtRealEntryPointCells drives the real SchemaFor[T] on the nameable leaves to
-// bridge the replica's fidelity), sampleValue (made cycle-safe) so a leaf
-// buried in *T / []T / map[K]T reaches the codec, and the same malformed-tag
-// alphabet embed_shape_tagedge_test.go pins for walker agreement.
+// We reuse schemaForType (since the bulk of the cross is reflect.StructOf
+// types that SchemaFor[T] cannot take at run time), sampleValue (made
+// cycle-safe) so a leaf buried in *T / []T / map[K]T reaches the codec, and
+// the same malformed-tag alphabet embed_shape_tagedge_test.go pins for walker
+// agreement.
+//
+// With no tag, we also pass each leaf in each shape to SchemaFor alone.
+// SchemaFor must return the schema that a field of that type has.
 //
 // The per-axis nets each fix one axis, and none crosses leaf x shape x tag x
 // text x logical, where the build-accepts/encode-rejects interactions hide.
-// Non-vacuity is recorded at the bottom: reverting the one-way-text refusal,
-// the json.Number reject, or the pointer-chain cap each turns a measured set
-// of cells red.
+// Non-vacuity is recorded at the bottom: reverting the json.Number reject or
+// the pointer-chain cap each turns a measured set of cells red.
 // ===========================================================================
 
 // ---- text-interface leaf alphabet -----------------------------------------
 //
 // Each base kind (non-string struct, string, []byte) x {none, MarshalText-only,
-// UnmarshalText-only, both}. The non-string base is the one the one-way-text
-// refusal guards. Such a struct round-trips as a string only if it implements
-// both directions; a string/[]byte kind covers the missing direction via the
-// kind itself, so a one-directional method on those still builds. Methods are
-// identity transforms, so the "both" cells round-trip the value faithfully.
+// UnmarshalText-only, both}. A struct round-trips as a string only if it
+// implements both directions; a string/[]byte kind covers the missing
+// direction via the kind itself. Methods are identity transforms, so the
+// "both" cells round-trip the value faithfully.
 
 type rtStructNone struct{ S string } // no text methods -> inferred as a record
 type rtStructMarshal struct{ S string }
@@ -2196,6 +2247,33 @@ type rtBytesBoth []byte
 
 func (v rtBytesBoth) MarshalText() ([]byte, error)  { return append([]byte(nil), v...), nil }
 func (v *rtBytesBoth) UnmarshalText(b []byte) error { *v = append((*v)[:0], b...); return nil }
+
+// More text types: an AppendText, a MarshalText on the pointer, and an
+// integer kind, which has no string of its own to fall back to.
+type rtStructAppend struct{ S string }
+
+func (v rtStructAppend) AppendText(b []byte) ([]byte, error) { return append(b, v.S...), nil }
+
+type rtStructPtrMarshal struct{ S string }
+
+func (v *rtStructPtrMarshal) MarshalText() ([]byte, error) { return []byte(v.S), nil }
+
+type (
+	rtIntMarshal   int32
+	rtIntUnmarshal int32
+	rtIntBoth      int32
+)
+
+func (v rtIntMarshal) MarshalText() ([]byte, error) { return fmt.Append(nil, int32(v)), nil }
+func (v rtIntBoth) MarshalText() ([]byte, error)    { return fmt.Append(nil, int32(v)), nil }
+func (v *rtIntUnmarshal) UnmarshalText(b []byte) error {
+	_, err := fmt.Sscan(string(b), (*int32)(v))
+	return err
+}
+func (v *rtIntBoth) UnmarshalText(b []byte) error {
+	_, err := fmt.Sscan(string(b), (*int32)(v))
+	return err
+}
 
 // named primitives (distinct reflect.Type that must follow its Kind honestly).
 type rtNamedInt int32
@@ -2290,7 +2368,8 @@ func rtCustomRecordType() CustomType {
 // a two-field layout; otherwise the second field has the leaf's type too.
 // customs are the CustomTypes the leaf needs, and nullNS reports that one of
 // them defines a null-namespace type, which two fields cannot share under a
-// namespace.
+// namespace. `both` is set for a leaf with text methods for one direction
+// only, and is a type of the leaf's kind with both directions.
 type rtLeaf struct {
 	typ      reflect.Type
 	label    string
@@ -2298,6 +2377,7 @@ type rtLeaf struct {
 	twin     reflect.Type
 	customs  []CustomType
 	nullNS   bool
+	both     reflect.Type
 }
 
 func rtLeaves() []rtLeaf {
@@ -2340,9 +2420,15 @@ func rtLeaves() []rtLeaf {
 		leaf(reflect.TypeFor[big.Rat](), false),
 		leaf(reflect.TypeFor[*big.Rat](), false),
 		// text-interface combos over three base kinds (the text axis).
-		leaf(reflect.TypeFor[rtStructNone](), true), // a record
-		leaf(reflect.TypeFor[rtStructMarshal](), false),
-		leaf(reflect.TypeFor[rtStructUnmarshal](), false),
+		leaf(reflect.TypeFor[rtStructNone](), true),   // a record
+		leaf(reflect.TypeFor[time.Location](), false), // no exported fields: a record with none
+		{typ: reflect.TypeFor[rtStructMarshal](), label: "avro.rtStructMarshal", both: reflect.TypeFor[rtStructBoth]()},
+		{typ: reflect.TypeFor[rtStructUnmarshal](), label: "avro.rtStructUnmarshal", both: reflect.TypeFor[rtStructBoth]()},
+		{typ: reflect.TypeFor[rtStructAppend](), label: "avro.rtStructAppend", both: reflect.TypeFor[rtStructBoth]()},
+		{typ: reflect.TypeFor[rtStructPtrMarshal](), label: "avro.rtStructPtrMarshal", both: reflect.TypeFor[rtStructBoth]()},
+		{typ: reflect.TypeFor[rtIntMarshal](), label: "avro.rtIntMarshal", both: reflect.TypeFor[rtIntBoth]()},
+		{typ: reflect.TypeFor[rtIntUnmarshal](), label: "avro.rtIntUnmarshal", both: reflect.TypeFor[rtIntBoth]()},
+		leaf(reflect.TypeFor[rtIntBoth](), false),
 		leaf(reflect.TypeFor[rtStructBoth](), false),
 		leaf(reflect.TypeFor[rtStrPlain](), true),
 		leaf(reflect.TypeFor[rtStrMarshal](), false),
@@ -2453,7 +2539,7 @@ func rtTags() []rtTag {
 
 type rtDivergence struct {
 	label  string
-	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-faithful" | "fullname" | "reparse" | "verdict"
+	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-faithful" | "fullname" | "reparse" | "verdict" | "alone" | "one-way"
 	detail string
 }
 
@@ -2501,6 +2587,154 @@ type rtCell struct {
 	opts     scopeOpt
 	customs  []CustomType
 	faithful bool
+	oneWay   reflect.Type // the leaf, if it has one text direction
+	both     reflect.Type // the leaf's rtLeaf.both
+}
+
+// rtSwapLeaf returns t with each `from` in it replaced by `to`. It does not
+// look inside a struct that has a name.
+func rtSwapLeaf(t, from, to reflect.Type) reflect.Type {
+	switch {
+	case t == from:
+		return to
+	case t.Kind() == reflect.Pointer:
+		return reflect.PointerTo(rtSwapLeaf(t.Elem(), from, to))
+	case t.Kind() == reflect.Slice:
+		return reflect.SliceOf(rtSwapLeaf(t.Elem(), from, to))
+	case t.Kind() == reflect.Array:
+		return reflect.ArrayOf(t.Len(), rtSwapLeaf(t.Elem(), from, to))
+	case t.Kind() == reflect.Map:
+		return reflect.MapOf(t.Key(), rtSwapLeaf(t.Elem(), from, to))
+	case t.Kind() == reflect.Struct && t.Name() == "":
+		fields := make([]reflect.StructField, t.NumField())
+		for i := range fields {
+			fields[i] = t.Field(i)
+			fields[i].Type = rtSwapLeaf(fields[i].Type, from, to)
+		}
+		return reflect.StructOf(fields)
+	}
+	return t
+}
+
+// rtWire is the encode and the decode of a schema in one wire format.
+type rtWire struct {
+	name   string
+	encode func(any, ...Opt) ([]byte, error)
+	decode func([]byte, any) error
+}
+
+func rtWires(s *Schema) []rtWire {
+	return []rtWire{
+		{"binary", s.Encode, func(b []byte, out any) error { _, err := s.Decode(b, out); return err }},
+		{"JSON", s.EncodeJSON, func(b []byte, out any) error { return s.DecodeJSON(b, out) }},
+	}
+}
+
+// rtOneWay checks the schema s that SchemaFor built for t, where the leaf in
+// t has one text direction. The leaf's direction must work on both wires, and
+// the other direction must be an error that names the interface the leaf
+// lacks. For a leaf that only decodes, we encode a copy of t with `both` in
+// place of the leaf, and decode those bytes.
+func rtOneWay(s *Schema, t, leaf, both reflect.Type) error {
+	ptr := reflect.PointerTo(leaf)
+	encodes := ptr.Implements(reflect.TypeFor[encoding.TextMarshaler]()) || ptr.Implements(reflect.TypeFor[encoding.TextAppender]())
+	src, want := t, "decoding needs the Go type to implement TextUnmarshaler"
+	if !encodes {
+		src, want = rtSwapLeaf(t, leaf, both), "encoding needs the Go type to implement TextMarshaler or TextAppender"
+	}
+	for _, wire := range rtWires(s) {
+		b, err := wire.encode(sampleValue(src).Interface())
+		if err != nil {
+			return fmt.Errorf("%s encode of %s: %w", wire.name, src, err)
+		}
+		out := reflect.New(t)
+		err = wire.decode(b, out.Interface())
+		if !encodes {
+			if err != nil {
+				return fmt.Errorf("%s decode into %s: %w", wire.name, t, err)
+			}
+			if v := sampleValue(t); !reflect.DeepEqual(out.Elem().Interface(), v.Interface()) {
+				return fmt.Errorf("%s: decoded %#v, want %#v", wire.name, out.Elem(), v)
+			}
+			_, err = wire.encode(sampleValue(t).Interface())
+		}
+		if err == nil || !strings.Contains(err.Error(), want) {
+			return fmt.Errorf("%s: the direction that %s lacks: got %v, want an error with %q", wire.name, leaf, err, want)
+		}
+	}
+	return nil
+}
+
+// rtTopLevel checks that SchemaFor of ft alone fails exactly when a record
+// with a field of type ft fails. If the field builds, SchemaFor of ft must
+// have the canonical form of a field's schema, where the field has the type
+// ft points to if ft is a pointer. The caller passes an o with no dotted name,
+// since a record gives a dotted name's namespace to the field's type. For ft
+// alone we pass only o's namespace, since WithName names a record: with
+// WithName, the schema must differ by a record's name at most. The schema must
+// encode and decode a value of ft on both wires, or pass rtOneWay if oneWay
+// is the leaf in ft. rtTopLevel reports whether the schema built.
+func rtTopLevel(label string, ft reflect.Type, o scopeOpt, customs []CustomType, faithful bool, oneWay, both reflect.Type) (built bool, div *rtDivergence) {
+	defer func() {
+		if r := recover(); r != nil {
+			built, div = false, &rtDivergence{label, "panic", fmt.Sprintf("alone: %v\n%s", r, debug.Stack())}
+		}
+	}()
+	base := ft
+	if base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+	opts := rtSchemaOpts(scopeOpt{ns: o.ns}, customs)
+	asField := func(t reflect.Type) (*Schema, error) {
+		return schemaForType(reflect.StructOf([]reflect.StructField{{Name: "F", Type: t, Tag: `avro:"f"`}}), rtSchemaOpts(o, customs)...)
+	}
+	alone, err := schemaFor(ft, opts...)
+	if _, ferr := asField(ft); (err == nil) != (ferr == nil) {
+		return err == nil, &rtDivergence{label, "alone", fmt.Sprintf("alone: %v\n as a field: %v", err, ferr)}
+	}
+	if err != nil {
+		return false, nil
+	}
+	rec, err := asField(base)
+	if err != nil {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("a field of %s: %v", base, err)}
+	}
+	field, err := rec.Root().Fields[0].Type.Schema(opts...)
+	if err != nil {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("the field's type has no schema: %v", err)}
+	}
+	if !bytes.Equal(alone.Canonical(), field.Canonical()) {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("alone: %s\n as a field: %s", alone.Canonical(), field.Canonical())}
+	}
+	// WithName names the record of a struct, and changes no other schema.
+	named, err := schemaFor(ft, append(slices.Clip(opts), WithName("Named"))...)
+	if err != nil {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("with WithName: %v", err)}
+	}
+	if root := named.Root(); !bytes.Equal(named.Canonical(), alone.Canonical()) && (alone.Root().Type != "record" || root.Type != "record" || root.Name != "Named") {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("WithName changed more than a record's name: %s\n without it: %s", named.Canonical(), alone.Canonical())}
+	}
+	if oneWay != nil {
+		if err := rtOneWay(alone, ft, oneWay, both); err != nil {
+			return true, &rtDivergence{label, "alone", fmt.Sprintf("%v\n schema=%s", err, alone)}
+		}
+		return true, nil
+	}
+	v := sampleValue(ft)
+	for _, wire := range rtWires(alone) {
+		b, err := wire.encode(v.Interface())
+		if err != nil {
+			return true, &rtDivergence{label, "alone", fmt.Sprintf("%s encode: %v\n schema=%s", wire.name, err, alone)}
+		}
+		out := reflect.New(ft)
+		if err := wire.decode(b, out.Interface()); err != nil {
+			return true, &rtDivergence{label, "alone", fmt.Sprintf("%s decode of its own encoding: %v\n schema=%s", wire.name, err, alone)}
+		}
+		if faithful && !reflect.DeepEqual(out.Elem().Interface(), v.Interface()) {
+			return true, &rtDivergence{label, "alone", fmt.Sprintf("%s: decoded %#v, want %#v\n schema=%s", wire.name, out.Elem(), v, alone)}
+		}
+	}
+	return true, nil
 }
 
 // rtRunCell applies the round-trip-or-clean-reject oracle to one cell. It never
@@ -2520,6 +2754,13 @@ func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
 
 	st := reflect.StructOf(c.fields)
 	s, err := schemaForType(st, rtSchemaOpts(c.opts, c.customs)...)
+	if c.oneWay != nil {
+		// A leaf with one text direction has the schema of one with both.
+		both, berr := schemaForType(rtSwapLeaf(st, c.oneWay, c.both), rtSchemaOpts(c.opts, c.customs)...)
+		if (err == nil) != (berr == nil) || err == nil && !bytes.Equal(s.Canonical(), both.Canonical()) {
+			return err == nil, &rtDivergence{label, "one-way", fmt.Sprintf("%s, %v\n with both directions: %s, %v", s, err, both, berr)}
+		}
+	}
 	if err != nil {
 		// (b) clean reject: a non-empty error and (via recover) no panic.
 		if strings.TrimSpace(err.Error()) == "" {
@@ -2532,6 +2773,16 @@ func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
 	}
 	if p, err := Parse(s.String()); err != nil || !bytes.Equal(p.Canonical(), s.Canonical()) {
 		return true, &rtDivergence{label, "reparse", fmt.Sprintf("err=%v\n schema=%s", err, s)}
+	}
+
+	// A leaf with one text direction is a string, except where the inline
+	// tag makes the leaf's fields the record's own, and where a tag makes an
+	// integer a logical type.
+	if c.oneWay != nil && !strings.Contains(string(c.fields[0].Tag), "inline") && bytes.Contains(s.Canonical(), []byte(`"string"`)) {
+		if err := rtOneWay(s, st, c.oneWay, c.both); err != nil {
+			return true, &rtDivergence{label, "one-way", fmt.Sprintf("%v\n schema=%s", err, s)}
+		}
+		return true, nil
 	}
 
 	// (a) build accepted -> Encode of a value of this exact type must accept.
@@ -2706,6 +2957,9 @@ func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
 		w.ns = namespaceOf(n.name)
 		for i := range t.NumField() {
 			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
 			tag := f.Tag.Get("avro")
 			name, _, _ := strings.Cut(tag, ",")
 			if name == "" {
@@ -2739,6 +2993,7 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 
 	var (
 		cells, builds, rejects, faithfulChecks int
+		tops, topRejects, oneWays              int
 		divs                                   []rtDivergence
 		byKind                                 = map[string]int{}
 	)
@@ -2759,6 +3014,10 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 				twin = sh.wrap(lf.twin)
 			}
 			faithful := lf.faithful && shapePreservesFaithful(sh)
+			var oneWay reflect.Type
+			if lf.both != nil {
+				oneWay = lf.typ
+			}
 			for _, tg := range tags {
 				for _, o := range rtOptsAxis() {
 					for _, layout := range rtLayouts {
@@ -2767,7 +3026,7 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 						}
 						cells++
 						label := fmt.Sprintf("leaf=%s shape=%s tag=%s opts=%s layout=%s", lf.label, sh.label, tg.label, o.label, layout)
-						built, div := rtRunCell(rtCell{label, rtFields(ft, twin, tg.tag, layout), o, lf.customs, faithful})
+						built, div := rtRunCell(rtCell{label, rtFields(ft, twin, tg.tag, layout), o, lf.customs, faithful, oneWay, lf.both})
 						// A second field builds as it builds alone, except that
 						// two fields cannot share a null-namespace type under
 						// WithNamespace.
@@ -2782,10 +3041,21 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 								div = &rtDivergence{label, "verdict", fmt.Sprintf("built=%v, but each field alone builds=%v", built, want)}
 							}
 						}
+						if div == nil && tg.label == "none" && layout == "one" && !strings.Contains(o.name, ".") {
+							var alone bool
+							if alone, div = rtTopLevel(label, ft, o, lf.customs, faithful, oneWay, lf.both); alone {
+								tops++
+							} else {
+								topRejects++
+							}
+						}
 						if built {
 							builds++
 							if faithful {
 								faithfulChecks++
+							}
+							if oneWay != nil {
+								oneWays++
 							}
 						} else {
 							rejects++
@@ -2827,21 +3097,18 @@ func TestGenerative_SchemaForRoundTripConsistency(t *testing.T) {
 	// Non-vacuity floor: both halves of the oracle must be substantially
 	// exercised. If a generation change collapses the build set or the reject
 	// set, the net silently stops testing one half. Fail loudly instead.
-	if builds < 400 || rejects < 400 || cells < 3000 {
-		t.Fatalf("generator under-covered (a generation regression hides one half of the oracle): cells=%d builds=%d rejects=%d faithfulChecks=%d",
-			cells, builds, rejects, faithfulChecks)
+	if builds < 400 || rejects < 400 || cells < 3000 || tops < 150 || topRejects < 20 || oneWays < 400 {
+		t.Fatalf("generator under-covered (a generation regression hides one half of the oracle): cells=%d builds=%d rejects=%d faithfulChecks=%d alone=%d aloneRejects=%d oneWay=%d",
+			cells, builds, rejects, faithfulChecks, tops, topRejects, oneWays)
 	}
-	t.Logf("round-trip net: %d cells | %d built+round-tripped (%d faithful-value-checked) | %d clean rejects | 0 divergences",
-		cells, builds, faithfulChecks, rejects)
+	t.Logf("round-trip net: %d cells | %d built+round-tripped (%d faithful-value-checked, %d with one text direction) | %d clean rejects | 0 divergences",
+		cells, builds, faithfulChecks, oneWays, rejects)
 }
 
-// rtRealEntryPointCells drives the real generic SchemaFor[T], not the
-// reflect.Type replica, on the compile-time-nameable leaves. The bulk net's
-// reliance on schemaForType is then bridged at the entry point under test. A
-// bug in SchemaFor[T]'s own wrapper (top-level pointer deref, name/opts
-// handling) that the replica does not share would be invisible to the StructOf
-// cross, but is caught here. Each case applies the same
-// round-trip-or-clean-reject oracle.
+// TestGenerative_SchemaForRoundTripRealEntryPoint drives the generic
+// SchemaFor[T] on the leaves that a compile-time type can name, where the
+// StructOf cross calls schemaFor with a reflect.Type. Each case applies the
+// same round-trip-or-clean-reject oracle.
 func TestGenerative_SchemaForRoundTripRealEntryPoint(t *testing.T) {
 	check := func(name string, build func() (*Schema, error), mk func() any, faithful bool) {
 		t.Run(name, func(t *testing.T) {
@@ -2941,17 +3208,36 @@ func TestGenerative_SchemaForRoundTripRealEntryPoint(t *testing.T) {
 	check("recursive-struct", func() (*Schema, error) { return SchemaFor[rtLinked]() },
 		func() any { return &rtLinked{Val: 1, Next: &rtLinked{Val: 2}} }, false)
 
-	type OneWayText struct {
-		V rtStructMarshal `avro:"v"`
-	}
-	check("one-way-text-rejects", func() (*Schema, error) { return SchemaFor[OneWayText]() },
-		func() any { return &OneWayText{} }, false)
-
 	type JSONNum struct {
 		V json.Number `avro:"v"`
 	}
 	check("json-number-rejects", func() (*Schema, error) { return SchemaFor[JSONNum]() },
 		func() any { return &JSONNum{} }, false)
+
+	// A type that refers to itself and has every named kind we infer builds
+	// under each option the generator sets, with two CustomTypes.
+	type Inner struct {
+		P int32  `avro:"p"`
+		Q string `avro:"q"`
+	}
+	type Anchor struct {
+		A int32             `avro:"a"`
+		B string            `avro:"b"`
+		C Inner             `avro:"c"`
+		D []int64           `avro:"d"`
+		E map[string]string `avro:"e"`
+		F *int32            `avro:"f"`
+		G *Anchor           `avro:"g"`
+		H [4]byte           `avro:"h"`
+		I Duration          `avro:"i"`
+		J rtCustomFixed     `avro:"j"`
+		K rtCustomRecord    `avro:"k"`
+	}
+	for _, o := range []scopeOpt{{"none", "", ""}, {"ns", "b", ""}, {"dotted", "", "a.RT"}, {"dotted+ns", "b", "a.RT"}} {
+		if _, err := SchemaFor[Anchor](append(o.opts(), rtCustomFixedType(), rtCustomRecordType())...); err != nil {
+			t.Errorf("anchor, %s: %v", o.label, err)
+		}
+	}
 }
 
 // ---- embed x leaf-inference composition ------------------------------------
@@ -2961,9 +3247,9 @@ func TestGenerative_SchemaForRoundTripRealEntryPoint(t *testing.T) {
 // embed shape over varying leaves is covered here with hand-declared carriers
 // driven through the real SchemaFor[T]. The composition under test: a
 // single-arm embed resolves the promoted field, then inferType runs on its
-// leaf type exactly as for a direct field. So the one-way-text refusal, the
-// pointer-chain cap, the json.Number reject, and decimal acceptance must all
-// compose through the embed. The diamond case pins that an equal-depth
+// leaf type exactly as for a direct field. So a leaf with one text direction,
+// the pointer-chain cap, the json.Number reject, and decimal acceptance must
+// all compose through the embed. The diamond case pins that an equal-depth
 // ambiguous collision still rejects independent of the leaf type.
 
 // Special-leaf carriers: value-embedded or reject-at-build, so unexported is
@@ -2971,7 +3257,7 @@ func TestGenerative_SchemaForRoundTripRealEntryPoint(t *testing.T) {
 // never reach decode. The leaf each carries is the one whose inference must
 // compose through the embed.
 type rtEmbOneWay struct {
-	V rtStructMarshal `avro:"v"` // non-string base, encode-only text -> refused
+	V rtStructMarshal `avro:"v"` // non-string base, encode-only text -> a string
 }
 type rtEmbDeepPtr struct {
 	V ******int32 `avro:"v"` // past the codec's pointer-unwrap cap -> refused
@@ -2985,7 +3271,6 @@ type rtEmbDecimal struct {
 
 type rtTopDecimal struct{ rtEmbDecimal }
 type rtTopOneWay struct{ rtEmbOneWay }
-type rtTopOneWayPtr struct{ *rtEmbOneWay } // rejects at build, so the embed pointer is never decoded
 type rtTopDeepPtr struct{ rtEmbDeepPtr }
 type rtTopJSONNum struct{ rtEmbJSONNum }
 
@@ -3011,10 +3296,9 @@ func TestGenerative_SchemaForEmbedLeafComposition(t *testing.T) {
 		faithful  bool // assert decode==value (off for decimal: *big.Rat repr)
 	}{
 		// Leaf inference composes through a single-arm embed exactly as for a
-		// direct field: the refusals/cap/reject fire, decimal builds.
+		// direct field: the pointer-chain cap and the json.Number reject fire,
+		// and decimal builds.
 		{"decimal", func() (*Schema, error) { return SchemaFor[rtTopDecimal]() }, &rtTopDecimal{rtEmbDecimal{V: big.NewRat(3, 1)}}, true, false},
-		{"one-way-text-refused", func() (*Schema, error) { return SchemaFor[rtTopOneWay]() }, nil, false, false},
-		{"one-way-text-ptr-embed-refused", func() (*Schema, error) { return SchemaFor[rtTopOneWayPtr]() }, nil, false, false},
 		{"deep-pointer-refused", func() (*Schema, error) { return SchemaFor[rtTopDeepPtr]() }, nil, false, false},
 		{"json-number-refused", func() (*Schema, error) { return SchemaFor[rtTopJSONNum]() }, nil, false, false},
 		// Controls (reused carriers): a clean embed builds and round-trips
@@ -3056,6 +3340,15 @@ func TestGenerative_SchemaForEmbedLeafComposition(t *testing.T) {
 			}
 		})
 	}
+	t.Run("one-way-text", func(t *testing.T) {
+		s, err := SchemaFor[rtTopOneWay]()
+		if err == nil {
+			err = rtOneWay(s, reflect.TypeFor[rtTopOneWay](), reflect.TypeFor[rtStructMarshal](), nil)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // rtUnexpEmbed is value-decodable, but behind a pointer it names the one embed
@@ -3105,36 +3398,25 @@ func TestRegression_SchemaForUnexportedEmbedPointerDecodeConstraint(t *testing.T
 // ---- neutering record (non-vacuity proof) ----------------------------------
 //
 // The round-trip oracle is proven to fail when each historical SchemaFor fix is
-// reverted in inferType. Counts are measured over the 7326-cell leaf x shape x
-// tag cross by switching the divergence report from t.Fatal to a count. With
-// every fix intact, divergences == 0.
+// reverted in inferType. Counts are of the 35343-cell cross, from the
+// divergence report. With every fix intact, divergences == 0.
 //
-//	NEUTER-1  One-way-text refusal: replace the inferType text block's enc/dec
-//	          switch with an unconditional `return "string", nil` (revert
-//	          962f7b6). 48 cells red (24 encode-rejects + 24 typed-decode): the
-//	          encode-only and decode-only non-string-base leaves infer "string"
-//	          and build, then the missing direction fails, across all 8
-//	          leaf-materializing shapes x the 3 string-building tags. The string-
-//	          and []byte-base one-directional leaves stay green (their kind
-//	          covers the missing direction) and the inline tag flattens the
-//	          struct, so the refusal is scoped to exactly the
-//	          non-round-trippable types.
-//
-//	NEUTER-2  json.Number reject: make `case jsonNumberType:` return
-//	          `"string", nil`. 68 cells red, all encode-rejects, all on the
+//	NEUTER-1  json.Number reject: make `case jsonNumberType:` return
+//	          `"string", nil`. 288 cells red, all encode-rejects, all on the
 //	          json.Number leaf: it infers its Kind and builds for every
 //	          non-malformed tag (the case returns before the logical/text
 //	          checks), but the codec rejects json.Number against a string schema.
 //
-//	NEUTER-3  Pointer-chain cap: remove the `ptrChain >= maxIndirectDepth`
-//	          refusal. 179 cells red, all encode-rejects, all on ptrPastCap (6
-//	          levels): every leaf that builds now produces a ["null",T] and
-//	          Encode of the non-nil sample fails with errIndirectDeep. ptr2 /
-//	          ptrAtCap stay green, so the boundary is exactly the codec's unwrap
-//	          depth. The depth>=maxDepth ceiling still prevents a stack overflow,
-//	          so the measurement is a clean count, not a crash.
+//	NEUTER-2  Pointer-chain cap: remove the `ptrChain >= maxIndirectDepth`
+//	          refusal. 1719 cells red, all on a chain of six pointers
+//	          (ptrPastCap, and ptrAtCap of the *big.Rat leaf): every leaf
+//	          that builds now produces a ["null",T] and Encode of the non-nil
+//	          sample fails with errIndirectDeep. ptr2 and the other ptrAtCap
+//	          cells stay green, so the boundary is exactly the codec's unwrap
+//	          depth. The depth>=maxDepth ceiling still prevents a stack
+//	          overflow, so the measurement is a clean count, not a crash.
 //
-// The three counts are unchanged whether or not the JSON wire is exercised.
+// The two counts are unchanged whether or not the JSON wire is exercised.
 // Each manifests on the binary path, which rtRunCell checks first and which
 // short-circuits the cell. The JSON checks add coverage only for a
 // hypothetical binary-passes/JSON-fails bug, of which the net currently finds
@@ -5621,12 +5903,18 @@ type GDeep struct{ GMid }    // N two levels deeper
 type GBase struct{ N int32 } // diamond base
 type GL struct{ GBase }      // diamond arm L
 type GR struct{ GBase }      // diamond arm R
+type GHid struct{ n int32 }  // no exported field: nothing to encode
+type GNone struct{}          // no field
+type GSkip struct {
+	Skip int32 `avro:"-"`
+} // an exported field with the skip tag
 
 func structuralCarriers() []reflect.Type {
 	return []reflect.Type{
 		reflect.TypeFor[GA](), reflect.TypeFor[GB](), reflect.TypeFor[GTag](),
 		reflect.TypeFor[GMid](), reflect.TypeFor[GDeep](),
 		reflect.TypeFor[GBase](), reflect.TypeFor[GL](), reflect.TypeFor[GR](),
+		reflect.TypeFor[GHid](), reflect.TypeFor[GNone](), reflect.TypeFor[GSkip](),
 	}
 }
 
@@ -5643,60 +5931,20 @@ func anonEmbed(ct reflect.Type) reflect.StructField {
 	return reflect.StructField{Name: embedName(ct), Type: ct, Anonymous: true}
 }
 
-// ---- schemaForType: a faithful, reflect.Type-driven replica of SchemaFor ---
-//
-// SchemaFor is generic (SchemaFor[T]), and the generator produces reflect.Type
-// at run time, which a generic call cannot take. This mirrors SchemaFor's body
-// exactly. The only addition is a synthetic name for the unnamed StructOf top
-// type, which the real WithName supplies. TestGenerative_SchemaForReplicaParity
-// pins it byte-identical to the real SchemaFor on named anchor types, so it
-// cannot silently drift from the entry point under test.
+// schemaForType is SchemaFor for a type that the generator makes at run time,
+// which a generic call cannot take. A StructOf type has no name, so we name it
+// where the options do not.
 func schemaForType(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
-	var o schemaOpts
-	var customTypes []CustomType
-	for _, opt := range opts {
-		switch v := opt.(type) {
-		case withNamespace:
-			o.namespace = string(v)
-		case withName:
-			o.name = string(v)
-		case parseOptLax:
-			o.lax = true
-		case CustomType:
-			customTypes = append(customTypes, v)
+	named := slices.ContainsFunc(opts, func(o SchemaOpt) bool { _, ok := o.(withName); return ok })
+	if base := t; !named {
+		if base.Kind() == reflect.Pointer {
+			base = base.Elem()
+		}
+		if base.Kind() == reflect.Struct && base.Name() == "" {
+			opts = append(slices.Clone(opts), WithName("GenRec"))
 		}
 	}
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	if t.Kind() != reflect.Struct {
-		return nil, fmt.Errorf("avro: SchemaFor requires a struct type, got %s", t)
-	}
-	name := o.name
-	if name == "" {
-		name = t.Name()
-		if isGenericName(name) && !o.lax {
-			return nil, fmt.Errorf("avro: SchemaFor: the generic type %s has no valid Avro name; name the record with WithName", t)
-		}
-	}
-	if name == "" {
-		name = "GenRec"
-	}
-	seen := make(map[reflect.Type]seenForm)
-	o.standIns = newStandIns()
-	s, err := inferRecord(t, name, o, seen, customTypes, make(appliedTypeAliases), nil)
-	if err != nil {
-		return nil, err
-	}
-	s, err = dedupNamedTypes(s, o.standIns)
-	if err != nil {
-		return nil, err
-	}
-	b, err := json.Marshal(s)
-	if err != nil {
-		return nil, fmt.Errorf("avro: marshaling inferred schema: %w", err)
-	}
-	return Parse(string(b), opts...)
+	return schemaFor(t, opts...)
 }
 
 // ---- the independent oracle ------------------------------------------------
@@ -5941,7 +6189,7 @@ func genStructuralShapes() []genShape {
 							}
 							names := make([]string, 0, len(arr))
 							for _, c := range arr {
-								names = append(names, c.Name()[:1])
+								names = append(names, c.Name()[1:])
 							}
 							label := fmt.Sprintf("carriers=%v inline=%v ptr=%v %s/%s keep=%v",
 								names, inl, ptr, d.label, pos, keep)
@@ -6009,6 +6257,7 @@ func TestGenerative_EmbedShapeWalkerAgreement(t *testing.T) {
 	t.Parallel()
 	shapes := genStructuralShapes()
 	var checkedWinners, checkedAmbig, roundTripped, fieldByNameChecks int
+	var empties int
 	var nilEmbedRoundTrips int
 
 	for _, sh := range shapes {
@@ -6119,6 +6368,11 @@ func TestGenerative_EmbedShapeWalkerAgreement(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: schemaForType rejected an unambiguous shape: %v", sh.label, err)
 			}
+			// A shape with nothing to encode, such as one with no exported
+			// field, is a record with no fields.
+			if len(or.names) == 0 {
+				empties++
+			}
 			gotNames := map[string]bool{}
 			for _, f := range s.Root().Fields {
 				gotNames[f.Name] = true
@@ -6161,9 +6415,9 @@ func TestGenerative_EmbedShapeWalkerAgreement(t *testing.T) {
 		}
 	}
 
-	if checkedWinners < 100 || checkedAmbig < 50 || roundTripped < 100 {
-		t.Fatalf("generator under-covered: winners=%d ambig=%d roundtrips=%d shapes=%d — generation regressed",
-			checkedWinners, checkedAmbig, roundTripped, len(shapes))
+	if checkedWinners < 100 || checkedAmbig < 50 || roundTripped < 100 || empties < 50 {
+		t.Fatalf("generator under-covered: winners=%d ambig=%d roundtrips=%d empties=%d shapes=%d: generation regressed",
+			checkedWinners, checkedAmbig, roundTripped, empties, len(shapes))
 	}
 	// The occupancy arm is only meaningful if pointer-embed shapes actually reach
 	// it. allocPointers made every generated pointer embed non-nil for this net's
@@ -6698,58 +6952,6 @@ func sortedKeys(m map[string][]int) []string {
 	}
 	sort.Strings(k)
 	return k
-}
-
-// TestGenerative_SchemaForReplicaParity pins schemaForType byte-identical to the
-// real generic SchemaFor on named anchors under each option the generator
-// sets, so the generator's schema builder cannot drift from the entry point
-// under test. The anchor references itself and holds every named kind we
-// infer, so it must build; a generic top type must fail the same way.
-func TestGenerative_SchemaForReplicaParity(t *testing.T) {
-	type Inner struct {
-		P int32  `avro:"p"`
-		Q string `avro:"q"`
-	}
-	type Anchor struct {
-		A int32             `avro:"a"`
-		B string            `avro:"b"`
-		C Inner             `avro:"c"`
-		D []int64           `avro:"d"`
-		E map[string]string `avro:"e"`
-		F *int32            `avro:"f"`
-		G *Anchor           `avro:"g"`
-		H [4]byte           `avro:"h"`
-		I Duration          `avro:"i"`
-		J rtCustomFixed     `avro:"j"`
-		K rtCustomRecord    `avro:"k"`
-	}
-	for _, o := range []scopeOpt{
-		{"none", "", ""},
-		{"ns", "b", ""},
-		{"dotted", "", "a.RT"},
-		{"dotted+ns", "b", "a.RT"},
-	} {
-		opts := append(o.opts(), rtCustomFixedType(), rtCustomRecordType())
-		for _, c := range []struct {
-			name string
-			real func(...SchemaOpt) (*Schema, error)
-			typ  reflect.Type
-		}{
-			{"anchor", SchemaFor[Anchor], reflect.TypeFor[Anchor]()},
-			{"generic", SchemaFor[rtBox[int32]], reflect.TypeFor[rtBox[int32]]()},
-		} {
-			real, rerr := c.real(opts...)
-			rep, perr := schemaForType(c.typ, opts...)
-			switch {
-			case c.name == "anchor" && rerr != nil:
-				t.Errorf("%s/%s: real SchemaFor: %v", c.name, o.label, rerr)
-			case fmt.Sprint(rerr) != fmt.Sprint(perr):
-				t.Errorf("%s/%s: replica error drift:\n real=%v\n repl=%v", c.name, o.label, rerr, perr)
-			case rerr == nil && real.String() != rep.String():
-				t.Errorf("%s/%s: replica drift:\n real=%s\n repl=%s", c.name, o.label, real, rep)
-			}
-		}
-	}
 }
 
 // ---- neutering record (non-vacuity proof) ----------------------------------

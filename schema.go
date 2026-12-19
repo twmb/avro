@@ -1327,6 +1327,12 @@ func resolveScope(name, nsAttr string, hasNSAttr bool, enclosing string) (fullna
 // in-scope one whenever the two share a short name. Every resolver derives
 // its key order here.
 func scopedRefKeys(dst *[2]string, ref, ns string) []string {
+	// An object with no "type" has the empty name for a reference. The empty
+	// name refers to nothing, even where WithLaxNames lets a type have that
+	// name.
+	if ref == "" {
+		return dst[:0]
+	}
 	if strings.Contains(ref, ".") {
 		if short, ok := leadingDotName(ref); ok && short != "" {
 			// ".x" is the null-namespace escape: an exact lookup of the
@@ -1726,7 +1732,7 @@ func intoAny(v reflect.Value) bool {
 		case reflect.Pointer:
 			if v.IsNil() {
 				t := v.Type().Elem()
-				for t.Kind() == reflect.Pointer {
+				for i := 0; i < maxIndirectDepth && t.Kind() == reflect.Pointer; i++ {
 					t = t.Elem()
 				}
 				return t.Kind() == reflect.Interface && t.NumMethod() == 0
@@ -2440,7 +2446,7 @@ func customGoTypes(n *schemaNode, w *customWiring) (types []reflect.Type) {
 	}
 	for _, ts := range [...][]reflect.Type{w.goTypes, w.encodeTypes} {
 		for _, t := range ts {
-			for t.Kind() == reflect.Pointer {
+			for i := 0; i < maxIndirectDepth && t.Kind() == reflect.Pointer; i++ {
 				t = t.Elem()
 			}
 			if t.PkgPath() != "" && !slices.Contains(types, t) {

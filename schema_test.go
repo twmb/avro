@@ -4916,7 +4916,9 @@ func TestInvariant_FieldPresenceOnlyDocSurvivesTheRebuild(t *testing.T) {
 // exemptions are the reserved usage-site attributes a splice is already
 // adjudicated to drop, plus the custom properties it merges. Deriving the
 // predicate without exactly these would turn an adjudicated silent drop into a
-// hard "unknown complex type" error on the extraction feature.
+// hard "unknown complex type" error on the extraction feature. Name, Symbols,
+// and Fields have no row: each is exempt only when it is empty, and blocks
+// with a value.
 var nameRefSpliceFieldRules = map[string]schemaNodeFieldRule{
 	"Doc":         {exempt: "a definition cannot carry a second doc for one of its usage sites, so the splice drops it"},
 	"Aliases":     {exempt: "usage-site aliases have no place on the spliced definition"},

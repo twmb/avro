@@ -93,6 +93,35 @@ func semErrW(v reflect.Value, avroType string, err error) error {
 	return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
 }
 
+// semErrText is semErr for a string or an enum that we cannot encode from v,
+// or cannot decode into v if decode is true. If v's type has a text method
+// for the other direction only, the error names the interface that the type
+// lacks.
+func semErrText(v reflect.Value, avroType string, decode bool) error {
+	switch enc, dec := implementsTextMarshaler(v.Type()), implementsTextUnmarshaler(v.Type()); {
+	case decode && enc && !dec:
+		return semErrW(v, avroType, errNoTextUnmarshaler)
+	case !decode && dec && !enc:
+		return semErrW(v, avroType, errNoTextMarshaler)
+	}
+	return semErr(v, avroType)
+}
+
+var (
+	errNoTextUnmarshaler = errors.New("decoding needs the Go type to implement TextUnmarshaler")
+	errNoTextMarshaler   = errors.New("encoding needs the Go type to implement TextMarshaler or TextAppender")
+)
+
+// branchErr returns the error a union keeps when a branch fails with err and
+// prev is the error kept so far: prev if prev names a text interface that the
+// Go type lacks, and err otherwise.
+func branchErr(prev, err error) error {
+	if errors.Is(prev, errNoTextUnmarshaler) || errors.Is(prev, errNoTextMarshaler) {
+		return prev
+	}
+	return err
+}
+
 // recordFieldError builds the dotted path for nested records. For an inner
 // SemanticError we prepend the field name to the path and keep the inner
 // error's type information, so the chain does not fill with misleading

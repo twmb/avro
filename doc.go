@@ -1,10 +1,10 @@
 // Package avro encodes and decodes [Avro specification] data.
 //
 // Parse an Avro JSON schema with [Parse] (or [MustParse] for package-level
-// vars), then call [Schema.Encode] / [Schema.Decode] for binary encoding,
-// or [Schema.EncodeJSON] / [Schema.DecodeJSON] for JSON encoding.
-// Use [SchemaFor] to infer a schema from a Go struct type, or
-// [Schema.Root] to inspect a parsed schema's structure.
+// vars), then call [Schema.Encode] / [Schema.Decode] for binary encoding, or
+// [Schema.EncodeJSON] / [Schema.DecodeJSON] for JSON encoding. Use
+// [SchemaFor] to infer a schema from a Go type, or [Schema.Root] to inspect a
+// parsed schema's structure.
 //
 // # Basic usage
 //

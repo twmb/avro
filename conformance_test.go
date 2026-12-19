@@ -15687,15 +15687,6 @@ func TestMatrix_SchemaForMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("non-struct top-level rejected", func(t *testing.T) {
-		// SchemaFor requires a struct type at the top level: primitives
-		// and bare slices/maps are not supported.
-		_, err := avro.SchemaFor[int64]()
-		if err == nil {
-			t.Errorf("expected error for top-level int64")
-		}
-	})
-
 	t.Run("struct with slice field", func(t *testing.T) {
 		type sfSlice struct {
 			L []int32 `avro:"l"`

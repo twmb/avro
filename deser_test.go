@@ -3098,6 +3098,16 @@ func TestSemanticErrorFormat(t *testing.T) {
 			"avro: cannot use int with Avro type string: short buffer for string: need 10, have 3",
 		},
 		{
+			"both text methods and a decode",
+			semErrText(reflect.ValueOf(rtStructBoth{}), "string", true).(*SemanticError),
+			"avro: cannot use avro.rtStructBoth with Avro type string",
+		},
+		{
+			"both text methods and an encode",
+			semErrText(reflect.ValueOf(rtStructBoth{}), "string", false).(*SemanticError),
+			"avro: cannot use avro.rtStructBoth with Avro type string",
+		},
+		{
 			"bare",
 			&SemanticError{},
 			"avro: semantic error",
@@ -3110,7 +3120,94 @@ func TestSemanticErrorFormat(t *testing.T) {
 			}
 		})
 	}
+
+	// Where the Go type has a text method for one direction only, the error
+	// for the other direction names the interface that the type lacks: for a
+	// string or an enum alone, and in a union at each place among the other
+	// branches.
+	const (
+		needsDec = ": decoding needs the Go type to implement TextUnmarshaler"
+		needsEnc = ": encoding needs the Go type to implement TextMarshaler or TextAppender"
+	)
+	for _, leaf := range []string{`"string"`, `{"type":"enum","name":"E","symbols":["x"]}`} {
+		leafSchema := MustParse(leaf)
+		leafBin, _ := leafSchema.Encode("x")
+		cannot := func(goType string) string {
+			return "cannot use avro." + goType + " with Avro type " + leafSchema.Root().Type
+		}
+		for _, union := range []struct {
+			schema string
+			idx    int    // the leaf's branch, or -1 for no union
+			last   string // the last branch, whose error a union reports for a type with no text method
+		}{
+			{"%s", -1, leafSchema.Root().Type},
+			{`[%s,"long"]`, 0, "long"},
+			{`["long",%s]`, 1, leafSchema.Root().Type},
+			{`["null",%s,"long"]`, 1, "long"},
+			{`[%s,"bytes"]`, 0, "bytes"},
+		} {
+			s := MustParse(fmt.Sprintf(union.schema, leaf))
+			bin := leafBin
+			if union.idx >= 0 {
+				bin = append([]byte{byte(2 * union.idx)}, leafBin...)
+			}
+			var hasMap any = semMapUnmarshal{}
+			for _, c := range []struct {
+				name string
+				err  func() error
+				want string
+			}{
+				{"Encode", func() error { _, err := s.Encode(rtStructUnmarshal{}); return err }, cannot("rtStructUnmarshal") + needsEnc},
+				{"EncodeJSON", func() error { _, err := s.EncodeJSON(rtStructUnmarshal{}); return err }, cannot("rtStructUnmarshal") + needsEnc},
+				{"Decode", func() error { _, err := s.Decode(bin, new(rtStructMarshal)); return err }, cannot("rtStructMarshal") + needsDec},
+				{"DecodeJSON", func() error { return s.DecodeJSON([]byte(`"x"`), new(rtStructMarshal)) }, cannot("rtStructMarshal") + needsDec},
+				{"Encode with no text method", func() error { _, err := s.Encode(rtStructNone{}); return err }, "cannot use avro.rtStructNone with Avro type " + union.last},
+				{"Decode with no text method", func() error { _, err := s.Decode(bin, new(rtStructNone)); return err }, cannot("rtStructNone")},
+				{"Decode into an any that has a map", func() error { _, err := s.Decode(bin, &hasMap); return err }, cannot("semMapUnmarshal")},
+			} {
+				err := c.err()
+				if err == nil || union.idx < 0 && err.Error() != "avro: "+c.want || !strings.HasSuffix(err.Error(), c.want) {
+					t.Errorf("%s, %s: got %v, want %q", s, c.name, err, c.want)
+				}
+			}
+		}
+	}
+
+	// Encode and EncodeJSON keep the error of the same branch, the first in
+	// the union, where CustomTypes make later branches the ones to try first.
+	noop := func(v any, _ *SchemaNode) (any, error) { return v, nil }
+	pref := MustParse(`[{"type":"enum","name":"E","symbols":["x"]},"string","long"]`,
+		CustomType{GoType: reflect.TypeFor[rtStructUnmarshal](), AvroType: "string", Decode: noop},
+		CustomType{GoType: reflect.TypeFor[rtStructUnmarshal](), AvroType: "long", Decode: noop})
+	for name, encode := range map[string]func(any, ...Opt) ([]byte, error){"Encode": pref.Encode, "EncodeJSON": pref.EncodeJSON} {
+		if _, err := encode(rtStructUnmarshal{}); err == nil || !strings.HasSuffix(err.Error(), "with Avro type enum"+needsEnc) {
+			t.Errorf("%s with CustomTypes on two later branches: got %v, want the enum branch's %q", name, err, needsEnc)
+		}
+	}
+
+	// A union of records keeps the error too, where field s of record A has
+	// a value with UnmarshalText only: with the union at the top, and deep
+	// enough that the encoder checks a map's keys before it encodes a branch.
+	const twoRecords = `[{"type":"record","name":"A","fields":[{"name":"s","type":"string"}]},{"type":"record","name":"B","fields":[{"name":"k","type":"long"}]}]`
+	for _, depth := range []int{0, misfitDepth} {
+		schema, v := twoRecords, any(map[string]any{"s": rtStructUnmarshal{}})
+		for i := range depth {
+			schema = fmt.Sprintf(`{"type":"record","name":"N%d","fields":[{"name":"f","type":%s}]}`, i, schema)
+			v = map[string]any{"f": v}
+		}
+		s := MustParse(schema)
+		for name, encode := range map[string]func(any, ...Opt) ([]byte, error){"Encode": s.Encode, "EncodeJSON": s.EncodeJSON} {
+			if _, err := encode(v); err == nil || !strings.HasSuffix(err.Error(), needsEnc) {
+				t.Errorf("a union of records under %d records, %s: got %v, want %q", depth, name, err, needsEnc)
+			}
+		}
+	}
 }
+
+// semMapUnmarshal is a map with a text method for decoding only.
+type semMapUnmarshal map[string]int
+
+func (*semMapUnmarshal) UnmarshalText([]byte) error { return nil }
 
 func TestSemanticErrorUnwrap(t *testing.T) {
 	inner := fmt.Errorf("inner")

@@ -149,18 +149,21 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 			if err == nil || errors.Is(err, errTooDeep) {
 				return result, err
 			}
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 		}
 	}
 	if only {
 		return nil, unionNoMatch(v, "no matching branch", lastErr)
 	}
 
-	// Try every branch, keeping the last concrete error so you see why the
-	// closest match failed instead of a bare "no matching branch".
+	// Try every branch, keeping an error as branchErr does, so you see why a
+	// branch refused v instead of a bare "no matching branch". The loop tries
+	// the preferred branches again, so we keep only its errors, as
+	// appendAvroJSONUnion does.
+	lastErr = nil
 	for i, fn := range s.fns {
 		if err := s.tags.misfit(i, v, depth); err != nil {
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 			continue
 		}
 		attempt := appendVarint(base, int32(i))
@@ -172,13 +175,13 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		if errors.Is(err, errTooDeep) {
 			return nil, err
 		}
-		lastErr = err
+		lastErr = branchErr(lastErr, err)
 	}
 	return nil, unionNoMatch(v, "no matching branch", lastErr)
 }
 
 // unionNoMatch is the error, text, for v in a union that no branch takes, where
-// lastErr is the last branch's own or nil.
+// lastErr is the error that branchErr kept from the branches, or nil.
 func unionNoMatch(v reflect.Value, text string, lastErr error) error {
 	e := &SemanticError{AvroType: "union"}
 	if v.IsValid() {
@@ -982,7 +985,7 @@ func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 		b := v.Bytes()
 		return doSerString(dst, unsafe.String(unsafe.SliceData(b), len(b))), nil
 	}
-	return nil, semErr(v, "string")
+	return nil, semErrText(v, "string", false)
 }
 
 // avroStringValue resolves v to its Avro-string text as a Go string, with
@@ -1008,7 +1011,7 @@ func avroStringValue(v reflect.Value) (string, error) {
 	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
 		return string(v.Bytes()), nil
 	}
-	return "", semErr(v, "string")
+	return "", semErrText(v, "string", false)
 }
 
 ////////////////////
@@ -1456,7 +1459,7 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 		}
 		return appendVarint(dst, int32(n)), nil
 	}
-	return nil, semErr(v, "enum")
+	return nil, semErrText(v, "enum", false)
 }
 
 type serArray struct {
