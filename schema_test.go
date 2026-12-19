@@ -1100,8 +1100,9 @@ func TestMatrix_NamedTypeNotPrimitiveName(t *testing.T) {
 	if _, err := Parse(`{"type":"enum","name":"int","namespace":"a","symbols":["A"]}`); err != nil {
 		t.Errorf("namespaced a.int enum should be accepted: %v", err)
 	}
-	// A reference to a.null is no null branch, so a union that opens with one
-	// gives its field no implicit null default, where ["null","int"] does.
+	// A reference to a.null is no null branch, so a union whose first branch is
+	// a.null gives its field no implicit null default, where ["null","int"]
+	// does.
 	for _, c := range []struct {
 		first       string
 		wantDefault bool
@@ -1628,6 +1629,23 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	rows = append(rows, row{"props-namespace-not-a-string-repeated", []SchemaField{
 		{Name: "a", Type: plainN}, {Name: "b", Type: propsN(5)},
 	}, true})
+	// The null-namespace x and a.x share a short name. One copy of W names x
+	// as ".x" and the other as "x", which both bind x.
+	rows = append(rows, row{"null-namespace-reference-with-and-without-a-dot", []SchemaField{
+		{Name: "d", Type: SchemaNode{Type: "fixed", Name: "x", Size: 1}},
+		{Name: "e", Type: SchemaNode{Type: "fixed", Name: "x", Namespace: "a", Size: 2}},
+		{Name: "w1", Type: SchemaNode{Type: "record", Name: "W", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: ".x"}}}}},
+		{Name: "w2", Type: SchemaNode{Type: "record", Name: "W", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: "x"}}}}},
+	}, false})
+	// N, defined with a uuid lifted onto it, is reached again through the
+	// items of the second copy of W.
+	lifted := []SchemaField{
+		{Name: "f", Type: SchemaNode{Type: "fixed", Name: "N", Size: 16}, Props: map[string]any{"logicalType": "uuid"}},
+		{Name: "w1", Type: SchemaNode{Type: "record", Name: "W", Fields: []SchemaField{{Name: "arr", Type: SchemaNode{Type: "array", Items: &SchemaNode{Type: "N"}}}}}},
+		{Name: "w2", Type: SchemaNode{Type: "record", Name: "W", Fields: []SchemaField{{Name: "arr", Type: SchemaNode{Type: "array"}}}}},
+	}
+	lifted[2].Type.Fields[0].Type.Items = &lifted[0].Type
+	rows = append(rows, row{"lifted-definition-reached-through-items", lifted, false})
 	// Where only the second copy defines D, we write D at the first
 	// reference to it, and a decimal beside that reference lifts nothing.
 	// Two later copies that define D differently conflict.
@@ -1728,6 +1746,15 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	unwritable2.Props = map[string]any{"logicalType": unwritable.Props["logicalType"]}
 	rows = append(rows, row{"props-logicalType-json-cannot-write-in-two-copies", []SchemaField{
 		{Name: "a", Type: unwritable}, {Name: "b", Type: unwritable2},
+	}, false})
+	// Two copies of a record whose field has a logicalType beside a union
+	// with no branch but null, which no lift reaches.
+	nullOnly := func() SchemaNode {
+		return SchemaNode{Type: "record", Name: "N", Fields: []SchemaField{{Name: "u",
+			Type: SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}}}, Props: map[string]any{"logicalType": "date"}}}}
+	}
+	rows = append(rows, row{"lift-beside-a-null-only-union-in-two-copies", []SchemaField{
+		{Name: "a", Type: nullOnly()}, {Name: "b", Type: nullOnly()},
 	}, false})
 	// A0 holds b.A1, which holds a value copy of A0, and a decimal beside A0
 	// lifts nothing onto a record. Beside the tree's expanded copy, the copy
@@ -1927,6 +1954,13 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	}, false}, row{"reference-to-a-retyped-definition-vs-long", []SchemaField{
 		{Name: "a", Type: x(retyped.Fields[1].Type)}, {Name: "b", Type: x(SchemaNode{Type: "long"})},
 	}, true})
+	// A definition in a Root tree replaced by an int, which has no name: a
+	// reference to it binds by its written name, here to another F.
+	nameless := MustParse(`{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"fixed","name":"F","size":2}},{"name":"r","type":"F"}]}`).Root()
+	nameless.Fields[0].Type = SchemaNode{Type: "int"}
+	rows = append(rows, row{"reference-to-a-definition-replaced-by-an-int", []SchemaField{
+		{Name: "d", Type: SchemaNode{Type: "fixed", Name: "F", Size: 4}}, {Name: "a", Type: nameless.Fields[1].Type},
+	}, false})
 
 	// SchemaFor renders a CustomType's Schema with the same check, and checks
 	// the Schemas of several CustomTypes against each other alike, so a row
@@ -1953,20 +1987,24 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 		}
 		return b.String()
 	}
+	// The record's name puts it in the null namespace, and then in one that
+	// the copies with no namespace of their own move to.
 	for _, r := range splits {
-		copies := SchemaNode{Type: "record", Name: "C", Fields: r.fields[1:]}
-		_, err := schemaForScopeCell(t, []reflect.StructField{
-			{Name: "D", Type: reflect.TypeFor[[0]rowValue](), Tag: `avro:"d"`},
-			{Name: "C", Type: reflect.TypeFor[[1]rowValue](), Tag: `avro:"c"`},
-		}, "", []CustomType{
-			{GoType: reflect.TypeFor[[0]rowValue](), Schema: &r.fields[0].Type},
-			{GoType: reflect.TypeFor[[1]rowValue](), Schema: &copies},
-		}, WithName("r"))
-		switch {
-		case r.conflict && (err == nil || !strings.Contains(err.Error(), "conflicting definitions for named type")):
-			t.Errorf("%s: SchemaFor with the copies in one CustomType: want a conflict, got %v", r.name, err)
-		case !r.conflict && err != nil:
-			t.Errorf("%s: SchemaFor with the copies in one CustomType: %v", r.name, err)
+		for _, name := range []string{"r", "ns.r"} {
+			copies := SchemaNode{Type: "record", Name: "C", Fields: r.fields[1:]}
+			_, err := schemaForScopeCell(t, []reflect.StructField{
+				{Name: "D", Type: reflect.TypeFor[[0]rowValue](), Tag: `avro:"d"`},
+				{Name: "C", Type: reflect.TypeFor[[1]rowValue](), Tag: `avro:"c"`},
+			}, "", []CustomType{
+				{GoType: reflect.TypeFor[[0]rowValue](), Schema: &r.fields[0].Type},
+				{GoType: reflect.TypeFor[[1]rowValue](), Schema: &copies},
+			}, WithName(name))
+			switch {
+			case r.conflict && (err == nil || !strings.Contains(err.Error(), "conflicting definitions for named type")):
+				t.Errorf("%s, record %s: SchemaFor with the copies in one CustomType: want a conflict, got %v", r.name, name, err)
+			case !r.conflict && err != nil:
+				t.Errorf("%s, record %s: SchemaFor with the copies in one CustomType: %v", r.name, name, err)
+			}
 		}
 	}
 	for _, r := range rows {
@@ -2168,6 +2206,25 @@ func TestMatrix_SchemaNodeSchemaDeepValueBounded(t *testing.T) {
 		}
 		if _, err := s.Root().Schema(); err != nil {
 			t.Fatalf("Root().Schema() of the schema that Schema wrote: %v", err)
+		}
+	})
+
+	// A pointer charges the walk a level and writes no bracket, so a chain
+	// of maxSchemaJSONDepth pointers is the longest the walk takes.
+	t.Run("pointer chain at the cap", func(t *testing.T) {
+		chain := func(n int) any {
+			var v any = int64(1)
+			for range n {
+				x := v
+				v = &x
+			}
+			return v
+		}
+		for _, n := range []int{maxSchemaJSONDepth, maxSchemaJSONDepth + 1} {
+			_, err := (&SchemaNode{Type: "int", Props: map[string]any{"x": chain(n)}}).Schema()
+			if (err != nil) != (n > maxSchemaJSONDepth) {
+				t.Errorf("a Props value behind %d pointers: %v", n, err)
+			}
 		}
 	})
 
@@ -3120,11 +3177,22 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			"field-doc": func() (*Schema, error) {
 				return (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "f", Doc: huge, Type: SchemaNode{Type: "int"}}}}).Schema()
 			},
+			// The default after a name over the budget meets the budget spent.
+			"field-name-then-default": func() (*Schema, error) {
+				return (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: huge, Type: SchemaNode{Type: "int"}, HasDefault: true, Default: 1}}}).Schema()
+			},
 			// Props object keys (the value channel charges values; the key string
 			// is charged separately as an emitted object key).
 			"node-props-key": func() (*Schema, error) { return (&SchemaNode{Type: "int", Props: map[string]any{huge: "v"}}).Schema() },
 			"field-props-key": func() (*Schema, error) {
 				return (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: "int"}, Props: map[string]any{huge: "v"}}}}).Schema()
+			},
+			// A reference extracted from Root writes its definition, and its
+			// own Props are merged onto it.
+			"stamped-reference-props-key": func() (*Schema, error) {
+				ref := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"fixed","name":"F","size":1}},{"name":"b","type":"F"}]}`).Root().Fields[1].Type
+				ref.Props = map[string]any{huge: "v"}
+				return ref.Schema()
 			},
 			// Value leaves walked by valueWalkLimit (Props / Default channel).
 			"value-string": func() (*Schema, error) { return (&SchemaNode{Type: "int", Props: map[string]any{"x": huge}}).Schema() },
@@ -3229,6 +3297,19 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			if got := s.Root().Fields[0].Type.Namespace; got != "a" {
 				t.Fatalf("namespace = %.20q; want a", got)
 			}
+		})
+
+		// Two copies of a type, which share no storage, are compared by
+		// rendering both, and the renders charge the budget too. A doc of
+		// half the budget fits once and not three times.
+		t.Run("doc-on-two-compared-copies", func(t *testing.T) {
+			half := strings.Repeat("d", maxSchemaJSONBytes/2)
+			reject(t, wantBytes, func() (*Schema, error) {
+				cp := func() SchemaNode {
+					return SchemaNode{Type: "fixed", Name: "F", Size: 1, Doc: half, Aliases: []string{"G"}}
+				}
+				return (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: cp()}, {Name: "b", Type: cp()}}}).Schema()
+			})
 		})
 
 		// One shared symbols slice fanned across distinct-named enums:
@@ -3533,7 +3614,6 @@ func collectNamedTypes(n *SchemaNode, table *nameTable[*SchemaNode]) {
 	collectLocalNames(n, testNS(), table.set, map[*SchemaNode]bool{}, 0, nil)
 }
 
-// byFullname returns the names in t as a map from fullname.
 func byFullname[V any](t *nameTable[V]) map[string]V {
 	m := make(map[string]V)
 	for k, v := range t.all() {
@@ -6237,6 +6317,11 @@ func TestMatrix_TreeValueGoTypes(t *testing.T) {
 		t.Run("named_f32_posinf", func(t *testing.T) {
 			parity(t, float32(math.Inf(1)), namedF32(math.Inf(1)))
 		})
+		// The +Inf makes us copy the slice, and the finite value goes into
+		// the copy as it is.
+		t.Run("named_f64_finite_beside_posinf", func(t *testing.T) {
+			parity(t, []any{1.5, math.Inf(1)}, []namedF64{1.5, namedF64(math.Inf(1))})
+		})
 
 		t.Run("raw_message_opaque", func(t *testing.T) {
 			// json.RawMessage is []byte-kinded but carries MarshalJSON:
@@ -6733,7 +6818,11 @@ func (g *tvTwinGen) build(depth int, budget *int) (any, any) {
 	case 4:
 		bs := []byte{g.next(), g.next()}
 		if wrap {
-			return bs, tvNamedBytes(bs)
+			nb := tvNamedBytes(bs)
+			if op&0x40 != 0 {
+				return bs, &nb
+			}
+			return bs, nb
 		}
 		return bs, bs
 	case 5:
@@ -6743,7 +6832,11 @@ func (g *tvTwinGen) build(depth int, budget *int) (any, any) {
 			fv = math.Inf(-1)
 		}
 		if wrap {
-			return fv, tvNamedF64(fv)
+			nf := tvNamedF64(fv)
+			if op&0x20 != 0 {
+				return fv, &nf
+			}
+			return fv, nf
 		}
 		return fv, fv
 	case 6:
@@ -6836,6 +6929,9 @@ func FuzzTreeValueTwinParity(f *testing.F) {
 	f.Add([]byte{0x69}, true)        // nil named map
 	f.Add([]byte{0x08, 0x6B}, true)  // empty then nil []string, named twins
 	f.Add([]byte{0x61, 0x33}, false) // nil []any; empty map
+	// A pointer to named bytes, and a pointer to a named +Inf.
+	f.Add([]byte{0xC1, 0xff, 0x01}, false)
+	f.Add([]byte{0xA7}, false)
 	f.Fuzz(func(t *testing.T, prog []byte, wrapAll bool) {
 		if len(prog) > 48 {
 			prog = prog[:48]
@@ -7532,6 +7628,16 @@ func TestRegression_HandBuiltDocInvalidUTF8(t *testing.T) {
 	r := s.Root()
 	if r.Doc != "a\uFFFDb" || r.Fields[0].Doc != "c\uFFFDd" {
 		t.Errorf("docs read back as %q and %q", r.Doc, r.Fields[0].Doc)
+	}
+
+	// Symbols too, in a copy: your slice keeps its bytes.
+	syms := []string{"A", "B\x80", "C"}
+	es, err := (&SchemaNode{Type: "enum", Name: "E", Symbols: syms}).Schema(WithLaxNames(nil))
+	if err != nil {
+		t.Fatalf("enum build: %v", err)
+	}
+	if got := es.Root().Symbols; !slices.Equal(got, []string{"A", "B\uFFFD", "C"}) || syms[1] != "B\x80" {
+		t.Errorf("symbols read back as %q, and the caller's slice has %q", got, syms)
 	}
 }
 
@@ -8687,8 +8793,8 @@ func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
 			conflicting: `{"type":"fixed","name":"S.X","size":3}`,
 		},
 		{
-			// The bare T inside a binds the cached null-namespace T. A later
-			// string defines a.T, which the second parse must not bind.
+			// The bare T inside namespace a binds the cached null-namespace T.
+			// A later string defines a.T, which the second parse must not bind.
 			name:        "short-name-before-later-namesake",
 			def:         `{"type":"record","name":"a.D","fields":[{"name":"f","type":"T"}]}`,
 			conflicting: `{"type":"record","name":"a.D","fields":[{"name":"g","type":"int"}]}`,
@@ -8740,10 +8846,10 @@ func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
 					if !bytes.Equal(b.Canonical(), a.Canonical()) {
 						t.Fatalf("the second parse compiled %s, the first %s", b.Canonical(), a.Canonical())
 					}
-					// Deduplication is the documented reward for a
-					// strict pair and is withheld from every
-					// other, so we assert which one happened
-					// rather than only that no error came back.
+					// The cache returns the first parse's Schema only where
+					// neither parse has an option that skips deduplication, as
+					// its doc says, so we assert which one happened rather than
+					// only that no error came back.
 					sameResult := a == b
 					wantSame := !first.skips && !second.skips
 					if sameResult != wantSame {
@@ -8820,10 +8926,16 @@ func TestSchemaCacheUnresolvedRef(t *testing.T) {
 	_, err := cache.Parse(`{
 		"type": "record",
 		"name": "Bad",
+		"namespace": "zz",
 		"fields": [{"name": "x", "type": "Unknown"}]
 	}`)
 	if err == nil {
 		t.Fatal("expected error for unresolved reference")
+	}
+	// The parse looked Unknown up in zz, and the cache keeps no namespace
+	// for that.
+	if _, ok := cache.named.spaces["zz"]; ok {
+		t.Error("the failed parse left the namespace zz in the cache")
 	}
 
 	// The cache should not be corrupted by the failed parse.
@@ -11033,13 +11145,16 @@ func TestInvariant_SharingDoesNotChangeMinBytes(t *testing.T) {
 func TestInvariant_DagMinBytesIsExactAtScale(t *testing.T) {
 	cases := []struct {
 		levels, fan int
+		leaf        string // a type of one byte at the least
 	}{
-		{dagCostDepth, 2},
-		{dagCostDepth3, 3},
-		{10, 2},
+		{dagCostDepth, 2, "int"},
+		{dagCostDepth3, 3, "int"},
+		{10, 2, "int"},
+		{dagCostDepth, 2, "string"},
+		{dagCostDepth, 2, "bytes"},
 	}
 	for _, c := range cases {
-		t.Run(fmt.Sprintf("levels%d/fan%d", c.levels, c.fan), func(t *testing.T) {
+		t.Run(fmt.Sprintf("levels%d/fan%d/%s", c.levels, c.fan, c.leaf), func(t *testing.T) {
 			want := 1
 			for range c.levels {
 				want *= c.fan
@@ -11047,10 +11162,10 @@ func TestInvariant_DagMinBytesIsExactAtScale(t *testing.T) {
 			if want >= maxSchemaMagnitude {
 				t.Fatalf("cell is above the saturation ceiling, so it measures the clamp instead")
 			}
-			s := mustParse(t, dagNested(c.levels, c.fan))
+			s := mustParse(t, strings.ReplaceAll(dagNested(c.levels, c.fan), `"int"`, `"`+c.leaf+`"`))
 			if got := s.node.minBytes; got != want {
-				t.Errorf("minimum is %d, want %d (%d fields per level, %d levels, ints at the bottom)",
-					got, want, c.fan, c.levels)
+				t.Errorf("minimum is %d, want %d (%d fields per level, %d levels, %q at the bottom)",
+					got, want, c.fan, c.levels, c.leaf)
 			}
 		})
 	}
@@ -11247,14 +11362,15 @@ func (g *minBytesGraphGen) schema(k int) string {
 	return record(0)
 }
 
-// TestInvariant_MinBytesIsLeastFixpoint checks the minimum stored on every
-// node against minBytesFixpoint, which applies the same rules with no heap
-// until nothing changes. The corpus is the shapes where a walk's answer could
-// depend on where it entered: mutual recursion, a zero-minimum record inside a
-// cycle, a branch cheaper than the cycle beside it, records that must contain
-// themselves, and the DAG shapes. Random graphs follow, half of them parsed
-// after an earlier schema that a SchemaCache shares with them, and half with
-// a custom type that gives every reference a copy of the node it names.
+// TestInvariant_MinBytesIsLeastFixpoint checks the minimum stored on every node
+// against minBytesFixpoint, which applies the same rules with no heap until
+// nothing changes. The corpus is the shapes where a walk's answer could depend
+// on where it entered: mutual recursion, a record that a walk reaches inside
+// and outside its cycle, a branch cheaper than the cycle beside it, records
+// that must contain themselves, and the DAG shapes. Random graphs follow, half
+// of them parsed after an earlier schema that a SchemaCache shares with them,
+// and half with a custom type that gives every reference a copy of the node it
+// names.
 func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
 	check := func(t *testing.T, s *Schema, text string, earlier map[*schemaNode]bool) {
 		t.Helper()
@@ -11274,8 +11390,9 @@ func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
 		`{"name":"pad2","type":"double"}]}},` +
 		`{"name":"x1","type":"X"},{"name":"x2","type":"X"}]}`
 
-	// Z's minimum is 0, below the 1 a union of it costs.
-	zeroInCycle := `{"type":"record","name":"R","fields":[` +
+	// Z is in the cycle through C, and R reaches Z from outside the cycle too.
+	// Z's minimum is 1, the index byte of the union in Z.
+	inAndOutOfCycle := `{"type":"record","name":"R","fields":[` +
 		`{"name":"c","type":{"type":"record","name":"C","fields":[` +
 		`{"name":"z","type":{"type":"record","name":"Z","fields":[` +
 		`{"name":"self","type":["null","C"]}]}},` +
@@ -11290,7 +11407,7 @@ func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
 
 	corpus := []struct{ name, schema string }{
 		{"mutual-recursion", mutual},
-		{"zero-minimum-inside-cycle", zeroInCycle},
+		{"record-inside-and-outside-a-cycle", inAndOutOfCycle},
 		{"branch-cheaper-than-the-cycle", cheaperBranch},
 		{"must-contain-itself", `{"type":"record","name":"S","fields":[{"name":"a","type":"S"},` +
 			`{"name":"b","type":{"type":"fixed","name":"F","size":16}}]}`},
@@ -11564,11 +11681,11 @@ const dagWideLevels = 16
 
 // TestInvariant_CyclicWalkCostIsBoundedByWork counts the steps setMinBytes
 // takes on cyclic shapes that put every record in one strongly-connected
-// component: dagWideSCC at two widths, and standInSCC at two depths. A step
-// is a heap pop or an update of a record or union through one of its fields
-// or branches, so the pass may take at most one step per node and one per
-// field or branch, however the cycles run. Its answers must not change when
-// it runs again.
+// component: dagWideSCC at two widths, and inlineSCC at two depths. A step is a
+// heap pop or an update of a record or union through one of its fields or
+// branches, so the pass may take at most one step per node and one per field or
+// branch, however the cycles run. Its answers must not change when it runs
+// again.
 //
 // A custom type gives each reference to a named type a copy of its node, with
 // the same fields. A wide record referenced once per field would then cost
@@ -11581,7 +11698,7 @@ func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 		sizes  []int
 	}{
 		{"wide-scc-width", func(w int) string { return dagWideSCC(dagWideLevels, 2, w) }, []int{80, 8000}},
-		{"stand-in-scc-levels", func(l int) string { return `{"type":"array","items":` + standInSCC(l) + `}` }, []int{26, 260}},
+		{"inline-scc-levels", func(l int) string { return `{"type":"array","items":` + inlineSCC(l) + `}` }, []int{26, 260}},
 	} {
 		for _, n := range c.sizes {
 			s := mustParse(t, c.schema(n))
@@ -11593,8 +11710,30 @@ func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 				nd.hasMinBytes = false
 				work += len(nd.fields) + len(nd.branches)
 			}
-			if steps := setMinBytes([]*schemaNode{s.node}, nil); steps > work {
+			steps := setMinBytes([]*schemaNode{s.node}, nil)
+			if steps > work {
 				t.Errorf("%s=%d: %d steps for %d nodes, fields, and branches", c.name, n, steps, work)
+			}
+			// The pass pops each node with a minimum once, and updates through
+			// each field or branch that leads to one once.
+			want := 0
+			for _, nd := range nodes {
+				if !nd.noMinBytes {
+					want++
+				}
+				for j := range nd.fields {
+					if !nd.fields[j].node.noMinBytes {
+						want++
+					}
+				}
+				for _, br := range nd.branches {
+					if !br.noMinBytes {
+						want++
+					}
+				}
+			}
+			if steps != want {
+				t.Errorf("%s=%d: %d steps, want %d", c.name, n, steps, want)
 			}
 			for _, nd := range nodes {
 				if nd.minBytes != stored[nd] {
@@ -12114,13 +12253,9 @@ func testFileSection(t *testing.T, file, orig string) string {
 // ---- cost cells: the same driven-factor rule, one level out ---------------
 
 // A bound must be driven, by a cell driving its factor at two or more values,
-// because one value pins one size. That rule was once stated for the walk
-// construction sites and not applied to the cells that drive a magnitude
-// through the DoS harness, and five cells drove one value each while the
-// suite was green. costCell is the registry that closes it. A cell's
-// magnitudes live here and the cell reads them, so the two cannot disagree,
-// and the source derivation below means a new cost cell cannot quietly skip
-// the registry.
+// because one value pins one size. costCells has each cell's magnitudes and the
+// cell reads them, so the two cannot disagree, and the source derivation below
+// means a new cost cell cannot quietly skip costCells.
 type costCell struct {
 	fn     string // the test function
 	factor string // the caller-chosen magnitude the cell drives
@@ -12158,7 +12293,7 @@ var costCells = []costCell{
 		values: []int{13, 26}},
 
 	{fn: "TestInvariant_CyclicWalkCostIsBoundedByWork",
-		exempt: "count oracle: asserts setMinBytes takes at most one step per node and per field or branch on dagWideSCC at widths 80 and 8000 and standInSCC at depths 26 and 260, and that a parse of a record referenced once per field allocates in proportion at 1000 and 4000 fields. Counts, not a deadline"},
+		exempt: "count oracle: asserts setMinBytes takes at most one step per node and per field or branch on dagWideSCC at widths 80 and 8000 and inlineSCC at depths 26 and 260, and that a parse of a record referenced once per field allocates in proportion at 1000 and 4000 fields. Counts, not a deadline"},
 
 	{fn: "TestInvariant_WideCyclicWalkReachesEveryEntryPoint",
 		factor: "dagWideSCC WIDTH, across the entry points that do not take the schema from the caller",
@@ -12925,1052 +13060,6 @@ func TestMatrix_WalkBudgetMapKeyMatchesJSONKeyResolver(t *testing.T) {
 	}
 }
 
-// ---------- depth_uniformity_test.go ----------
-
-// This file pins the structural invariant that the recursion bound (errTooDeep
-// / maxDepth) is uniform. For any recursive schema, the same nesting depth
-// must trip errTooDeep on every code path: binary encode, binary typed-struct
-// decode, binary decode-into-any, JSON encode, JSON decode. And the safe and
-// unsafe variants must agree.
-//
-// The bound counts a record, an array, and a map as one level each, and a
-// union as none. A linked list costs one level per link on every path, and a
-// tree two. We pin that every path trips where the value passes maxDepth
-// levels.
-//
-// Why an oracle with hand-assembled wire rather than an encode-then-decode
-// round trip: a round trip can only feed decode the depth encode produced. It
-// measures min(encode,decode) and reports a false "uniform" when decode
-// accepts deeper than encode.
-
-// isTooDeep reports whether err is the recursion-bound error (possibly
-// wrapped by union try-each / record-field error context).
-func isTooDeep(err error) bool { return errors.Is(err, errTooDeep) }
-
-// largestOK returns the largest depth d in [0, hi] for which ok(d) returns
-// (true, nil). It requires that every depth below the first errTooDeep also
-// succeeds, and that the failure is exactly errTooDeep, not some unrelated
-// decode/encode error. It walks upward so a non-monotone or non-errTooDeep
-// failure is reported precisely. ok(d) must return (true, nil) on success and
-// (false, errTooDeep-wrapped) at/over the bound; any other error fails the
-// probe loudly.
-func largestOK(t *testing.T, name string, hi int, ok func(d int) error) int {
-	t.Helper()
-	last := -1
-	for d := 0; d <= hi; d++ {
-		err := ok(d)
-		if err == nil {
-			if last != d-1 {
-				t.Fatalf("%s: depth %d succeeded after an earlier failure at %d (non-monotone)", name, d, last+1)
-			}
-			last = d
-			continue
-		}
-		if !isTooDeep(err) {
-			t.Fatalf("%s: depth %d failed with non-errTooDeep error: %v", name, d, err)
-		}
-		// First errTooDeep: this is the boundary. Everything below
-		// succeeded (last == d-1). Return the last accepted depth.
-		if last != d-1 {
-			t.Fatalf("%s: errTooDeep at %d but last success was %d (gap)", name, d, last)
-		}
-		return last
-	}
-	t.Fatalf("%s: never hit errTooDeep up to %d (bound not reached — budget gutted or probe too shallow)", name, hi)
-	return -1
-}
-
-// hiProbe is the upper search bound. It sits above maxDepth, so a linked list,
-// which counts one level per link, reaches the limit.
-const hiProbe = maxDepth + 50
-
-//////////////////////////////////////////////////////////////////////
-// Shape 1: linked list, record{next:["null",Self], v:int}
-//////////////////////////////////////////////////////////////////////
-
-type llNode struct {
-	Next *llNode `avro:"next"`
-	V    int32   `avro:"v"`
-}
-
-const llSchema = `{"type":"record","name":"LL","fields":[` +
-	`{"name":"next","type":["null","LL"]},` +
-	`{"name":"v","type":"int"}]}`
-
-// llValue builds a chain of d links: d==0 is a single node (next=nil).
-func llValue(d int) *llNode {
-	n := &llNode{}
-	for i := 0; i < d; i++ {
-		n = &llNode{Next: n}
-	}
-	return n
-}
-
-// llWire hand-assembles the binary wire for a d-link chain.
-// next-null = 0x00, next-val = 0x02 + inner, v=int32(0) = 0x00.
-// depth-d = 0x02 + (depth-(d-1)) + 0x00, bottoming at depth0 = {0x00,0x00}.
-func llWire(d int) []byte {
-	// innermost: next=nil(0x00) v=0(0x00)
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+2)
-		nw = append(nw, 0x02) // next: value branch
-		nw = append(nw, w...) // inner node
-		nw = append(nw, 0x00) // v = 0
-		w = nw
-	}
-	return w
-}
-
-// llJSON hand-assembles JSON for a d-link chain. ["null",T] union JSON
-// encodes the value branch as {"LL": <inner>}; null as null.
-func llJSON(d int) []byte {
-	inner := `{"next":null,"v":0}`
-	for i := 0; i < d; i++ {
-		inner = `{"next":{"LL":` + inner + `},"v":0}`
-	}
-	return []byte(inner)
-}
-
-//////////////////////////////////////////////////////////////////////
-// Shape 2: tree, value elements: record{v:int, kids:array<Self>}
-//////////////////////////////////////////////////////////////////////
-
-type treeV struct {
-	V    int32   `avro:"v"`
-	Kids []treeV `avro:"kids"`
-}
-
-const treeSchema = `{"type":"record","name":"T","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":"T"}}]}`
-
-func treeVValue(d int) *treeV {
-	n := &treeV{}
-	for i := 0; i < d; i++ {
-		n = &treeV{Kids: []treeV{*n}}
-	}
-	return n
-}
-
-// treePtr is the pointer-element variant (exercises a different unsafe
-// array path: []*T vs []T).
-type treePtr struct {
-	V    int32      `avro:"v"`
-	Kids []*treePtr `avro:"kids"`
-}
-
-func treePtrValue(d int) *treePtr {
-	n := &treePtr{}
-	for i := 0; i < d; i++ {
-		n = &treePtr{Kids: []*treePtr{n}}
-	}
-	return n
-}
-
-// treeWire: v=0(0x00) + array[count=1(0x02), inner, terminator(0x00)].
-// depth-d = 0x00 + 0x02 + (depth-(d-1)) + 0x00, bottoming at depth0 =
-// {0x00(v), 0x00(empty array)}.
-func treeWire(d int) []byte {
-	w := []byte{0x00, 0x00} // v=0, kids=empty array
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+3)
-		nw = append(nw, 0x00) // v = 0
-		nw = append(nw, 0x02) // kids: array block count = 1
-		nw = append(nw, w...) // the single child
-		nw = append(nw, 0x00) // array terminator
-		w = nw
-	}
-	return w
-}
-
-func treeJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[` + inner + `]}`
-	}
-	return []byte(inner)
-}
-
-//////////////////////////////////////////////////////////////////////
-// Shape 3: map-recursive, record{v:int, kids:map<Self>}
-//////////////////////////////////////////////////////////////////////
-
-type mapNode struct {
-	V    int32              `avro:"v"`
-	Kids map[string]mapNode `avro:"kids"`
-}
-
-const mapSchema = `{"type":"record","name":"M","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"map","values":"M"}}]}`
-
-func mapValue(d int) *mapNode {
-	n := &mapNode{}
-	for i := 0; i < d; i++ {
-		n = &mapNode{Kids: map[string]mapNode{"a": *n}}
-	}
-	return n
-}
-
-// mapWire: v=0(0x00) + map[count=1(0x02), keylen=1(0x02) "a"(0x61),
-// value, terminator(0x00)]. depth0 = {0x00(v), 0x00(empty map)}.
-func mapWire(d int) []byte {
-	w := []byte{0x00, 0x00} // v=0, kids=empty map
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+5)
-		nw = append(nw, 0x00)       // v = 0
-		nw = append(nw, 0x02)       // kids: map block count = 1
-		nw = append(nw, 0x02, 0x61) // key length 1, "a"
-		nw = append(nw, w...)       // the single child value
-		nw = append(nw, 0x00)       // map terminator
-		w = nw
-	}
-	return w
-}
-
-func mapJSON(d int) []byte {
-	inner := `{"v":0,"kids":{}}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":{"a":` + inner + `}}`
-	}
-	return []byte(inner)
-}
-
-//////////////////////////////////////////////////////////////////////
-// Shape 4: mutual recursion, A{b:["null",B]}, B{a:["null",A]}
-//////////////////////////////////////////////////////////////////////
-
-//////////////////////////////////////////////////////////////////////
-// Container-of-union / array-element-union seam.
-//
-// These shapes interpose a union schema node between a container and the
-// recursive child, or wrap a container branch in a nullable field union. The
-// union counts no level on every path. The encode-side fast paths for these
-// shapes count levels themselves, and once disagreed with decode by a level,
-// so these probes pin the paths to agree.
-//
-// We exercise each carrier in both null-position orderings where the Go-type
-// plumbing allows, and through both the unsafe compiled-field path and the
-// reflect path, because they charge depth via different mechanisms.
-//////////////////////////////////////////////////////////////////////
-
-// Shape: array of null-union of Self, record{v:int, kids:array<["null",Self]>}.
-// Go []*N exercises the unsafe usArrayNullUnionRecord fast path.
-type arrNUNode struct {
-	V    int32        `avro:"v"`
-	Kids []*arrNUNode `avro:"kids"`
-}
-
-const arrNUSchema = `{"type":"record","name":"AN","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":["null","AN"]}}]}`
-
-func arrNUValue(d int) any {
-	n := &arrNUNode{}
-	for i := 0; i < d; i++ {
-		n = &arrNUNode{Kids: []*arrNUNode{n}}
-	}
-	return n
-}
-
-// wire: v=0(00) + array[count=1(02), union-val-branch(02), inner, term(00)].
-// depth0 = v=0(00) + empty array(00).
-func arrNUWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+4)
-		nw = append(nw, 0x00) // v
-		nw = append(nw, 0x02) // array count=1
-		nw = append(nw, 0x02) // union: value branch (index 1)
-		nw = append(nw, w...) // inner record
-		nw = append(nw, 0x00) // array terminator
-		w = nw
-	}
-	return w
-}
-
-func arrNUJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[{"AN":` + inner + `}]}`
-	}
-	return []byte(inner)
-}
-
-// Reader adds a defaulted field so Resolve builds the resolving deser,
-// exercising the resolved decode path across the array-element union.
-const arrNUReaderSchema = `{"type":"record","name":"AN","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":["null","AN"]}},` +
-	`{"name":"extra","type":["null","int"],"default":null}]}`
-
-type arrNUReader struct {
-	V     int32          `avro:"v"`
-	Kids  []*arrNUReader `avro:"kids"`
-	Extra *int32         `avro:"extra"`
-}
-
-// Shape: array of null-union of Self with []**N (multi-pointer element).
-// The unsafe fast path declines multi-pointer elements, so this drives the
-// reflect serArray.ser + serNullUnionAt serItem path on the same schema.
-type arrNUPP struct {
-	V    int32       `avro:"v"`
-	Kids []**arrNUPP `avro:"kids"`
-}
-
-const arrNUPPSchema = `{"type":"record","name":"AP","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":["null","AP"]}}]}`
-
-func arrNUPPValue(d int) any {
-	n := &arrNUPP{}
-	for i := 0; i < d; i++ {
-		inner := n
-		n = &arrNUPP{Kids: []**arrNUPP{&inner}}
-	}
-	return n
-}
-
-func arrNUPPWire(d int) []byte {
-	// identical wire to []*N (only the Go plumbing differs)
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+4)
-		nw = append(nw, 0x00, 0x02, 0x02)
-		nw = append(nw, w...)
-		nw = append(nw, 0x00)
-		w = nw
-	}
-	return w
-}
-
-func arrNUPPJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[{"AP":` + inner + `}]}`
-	}
-	return []byte(inner)
-}
-
-// Shape: array of null-second union of Self, items [Self,"null"].
-// value branch index 0 (0x00); null index 1 (0x02).
-type arrNSNode struct {
-	V    int32        `avro:"v"`
-	Kids []*arrNSNode `avro:"kids"`
-}
-
-const arrNSSchema = `{"type":"record","name":"NS","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":["NS","null"]}}]}`
-
-func arrNSValue(d int) any {
-	n := &arrNSNode{}
-	for i := 0; i < d; i++ {
-		n = &arrNSNode{Kids: []*arrNSNode{n}}
-	}
-	return n
-}
-
-func arrNSWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+4)
-		nw = append(nw, 0x00) // v
-		nw = append(nw, 0x02) // array count=1
-		nw = append(nw, 0x00) // union: value branch (index 0)
-		nw = append(nw, w...)
-		nw = append(nw, 0x00) // array terminator
-		w = nw
-	}
-	return w
-}
-
-func arrNSJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[{"NS":` + inner + `}]}`
-	}
-	return []byte(inner)
-}
-
-// Shape: map of null-union of Self, record{v:int, kids:map<["null",Self]>}.
-// Go map[string]*N; maps have no unsafe path, so the serItem is the reflect
-// serNullUnionAt (the same helper a nullunion field uses).
-type mapNUNode struct {
-	V    int32                 `avro:"v"`
-	Kids map[string]*mapNUNode `avro:"kids"`
-}
-
-const mapNUSchema = `{"type":"record","name":"MN","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"map","values":["null","MN"]}}]}`
-
-func mapNUValue(d int) any {
-	n := &mapNUNode{}
-	for i := 0; i < d; i++ {
-		n = &mapNUNode{Kids: map[string]*mapNUNode{"a": n}}
-	}
-	return n
-}
-
-func mapNUWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+6)
-		nw = append(nw, 0x00)       // v
-		nw = append(nw, 0x02)       // map count=1
-		nw = append(nw, 0x02, 0x61) // keylen=1, "a"
-		nw = append(nw, 0x02)       // union value branch
-		nw = append(nw, w...)       // inner record
-		nw = append(nw, 0x00)       // map terminator
-		w = nw
-	}
-	return w
-}
-
-func mapNUJSON(d int) []byte {
-	inner := `{"v":0,"kids":{}}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":{"a":{"MN":` + inner + `}}}`
-	}
-	return []byte(inner)
-}
-
-// Shape: field ["null", array<Self>], a nullable container branch.
-// Go *[]N exercises the unsafe usNullUnionPtr wrapping the array fn.
-type nuArrNode struct {
-	V    int32        `avro:"v"`
-	Kids *[]nuArrNode `avro:"kids"`
-}
-
-const nuArrSchema = `{"type":"record","name":"NA","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":["null",{"type":"array","items":"NA"}]}]}`
-
-func nuArrValue(d int) any {
-	n := &nuArrNode{}
-	for i := 0; i < d; i++ {
-		kids := []nuArrNode{*n}
-		n = &nuArrNode{Kids: &kids}
-	}
-	return n
-}
-
-func nuArrWire(d int) []byte {
-	w := []byte{0x00, 0x00} // v=0, kids=null
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+4)
-		nw = append(nw, 0x00) // v
-		nw = append(nw, 0x02) // union value branch (array)
-		nw = append(nw, 0x02) // array count=1
-		nw = append(nw, w...) // inner record
-		nw = append(nw, 0x00) // array terminator
-		w = nw
-	}
-	return w
-}
-
-func nuArrJSON(d int) []byte {
-	inner := `{"v":0,"kids":null}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":{"array":[` + inner + `]}}`
-	}
-	return []byte(inner)
-}
-
-// Shape: field ["null", map<Self>], a nullable map branch. Go *map[string]N.
-type nuMapNode struct {
-	V    int32                 `avro:"v"`
-	Kids *map[string]nuMapNode `avro:"kids"`
-}
-
-const nuMapSchema = `{"type":"record","name":"NMp","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":["null",{"type":"map","values":"NMp"}]}]}`
-
-func nuMapValue(d int) any {
-	n := &nuMapNode{}
-	for i := 0; i < d; i++ {
-		kids := map[string]nuMapNode{"a": *n}
-		n = &nuMapNode{Kids: &kids}
-	}
-	return n
-}
-
-func nuMapWire(d int) []byte {
-	w := []byte{0x00, 0x00} // v=0, kids=null
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+6)
-		nw = append(nw, 0x00)       // v
-		nw = append(nw, 0x02)       // union value branch (map)
-		nw = append(nw, 0x02)       // map count=1
-		nw = append(nw, 0x02, 0x61) // keylen=1, "a"
-		nw = append(nw, w...)       // inner record value
-		nw = append(nw, 0x00)       // map terminator
-		w = nw
-	}
-	return w
-}
-
-func nuMapJSON(d int) []byte {
-	inner := `{"v":0,"kids":null}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":{"map":{"a":` + inner + `}}}`
-	}
-	return []byte(inner)
-}
-
-// Shape: array of multibranch (non-null-union) containing Self,
-// array<["null","int",Self]>. Routes through the general serUnion.ser
-// (3-branch), not the 2-branch null-union fast path. Go []any.
-type arrMBNode struct {
-	V    int32 `avro:"v"`
-	Kids []any `avro:"kids"`
-}
-
-const arrMBSchema = `{"type":"record","name":"MB","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":["null","int","MB"]}}]}`
-
-func arrMBValue(d int) any {
-	n := &arrMBNode{}
-	for i := 0; i < d; i++ {
-		n = &arrMBNode{Kids: []any{n}}
-	}
-	return n
-}
-
-func arrMBWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+4)
-		nw = append(nw, 0x00) // v
-		nw = append(nw, 0x02) // array count=1
-		nw = append(nw, 0x04) // union: branch index 2 (MB)
-		nw = append(nw, w...)
-		nw = append(nw, 0x00) // array terminator
-		w = nw
-	}
-	return w
-}
-
-func arrMBJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[{"MB":` + inner + `}]}`
-	}
-	return []byte(inner)
-}
-
-// Nested combo: array<map<["null",Self]>>, four schema nodes per level
-// (array, map, union, record). Go []map[string]*N.
-type arrMapNUNode struct {
-	V    int32                      `avro:"v"`
-	Kids []map[string]*arrMapNUNode `avro:"kids"`
-}
-
-const arrMapNUSchema = `{"type":"record","name":"AMN","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":{"type":"map","values":["null","AMN"]}}}]}`
-
-func arrMapNUValue(d int) any {
-	n := &arrMapNUNode{}
-	for i := 0; i < d; i++ {
-		n = &arrMapNUNode{Kids: []map[string]*arrMapNUNode{{"a": n}}}
-	}
-	return n
-}
-
-func arrMapNUWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+8)
-		nw = append(nw, 0x00)       // v
-		nw = append(nw, 0x02)       // array count=1
-		nw = append(nw, 0x02)       // map count=1
-		nw = append(nw, 0x02, 0x61) // key "a"
-		nw = append(nw, 0x02)       // union value branch
-		nw = append(nw, w...)       // inner record
-		nw = append(nw, 0x00)       // map terminator
-		nw = append(nw, 0x00)       // array terminator
-		w = nw
-	}
-	return w
-}
-
-func arrMapNUJSON(d int) []byte {
-	inner := `{"v":0,"kids":[]}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":[{"a":{"AMN":` + inner + `}}]}`
-	}
-	return []byte(inner)
-}
-
-// Nested combo: map<array<["null",Self]>>. Go map[string][]*N.
-type mapArrNUNode struct {
-	V    int32                      `avro:"v"`
-	Kids map[string][]*mapArrNUNode `avro:"kids"`
-}
-
-const mapArrNUSchema = `{"type":"record","name":"MAN","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"map","values":{"type":"array","items":["null","MAN"]}}}]}`
-
-func mapArrNUValue(d int) any {
-	n := &mapArrNUNode{}
-	for i := 0; i < d; i++ {
-		n = &mapArrNUNode{Kids: map[string][]*mapArrNUNode{"a": {n}}}
-	}
-	return n
-}
-
-func mapArrNUWire(d int) []byte {
-	w := []byte{0x00, 0x00}
-	for i := 0; i < d; i++ {
-		nw := make([]byte, 0, len(w)+8)
-		nw = append(nw, 0x00)       // v
-		nw = append(nw, 0x02)       // map count=1
-		nw = append(nw, 0x02, 0x61) // key "a"
-		nw = append(nw, 0x02)       // array count=1
-		nw = append(nw, 0x02)       // union value branch
-		nw = append(nw, w...)       // inner record
-		nw = append(nw, 0x00)       // array terminator
-		nw = append(nw, 0x00)       // map terminator
-		w = nw
-	}
-	return w
-}
-
-func mapArrNUJSON(d int) []byte {
-	inner := `{"v":0,"kids":{}}`
-	for i := 0; i < d; i++ {
-		inner = `{"v":0,"kids":{"a":[{"MAN":` + inner + `}]}}`
-	}
-	return []byte(inner)
-}
-
-//////////////////////////////////////////////////////////////////////
-// The oracle.
-//////////////////////////////////////////////////////////////////////
-
-// shapeProbe describes one recursive schema and how to build depth-d encodings
-// of it. encodeVal returns a fresh Go value of depth d. wire/json build
-// depth-d encodings independent of the encoder, so we observe decode's true
-// trip depth rather than min(encode,decode). newTyped is a fresh typed *struct
-// destination.
-//
-// readerSchema (optional) is a writer-to-reader resolution target: a
-// structurally compatible reader, the same shape plus an extra defaulted
-// field. It forces Resolve to build the resolving deser pipeline, since
-// Resolve returns the reader directly for identical schemas. Empty
-// readerSchema skips the resolved probe.
-type shapeProbe struct {
-	name   string
-	schema string
-	// levels is how many records, arrays, and maps the value at depth d
-	// nests, the levels maxDepth counts.
-	levels           func(d int) int
-	encodeVal        func(d int) any
-	wire             func(d int) []byte
-	json             func(d int) []byte
-	newTyped         func() any
-	readerSchema     string
-	newResolvedTyped func() any
-}
-
-// runShape returns each code path's trip depth (largest accepted depth)
-// keyed by path name, so the caller can assert all-equal across however
-// many paths the shape exercises.
-func runShape(t *testing.T, p shapeProbe) map[string]int {
-	t.Helper()
-	s := MustParse(p.schema)
-	out := map[string]int{}
-
-	out["encode"] = largestOK(t, p.name+"/encode", hiProbe, func(d int) error {
-		_, err := s.Encode(p.encodeVal(d))
-		return err
-	})
-	out["typedDecode"] = largestOK(t, p.name+"/decode-typed", hiProbe, func(d int) error {
-		_, err := s.Decode(p.wire(d), p.newTyped())
-		return err
-	})
-	out["anyDecode"] = largestOK(t, p.name+"/decode-any", hiProbe, func(d int) error {
-		var v any
-		_, err := s.Decode(p.wire(d), &v)
-		return err
-	})
-	out["jsonEncode"] = largestOK(t, p.name+"/json-encode", hiProbe, func(d int) error {
-		_, err := s.EncodeJSON(p.encodeVal(d))
-		return err
-	})
-	out["jsonDecode"] = largestOK(t, p.name+"/json-decode", hiProbe, func(d int) error {
-		var v any
-		err := s.DecodeJSON(p.json(d), &v)
-		return err
-	})
-	if p.readerSchema != "" {
-		writer := s
-		reader := MustParse(p.readerSchema)
-		rs, err := Resolve(writer, reader)
-		if err != nil {
-			t.Fatalf("%s: Resolve: %v", p.name, err)
-		}
-		out["resolvedTypedDecode"] = largestOK(t, p.name+"/resolved-typed", hiProbe, func(d int) error {
-			_, err := rs.Decode(p.wire(d), p.newResolvedTyped())
-			return err
-		})
-		out["resolvedAnyDecode"] = largestOK(t, p.name+"/resolved-any", hiProbe, func(d int) error {
-			var v any
-			_, err := rs.Decode(p.wire(d), &v)
-			return err
-		})
-	}
-	return out
-}
-
-// shapeEntry is an entry point that runShape does not walk. wrap is the levels
-// it adds around the shape: one for the record that holds it as a field that
-// the decode skips. noLimit is set for the JSON skip, which reads no schema.
-type shapeEntry struct {
-	name    string
-	wrap    int
-	noLimit bool
-	run     func(d int) error
-}
-
-func shapeEntries(t *testing.T, p shapeProbe) []shapeEntry {
-	t.Helper()
-	s := MustParse(p.schema)
-	soe, err := s.AppendSingleObject(nil, p.encodeVal(0))
-	if err != nil {
-		t.Fatalf("%s: AppendSingleObject: %v", p.name, err)
-	}
-	header := soe[:10]
-	w := MustParse(`{"type":"record","name":"W","fields":[{"name":"a","type":"long"},{"name":"x","type":` + p.schema + `}]}`)
-	dropped, err := Resolve(w, MustParse(`{"type":"record","name":"W","fields":[{"name":"a","type":"long"}]}`))
-	if err != nil {
-		t.Fatalf("%s: Resolve: %v", p.name, err)
-	}
-	wWire := func(d int) []byte { return append([]byte{0x02}, p.wire(d)...) }
-	wJSON := func(d int) []byte { return append(append([]byte(`{"a":1,"x":`), p.json(d)...), '}') }
-	type wa struct {
-		A int64 `avro:"a"`
-	}
-	entries := []shapeEntry{
-		{name: "AppendSingleObject", run: func(d int) error { _, err := s.AppendSingleObject(nil, p.encodeVal(d)); return err }},
-		{name: "DecodeSingleObject", run: func(d int) error {
-			_, err := s.DecodeSingleObject(append(header[:10:10], p.wire(d)...), new(any))
-			return err
-		}},
-		{name: "DecodeJSON/typed", run: func(d int) error { return s.DecodeJSON(p.json(d), p.newTyped()) }},
-		{name: "SkipUnknown/Decode", wrap: 1, run: func(d int) error { _, err := w.Decode(wWire(d), new(wa), SkipUnknown()); return err }},
-		{name: "SkipUnknown/DecodeJSON", wrap: 1, noLimit: true, run: func(d int) error { return w.DecodeJSON(wJSON(d), new(wa), SkipUnknown()) }},
-		{name: "dropped/Decode", wrap: 1, run: func(d int) error { _, err := dropped.Decode(wWire(d), new(any)); return err }},
-		{name: "dropped/DecodeJSON", wrap: 1, run: func(d int) error { return dropped.DecodeJSON(wJSON(d), new(any)) }},
-	}
-	if p.readerSchema != "" {
-		rs, err := Resolve(s, MustParse(p.readerSchema))
-		if err != nil {
-			t.Fatalf("%s: Resolve: %v", p.name, err)
-		}
-		entries = append(entries, shapeEntry{name: "resolved/DecodeJSON", run: func(d int) error { return rs.DecodeJSON(p.json(d), new(any)) }})
-	}
-	return entries
-}
-
-// llReaderSchema / treeReaderSchema add one defaulted field so Resolve builds
-// the resolving deser (rather than returning the reader directly for an
-// identical schema). That exercises the resolved decode path on the recursive
-// union / array edge.
-const llReaderSchema = `{"type":"record","name":"LL","fields":[` +
-	`{"name":"next","type":["null","LL"]},` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"extra","type":["null","int"],"default":null}]}`
-
-const treeReaderSchema = `{"type":"record","name":"T","fields":[` +
-	`{"name":"v","type":"int"},` +
-	`{"name":"kids","type":{"type":"array","items":"T"}},` +
-	`{"name":"extra","type":["null","int"],"default":null}]}`
-
-type llReader struct {
-	Next  *llReader `avro:"next"`
-	V     int32     `avro:"v"`
-	Extra *int32    `avro:"extra"`
-}
-
-type treeVReader struct {
-	V     int32         `avro:"v"`
-	Kids  []treeVReader `avro:"kids"`
-	Extra *int32        `avro:"extra"`
-}
-
-func TestDepthUniformityOracle(t *testing.T) {
-	t.Parallel()
-	// A linked list nests d+1 records, and one more level where its last
-	// record holds a record or an array. A tree nests a record and a
-	// container for each of its d+1 nodes, and the last container is empty,
-	// or null and so no level. A tree of two containers per node nests both
-	// for each node, and its last record holds one empty container.
-	links := func(d int) int { return d + 1 }
-	twoPer := func(d int) int { return 2*d + 2 }
-	twoPerNullEnd := func(d int) int { return 2*d + 1 }
-	threePer := func(d int) int { return 3*d + 2 }
-	shapes := []shapeProbe{
-		{
-			name:             "linked-list",
-			levels:           links,
-			schema:           llSchema,
-			encodeVal:        func(d int) any { return llValue(d) },
-			wire:             llWire,
-			json:             llJSON,
-			newTyped:         func() any { return new(llNode) },
-			readerSchema:     llReaderSchema,
-			newResolvedTyped: func() any { return new(llReader) },
-		},
-		{
-			// The root is a union, which counts no level.
-			name:      "root-union-linked-list",
-			levels:    links,
-			schema:    `["null",` + llSchema + `]`,
-			encodeVal: func(d int) any { return llValue(d) },
-			wire:      func(d int) []byte { return append([]byte{0x02}, llWire(d)...) },
-			json:      func(d int) []byte { return append(append([]byte(`{"LL":`), llJSON(d)...), '}') },
-			newTyped:  func() any { return new(*llNode) },
-		},
-		{
-			name:             "tree-value-elem",
-			levels:           twoPer,
-			schema:           treeSchema,
-			encodeVal:        func(d int) any { return treeVValue(d) },
-			wire:             treeWire,
-			json:             treeJSON,
-			newTyped:         func() any { return new(treeV) },
-			readerSchema:     treeReaderSchema,
-			newResolvedTyped: func() any { return new(treeVReader) },
-		},
-		{
-			name:      "tree-ptr-elem",
-			levels:    twoPer,
-			schema:    treeSchema, // same schema "T"; struct uses []*T
-			encodeVal: func(d int) any { return treePtrValue(d) },
-			wire:      treeWire,
-			json:      treeJSON,
-			newTyped:  func() any { return new(treePtr) },
-		},
-		{
-			name:      "map-recursive",
-			levels:    twoPer,
-			schema:    mapSchema,
-			encodeVal: func(d int) any { return mapValue(d) },
-			wire:      mapWire,
-			json:      mapJSON,
-			newTyped:  func() any { return new(mapNode) },
-		},
-		// Container-of-union / array-element-union seam (see the block
-		// above the oracle). Each interposes a union node between a
-		// container and the recursive child, or wraps a container branch
-		// in a nullable field union.
-		{
-			// Headline shape: the array fast path once entered the record
-			// straight from the array depth, accepting ~1.5x the depth its
-			// own decoder could read. Carries a resolved-decode probe.
-			name:             "array-of-nullunion",
-			levels:           twoPer,
-			schema:           arrNUSchema,
-			encodeVal:        arrNUValue,
-			wire:             arrNUWire,
-			json:             arrNUJSON,
-			newTyped:         func() any { return new(arrNUNode) },
-			readerSchema:     arrNUReaderSchema,
-			newResolvedTyped: func() any { return new(arrNUReader) },
-		},
-		{
-			// Same schema, []**N: declines the unsafe array fast path,
-			// driving the reflect serArray.ser + serNullUnionAt serItem.
-			name:      "array-of-nullunion-reflect",
-			levels:    twoPer,
-			schema:    arrNUPPSchema,
-			encodeVal: arrNUPPValue,
-			wire:      arrNUPPWire,
-			json:      arrNUPPJSON,
-			newTyped:  func() any { return new(arrNUPP) },
-		},
-		{
-			name:      "array-of-nullsecond-union",
-			levels:    twoPer,
-			schema:    arrNSSchema,
-			encodeVal: arrNSValue,
-			wire:      arrNSWire,
-			json:      arrNSJSON,
-			newTyped:  func() any { return new(arrNSNode) },
-		},
-		{
-			name:      "map-of-nullunion",
-			levels:    twoPer,
-			schema:    mapNUSchema,
-			encodeVal: mapNUValue,
-			wire:      mapNUWire,
-			json:      mapNUJSON,
-			newTyped:  func() any { return new(mapNUNode) },
-		},
-		{
-			name:      "field-nullunion-of-array",
-			levels:    twoPerNullEnd,
-			schema:    nuArrSchema,
-			encodeVal: nuArrValue,
-			wire:      nuArrWire,
-			json:      nuArrJSON,
-			newTyped:  func() any { return new(nuArrNode) },
-		},
-		{
-			name:      "field-nullunion-of-map",
-			levels:    twoPerNullEnd,
-			schema:    nuMapSchema,
-			encodeVal: nuMapValue,
-			wire:      nuMapWire,
-			json:      nuMapJSON,
-			newTyped:  func() any { return new(nuMapNode) },
-		},
-		{
-			name:      "array-of-multibranch-union",
-			levels:    twoPer,
-			schema:    arrMBSchema,
-			encodeVal: arrMBValue,
-			wire:      arrMBWire,
-			json:      arrMBJSON,
-			newTyped:  func() any { return new(arrMBNode) },
-		},
-		{
-			name:      "array-of-map-of-nullunion",
-			levels:    threePer,
-			schema:    arrMapNUSchema,
-			encodeVal: arrMapNUValue,
-			wire:      arrMapNUWire,
-			json:      arrMapNUJSON,
-			newTyped:  func() any { return new(arrMapNUNode) },
-		},
-		{
-			name:      "map-of-array-of-nullunion",
-			levels:    threePer,
-			schema:    mapArrNUSchema,
-			encodeVal: mapArrNUValue,
-			wire:      mapArrNUWire,
-			json:      mapArrNUJSON,
-			newTyped:  func() any { return new(mapArrNUNode) },
-		},
-	}
-
-	for _, p := range shapes {
-		p := p
-		t.Run(p.name, func(t *testing.T) {
-			depths := runShape(t, p)
-			t.Logf("%s trip depths: %v", p.name, depths)
-			// The core invariant: every path trips at the same depth.
-			want := depths["encode"]
-			for path, got := range depths {
-				if got != want {
-					t.Errorf("%s: non-uniform trip depth: %s=%d but encode=%d (all: %v)",
-						p.name, path, got, want, depths)
-				}
-			}
-			// The trip depth is the deepest value of at most maxDepth
-			// levels.
-			if p.levels(want) > maxDepth || p.levels(want+1) <= maxDepth {
-				t.Errorf("%s: trip depth %d nests %d levels, and %d nests %d; want the last at most %d",
-					p.name, want, p.levels(want), want+1, p.levels(want+1), maxDepth)
-			}
-			// The other entry points take the same value, so we check them
-			// on each side of where it passes the limit.
-			for _, e := range shapeEntries(t, p) {
-				d := 0
-				for p.levels(d+1)+e.wrap <= maxDepth {
-					d++
-				}
-				if err := e.run(d); err != nil {
-					t.Errorf("%s/%s: depth %d, %d levels: %v", p.name, e.name, d, p.levels(d)+e.wrap, err)
-				}
-				switch err := e.run(d + 1); {
-				case e.noLimit && err != nil:
-					t.Errorf("%s/%s: depth %d, %d levels: %v", p.name, e.name, d+1, p.levels(d+1)+e.wrap, err)
-				case !e.noLimit && !isTooDeep(err):
-					t.Errorf("%s/%s: depth %d, %d levels: got %v, want the recursion limit", p.name, e.name, d+1, p.levels(d+1)+e.wrap, err)
-				}
-			}
-		})
-	}
-}
-
-// TestDepthUniformityNestedStructRecord pins the directly-nested struct-record
-// edge: a record field whose Go type is a non-pointer struct mapped to a
-// record, with no intervening union/array/map node. The table-driven oracle
-// cannot express this shape, a recursive value-field struct having infinite
-// size. So we build the deep nesting with reflect.StructOf over distinct named
-// record types bottoming at a leaf, each level exactly one record-to-record
-// edge.
-//
-// This is the shape the container/union oracle structurally misses. The unsafe
-// struct-fast encode path must charge that edge once, exactly like the reflect
-// path and every decode path. A double-count would make encode trip at ~half
-// the depth decode accepts. So the pin probes a depth above that collapse
-// point and requires both to accept it.
-func TestDepthUniformityNestedStructRecord(t *testing.T) {
-	// nestedRecordSchema builds a depth-d chain of distinct named records:
-	// V0{v:int, inner:V1}, ..., V(d-1){v:int, inner:Vd}, Vd{v:int}.
-	nestedRecordSchema := func(d int) string {
-		s := fmt.Sprintf(`{"type":"record","name":"V%d","fields":[{"name":"v","type":"int"}]}`, d)
-		for i := d - 1; i >= 0; i-- {
-			s = fmt.Sprintf(`{"type":"record","name":"V%d","fields":[{"name":"v","type":"int"},{"name":"inner","type":%s}]}`, i, s)
-		}
-		return s
-	}
-	// nestedRecordType is the matching Go type with value (non-pointer)
-	// Inner fields, so the struct-record unsafe fast path is exercised at
-	// each level. Leaf is struct{V int32}.
-	nestedRecordType := func(d int) reflect.Type {
-		t := reflect.StructOf([]reflect.StructField{
-			{Name: "V", Type: reflect.TypeOf(int32(0)), Tag: `avro:"v"`},
-		})
-		for i := 0; i < d; i++ {
-			t = reflect.StructOf([]reflect.StructField{
-				{Name: "V", Type: reflect.TypeOf(int32(0)), Tag: `avro:"v"`},
-				{Name: "Inner", Type: t, Tag: `avro:"inner"`},
-			})
-		}
-		return t
-	}
-	// nestedRecordWire: v=0 (0x00) at every level; the leaf is a lone v=0.
-	nestedRecordWire := func(d int) []byte {
-		w := []byte{0x00}
-		for i := 0; i < d; i++ {
-			w = append([]byte{0x00}, w...)
-		}
-		return w
-	}
-
-	// We probe at a single depth chosen above the half-budget collapse
-	// point (maxDepth/2 levels, where a double-counted edge trips) and
-	// well below the schema-parse nesting ceiling (~maxDepth nodes). Parse
-	// then succeeds, and the value bound is the only thing that could
-	// reject. With one edge per level, both directions accept this depth.
-	// If the unsafe struct-record encode edge were double-counted, encode
-	// would trip errTooDeep here while decode still accepts, the exact
-	// asymmetry this pins. A single deep probe, rather than walking every
-	// depth, keeps the test from rebuilding O(d) schema/types at every d.
-	const probeDepth = maxDepth*3/4 + 1 // 751: > maxDepth/2, < parse ceiling
-	s, err := Parse(nestedRecordSchema(probeDepth))
-	if err != nil {
-		t.Fatalf("nested-struct-record: schema parse failed at depth %d: %v", probeDepth, err)
-	}
-	typ := nestedRecordType(probeDepth)
-	if _, err := s.Encode(reflect.New(typ).Interface()); err != nil {
-		t.Errorf("nested-struct-record: encode at depth %d failed (struct-record edge double-counted?): %v", probeDepth, err)
-	}
-	if _, err := s.Decode(nestedRecordWire(probeDepth), reflect.New(typ).Interface()); err != nil {
-		t.Errorf("nested-struct-record: decode at depth %d failed: %v", probeDepth, err)
-	}
-}
-
 // ---------- degenerate_cardinality_test.go ----------
 
 // Degenerate-cardinality types: zero-size fixed, zero-symbol enums, and
@@ -14036,7 +13125,8 @@ func TestRegression_EmptyEnumParses(t *testing.T) {
 	}
 
 	// No valid values exist: every encode/decode errors, never panics.
-	if _, err := s.AppendEncode(nil, "A"); err == nil {
+	_, symErr := s.AppendEncode(nil, "A")
+	if symErr == nil {
 		t.Error("encode symbol against empty enum should error")
 	}
 	if _, err := s.AppendEncode(nil, 0); err == nil {
@@ -14046,8 +13136,8 @@ func TestRegression_EmptyEnumParses(t *testing.T) {
 	if _, err := s.Decode([]byte{0x00}, &str); err == nil {
 		t.Error("decode ordinal 0 against empty enum should error")
 	}
-	if _, err := s.AppendEncodeJSON(nil, "A"); err == nil {
-		t.Error("encodeJSON against empty enum should error")
+	if _, err := s.AppendEncodeJSON(nil, "A"); fmt.Sprint(err) != fmt.Sprint(symErr) {
+		t.Errorf("encodeJSON against empty enum: %v, binary %v", err, symErr)
 	}
 	if err := s.DecodeJSON([]byte(`"A"`), &str); err == nil {
 		t.Error("decodeJSON against empty enum should error")
@@ -14159,11 +13249,12 @@ func TestMatrix_EmptyUnionParses(t *testing.T) {
 
 	// No value can encode or decode; every path errors, never panics.
 	for _, v := range []any{nil, int32(1), "x", []byte{1}, map[string]any{"int": 1}} {
-		if _, err := s.AppendEncode(nil, v); err == nil {
+		_, err := s.AppendEncode(nil, v)
+		if err == nil {
 			t.Errorf("encode %#v against empty union should error", v)
 		}
-		if _, err := s.AppendEncodeJSON(nil, v); err == nil {
-			t.Errorf("encodeJSON %#v against empty union should error", v)
+		if _, jerr := s.AppendEncodeJSON(nil, v); fmt.Sprint(jerr) != fmt.Sprint(err) {
+			t.Errorf("encodeJSON %#v against empty union: %v, binary %v", v, jerr, err)
 		}
 	}
 	var a any

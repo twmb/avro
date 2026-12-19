@@ -255,9 +255,9 @@ func genSchemaNodeCase(r *rand.Rand, base int) *genCase {
 	}
 }
 
-// testNS returns a namespaces of its own, which marshals a namespace in Props
-// that is not a Go string as the walks do. A nil namespaces is for a tree that
-// Parse built, and a hand-built tree can have such a namespace.
+// testNS returns a new namespaces, which marshals a namespace in Props that is
+// not a Go string as the walks do. A nil namespaces is for a tree that Parse
+// built, and a hand-built tree can have such a namespace.
 func testNS() *namespaces {
 	b := newWalkBudget()
 	return &namespaces{b: &b}
@@ -2169,7 +2169,6 @@ func genCyclesOracle(n *SchemaNode, limit int) (map[string]bool, bool) {
 	return genCyclicNames(x.cyclic), within
 }
 
-// genCyclicNames returns the fullnames of the definitions in cyclic.
 func genCyclicNames(cyclic map[*SchemaNode]bool) map[string]bool {
 	names := map[string]bool{}
 	for def := range cyclic {

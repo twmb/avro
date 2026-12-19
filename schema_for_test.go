@@ -1105,6 +1105,13 @@ func TestMatrix_SchemaForNarrowIntDefaultBounds(t *testing.T) {
 			}
 			return SchemaFor[R]()
 		}, true},
+		// The range check leaves a default that is not a number to Parse.
+		{"uint8 not a number", func() (*Schema, error) {
+			type R struct {
+				X uint8 `avro:"x,default=many"`
+			}
+			return SchemaFor[R]()
+		}, true},
 		{"uint32 over max (valid Avro long)", func() (*Schema, error) {
 			type R struct {
 				X uint32 `avro:"x,default=4294967296"`
@@ -1499,26 +1506,25 @@ func TestSchemaForNestedNonStructContainersStillBuild(t *testing.T) {
 		}
 		return t
 	}
-	// inRecord is a record whose one field has the type t.
 	inRecord := func(t reflect.Type) reflect.Type {
 		return reflect.StructOf([]reflect.StructField{{Name: "X", Type: t, Tag: `avro:"x"`}})
 	}
 	for _, c := range []struct {
 		name string
 		t    reflect.Type
-		ok   bool
+		want string // a part of the error, or "" where the schema builds
 	}{
-		{"ordinary nested containers", reflect.TypeFor[R](), true},
-		{"a record and 999 slices of pointers", inRecord(nested(999, true)), true},
-		{"a record and 1000 slices of pointers", inRecord(nested(1000, true)), false},
-		{"1000 slices", nested(1000, false), true},
-		{"1001 slices", nested(1001, false), false},
+		{"ordinary nested containers", reflect.TypeFor[R](), ""},
+		{"a record and 999 slices of pointers", inRecord(nested(999, true)), ""},
+		{"a record and 1000 slices of pointers", inRecord(nested(1000, true)), "nests deeper than the supported limit"},
+		{"1000 slices", nested(1000, false), ""},
+		{"1001 slices", nested(1001, false), "nests too deeply or is recursive"},
 	} {
 		_, err := schemaFor(c.t, WithName("R"))
-		if c.ok && err != nil {
+		if c.want == "" && err != nil {
 			t.Errorf("%s: %v", c.name, err)
 		}
-		if !c.ok && (err == nil || !strings.Contains(err.Error(), "nests")) {
+		if c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)) {
 			t.Errorf("%s: got %v, want an error that the type nests too deeply", c.name, err)
 		}
 	}
@@ -2611,7 +2617,7 @@ func rtTags() []rtTag {
 
 type rtDivergence struct {
 	label  string
-	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-faithful" | "fullname" | "reparse" | "verdict" | "alone" | "one-way"
+	kind   string // "panic" | "encode-rejects" | "decode-own-wire" | "typed-decode" | "faithful" | "empty-error" | "json-encode-rejects" | "json-decode-own-wire" | "json-typed-decode" | "json-differs" | "fullname" | "reparse" | "verdict" | "alone" | "one-way" | "logical"
 	detail string
 }
 
@@ -2650,6 +2656,13 @@ func rtFields(ft, twin reflect.Type, tag, layout string) []reflect.StructField {
 		fields = append(fields, reflect.StructField{Name: "G", Type: twin})
 	}
 	return fields
+}
+
+// rtLogicalTags are the tags of rtTags that name a logical type.
+var rtLogicalTags = []string{
+	"uuid", "date", "decimal", "time-millis", "time-micros",
+	"timestamp-millis", "timestamp-micros", "timestamp-nanos",
+	"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos",
 }
 
 // rtCell is one generated struct and the options SchemaFor builds it with.
@@ -2793,6 +2806,7 @@ func rtTopLevel(label string, ft reflect.Type, o scopeOpt, customs []CustomType,
 		return true, nil
 	}
 	v := sampleValue(ft)
+	var outs []any
 	for _, wire := range rtWires(alone) {
 		b, err := wire.encode(v.Interface())
 		if err != nil {
@@ -2805,6 +2819,10 @@ func rtTopLevel(label string, ft reflect.Type, o scopeOpt, customs []CustomType,
 		if faithful && !reflect.DeepEqual(out.Elem().Interface(), v.Interface()) {
 			return true, &rtDivergence{label, "alone", fmt.Sprintf("%s: decoded %#v, want %#v\n schema=%s", wire.name, out.Elem(), v, alone)}
 		}
+		outs = append(outs, out.Elem().Interface())
+	}
+	if !reflect.DeepEqual(outs[0], outs[1]) {
+		return true, &rtDivergence{label, "alone", fmt.Sprintf("binary decoded %#v, JSON %#v\n schema=%s", outs[0], outs[1], alone)}
 	}
 	return true, nil
 }
@@ -2845,6 +2863,15 @@ func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
 	}
 	if p, err := Parse(s.String()); err != nil || !bytes.Equal(p.Canonical(), s.Canonical()) {
 		return true, &rtDivergence{label, "reparse", fmt.Sprintf("err=%v\n schema=%s", err, s)}
+	}
+	// A schema that builds with a logical type's tag has that logical type.
+	// The round trip below passes without the logical type too, so this check
+	// is the one that sees it.
+	if _, opts, _ := strings.Cut(c.fields[0].Tag.Get("avro"), ","); opts != "" {
+		logical, _, _ := strings.Cut(opts, "(")
+		if slices.Contains(rtLogicalTags, logical) && !strings.Contains(s.String(), `"logicalType":"`+logical+`"`) {
+			return true, &rtDivergence{label, "logical", fmt.Sprintf("the schema has no logicalType %s\n schema=%s", logical, s)}
+		}
 	}
 
 	// A leaf with one text direction is a string, except where the inline
@@ -2908,13 +2935,10 @@ func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
 		return true, &rtDivergence{label, "json-typed-decode",
 			fmt.Sprintf("schema=%s\n json=%s\n jsonDecErr=%v", s, jwire, decErr)}
 	}
-	if c.faithful {
-		got := jdst.Elem().Interface()
-		want := ptr.Elem().Interface()
-		if !reflect.DeepEqual(got, want) {
-			return true, &rtDivergence{label, "json-faithful",
-				fmt.Sprintf("got=%#v want=%#v\n json=%s\n schema=%s", got, want, jwire, s)}
-		}
+	// Every leaf, faithful or not, decodes to the same value on both wires.
+	if got, want := jdst.Elem().Interface(), dst.Elem().Interface(); !reflect.DeepEqual(got, want) {
+		return true, &rtDivergence{label, "json-differs",
+			fmt.Sprintf("json=%#v binary=%#v\n json=%s\n schema=%s", got, want, jwire, s)}
 	}
 	return true, nil
 }
@@ -7344,6 +7368,8 @@ func tagDefects() []tagDefect {
 		{"dash-with-options", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"-,omitzero"`}, false, []string{"-", "F"}},
 		{"unknown-option", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,bogus"`}, false, []string{"f"}},
 		{"empty-alias-bracket", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,alias=[]"`}, false, []string{"f"}},
+		// The runtime mapper keeps the name before the first comma.
+		{"unbalanced-close-paren", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,x)"`}, false, []string{"f"}},
 		// --- parsed fine, rejected later by inferField/inferType (collectFields succeeds) ---
 		{"narrow-int-default-overflow", reflect.StructField{Name: "F", Type: i8, Tag: `avro:"f,default=9999"`}, false, []string{"f"}},
 		{"uuid-on-wrong-kind", reflect.StructField{Name: "F", Type: i32, Tag: `avro:",uuid"`}, false, []string{"F"}},
@@ -7351,6 +7377,7 @@ func tagDefects() []tagDefect {
 		// --- valid controls: both walkers succeed and must agree ---
 		{"valid-omitzero", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,omitzero"`}, true, []string{"f"}},
 		{"valid-alias", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,alias=old"`}, true, []string{"f"}},
+		{"valid-alias-list", reflect.StructField{Name: "F", Type: i32, Tag: `avro:"f,alias=[old,older]"`}, true, []string{"f"}},
 		{"valid-decimal", reflect.StructField{Name: "F", Type: ratType(), Tag: `avro:"f,decimal(9,2)"`}, true, []string{"f"}},
 		{"valid-uuid-on-string", reflect.StructField{Name: "F", Type: str, Tag: `avro:"f,uuid"`}, true, []string{"f"}},
 		{"valid-narrow-int-default-ok", reflect.StructField{Name: "F", Type: i8, Tag: `avro:"f,default=5"`}, true, []string{"f"}},

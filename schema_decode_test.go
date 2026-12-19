@@ -114,7 +114,6 @@ func oracleTagDefault(raw string) (any, error) {
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
-		// JSON nested too deep is refused, not taken as text.
 		if strings.Contains(err.Error(), "exceeded max depth") {
 			return nil, err
 		}
@@ -220,8 +219,11 @@ var decodeCorpus = func() []decodeCell {
 	cells = append(cells,
 		decodeCell{"invalid-utf8-single", "string", "{\"type\":\"int\",\"p\":\"\xa8\"}"},
 		decodeCell{"invalid-utf8-run", "string", "{\"type\":\"int\",\"p\":\"\xa8\xa8\xa8\"}"},
+		decodeCell{"invalid-utf8-between-valid", "string", "{\"type\":\"int\",\"p\":\"a\xa8\u00e9\"}"},
 		decodeCell{"invalid-utf8-in-key", "string", "{\"type\":\"int\",\"\xa8\":1}"},
 		decodeCell{"truncated-utf8", "string", "{\"type\":\"int\",\"p\":\"\xe4\xb8\"}"},
+		// An escape before the invalid byte takes the decode's copying path.
+		decodeCell{"invalid-utf8-after-escape", "string", "{\"type\":\"int\",\"p\":\"\\t\xa8\"}"},
 	)
 	// The nesting boundary, which no mutation-driven corpus reaches: the
 	// decoder accepts exactly the depth the stdlib decoder accepted.
@@ -530,8 +532,18 @@ func TestMatrix_ParseDecodeErrorSentinels(t *testing.T) {
 		{name: "truncated-literal", schema: `tru`, sentinel: io.ErrUnexpectedEOF},
 		{name: "truncated-escape", schema: `"\`, sentinel: io.ErrUnexpectedEOF},
 		{name: "truncated-unicode-escape", schema: `"\u00`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-escaped-string", schema: `"a\nb`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-key", schema: `{"ty`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-after-key", schema: `{"type"`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-minus", schema: `-`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-fraction", schema: `1.`, sentinel: io.ErrUnexpectedEOF},
+		{name: "truncated-exponent", schema: `1e+`, sentinel: io.ErrUnexpectedEOF},
 		{name: "syntax-error", schema: `{"type":}`, neither: true},
+		{name: "missing-colon", schema: `{"type" "int"}`, neither: true},
+		{name: "missing-array-comma", schema: `["null" "int"]`, neither: true},
+		{name: "escaped-string-control-char", schema: "\"a\\n\x01\"", neither: true},
 		{name: "bad-hex-escape", schema: `"\uX"`, neither: true},
+		{name: "surrogate-then-bad-hex-escape", schema: `"\ud800\uzzzz"`, neither: true},
 		{name: "trailing-content", schema: `"int" "long"`, neither: true},
 		{name: "valid-but-unknown-type", schema: `"nope"`, neither: true},
 	} {
@@ -565,7 +577,7 @@ func TestMatrix_ParseDecodeErrorSentinels(t *testing.T) {
 // TestInvariant_RootCannotFailToDecode pins why [Schema.Root] may panic on a
 // decode error. The text it decodes is the exact text a parse already accepted,
 // through the same decoder, so the panic is unreachable rather than merely
-// unlikely.
+// unlikely, for every schema a parse returns.
 //
 // It used to be unreachable for a weaker reason. Root's decode was the lenient
 // one, accepting a superset of what the parse accepted, so the two agreeing was
@@ -662,10 +674,20 @@ func TestMatrix_SchemaForTagDefaultAcceptSet(t *testing.T) {
 		})
 	}
 
+	// A body nested just inside the decoder's limit is read as JSON, and the
+	// record around it nests past the limit, so SchemaFor refuses the schema.
+	deep := strings.Repeat("[", maxJSONValueNesting-2) + strings.Repeat("]", maxJSONValueNesting-2)
+	if got, err := tagDefaultValue(deep); err != nil || len(got.([]any)) != 1 {
+		t.Fatalf("a body nested %d deep was not read as JSON: %v", maxJSONValueNesting-2, err)
+	}
+	st := reflect.StructOf([]reflect.StructField{{Name: "F", Type: reflect.TypeFor[[]int](), Tag: reflect.StructTag(`avro:"f,default=` + deep + `"`)}})
+	if _, err := schemaForType(st, WithName("R")); err == nil || !strings.Contains(err.Error(), "exceeded max depth") {
+		t.Fatalf("a default nested past the limit inside its record: %v, want the depth error", err)
+	}
 	// A body nested past the decoder's limit is JSON we refuse, not text, so
 	// even a string field does not take it as a string default.
 	deeper := strings.Repeat("[", maxJSONValueNesting+1) + strings.Repeat("]", maxJSONValueNesting+1)
-	st := reflect.StructOf([]reflect.StructField{{Name: "F", Type: reflect.TypeFor[string](), Tag: reflect.StructTag(`avro:"f,default=` + deeper + `"`)}})
+	st = reflect.StructOf([]reflect.StructField{{Name: "F", Type: reflect.TypeFor[string](), Tag: reflect.StructTag(`avro:"f,default=` + deeper + `"`)}})
 	if _, err := schemaForType(st, WithName("R")); err == nil || !strings.Contains(err.Error(), "exceeded max depth") || strings.Count(err.Error(), `"f"`) != 1 {
 		t.Fatalf("a string field's default nested past the limit: %v, want the depth error naming field f once", err)
 	}
@@ -1158,6 +1180,18 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 			t.Errorf("stray %v: %d calls over a tree of %d nodes", stray, x.calls, 600*3+2556)
 		}
 	}
+	// A stray body of more distinct nodes than the ceiling, beside a
+	// reference: sizeOf cuts its walk once it has sized more nodes than the
+	// ceiling, which only the stray body can make it do here.
+	strayBody := &SchemaNode{Type: "int", Branches: make([]SchemaNode, maxExpandedNodes+2)}
+	beside := &SchemaNode{Type: "record", Name: "B", Fields: []SchemaField{
+		{Name: "d", Type: SchemaNode{Type: "fixed", Name: "F", Size: 1}},
+		{Name: "r", Type: SchemaNode{Type: "F"}},
+		{Name: "s", Type: SchemaNode{Type: "array", Items: strayBody}},
+	}}
+	if x := newExpander(beside, newWalkBudget()); x.expand || !x.cut {
+		t.Errorf("a stray body of %d nodes: expand %v, cut %v; want the walk cut and nothing expanded", len(strayBody.Branches), x.expand, x.cut)
+	}
 
 	// A tree whose expansion holds exactly the ceiling expands, and one more
 	// node does not. L3 holds three L2s, each of 340 L1s of 256 ints, so the
@@ -1319,9 +1353,9 @@ func TestExpandReferencesWrappedReferenceKept(t *testing.T) {
 	}
 }
 
-// A field's Props beside a definition, or beside a reference that Schema
-// replaces with one, can have values that the text has another spelling for,
-// or none.
+// A field's Props beside a definition, or a field's or a reference's Props
+// beside a reference that Schema replaces with its definition, can have
+// values that the text has another spelling for, or none.
 func TestSchemaFieldPropsBesideDefinition(t *testing.T) {
 	// The logicalType is no UTF-8, so the text has U+FFFD for its byte, and the
 	// copies of D that ExpandReferences writes have the byte.
@@ -1344,6 +1378,29 @@ func TestSchemaFieldPropsBesideDefinition(t *testing.T) {
 	ref := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"fixed","name":"D","size":12}},{"name":"b","type":"D"}]}`).Root().Fields[1].Type
 	if _, err := (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: ref, Props: map[string]any{"logicalType": "duration", "scale": loop}}}}).Schema(); err != nil {
 		t.Errorf("Schema reads a property that it leaves out: %v", err)
+	}
+
+	// A reference's own Props are merged onto the definition Schema writes in
+	// its place. A body under a stray structural key that json cannot write is
+	// no schema, so it stays a custom property, and Schema reports it. The
+	// same body with a number json can write is schema-shaped, and Schema
+	// drops it.
+	for key, body := range map[string]func(json.Number) any{
+		"items":  func(n json.Number) any { return map[string]any{"type": "int", "default": n} },
+		"fields": func(n json.Number) any { return []any{map[string]any{"name": "a", "type": "int", "default": n}} },
+		"size":   func(n json.Number) any { return n },
+	} {
+		ref := MustParse(`{"type":"record","name":"T","fields":[{"name":"a","type":{"type":"enum","name":"E","symbols":["A"]}},{"name":"b","type":"E"}]}`).Root().Fields[1].Type
+		ref.Props = map[string]any{key: body("x")}
+		if _, err := ref.Schema(); err == nil || !strings.Contains(err.Error(), "marshaling schema node") {
+			t.Errorf("Schema of a reference whose %q holds json.Number(\"x\"): %v, want the marshal error", key, err)
+		}
+		ref.Props = map[string]any{key: body("1")}
+		if s, err := ref.Schema(); err != nil {
+			t.Errorf("Schema of a reference with a schema-shaped %q: %v", key, err)
+		} else if _, ok := s.Root().Props[key]; ok {
+			t.Errorf("a schema-shaped %q on a reference survived as a property: %v", key, s.Root().Props)
+		}
 	}
 }
 
@@ -1555,6 +1612,75 @@ func TestMatrix_ExpandReferencesCopy(t *testing.T) {
 		}}).ExpandReferences()
 		if got := e.Fields[2].Type.Fields; len(got) != 1 || got[0].Name != "own" {
 			t.Errorf("the reference to T copied with fields %v, want the tree's own", got)
+		}
+	})
+
+	// A reference from a Root tree whose own Type you then change is the type
+	// you wrote, and no longer the definition it had: an int is an int, and
+	// another name is a name that this node alone does not define.
+	t.Run("retyped-reference", func(t *testing.T) {
+		ref := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"fixed","name":"A","size":1}},{"name":"b","type":{"type":"fixed","name":"B","size":2}},{"name":"r","type":"A"}]}`).Root().Fields[2].Type
+		if s, err := ref.Schema(); err != nil || string(s.Canonical()) != `{"name":"A","type":"fixed","size":1}` {
+			t.Fatalf("the reference as Root returned it: %v, %v, want the fixed A", s, err)
+		}
+		ref.Type = "int"
+		if s, err := ref.Schema(); err != nil || string(s.Canonical()) != `"int"` {
+			t.Errorf("the reference with its Type set to int: %v, %v, want an int", s, err)
+		}
+		if e := ref.ExpandReferences(); e.Type != "int" || e.Size != 0 {
+			t.Errorf("the reference with its Type set to int expands to %+v, want an int", e)
+		}
+		ref.Type = "B"
+		if s, err := ref.Schema(); err == nil {
+			t.Errorf("the reference with its Type set to B: %v, want an error, since the node defines no B", s)
+		}
+		// a.N written in b and changed to N names no type in b.
+		r := mustParse(t, `{"type":"record","name":"b.R","fields":[{"name":"d","type":{"type":"fixed","name":"a.N","size":1}},{"name":"r","type":"a.N"}]}`).Root()
+		r.Fields[1].Type.Type = "N"
+		if s, err := r.Schema(); err == nil {
+			t.Errorf("a.N written in b, retyped to N: %v, want an error", s)
+		}
+		if e := r.ExpandReferences(); e.Fields[1].Type.Type != "N" {
+			t.Errorf("a.N written in b, retyped to N, expands to %q, want N", e.Fields[1].Type.Type)
+		}
+	})
+
+	// In namespace a, the primitive int stays an int beside a fixed named
+	// a.int, and the reference a.int is the fixed.
+	t.Run("primitive-beside-namesake", func(t *testing.T) {
+		root := mustParse(t, `{"type":"record","name":"R","namespace":"a","fields":[{"name":"t","type":{"type":"fixed","name":"int","size":1}},{"name":"p","type":"int"},{"name":"q","type":"a.int"}]}`).Root()
+		if e := root.ExpandReferences(); e.Fields[1].Type.Type != "int" || e.Fields[2].Type.Type != "fixed" {
+			t.Errorf("p and q expanded to %q and %q, want int and fixed", e.Fields[1].Type.Type, e.Fields[2].Type.Type)
+		}
+		if s, err := root.Fields[1].Type.Schema(); err != nil || string(s.Canonical()) != `"int"` {
+			t.Errorf("the int extracted: %v, %v", s, err)
+		}
+	})
+
+	// A namespace in Props that is no string leaves N in the null namespace,
+	// so the reference expands, unless the walk runs out of budget on it.
+	t.Run("props-namespace-no-string", func(t *testing.T) {
+		deep := any("a")
+		for range 5000 {
+			deep = []any{deep}
+		}
+		for _, c := range []struct {
+			name string
+			ns   any
+			want string
+		}{
+			{"int", 5, "fixed"},
+			{"array", []any{"a"}, "fixed"},
+			{"too-deep", deep, "fixed"},
+			{"too-wide", make([]any, 1<<21), "N"},
+		} {
+			n := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{
+				{Name: "a", Type: SchemaNode{Type: "fixed", Name: "N", Size: 1, Props: map[string]any{"namespace": c.ns}}},
+				{Name: "b", Type: SchemaNode{Type: "N"}},
+			}}
+			if got := n.ExpandReferences().Fields[1].Type.Type; got != c.want {
+				t.Errorf("%s: the reference expanded to %q, want %q", c.name, got, c.want)
+			}
 		}
 	})
 

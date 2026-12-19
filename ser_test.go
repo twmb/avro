@@ -226,33 +226,6 @@ func TestSerRecordMapNullField(t *testing.T) {
 	})
 }
 
-// TestParseDeeplyNestedSchema exercises the schema-parse depth bound. A
-// schema nested past maxDepth must error rather than recurse the parser
-// to stack overflow.
-func TestParseDeeplyNestedSchema(t *testing.T) {
-	var b strings.Builder
-	const n = maxDepth + 50
-	for range n {
-		b.WriteString(`{"type":"array","items":`)
-	}
-	b.WriteString(`"int"`)
-	for range n {
-		b.WriteString(`}`)
-	}
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("panicked: %v", r)
-		}
-	}()
-	_, err := Parse(b.String())
-	if err == nil {
-		t.Fatal("expected parse error on deeply nested schema, got nil")
-	}
-	if !strings.Contains(err.Error(), "deeper than the supported limit") {
-		t.Fatalf("expected depth-limit error, got %v", err)
-	}
-}
-
 // TestIndirectCyclicInterfaceDoesntLoop ensures every pointer/interface
 // unwrap loop in the library caps at maxIndirectDepth. Those loops are
 // indirect, indirectAlloc, isNilValue, appendAvroJSON's deref, and
@@ -456,8 +429,9 @@ func TestSerTaggedUnionNullSecondUnion(t *testing.T) {
 // (appendAvroJSON at json_codec.go) and isNilValue's loop (ser.go).
 // serUnion.tryUnwrapTagged must peel every Pointer and Interface layer:
 // &m and any(&m) wrapping a tagged-form map must encode identically to m
-// and any(m). We pin binary/JSON parity at top level, inside arrays of
-// unions, and inside record fields of union type.
+// and any(m). We pin the binary encoder at top level, inside arrays of
+// unions, and inside record fields of union type, and the JSON encoder at
+// top level.
 func TestMatrix_TaggedUnionEncodeIndirection(t *testing.T) {
 	m := map[string]any{"int": int32(42)}
 	wantInt32 := int32(42)
@@ -1632,6 +1606,16 @@ func TestRegression_ArrayDecodeNamedFallback(t *testing.T) {
 	if !reflect.DeepEqual(ne, []namedElem{0, 1, -1, math.MaxInt32, math.MinInt32}) {
 		t.Fatalf("named elem fallback: %v", ne)
 	}
+	// An element kind other than the item's takes the per-element decoder,
+	// which we keep per SkipUnknown mode.
+	ls := MustParse(`{"type":"array","items":"long"}`)
+	lwire := mustEncode(t, ls, []int64{1, -2})
+	for _, opts := range [][]Opt{nil, {SkipUnknown()}} {
+		var ints []int
+		if _, err := ls.Decode(lwire, &ints, opts...); err != nil || !reflect.DeepEqual(ints, []int{1, -2}) {
+			t.Fatalf("[]int from long items, %d options: %v, %v", len(opts), ints, err)
+		}
+	}
 }
 
 // Map builtin-string value fast path must match the general (named-value) path.
@@ -1659,10 +1643,10 @@ func TestRegression_MapValueFastPathMatchesGeneral(t *testing.T) {
 // loosen the bound, it moves a legitimately zero-byte container onto a rule it
 // cannot satisfy.
 
-// standInSCC is a cyclic SCC of `levels` records, each defined inline in the
-// one before it, so a container over "L0" after it is a backward reference to
-// a built node.
-func standInSCC(levels int) string {
+// inlineSCC is a cyclic SCC of `levels` records, each defined inline in the one
+// before it, so a container over "L0" after it is a backward reference to a
+// built node.
+func inlineSCC(levels int) string {
 	inner := `["null","L0"]`
 	for i := levels - 1; i >= 0; i-- {
 		if i == levels-1 {
@@ -1674,7 +1658,7 @@ func standInSCC(levels int) string {
 	return inner
 }
 
-const standInSCCLevels = 26
+const inlineSCCLevels = 26
 
 // TestMatrix_ZeroMinimumContainerBehindForwardRef encodes and decodes as many
 // zero-byte items as the cap allows, where a forward reference sits below the
@@ -1746,7 +1730,7 @@ type containerMinCase struct {
 // element. The element's true minimum is the axis that decides which rule is
 // correct.
 func containerMinCases() []containerMinCase {
-	scc := standInSCC(standInSCCLevels)
+	scc := inlineSCC(inlineSCCLevels)
 	// The array f references L0 forward and the array a backward.
 	sccPrefix := `{"name":"f","type":{"type":"array","items":"L0"}},{"name":"def","type":` + scc + `},{"name":"a","type":{"type":"array","items":"L0"}},`
 	sccVal := func(m map[string]any) map[string]any {
@@ -1886,6 +1870,20 @@ func TestMatrix_ContainerMinimumIsExact(t *testing.T) {
 			if _, err := s.Decode(wire, &out); err != nil {
 				t.Fatalf("ACCEPT half: own encoder produced %d bytes its own decoder rejects: %v", len(wire), err)
 			}
+			// One item past the cap is a wire the decoder refuses, so the
+			// encoder refuses it too. Only an array has the cap.
+			if array && c.zeroMin {
+				if _, err := s.Encode(c.value(maxZeroByteItems + 1)); !errors.Is(err, errZeroByteItems) {
+					t.Fatalf("encode %d zero-byte items: got %v, want the zero-byte item cap error", maxZeroByteItems+1, err)
+				}
+				// The encoder stops at the cap, so an item after it that does
+				// not encode does not decide the error.
+				v := c.value(maxZeroByteItems + 2)
+				v[c.countKey].([]any)[maxZeroByteItems+1] = "not an item"
+				if _, err := s.Encode(v); !errors.Is(err, errZeroByteItems) {
+					t.Fatalf("encode %d zero-byte items, the last one bad: got %v, want the zero-byte item cap error", maxZeroByteItems+2, err)
+				}
+			}
 
 			// DoS half: a declared count far past anything the buffer could
 			// hold must still be refused, whatever rule the cell landed on.
@@ -1898,6 +1896,63 @@ func TestMatrix_ContainerMinimumIsExact(t *testing.T) {
 				}
 			}
 		})
+	}
+
+	// The compiled encoders of a struct's slice field have the cap too, for a
+	// slice of records and a slice of pointers to records.
+	type sccRoot struct {
+		F   []any          `avro:"f"`
+		Def map[string]any `avro:"def"`
+		A   []any          `avro:"a"`
+		Z   []struct{}     `avro:"z"`
+	}
+	type sccRootPtrs struct {
+		F   []any          `avro:"f"`
+		Def map[string]any `avro:"def"`
+		A   []any          `avro:"a"`
+		Z   []*struct{}    `avro:"z"`
+	}
+	found := 0
+	for _, c := range containerMinCases() {
+		if c.name != "beside-scc/array/zero-min/empty-record" {
+			continue
+		}
+		found++
+		s := MustParse(c.src)
+		def := map[string]any{"f0": nil, "f1": nil}
+		for _, n := range []int{maxZeroByteItems, maxZeroByteItems + 1} {
+			ptrs := make([]*struct{}, n)
+			for i := range ptrs {
+				ptrs[i] = new(struct{})
+			}
+			for _, v := range []any{
+				&sccRoot{F: []any{}, Def: def, A: []any{}, Z: make([]struct{}, n)},
+				&sccRootPtrs{F: []any{}, Def: def, A: []any{}, Z: ptrs},
+			} {
+				_, err := s.Encode(v)
+				if over := n > maxZeroByteItems; over != (err != nil) || over && !errors.Is(err, errZeroByteItems) {
+					t.Errorf("encode %T of %d records: got %v", v, n, err)
+				}
+			}
+			// A slice of zero-size values takes no memory at any length, so
+			// EncodeJSON returns the error Encode returns.
+			_, err := s.EncodeJSON(&sccRoot{F: []any{}, Def: def, A: []any{}, Z: make([]struct{}, n)})
+			if over := n > maxZeroByteItems; over != (err != nil) || over && !errors.Is(err, errZeroByteItems) {
+				t.Errorf("EncodeJSON of %d zero-size records: got %v", n, err)
+			}
+		}
+		// The encoder stops at the cap, so a nil pointer after it does not
+		// decide the error.
+		ptrs := make([]*struct{}, maxZeroByteItems+2)
+		for i := range ptrs[:maxZeroByteItems+1] {
+			ptrs[i] = new(struct{})
+		}
+		if _, err := s.Encode(&sccRootPtrs{F: []any{}, Def: def, A: []any{}, Z: ptrs}); !errors.Is(err, errZeroByteItems) {
+			t.Errorf("encode %d record pointers, the last one nil: got %v, want the zero-byte item cap error", len(ptrs), err)
+		}
+	}
+	if found != 1 {
+		t.Fatalf("found %d array cells of empty records beside the SCC, want 1", found)
 	}
 }
 
@@ -2913,9 +2968,10 @@ func TestInvariant_GuardedTiersRefuseAmbiguity(t *testing.T) {
 
 // ---------- text_appender_contract_test.go ----------
 
-// contractAppender's mode selects the return shape of AppendText: an append
-// to its input, as the contract asks, or a fresh slice, the common
-// `return []byte(s), nil` bug.
+// contractAppender's mode selects what AppendText returns: "append" appends to
+// its input, as the contract asks, "fresh" returns a new slice, the common
+// `return []byte(s), nil` bug, "fresh-input-len" returns a new slice as long as
+// its input, and "error" returns an error.
 type contractAppender struct{ mode, text string }
 
 func (c contractAppender) AppendText(b []byte) ([]byte, error) {
@@ -3254,16 +3310,13 @@ func TestMapRecordEncodeIgnoresAliases(t *testing.T) {
 
 	// --- JSON encode ---
 
-	t.Run("JSON map[string]any via alias key: missing-field error", func(t *testing.T) {
-		if _, err := s.EncodeJSON(map[string]any{"old_name": int64(42)}); err == nil {
-			t.Fatalf("expected missing-field error; JSON encode silently accepted the alias")
-		}
-	})
-
-	t.Run("JSON map[string]int64 via alias key: missing-field error", func(t *testing.T) {
-		// JSON typed-map (non-map[string]any) generic path.
-		if _, err := s.EncodeJSON(map[string]int64{"old_name": 42}); err == nil {
-			t.Fatalf("expected missing-field error on JSON typed-map encode; alias accepted")
+	t.Run("JSON via alias key: the binary missing-field error", func(t *testing.T) {
+		// JSON typed-map (non-map[string]any) generic path too.
+		for _, in := range []any{map[string]any{"old_name": int64(42)}, map[string]int64{"old_name": 42}} {
+			_, err := s.AppendEncode(nil, in)
+			if _, jerr := s.EncodeJSON(in); err == nil || fmt.Sprint(jerr) != err.Error() {
+				t.Fatalf("%T: JSON encode error %v, binary %v", in, jerr, err)
+			}
 		}
 	})
 }

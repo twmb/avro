@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -225,9 +226,75 @@ func startMatrixJavaOracle(t *testing.T) (
 	return rt, fpCanon
 }
 
-// javaMatrixCheck runs the two Java-oracle checks for one composed cell.
-// Java's binary re-encode of twmb's wire must be byte-identical. Java's
-// canonical form + Rabin fingerprint must match twmb's.
+// javaReads checks that we read what Java writes. Java decodes our bytes and
+// writes the value as JSON and as binary, and our DecodeJSON of that JSON must
+// give what our Decode of that binary gives. We compare Java's two outputs
+// rather than Java's JSON with our bytes, since avro-tools 1.12.0 reads a
+// double in an array as a float.
+func javaReads(t *testing.T, s *avro.Schema, schemaJSON string, jsonOut, binOut []byte) {
+	t.Helper()
+	// Java writes no JSON for some documents with an empty record in them;
+	// see TestDifferentialJavaJSONForm.
+	if len(jsonOut) == 0 && strings.Contains(schemaJSON, `"fields":[]`) {
+		return
+	}
+	var fromBin, fromJSON any
+	avrotest.MustDecode(t, s, binOut, &fromBin)
+	if err := s.DecodeJSON(jsonOut, &fromJSON); err != nil {
+		t.Fatalf("DecodeJSON of Java's JSON: %v\n java=%s\nschema: %s", err, jsonOut, schemaJSON)
+	} else if !matEqual(fromJSON, javaFloatZero(fromBin)) {
+		t.Fatalf("DecodeJSON of Java's JSON gave %#v, and Decode of Java's binary %#v\n java=%s\nschema: %s", fromJSON, fromBin, jsonOut, schemaJSON)
+	}
+}
+
+// javaFloatZero returns v with each float32 negative zero made positive.
+// avro-tools 1.12.0 writes a float -0.0 as 0.0 in JSON, and a double -0.0 as
+// -0.0, so its JSON has no sign for a float zero.
+func javaFloatZero(v any) any {
+	switch x := v.(type) {
+	case float32:
+		if x == 0 {
+			return float32(0)
+		}
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = javaFloatZero(x[i])
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = javaFloatZero(e)
+		}
+		return out
+	}
+	return v
+}
+
+// narrows reports whether v has a double that a float cannot carry, a NaN
+// included.
+func narrows(v any) bool {
+	switch v := v.(type) {
+	case float64:
+		return float64(float32(v)) != v
+	case []any:
+		return slices.ContainsFunc(v, narrows)
+	case map[string]any:
+		for _, x := range v {
+			if narrows(x) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// javaMatrixCheck runs the Java-oracle checks for one composed cell. Java's
+// binary re-encode of twmb's wire must be byte-identical, except where an
+// array's item is a double that a float cannot carry, which Java reads as a
+// float. We must read what Java writes. Java's canonical form and Rabin
+// fingerprint must match twmb's.
 func javaMatrixCheck(t *testing.T, rt func(*testing.T, string, []byte) (bool, []byte, []byte, string),
 	fpCanon func(*testing.T, string) (bool, int64, string, string),
 	schemaJSON string, vin any,
@@ -235,13 +302,14 @@ func javaMatrixCheck(t *testing.T, rt func(*testing.T, string, []byte) (bool, []
 	t.Helper()
 	s := avrotest.MustParse(t, schemaJSON)
 	w1 := avrotest.MustAppendEncode(t, s, nil, vin)
-	ok, _, binOut, errMsg := rt(t, schemaJSON, w1)
+	ok, jsonOut, binOut, errMsg := rt(t, schemaJSON, w1)
 	if !ok {
 		t.Fatalf("Java could not round-trip twmb's bytes: %s\nschema: %s\nwire: %x", errMsg, schemaJSON, w1)
 	}
-	if !bytes.Equal(binOut, w1) {
+	if !bytes.Equal(binOut, w1) && !(strings.Contains(schemaJSON, `"items":"double"`) && narrows(vin)) {
 		t.Fatalf("Java re-encode differs from twmb:\n twmb=%x\n java=%x\nschema: %s", w1, binOut, schemaJSON)
 	}
+	javaReads(t, s, schemaJSON, jsonOut, binOut)
 	ok, fp, canon, errMsg := fpCanon(t, schemaJSON)
 	if !ok {
 		t.Fatalf("Java could not fingerprint: %s\nschema: %s", errMsg, schemaJSON)
@@ -270,7 +338,9 @@ func TestDifferentialJavaMatrix(t *testing.T) {
 			t.Run(fr.label+"/"+cx.label, func(t *testing.T) {
 				u := &uniq{}
 				schemaJSON := cx.schema(fr.schema(u), fr.kind, u)
-				javaMatrixCheck(t, rt, fpCanon, schemaJSON, cx.wrap(fr.values[0]))
+				for _, v := range fr.values {
+					javaMatrixCheck(t, rt, fpCanon, schemaJSON, cx.wrap(v))
+				}
 			})
 		}
 	}
@@ -376,11 +446,11 @@ func jsonSemanticEqual(a, b []byte) bool {
 func TestDifferentialJavaJSONForm(t *testing.T) {
 	rt, _ := startMatrixJavaOracle(t)
 	// We exclude rec0, the zero-field record. avro-tools 1.12.0's JsonEncoder
-	// emits *zero bytes* for an empty record, and for any document containing
-	// one. That is observed empirically via the RT oracle: the generator
-	// appears to never complete or flush the empty object. twmb's "{}" is the
-	// only valid JSON for an empty record and matches fastavro. Java's empty
-	// output is not a parity target.
+	// emits *zero bytes* for an empty record, alone or as a record's field.
+	// We observed this through the RT oracle: the generator appears to never
+	// complete or flush the empty object. twmb's "{}" is the only valid JSON
+	// for an empty record and matches fastavro. Java's empty output is not a
+	// parity target.
 	eligible := map[string]bool{
 		"null": true, "boolean": true, "int": true, "long": true,
 		"float": true, "double": true, "string": true, "bytes": true,
@@ -716,6 +786,8 @@ func TestDifferentialJavaValueMatrix(t *testing.T) {
 					t.Logf("JSON text differs, value equal:\n  twmb %s\n  java %s", twJSON, javaJSON)
 				}
 			}
+
+			javaReads(t, s, c.schema, javaJSON, javaBin)
 		})
 	}
 }

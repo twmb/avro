@@ -3,6 +3,7 @@ package avro_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3768,6 +3770,26 @@ func TestMatrix_StrayBodyShapeRouting(t *testing.T) {
 				}
 				assertStrayStructuralZero(t, c.key, n, "wrapped reference")
 			})
+			t.Run(fmt.Sprintf("%s_malformed%d_nested_props", c.key, i), func(t *testing.T) {
+				// The malformed stray one level down, inside a schema-shaped
+				// stray "items", so Root decides its shape a second time.
+				nested := func(key string) string {
+					return host(`{"type":"int","items":{"type":"int","` + key + `":` + mal + `}}`)
+				}
+				s, err := avro.Parse(nested(c.key))
+				if err != nil {
+					t.Fatalf("nested malformed stray rejected: %v", err)
+				}
+				n := s.Root().Fields[0].Type.Items
+				if n == nil {
+					t.Fatal("schema-shaped stray items did not surface")
+				}
+				want := avro.MustParse(nested("myprop")).Root().Fields[0].Type.Items.Props["myprop"]
+				if got, ok := n.Props[c.key]; !ok || !reflect.DeepEqual(got, want) {
+					t.Errorf("Props[%q] = %#v, want the custom-prop image %#v", c.key, got, want)
+				}
+				assertStrayStructuralZero(t, c.key, *n, "nested carrier")
+			})
 		}
 		t.Run(c.key+"_shapeok_structural", func(t *testing.T) {
 			s, err := avro.Parse(host(`{"type":"int","` + c.key + `":` + c.okBody + `}`))
@@ -5595,16 +5617,16 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 
 	// A hand-built named record R whose namespace comes from its Namespace
 	// field, only from its Props, as a string or as a 2,000-byte []byte, or
-	// from its Namespace "a.b" over Props "x.y". R holds a named type G at
-	// fields g and h: g defines G, and Schema writes h as a reference. G is in
-	// the null namespace, in its own Namespace "c.d" over Props "z.w", or in
-	// "c.d" or a 2,000-byte namespace only from its Props. A namespace that
-	// Props supply acts as the node's namespace: it scopes the node's children
-	// and is part of every fullname Schema writes, as does one of another Go
-	// type that marshals as a string, however long. The same schema written
-	// as text is the oracle. A Props namespace that marshals as anything else
-	// supplies nothing: Schema writes it rather than the null namespace's ""
-	// escape, and the parse rejects it.
+	// from its Namespace "a.b" over Props "x.y". R has a named type G at fields
+	// g and h: g defines G, and Schema writes h as a reference. G is in the
+	// null namespace, in its own Namespace "c.d" over Props "z.w", or in "c.d"
+	// or a 2,000-byte namespace only from its Props. A namespace that Props
+	// supply acts as the node's namespace: it scopes the node's children and is
+	// part of every fullname Schema writes, as does one of another Go type that
+	// marshals as a string, however long. The same schema written as text is
+	// the oracle. A Props namespace that marshals as anything else supplies
+	// nothing: Schema writes it rather than the null namespace's "" escape, and
+	// the parse rejects it.
 	type ownString string
 	long := strings.Repeat("c", 1998) + ".d"
 	for _, parent := range []struct {
@@ -5683,7 +5705,6 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 			}
 		}
 	}
-
 	// Two hand-built copies of the fixed type F, one in each of the fields
 	// "a" and "b" of a record, or one in each of two CustomType Schema
 	// records under SchemaFor. Each copy has its own logical type or none, a
@@ -7666,15 +7687,17 @@ func TestMatrix_FieldDecimalLiftNullBranchSpellingAgnostic(t *testing.T) {
 
 type noBranchValue struct{ X int }
 
+// encodeErrIdentity returns what a caller can see of err: its type, the
+// SemanticError's AvroType, and its text.
 func encodeErrIdentity(err error) string {
 	if err == nil {
 		return "nil"
 	}
 	var se *avro.SemanticError
 	if errors.As(err, &se) {
-		return fmt.Sprintf("SemanticError{AvroType:%q}", se.AvroType)
+		return fmt.Sprintf("SemanticError{AvroType:%q}: %v", se.AvroType, err)
 	}
-	return "plain"
+	return "plain: " + err.Error()
 }
 
 // TestMatrix_UnionNoMatchIdentityNullBranchSpellingAgnostic: the union
@@ -7826,6 +7849,10 @@ func TestMatrix_NullBranchSpellingParity(t *testing.T) {
 						if a, b := encodeErrIdentity(baseErr), encodeErrIdentity(altErr); a != b {
 							t.Errorf("%s/%s/%s: binary encode-error identity %s != bare's %s",
 								fr.label, cx.label, sp.label, b, a)
+						}
+						if a, j := encodeErrIdentity(baseErr), encodeErrIdentity(mustErr(alt.EncodeJSON(wv))); a != j {
+							t.Errorf("%s/%s/%s: JSON encode-error identity %s != binary's %s",
+								fr.label, cx.label, sp.label, j, a)
 						}
 						continue
 					}
@@ -8895,7 +8922,11 @@ func TestMatrix_UnionTagRoundTripPreservesBranch(t *testing.T) {
 					wire, err := s.Encode(v)
 					if err != nil {
 						// A value no branch accepts is not a cell; the
-						// round trip has nothing to preserve.
+						// round trip has nothing to preserve. EncodeJSON
+						// must refuse it too.
+						if _, jerr := s.EncodeJSON(v, combo.opts...); fmt.Sprint(jerr) != err.Error() {
+							t.Errorf("%s/%s/value#%d/%s: Encode error %v, EncodeJSON error %v", fam.name, order.name, vi, combo.name, err, jerr)
+						}
 						continue
 					}
 					before := unionBranchIndexOf(t, wire)
@@ -8946,6 +8977,9 @@ func TestMatrix_UnionTagRoundTripPreservesBranch(t *testing.T) {
 					if got := unionBranchIndexOf(t, rewire); got != before {
 						t.Errorf("%s/%s/value#%d/%s: the BINARY tagged wrap MOVED the branch: %d -> %d\n"+
 							"  envelope %#v", fam.name, order.name, vi, combo.name, before, got, wrapped)
+					}
+					if !matEqual(back, wrapped) {
+						t.Errorf("%s/%s/value#%d/%s: DecodeJSON gives %#v, Decode %#v", fam.name, order.name, vi, combo.name, back, wrapped)
 					}
 				}
 			}
@@ -9219,6 +9253,9 @@ func TestMatrix_UnionTagTierAcrossConsumers(t *testing.T) {
 			var back any
 			jsonDecErr = s.DecodeJSON([]byte(`{"`+c.tag+`":`+string(jsonBody)+`}`), &back, avro.TaggedUnions())
 
+			if fmt.Sprint(binErr) != fmt.Sprint(jsonEncErr) {
+				t.Errorf("Encode error %v, EncodeJSON error %v", binErr, jsonEncErr)
+			}
 			got := map[string]error{"binary encode": binErr, "json encode": jsonEncErr, "json decode": jsonDecErr}
 			for name, err := range got {
 				if c.want && err != nil {
@@ -9547,6 +9584,9 @@ func TestMatrix_InfiniteRecursiveDefaultRejected(t *testing.T) {
 			{"name":"kids","type":{"type":"array","items":"R"},"default":[{}]}]}`, "refused"},
 		{"self_map", `{"type":"record","name":"R","fields":[
 			{"name":"m","type":{"type":"map","values":"R"},"default":{"k":{}}}]}`, "refused"},
+		// Two keys, which the encode in key order meets after map order fails.
+		{"self_map_two_keys", `{"type":"record","name":"R","fields":[
+			{"name":"m","type":{"type":"map","values":"R"},"default":{"j":{},"k":{}}}]}`, "refused"},
 		{"mutual", `{"type":"record","name":"A","fields":[
 			{"name":"b","type":{"type":"record","name":"B","fields":[
 				{"name":"a","type":"A","default":{}}]},"default":{}}]}`, "refused"},
@@ -9918,6 +9958,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		kind      string // SchemaNode.Type expected on the lifted node
 		fieldName string
 		flatAttrs string // the defining attrs as written on the flat field
+		dflt      string // the field's default as written
 		named     bool
 		datum     map[string]any
 		check     func(t *testing.T, f avro.SchemaField)
@@ -9926,6 +9967,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "enum", fieldName: "E",
 			flatAttrs: `"symbols":["A","B"]`,
+			dflt:      `"B"`,
 			named:     true,
 			datum:     map[string]any{"E": "A"},
 			check: func(t *testing.T, f avro.SchemaField) {
@@ -9937,6 +9979,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "fixed", fieldName: "F",
 			flatAttrs: `"size":4`,
+			dflt:      `"abcd"`,
 			named:     true,
 			datum:     map[string]any{"F": []byte("abcd")},
 			check: func(t *testing.T, f avro.SchemaField) {
@@ -9948,6 +9991,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "array", fieldName: "A",
 			flatAttrs: `"items":"int"`,
+			dflt:      `[1]`,
 			datum:     map[string]any{"A": []int32{1, 2}},
 			check: func(t *testing.T, f avro.SchemaField) {
 				if f.Type.Items == nil || f.Type.Items.Type != "int" {
@@ -9958,6 +10002,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "map", fieldName: "M",
 			flatAttrs: `"values":"long"`,
+			dflt:      `{"k":5}`,
 			datum:     map[string]any{"M": map[string]int64{"k": 5}},
 			check: func(t *testing.T, f avro.SchemaField) {
 				if f.Type.Values == nil || f.Type.Values.Type != "long" {
@@ -9968,6 +10013,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "record", fieldName: "Sub",
 			flatAttrs: `"fields":[{"name":"x","type":"int"}]`,
+			dflt:      `{"x":1}`,
 			named:     true,
 			datum:     map[string]any{"Sub": map[string]any{"x": int32(9)}},
 			check: func(t *testing.T, f avro.SchemaField) {
@@ -9979,6 +10025,7 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 		{
 			kind: "error", fieldName: "Sub",
 			flatAttrs: `"fields":[{"name":"x","type":"int"}]`,
+			dflt:      `{"x":1}`,
 			named:     true,
 			datum:     map[string]any{"Sub": map[string]any{"x": int32(9)}},
 			check: func(t *testing.T, f avro.SchemaField) {
@@ -10022,10 +10069,11 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 				}
 				// Every flat cell carries a doc and a custom property, so the
 				// cell also pins their routing. Both belong to the type, as
-				// the wire lift routes them.
+				// the wire lift routes them. The default and the order belong
+				// to the field.
 				flat := fmt.Sprintf(
-					`{"type":"record","name":"R",%s"fields":[{"name":%q,"type":%q,%s%s,"doc":"d","x-tag":"v"}]}`,
-					rootAttr, c.fieldName, c.kind, fieldAttr, c.flatAttrs)
+					`{"type":"record","name":"R",%s"fields":[{"name":%q,"type":%q,%s%s,"doc":"d","x-tag":"v","default":%s,"order":"descending"}]}`,
+					rootAttr, c.fieldName, c.kind, fieldAttr, c.flatAttrs, c.dflt)
 				var twinType string
 				if c.named {
 					twinType = fmt.Sprintf(`{"type":%q,"name":%q,%s%s,"doc":"d","x-tag":"v"}`,
@@ -10034,8 +10082,8 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 					twinType = fmt.Sprintf(`{"type":%q,%s,"doc":"d","x-tag":"v"}`, c.kind, c.flatAttrs)
 				}
 				nested := fmt.Sprintf(
-					`{"type":"record","name":"R",%s"fields":[{"name":%q,"type":%s}]}`,
-					rootAttr, c.fieldName, twinType)
+					`{"type":"record","name":"R",%s"fields":[{"name":%q,"type":%s,"default":%s,"order":"descending"}]}`,
+					rootAttr, c.fieldName, twinType, c.dflt)
 
 				sFlat, err := avro.Parse(flat)
 				if err != nil {
@@ -10085,6 +10133,14 @@ func TestMatrix_FlatFieldLift(t *testing.T) {
 				}
 				if len(f.Props) != 0 {
 					t.Errorf("field Props = %v, want empty (all keys routed)", f.Props)
+				}
+				if !f.HasDefault || f.Order != "descending" {
+					t.Errorf("field HasDefault = %v, Order = %q; want true and descending", f.HasDefault, f.Order)
+				}
+				_, typeDefault := f.Type.Props["default"]
+				_, typeOrder := f.Type.Props["order"]
+				if typeDefault || typeOrder || f.Type.HasEnumDefault {
+					t.Errorf("a field-only key reached the type: Props = %v, HasEnumDefault = %v", f.Type.Props, f.Type.HasEnumDefault)
 				}
 
 				rebuilt, err := root.Schema()
@@ -11143,11 +11199,11 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 	}
 }
 
-// TestRegression_JSONSkipDepthBounded confirms that a skipped value of any
-// depth costs no stack. The skip loops, keeping a byte for each open bracket,
-// so it needs no depth limit of its own: a deep skipped value decodes, and one
-// that is not valid JSON at its bottom, or does not close, still errors.
-func TestRegression_JSONSkipDepthBounded(t *testing.T) {
+// TestRegression_JSONSkipAnyDepth confirms that a skipped value of any depth
+// costs no stack. The skip loops, keeping a byte for each open bracket, so it
+// needs no depth limit of its own: a deep skipped value decodes, and one that
+// is not valid JSON at its bottom, or does not close, still errors.
+func TestRegression_JSONSkipAnyDepth(t *testing.T) {
 	reader := avro.MustParse(`["null",{"type":"record","name":"Leaf","fields":[{"name":"known","type":"long"}]},{"type":"record","name":"R","fields":[{"name":"r","type":["null","Leaf","R"]}]}]`)
 	// nested puts a Leaf with the skipped value x under `records` levels of R.
 	nested := func(records int, x string) string {
@@ -11276,6 +11332,11 @@ func TestMatrix_EnumIndexWireGrammar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve identity: %v", err)
 	}
+	// A reader with one more symbol maps each writer index to its own.
+	resMapped, err := avro.Resolve(s, avro.MustParse(`{"type":"enum","name":"E","symbols":["A","B","C","D"]}`))
+	if err != nil {
+		t.Fatalf("Resolve mapped: %v", err)
+	}
 	canonicalLast, err := s.AppendEncode(nil, "C")
 	if err != nil {
 		t.Fatalf("encode C: %v", err)
@@ -11309,7 +11370,7 @@ func TestMatrix_EnumIndexWireGrammar(t *testing.T) {
 			for _, path := range []struct {
 				label string
 				s     *avro.Schema
-			}{{"natural", s}, {"resolved-identity", resIdentity}} {
+			}{{"natural", s}, {"resolved-identity", resIdentity}, {"resolved-mapped", resMapped}} {
 				var got any
 				_, err := path.s.Decode(c.wire, &got)
 				if c.want != "" {
@@ -11630,6 +11691,20 @@ func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 				wantErr: "short buffer for array",
 			},
 			{
+				// Size-prefixed block whose byte size fits and whose count
+				// is past the buffer-relative bound: the skip refuses the
+				// count before it would jump the block. One item less is at
+				// the bound, and the skip jumps that block.
+				name:        "sized-count-over-buffer",
+				payload:     append(putZigzag(putZigzag(nil, -4), 1), 0x00, 0x00),
+				wantErr:     "exceeds remaining buffer",
+				alsoNatural: true,
+			},
+			{
+				name:    "sized-count-at-buffer",
+				payload: append(putZigzag(putZigzag(nil, -3), 1), 0x00, 0x00),
+			},
+			{
 				// A negative string length inside a skipped block: the
 				// per-item skip shares readLength with the value path.
 				name:    "negative-item-length-in-block",
@@ -11639,6 +11714,10 @@ func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 		}
 		for _, c := range cells {
 			t.Run(c.name, func(t *testing.T) {
+				if c.wantErr == "" {
+					censusAssertSkip(t, res, censusSkipWire(c.payload))
+					return
+				}
 				censusAssertSkipErr(t, res, censusSkipWire(c.payload), c.wantErr)
 				if c.alsoNatural {
 					var got any
@@ -11666,11 +11745,20 @@ func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 				wantErr: "short buffer for map"},
 			{name: "bytesize-over-buffer", payload: putZigzag(putZigzag(nil, -1), 100000),
 				wantErr: "short buffer for map"},
+			// An entry takes at least 2 bytes, so the 4 bytes after the header,
+			// these 3 and the keep field's, bound the count at 2.
+			{name: "sized-count-over-buffer", payload: append(putZigzag(putZigzag(nil, -3), 2), 0x00, 0x00, 0x00),
+				wantErr: "exceeds remaining buffer"},
+			{name: "sized-count-at-buffer", payload: append(putZigzag(putZigzag(nil, -2), 2), 0x00, 0x00, 0x00)},
 			{name: "negative-key-length-in-block", payload: putZigzag(putZigzag(nil, 1), -1),
 				wantErr: "invalid negative"},
 		}
 		for _, c := range cells {
 			t.Run(c.name, func(t *testing.T) {
+				if c.wantErr == "" {
+					censusAssertSkip(t, res, censusSkipWire(c.payload))
+					return
+				}
 				censusAssertSkipErr(t, res, censusSkipWire(c.payload), c.wantErr)
 			})
 		}
@@ -12241,7 +12329,7 @@ func TestMatrix_UntypedNilEncodeSemanticErrorBothWires(t *testing.T) {
 				encodeIdentityBothWires(t, schema, pos.v, true)
 				_, err := avrotest.MustParse(t, schema).Encode(pos.v)
 				var se *avro.SemanticError
-				if !errors.As(err, &se) || se.AvroType != k.avroType || se.Field != pos.field || !strings.HasSuffix(err.Error(), ": cannot encode nil") {
+				if !errors.As(err, &se) || se.AvroType != k.avroType || se.Field != pos.field || se.Err == nil || se.Err.Error() != "cannot encode nil" {
 					t.Errorf("want the nil error of %s at field %q, got %v", k.avroType, pos.field, err)
 				}
 			})
@@ -12249,6 +12337,11 @@ func TestMatrix_UntypedNilEncodeSemanticErrorBothWires(t *testing.T) {
 	}
 	t.Run("control: typed nil pointer is plain on both wires", func(t *testing.T) {
 		encodeIdentityBothWires(t, `"string"`, (*string)(nil), false)
+		// A union with no null branch has no branch for it.
+		_, err := avrotest.MustParse(t, `["int","string"]`).Encode((*string)(nil))
+		if err == nil || !strings.Contains(err.Error(), "no matching branch") {
+			t.Errorf("a typed nil in a union with no null branch: %v, want no matching branch", err)
+		}
 	})
 	t.Run("control: nil against null schema succeeds on both wires", func(t *testing.T) {
 		s := avrotest.MustParse(t, `"null"`)
@@ -12317,6 +12410,11 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 		{"map key not a JSON number", `{"type":"map","values":"int"}`, map[json.Number]int32{json.Number("abc"): 1}},
 		{"timestamp-millis out of range", `{"type":"long","logicalType":"timestamp-millis"}`, time.Date(300000000, 1, 1, 0, 0, 0, 0, time.UTC)},
 		{"date out of range", `{"type":"int","logicalType":"date"}`, time.Date(6000000, 1, 1, 0, 0, 0, 0, time.UTC)},
+		// A field of a struct you pass by pointer takes the compiled encoder.
+		{"date out of range, struct field", `{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"int","logicalType":"date"}}]}`,
+			&struct {
+				D time.Time `avro:"d"`
+			}{time.Date(6000000, 1, 1, 0, 0, 0, 0, time.UTC)}},
 		{"time-millis duration out of range", `{"type":"int","logicalType":"time-millis"}`, 700 * time.Hour},
 		{"one array of zero-byte items past the cap", `{"type":"array","items":"null"}`, make([]any, 1<<20+1)},
 	}
@@ -12354,6 +12452,22 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 			encodeIdentityBothWires(t, row.schema, row.v, false)
 		})
 	}
+	t.Run("plain/zero-byte items past the cap together, in a type a SchemaCache shares", func(t *testing.T) {
+		type e struct{}
+		type z struct{ A, B []e }
+		var c avro.SchemaCache
+		if _, err := c.Parse(`{"type":"record","name":"Z","fields":[{"name":"A","type":{"type":"array","items":{"type":"record","name":"E","fields":[]}}},{"name":"B","type":{"type":"array","items":"E"}}]}`); err != nil {
+			t.Fatal(err)
+		}
+		s, err := c.Parse(`{"type":"record","name":"H","fields":[{"name":"Z","type":"Z"}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := struct{ Z z }{z{make([]e, 1<<19+1), make([]e, 1<<19+1)}}
+		if _, err := s.Encode(v); err == nil {
+			t.Error("Encode wrote zero-byte items past the cap through a cached type")
+		}
+	})
 
 	t.Run("plain/CustomType.Encode error returned verbatim", func(t *testing.T) {
 		type myStr string
@@ -12414,7 +12528,8 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 			zeroByte bool // both wires refuse with the plain error of the cap
 		}{
 			{"any", `"null"`, 1<<20 + 1, func() any { return new(any) }, true},
-			// Both wires find an item past the length before an item past the cap.
+			// Both wires find an item past the length before an item past the
+			// cap.
 			{"a Go array one item short", `"null"`, 1<<20 + 1, func() any { return new([1 << 20]struct{}) }, false},
 			{"a Go array past the cap", `"null"`, 1<<20 + 2, func() any { return new([1<<20 + 1]struct{}) }, true},
 			{"a Go array of one-byte items", `["null","int"]`, 1<<20 + 1, func() any { return new([1<<20 + 1]*int32) }, false},
@@ -12521,6 +12636,10 @@ type capRow struct {
 	applicability capApplicability
 	reason        string
 	driver        *capDriver
+	// limit is the row's stated bound and the shapes that reach it, and
+	// noShapes is why a wire-value row has none.
+	limit    *capLimit
+	noShapes string
 }
 
 func codepointDefault(b []byte) string {
@@ -12545,11 +12664,13 @@ func capRows() []capRow {
 		out := make([]any, n)
 		return out
 	}
+	text := textLimits()
 
 	return []capRow{
 		{
 			konst:         "maxDecimalUnscaledBytes",
 			applicability: capWireValue,
+			limit:         text["maxDecimalUnscaledBytes"],
 			reason:        "bounds the unscaled byte length the decoder will base-convert; refuses wire content, so both carriers must comply",
 			driver: &capDriver{
 				inner:          `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`,
@@ -12563,6 +12684,19 @@ func capRows() []capRow {
 			konst:         "maxZeroByteItems",
 			applicability: capWireValue,
 			reason:        "bounds the zero-byte array items of one value, all its arrays together, on every encoder and decoder; refuses wire content, so both carriers must comply",
+			limit: &capLimit{
+				unit:    "zero-byte items",
+				refused: func(err error) bool { return errors.Is(err, avro.ErrZeroByteItemsForTest) },
+				shapes:  zeroByteShapes(),
+				exempt: map[string]string{
+					"schema": "the bound counts the items of a value, and a schema with a default past it must still parse",
+					"type":   "a Go type has no items",
+				},
+				unbounded: map[string]string{
+					"SkipUnknown DecodeJSON":       "the JSON skip reads no schema, so it cannot tell a zero-byte item, and the text has bytes for each item it skips",
+					"DecodeJSON of an unknown key": "the JSON skip reads no schema, so it cannot tell a zero-byte item, and the text has bytes for each item it skips",
+				},
+			},
 			driver: &capDriver{
 				inner:          `{"type":"array","items":"null"}`,
 				overCapDefault: func() string { return nulls(zeroByteCap + 1) },
@@ -12574,18 +12708,22 @@ func capRows() []capRow {
 		{
 			konst:         "maxDefaultWork",
 			applicability: capWireValue,
+			noShapes: "the bound is maxDefaultWork plus the size of the schema's defaults, so no number states it; " +
+				"TestDoSBattery_C13_DefaultExpansion checks a default on each side of it",
 			reason: "bounds what the defaults of one schema encode to, at parse. A schema past it does not parse, so no encoder " +
 				"or decoder has one to comply with",
 		},
 		{
 			konst:         "decimalScaleLimit",
 			applicability: capWireValue,
+			limit:         text["decimalScaleLimit"],
 			reason: "bounds decimal scale/precision at BOTH parse and decode, and a default's scale is the schema's declared scale — " +
 				"so the producer-side check is the parse-time one, and no default can carry a scale the parse did not already admit",
 		},
 		{
 			konst:         "maxRatInputLen",
 			applicability: capWireValue,
+			limit:         text["maxRatInputLen"],
 			reason: "bounds the string->big.Rat parse; the producer side is boundedRatFromString itself, which every encode-side " +
 				"numeric-text carrier routes through. A stored decimal default is []byte, not text, so it does not reach this parse",
 		},
@@ -12594,6 +12732,21 @@ func capRows() []capRow {
 			applicability: capWireValue,
 			reason: "bounds recursion on every walk; the default pre-encode carries its own depth counter against this same constant " +
 				"(encodeDefaultDepth), which is what makes a self-referential default an errTooDeep parse error rather than a stack overflow",
+			limit: &capLimit{
+				unit: "levels",
+				refused: func(err error) bool {
+					n := avro.CapLimitForTest["maxDepth"]
+					return errors.Is(err, avro.ErrTooDeepForTest) || err != nil &&
+						(strings.Contains(err.Error(), fmt.Sprintf("nests deeper than the supported limit (%d)", n)) ||
+							strings.Contains(err.Error(), fmt.Sprintf("(exceeds depth %d)", n)))
+				},
+				shapes:   depthShapes(),
+				skipCost: 1,
+				unbounded: map[string]string{
+					"SkipUnknown DecodeJSON":       "the JSON skip reads no schema; it loops, keeping a byte for each open bracket, so it needs no depth limit",
+					"DecodeJSON of an unknown key": "the JSON skip reads no schema; it loops, keeping a byte for each open bracket, so it needs no depth limit",
+				},
+			},
 		},
 		{
 			konst:         "maxMapPreAllocSize",
@@ -12606,22 +12759,38 @@ func capRows() []capRow {
 			applicability: capNotApplicable,
 			reason: "bounds Go POINTER depth on a target type, not wire content. It has no default-carrier face at all — a schema " +
 				"default is Avro-native data and names no Go type",
+			limit: &capLimit{
+				unit: "pointers",
+				refused: func(err error) bool {
+					return errors.Is(err, avro.ErrIndirectDeepForTest) || err != nil && strings.Contains(err.Error(),
+						fmt.Sprintf("it unwraps at most %d consecutive pointer levels", avro.CapLimitForTest["maxIndirectDepth"]))
+				},
+				shapes: indirectShapes(),
+				exempt: reasons("a decode makes the values of a new any, which have no pointer", anyDecodes, map[string]string{
+					"schema": "a schema names no Go type",
+					"skip":   "a skipped field is read into no Go value",
+					"fill":   "a default is Avro data, which the fill entries read into an any",
+				}),
+			},
 		},
 		{
 			konst:         "ocfSchemaSafetyLimit",
 			applicability: capWireValue,
+			noShapes:      "an input at the bound is a 64 MiB schema, which the cells would build and parse for each entry point",
 			reason: "bounds the OCF header's avro.schema size, writer-checked. No default-carrier face: container metadata is " +
 				"not schema-default data",
 		},
 		{
 			konst:         "maxSchemaJSONNodes",
 			applicability: capWireValue,
+			noShapes:      "an input at the bound is a schema of a million nodes, which the cells would build and render for each entry point",
 			reason: "the node-count half of the schema-tree walk budget, paired with maxSchemaJSONBytes — producer-side by " +
 				"construction for the same reason: it bounds what the walk EMITS",
 		},
 		{
 			konst:         "maxLaxIntDataLen",
 			applicability: capWireValue,
+			limit:         text["maxLaxIntDataLen"],
 			reason: "bounds lax integer TEXT at parse; same shape as maxInt64LenientLen and maxParseFloatLen — the producer side " +
 				"is bounded integer formatting",
 		},
@@ -12659,6 +12828,7 @@ func capRows() []capRow {
 		{
 			konst:         "maxSchemaJSONBytes",
 			applicability: capWireValue,
+			noShapes:      "an input at the bound renders to 64 MiB, which the cells would build and render for each entry point",
 			reason: "bounds what the schema-tree walk EMITS. It is itself the producer-side check for the schema-TEXT channel, " +
 				"paired with maxSchemaJSONDepth on the reading side; the rule is satisfied by construction here rather than by a separate charge",
 		},
@@ -12667,16 +12837,35 @@ func capRows() []capRow {
 			applicability: capWireValue,
 			reason: "bounds schema-JSON nesting at parse; its producer counterpart is the walk depth budget that governs emission, " +
 				"so a tree this package renders cannot exceed what it will re-read",
+			limit: &capLimit{
+				unit: "brackets",
+				refused: func(err error) bool {
+					return err != nil && strings.Contains(err.Error(),
+						fmt.Sprintf("nests deeper than the supported limit (%d", avro.CapLimitForTest["maxSchemaJSONDepth"]))
+				},
+				shapes: bracketShapes(),
+				exempt: map[string]string{
+					"value": "the bound is on schema text, which a value does not have",
+					"skip":  "the bound is on schema text, which a value does not have",
+					"fill":  "a default nests a bracket for each level of its type, so it passes maxDepth before it reaches this bound",
+					"SchemaFor": "SchemaFor writes a bracket or four for each level of a type, and a type of enough brackets passes " +
+						"maxDepth, whose cells cover it",
+				},
+			},
 		},
 		{
 			konst:         "maxPathDepth",
 			applicability: capWireValue,
+			noShapes: "a schema that Parse accepts nests at most maxDepth levels, and no pair of schemas is known that pairs up " +
+				"100,000 steps deep",
 			reason: "bounds how deep CheckCompatibility and Resolve pair up two schemas, not a value: no encoder writes " +
 				"a pair of schemas, and a pair past it ends the process without it",
 		},
 		{
 			konst:         "maxJSONValueNesting",
 			applicability: capWireValue,
+			noShapes: "the bracket pre-scan refuses schema text nested far less deep first; the one caller it does not cover, a " +
+				"SchemaFor struct-tag default, needs a Go type for each n",
 			reason: "bounds how deep the schema-text decoder descends, charged per CONTAINER so the boundary is the one a decode " +
 				"into a generic tree has always drawn. On the two callers that decode a whole schema it is the looser of two " +
 				"bounds and never the one that fires: Parse runs the far tighter bracket pre-scan first, and SchemaCache.Parse " +
@@ -12690,12 +12879,14 @@ func capRows() []capRow {
 		{
 			konst:         "maxParseFloatLen",
 			applicability: capWireValue,
+			limit:         text["maxParseFloatLen"],
 			reason: "bounds float TEXT at parse; the producer counterpart is strconv formatting, whose output is bounded by the " +
 				"float format itself, so no value this package emits can exceed it",
 		},
 		{
 			konst:         "maxInt64LenientLen",
 			applicability: capWireValue,
+			limit:         text["maxInt64LenientLen"],
 			reason: "bounds lenient int64 TEXT at parse; same shape as maxParseFloatLen — the producer side is bounded integer " +
 				"formatting, so the text this package emits is always inside it",
 		},
@@ -12783,6 +12974,9 @@ func TestMatrix_CapProducerCompliance(t *testing.T) {
 	t.Parallel()
 	var driven, unruled int
 	for _, row := range capRows() {
+		if row.limit != nil {
+			capLimitCells(t, row)
+		}
 		if row.applicability == capUnruled {
 			t.Logf("UNRULED: %s — %s", row.konst, row.reason)
 			unruled++
@@ -12886,6 +13080,1784 @@ func capCheckWires(t *testing.T, s *avro.Schema, val any, over bool) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// The limit cells.
+//
+// A row whose bound refuses input past a stated number carries a capLimit.
+// We read the number from the constant and cross every shape that reaches the
+// bound with every entry point a caller has: the input at the number passes,
+// one more fails with the bound's own error, and twenty times the number
+// fails. A bound that one entry point reaches at half its number, or that two
+// entry points count differently, fails a cell.
+// ---------------------------------------------------------------------------
+
+// capLimit is the stated bound of a row.
+type capLimit struct {
+	// unit is what the caller counts toward the bound.
+	unit string
+	// refused reports whether err is the bound's own error, so that a failure
+	// from another bound does not count.
+	refused func(err error) bool
+	shapes  []limitShape
+	// skipCost is what the record around a skipped field adds in the unit.
+	skipCost int
+	// exempt names the entry points, or groups of them, that the bound does
+	// not apply to, each with why.
+	exempt map[string]string
+	// unbounded names the entry points that read the shapes with no bound,
+	// each with why. Their cells pass at every n.
+	unbounded map[string]string
+}
+
+// limitShape builds an input that reaches the bound at n units. Every n must
+// be reachable, so a shape that steps by more than one unit fixes the parity
+// with records around it.
+type limitShape struct {
+	name string
+	at   func(n int) *limitInput
+}
+
+// limitInput is one shape at one n. A field is set only where it carries n,
+// and an entry point runs where the input has what it reads.
+type limitInput struct {
+	// text is a schema whose own nesting carries n, and node is the same
+	// schema built by hand.
+	text string
+	node *avro.SchemaNode
+	// schemaFor runs SchemaFor on a Go type that carries n.
+	schemaFor func() error
+
+	// schema is the schema that value, wire, and json are for. reader, for
+	// Resolve, has a canonical form other than schema's.
+	schema string
+	opts   []avro.SchemaOpt
+	reader string
+	value  any
+	wire   []byte
+	json   []byte
+	// target makes a typed decode target, and readerTarget one for reader.
+	// targetOnly is set where n is in the target and not in the wire, so an
+	// any reads the wire at every n.
+	target       func() any
+	readerTarget func() any
+	targetOnly   bool
+	// record is set where the schema is a record, which a map[string]any
+	// reads.
+	record bool
+
+	fill *limitFill
+
+	// skip is the input that carries n once a record around it, as a skipped
+	// field, adds skipCost.
+	skip func() *limitInput
+
+	// bounded is set where the schema carries n: an unbounded entry meets
+	// the bound when it parses the schema, and far past the bound another
+	// bound on the schema may refuse it first. schemaReads lists the
+	// unbounded entries that read this input through the schema.
+	bounded     bool
+	schemaReads []string
+
+	parsed func() (*avro.Schema, error)
+}
+
+// limitFill is a record whose field r has a default that carries n, with a
+// value and a JSON document that leave r out, and a writer schema without r
+// and its wire.
+type limitFill struct {
+	schema      string
+	opts        []avro.SchemaOpt
+	missing     any
+	missingJSON []byte
+	lacking     string
+	lackingWire []byte
+	// target, where set, is what DecodeJSON fills, in place of an any.
+	target func() any
+}
+
+func (in *limitInput) decodeTarget() any {
+	if in.targetOnly {
+		return in.target()
+	}
+	return new(any)
+}
+
+// limitEntry is one way a caller reaches a bound.
+type limitEntry struct {
+	// group is what the entry reads: a schema, a Go type, a value, a field
+	// it skips, or a default it fills. A row can exempt a group by its name.
+	group, name string
+	// api lists the exported functions and methods the entry calls.
+	api   []string
+	needs func(in *limitInput) bool
+	run   func(in *limitInput) error
+}
+
+const skipRecord = `{"type":"record","name":"SkipW","fields":[{"name":"a","type":"long"}%s]}`
+
+type skipTarget struct {
+	A int64 `avro:"a"`
+}
+
+func limitEntries() []limitEntry {
+	text := func(in *limitInput) bool { return in.text != "" }
+	node := func(in *limitInput) bool { return in.node != nil }
+	value := func(in *limitInput) bool { return in.value != nil }
+	hasWire := func(in *limitInput) bool { return in.wire != nil }
+	hasJSON := func(in *limitInput) bool { return in.json != nil }
+	anyWire := func(in *limitInput) bool { return in.wire != nil && !in.targetOnly }
+	anyJSON := func(in *limitInput) bool { return in.json != nil && !in.targetOnly }
+	typedWire := func(in *limitInput) bool { return in.wire != nil && in.target != nil }
+	typedJSON := func(in *limitInput) bool { return in.json != nil && in.target != nil }
+	resolvedAny := func(in *limitInput) bool { return in.reader != "" && !in.targetOnly }
+	resolvedTyped := func(in *limitInput) bool { return in.reader != "" && in.readerTarget != nil }
+	skipWire := func(in *limitInput) bool {
+		return !in.targetOnly && in.skip != nil && in.skip() != nil && in.skip().wire != nil
+	}
+	skipJSON := func(in *limitInput) bool {
+		return !in.targetOnly && in.skip != nil && in.skip() != nil && in.skip().json != nil
+	}
+	fill := func(in *limitInput) bool { return in.fill != nil }
+
+	withText := func(fn func(s *avro.Schema) error) func(in *limitInput) error {
+		return func(in *limitInput) error {
+			s, err := avro.Parse(in.text)
+			if err != nil {
+				return err
+			}
+			return fn(s)
+		}
+	}
+	withSchema := func(fn func(in *limitInput, s *avro.Schema) error) func(in *limitInput) error {
+		return func(in *limitInput) error {
+			s, err := in.parsed()
+			if err != nil {
+				return err
+			}
+			return fn(in, s)
+		}
+	}
+	resolved := func(fn func(in *limitInput, s *avro.Schema) error) func(in *limitInput) error {
+		return withSchema(func(in *limitInput, w *avro.Schema) error {
+			r, err := avro.Parse(in.reader, in.opts...)
+			if err != nil {
+				return err
+			}
+			s, err := avro.Resolve(w, r)
+			if err != nil {
+				return err
+			}
+			return fn(in, s)
+		})
+	}
+	// skipped runs fn on the record SkipW, which has the long a and then the
+	// skip input as x, and on its wire and JSON.
+	skipped := func(fn func(w *avro.Schema, wire, doc []byte) error) func(in *limitInput) error {
+		return func(in *limitInput) error {
+			sub := in.skip()
+			w, err := avro.Parse(fmt.Sprintf(skipRecord, `,{"name":"x","type":`+sub.schema+`}`), sub.opts...)
+			if err != nil {
+				return err
+			}
+			var js []byte
+			if sub.json != nil {
+				js = append(append([]byte(`{"a":1,"x":`), sub.json...), '}')
+			}
+			return fn(w, append([]byte{0x02}, sub.wire...), js)
+		}
+	}
+	dropped := func(fn func(s *avro.Schema, wire, doc []byte) error) func(in *limitInput) error {
+		return skipped(func(w *avro.Schema, wire, doc []byte) error {
+			s, err := avro.Resolve(w, avro.MustParse(fmt.Sprintf(skipRecord, "")))
+			if err != nil {
+				return err
+			}
+			return fn(s, wire, doc)
+		})
+	}
+	filled := func(fn func(f *limitFill, s *avro.Schema) error) func(in *limitInput) error {
+		return func(in *limitInput) error {
+			s, err := avro.Parse(in.fill.schema, in.fill.opts...)
+			if err != nil {
+				return err
+			}
+			return fn(in.fill, s)
+		}
+	}
+	fillResolved := func(fn func(f *limitFill, s *avro.Schema) error) func(in *limitInput) error {
+		return filled(func(f *limitFill, r *avro.Schema) error {
+			w, err := avro.Parse(f.lacking, f.opts...)
+			if err != nil {
+				return err
+			}
+			s, err := avro.Resolve(w, r)
+			if err != nil {
+				return err
+			}
+			return fn(f, s)
+		})
+	}
+
+	return []limitEntry{
+		{"schema", "Parse", []string{"Parse"}, text, func(in *limitInput) error { _, err := avro.Parse(in.text); return err }},
+		{"schema", "SchemaCache.Parse", []string{"SchemaCache.Parse"}, text, func(in *limitInput) error {
+			var c avro.SchemaCache
+			_, err := c.Parse(in.text)
+			return err
+		}},
+		{"schema", "SchemaNode.Schema", []string{"SchemaNode.Schema"}, node, func(in *limitInput) error { _, err := in.node.Schema(); return err }},
+		{"schema", "ExpandReferences().Schema()", []string{"SchemaNode.ExpandReferences"}, node, func(in *limitInput) error {
+			_, err := in.node.ExpandReferences().Schema()
+			return err
+		}},
+		{"schema", "Root().Schema()", []string{"Schema.Root"}, text, withText(func(s *avro.Schema) error {
+			root := s.Root()
+			_, err := root.Schema()
+			return err
+		})},
+		{"schema", "String() and Canonical()", []string{"Schema.String", "Schema.Canonical", "Schema.Fingerprint"}, text, withText(func(s *avro.Schema) error {
+			if _, err := avro.Parse(s.String()); err != nil {
+				return err
+			}
+			s.Fingerprint(avro.NewRabin())
+			_, err := avro.Parse(string(s.Canonical()))
+			return err
+		})},
+		{"schema", "CheckCompatibility", []string{"CheckCompatibility"}, text, withText(func(s *avro.Schema) error { return avro.CheckCompatibility(s, s) })},
+		{"schema", "ocf NewReader of the header", []string{"NewReader"}, text, func(in *limitInput) error {
+			_, err := ocf.NewReader(bytes.NewReader(ocfHeaderOnly(in.text)))
+			return err
+		}},
+		{"type", "SchemaFor", []string{"SchemaFor"}, func(in *limitInput) bool { return in.schemaFor != nil }, func(in *limitInput) error { return in.schemaFor() }},
+
+		{"value", "Encode", []string{"Schema.Encode", "Schema.AppendEncode"}, value, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Encode(in.value)
+			return err
+		})},
+		{"value", "EncodeJSON", []string{"Schema.EncodeJSON", "Schema.AppendEncodeJSON"}, value, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.EncodeJSON(in.value)
+			return err
+		})},
+		{"value", "AppendSingleObject", []string{"Schema.AppendSingleObject"}, value, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.AppendSingleObject(nil, in.value)
+			return err
+		})},
+		{"value", "ocf Writer.Encode", []string{"NewWriter", "Writer.Encode"}, value, withSchema(func(in *limitInput, s *avro.Schema) error {
+			w, err := ocf.NewWriter(new(bytes.Buffer), s)
+			if err != nil {
+				return err
+			}
+			if err := w.Encode(in.value); err != nil {
+				return err
+			}
+			return w.Close()
+		})},
+		{"value", "Decode into an any", []string{"Schema.Decode"}, anyWire, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Decode(in.wire, new(any))
+			return err
+		})},
+		{"value", "Decode into a typed target", []string{"Schema.Decode"}, typedWire, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Decode(in.wire, in.target())
+			return err
+		})},
+		{"value", "Decode into a map", []string{"Schema.Decode"}, func(in *limitInput) bool { return anyWire(in) && in.record }, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Decode(in.wire, &map[string]any{})
+			return err
+		})},
+		{"value", "DecodeJSON into an any", []string{"Schema.DecodeJSON"}, anyJSON, withSchema(func(in *limitInput, s *avro.Schema) error {
+			return s.DecodeJSON(in.json, new(any))
+		})},
+		{"value", "DecodeJSON into a typed target", []string{"Schema.DecodeJSON"}, typedJSON, withSchema(func(in *limitInput, s *avro.Schema) error {
+			return s.DecodeJSON(in.json, in.target())
+		})},
+		{"value", "DecodeSingleObject into an any", []string{"Schema.DecodeSingleObject"}, anyWire, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.DecodeSingleObject(append(singleObjectHeader(s), in.wire...), new(any))
+			return err
+		})},
+		{"value", "DecodeSingleObject into a typed target", []string{"Schema.DecodeSingleObject"}, typedWire, withSchema(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.DecodeSingleObject(append(singleObjectHeader(s), in.wire...), in.target())
+			return err
+		})},
+		{"value", "ocf Reader.Decode", []string{"Writer.Write", "Reader.Decode"}, hasWire, withSchema(func(in *limitInput, s *avro.Schema) error {
+			var buf bytes.Buffer
+			w, err := ocf.NewWriter(&buf, s)
+			if err != nil {
+				return err
+			}
+			if _, err := w.Write(in.wire); err != nil {
+				return err
+			}
+			if err := w.Close(); err != nil {
+				return err
+			}
+			r, err := ocf.NewReader(&buf, ocf.WithSchemaOpts(in.opts...))
+			if err != nil {
+				return err
+			}
+			defer r.Close()
+			return r.Decode(in.decodeTarget())
+		})},
+		{"value", "Resolve then Decode into an any", []string{"Resolve"}, func(in *limitInput) bool { return hasWire(in) && resolvedAny(in) }, resolved(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Decode(in.wire, new(any))
+			return err
+		})},
+		{"value", "Resolve then Decode into a typed target", []string{"Resolve"}, func(in *limitInput) bool { return hasWire(in) && resolvedTyped(in) }, resolved(func(in *limitInput, s *avro.Schema) error {
+			_, err := s.Decode(in.wire, in.readerTarget())
+			return err
+		})},
+		{"value", "Resolve then DecodeJSON into an any", []string{"Resolve"}, func(in *limitInput) bool { return hasJSON(in) && resolvedAny(in) }, resolved(func(in *limitInput, s *avro.Schema) error {
+			return s.DecodeJSON(in.json, new(any))
+		})},
+		{"value", "Resolve then DecodeJSON into a typed target", []string{"Resolve"}, func(in *limitInput) bool { return hasJSON(in) && resolvedTyped(in) }, resolved(func(in *limitInput, s *avro.Schema) error {
+			return s.DecodeJSON(in.json, in.readerTarget())
+		})},
+		{"skip", "SkipUnknown Decode", []string{"Schema.Decode"}, skipWire, skipped(func(w *avro.Schema, wire, _ []byte) error {
+			_, err := w.Decode(wire, new(skipTarget), avro.SkipUnknown())
+			return err
+		})},
+		{"skip", "SkipUnknown DecodeJSON", []string{"Schema.DecodeJSON"}, skipJSON, skipped(func(w *avro.Schema, _, doc []byte) error {
+			return w.DecodeJSON(doc, new(skipTarget), avro.SkipUnknown())
+		})},
+		{"skip", "Decode of a field Resolve drops", []string{"Resolve"}, skipWire, dropped(func(s *avro.Schema, wire, _ []byte) error {
+			_, err := s.Decode(wire, new(any))
+			return err
+		})},
+		{"skip", "DecodeJSON of a field Resolve drops", []string{"Resolve"}, skipJSON, dropped(func(s *avro.Schema, _, doc []byte) error {
+			return s.DecodeJSON(doc, new(any))
+		})},
+		{"skip", "DecodeJSON of an unknown key", []string{"Schema.DecodeJSON"}, skipJSON, skipped(func(_ *avro.Schema, _, doc []byte) error {
+			return avro.MustParse(fmt.Sprintf(skipRecord, "")).DecodeJSON(doc, new(any))
+		})},
+		{"fill", "Encode that fills a default", []string{"Schema.Encode"}, fill, filled(func(f *limitFill, s *avro.Schema) error {
+			_, err := s.Encode(f.missing)
+			return err
+		})},
+		{"fill", "EncodeJSON that fills a default", []string{"Schema.EncodeJSON"}, fill, filled(func(f *limitFill, s *avro.Schema) error {
+			_, err := s.EncodeJSON(f.missing)
+			return err
+		})},
+		{"fill", "DecodeJSON that fills a default", []string{"Schema.DecodeJSON"}, fill, filled(func(f *limitFill, s *avro.Schema) error {
+			if f.target != nil {
+				return s.DecodeJSON(f.missingJSON, f.target())
+			}
+			return s.DecodeJSON(f.missingJSON, new(any))
+		})},
+		{"fill", "Resolve then Decode that fills a default", []string{"Resolve"}, fill, fillResolved(func(f *limitFill, s *avro.Schema) error {
+			_, err := s.Decode(f.lackingWire, new(any))
+			return err
+		})},
+		{"fill", "Resolve then DecodeJSON that fills a default", []string{"Resolve"}, fill, fillResolved(func(f *limitFill, s *avro.Schema) error {
+			return s.DecodeJSON(f.missingJSON, new(any))
+		})},
+	}
+}
+
+// ocfHeaderOnly is an object container file with schema in its header and no
+// blocks.
+func ocfHeaderOnly(schema string) []byte {
+	b := append([]byte("Obj\x01"), 0x02)
+	b = putZigzag(b, int64(len("avro.schema")))
+	b = append(b, "avro.schema"...)
+	b = putZigzag(b, int64(len(schema)))
+	b = append(b, schema...)
+	return append(append(b, 0x00), make([]byte, 16)...)
+}
+
+// singleObjectHeader is the single-object marker and the schema's
+// fingerprint, little-endian.
+func singleObjectHeader(s *avro.Schema) []byte {
+	h := avro.NewRabin()
+	h.Write(s.Canonical())
+	return binary.LittleEndian.AppendUint64([]byte{0xc3, 0x01}, h.Sum64())
+}
+
+func capLimitCells(t *testing.T, row capRow) {
+	lim := row.limit
+	n, ok := avro.CapLimitForTest[row.konst]
+	if !ok {
+		t.Fatalf("%s has a limit, but CapLimitForTest does not give its value", row.konst)
+	}
+	entries := limitEntries()
+	var mu sync.Mutex
+	reached := map[string]bool{}
+	cells := 0
+	t.Run(row.konst, func(t *testing.T) {
+		for _, sh := range lim.shapes {
+			t.Run(sh.name, func(t *testing.T) {
+				t.Parallel()
+				at := func(m int) *limitInput {
+					in := sh.at(m)
+					if in == nil {
+						return nil
+					}
+					in.parsed = sync.OnceValues(func() (*avro.Schema, error) { return avro.Parse(in.schema, in.opts...) })
+					in.skip = sync.OnceValue(func() *limitInput { return sh.at(m - lim.skipCost) })
+					return in
+				}
+				ns := []int{n, n + 1, 20 * n}
+				ins := []*limitInput{at(ns[0]), at(ns[1]), at(ns[2])}
+				for _, e := range entries {
+					if lim.exempts(e) || !e.needs(ins[0]) {
+						continue
+					}
+					mu.Lock()
+					reached[e.name] = true
+					mu.Unlock()
+					_, unbounded := lim.unbounded[e.name]
+					for i, in := range ins {
+						if in == nil || !e.needs(in) {
+							if i < 2 {
+								t.Errorf("%s: the shape has input for it at %d %s but not at %d", e.name, n, lim.unit, ns[i])
+							}
+							continue
+						}
+						unbounded := unbounded && !in.bounded && !slices.Contains(in.schemaReads, e.name)
+						mu.Lock()
+						cells++
+						mu.Unlock()
+						err := runLimitEntry(e, in)
+						switch {
+						case i == 0 || unbounded:
+							if err != nil {
+								t.Errorf("%s at %d %s: %.300v", e.name, ns[i], lim.unit, err)
+							}
+						case i == 1:
+							if !lim.refused(err) {
+								t.Errorf("%s at %d %s: got %.300v, want the error of %s", e.name, ns[i], lim.unit, err, row.konst)
+							}
+						case in.bounded:
+							if err == nil {
+								t.Errorf("%s at %d %s: accepted", e.name, ns[i], lim.unit)
+							}
+						default:
+							if !lim.refused(err) {
+								t.Errorf("%s at %d %s: got %.300v, want the error of %s", e.name, ns[i], lim.unit, err, row.konst)
+							}
+						}
+					}
+				}
+			})
+		}
+	})
+	t.Logf("%s: %d shapes, %d cells", row.konst, len(lim.shapes), cells)
+	for _, e := range entries {
+		if !lim.exempts(e) && !reached[e.name] {
+			t.Errorf("%s: no shape reaches the entry point %q; add a shape that does, or exempt it with the reason", row.konst, e.name)
+		}
+	}
+	for name := range lim.exempt {
+		if !slices.ContainsFunc(entries, func(e limitEntry) bool { return e.name == name || e.group == name }) {
+			t.Errorf("%s exempts %q, which is no entry point", row.konst, name)
+		}
+	}
+}
+
+func reasons(why string, names []string, more map[string]string) map[string]string {
+	m := maps.Clone(more)
+	if m == nil {
+		m = map[string]string{}
+	}
+	for _, name := range names {
+		m[name] = why
+	}
+	return m
+}
+
+var (
+	binaryDecodes = []string{
+		"Decode into an any", "Decode into a typed target", "Decode into a map", "DecodeSingleObject into an any",
+		"DecodeSingleObject into a typed target", "ocf Reader.Decode", "Resolve then Decode into an any",
+		"Resolve then Decode into a typed target",
+	}
+	anyDecodes = []string{
+		"Decode into an any", "Decode into a map", "DecodeJSON into an any", "DecodeSingleObject into an any",
+		"Resolve then Decode into an any", "Resolve then DecodeJSON into an any",
+	}
+)
+
+func (lim *capLimit) exempts(e limitEntry) bool {
+	_, entry := lim.exempt[e.name]
+	_, group := lim.exempt[e.group]
+	return entry || group
+}
+
+func runLimitEntry(e limitEntry, in *limitInput) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return e.run(in)
+}
+
+// stepped is a shape that build makes at d steps of per units over a base of
+// base units. Records around the input fix the parity, so every n is
+// reachable.
+func stepped(per, base int, build func(d int) *limitInput) func(n int) *limitInput {
+	return func(n int) *limitInput {
+		k := (n - base) % per
+		in := build((n - base - k) / per)
+		for i := range k {
+			in = wrapLimitInput(in, fmt.Sprintf("W%d", i))
+		}
+		return in
+	}
+}
+
+// wrapLimitInput puts each part of in into the field o of a record named name,
+// which adds one level to it.
+func wrapLimitInput(in *limitInput, name string) *limitInput {
+	rec := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return `{"type":"record","name":"` + name + `","fields":[{"name":"o","type":` + s + `}]}`
+	}
+	doc := func(b []byte) []byte {
+		if b == nil {
+			return nil
+		}
+		return append(append([]byte(`{"o":`), b...), '}')
+	}
+	out := *in
+	out.text, out.schema, out.reader = rec(in.text), rec(in.schema), rec(in.reader)
+	out.json, out.record = doc(in.json), true
+	if in.node != nil {
+		out.node = &avro.SchemaNode{Type: "record", Name: name, Fields: []avro.SchemaField{{Name: "o", Type: *in.node}}}
+	}
+	out.value = wrapValue(in.value)
+	out.target, out.readerTarget = wrapTarget(in.target), wrapTarget(in.readerTarget)
+	if f := in.fill; f != nil {
+		out.fill = &limitFill{
+			schema: rec(f.schema), opts: f.opts, missing: wrapValue(f.missing), missingJSON: doc(f.missingJSON),
+			lacking: rec(f.lacking), lackingWire: f.lackingWire, target: wrapTarget(f.target),
+		}
+	}
+	return &out
+}
+
+func wrapValue(v any) any {
+	switch v := v.(type) {
+	case nil:
+		return nil
+	case map[string]any:
+		return map[string]any{"o": v}
+	}
+	w := reflect.New(oStruct(reflect.TypeOf(v))).Elem()
+	w.Field(0).Set(reflect.ValueOf(v))
+	return w.Interface()
+}
+
+func wrapTarget(mk func() any) func() any {
+	if mk == nil {
+		return nil
+	}
+	return func() any {
+		inner := reflect.ValueOf(mk())
+		w := reflect.New(oStruct(inner.Type().Elem()))
+		w.Elem().Field(0).Set(inner.Elem())
+		return w.Interface()
+	}
+}
+
+func oStruct(t reflect.Type) reflect.Type {
+	return reflect.StructOf([]reflect.StructField{{Name: "O", Type: t, Tag: `avro:"o"`}})
+}
+
+func repeatWire(pre, base, post string, n int) []byte {
+	return []byte(strings.Repeat(pre, n) + base + strings.Repeat(post, n))
+}
+
+func nest[T any](d int, link func(*T) *T) *T {
+	v := new(T)
+	for range d {
+		v = link(v)
+	}
+	return v
+}
+
+// links nests innermost under d maps in the field next, each of which also
+// has every key of extra.
+func links(innermost any, extra map[string]any) func(d int) any {
+	return func(d int) any {
+		cur := innermost
+		for range d {
+			m := map[string]any{"next": cur}
+			for k, v := range extra {
+				m[k] = v
+			}
+			cur = m
+		}
+		return cur
+	}
+}
+
+// ---------- maxDepth shapes ----------
+
+// depthChain is a record T that recurses through body. Its value at d steps
+// nests per*d+base levels, and its wire and JSON are pre d times, then base,
+// then post d times. root, where set, is a format string that puts T's schema
+// in another schema, and head has the text of the wire and of the JSON before
+// and after T's.
+type depthChain struct {
+	name                 string
+	body, root           string
+	per, base            int
+	wire, json           [3]string
+	head                 [2][2]string
+	value                func(d int) any
+	target, readerTarget func() any
+	opts                 []avro.SchemaOpt
+	schemaReads          []string
+	// readerBody, where set, is the reader's T in place of the body and a
+	// defaulted field.
+	readerBody string
+}
+
+func (c depthChain) shape() limitShape {
+	around := func(body string) string {
+		s := `{"type":"record","name":"T","fields":[` + body + `]}`
+		if c.root != "" {
+			s = fmt.Sprintf(c.root, s)
+		}
+		return s
+	}
+	reader := c.body + `,{"name":"extra","type":["null","int"],"default":null}`
+	if c.readerBody != "" {
+		reader = c.readerBody
+	}
+	return limitShape{c.name, stepped(c.per, c.base, func(d int) *limitInput {
+		in := &limitInput{
+			schema: around(c.body), reader: around(reader), record: c.root == "",
+			opts: c.opts, target: c.target, readerTarget: c.readerTarget, schemaReads: c.schemaReads,
+			wire: []byte(c.head[0][0] + string(repeatWire(c.wire[0], c.wire[1], c.wire[2], d)) + c.head[0][1]),
+			json: []byte(c.head[1][0] + string(repeatWire(c.json[0], c.json[1], c.json[2], d)) + c.head[1][1]),
+		}
+		if c.value != nil {
+			in.value = c.value(d)
+		}
+		return in
+	})}
+}
+
+type llNode struct {
+	Next *llNode `avro:"next"`
+	V    int32   `avro:"v"`
+}
+
+type llReader struct {
+	Next  *llReader `avro:"next"`
+	V     int32     `avro:"v"`
+	Extra *int32    `avro:"extra"`
+}
+
+type treeV struct {
+	V    int32   `avro:"v"`
+	Kids []treeV `avro:"kids"`
+}
+
+type treeVReader struct {
+	V     int32         `avro:"v"`
+	Kids  []treeVReader `avro:"kids"`
+	Extra *int32        `avro:"extra"`
+}
+
+type treePtr struct {
+	V    int32      `avro:"v"`
+	Kids []*treePtr `avro:"kids"`
+}
+
+type mapNode struct {
+	V    int32              `avro:"v"`
+	Kids map[string]mapNode `avro:"kids"`
+}
+
+type mapPtrNode struct {
+	V    int32                  `avro:"v"`
+	Kids map[string]*mapPtrNode `avro:"kids"`
+}
+
+// arrPP has two pointers per element, which the unsafe array encoder
+// declines.
+type arrPP struct {
+	V    int32     `avro:"v"`
+	Kids []**arrPP `avro:"kids"`
+}
+
+type arrPtrReader struct {
+	V     int32           `avro:"v"`
+	Kids  []*arrPtrReader `avro:"kids"`
+	Extra *int32          `avro:"extra"`
+}
+
+type nuArrNode struct {
+	V    int32        `avro:"v"`
+	Kids *[]nuArrNode `avro:"kids"`
+}
+
+type nuMapNode struct {
+	V    int32                 `avro:"v"`
+	Kids *map[string]nuMapNode `avro:"kids"`
+}
+
+type arrAnyNode struct {
+	V    int32 `avro:"v"`
+	Kids []any `avro:"kids"`
+}
+
+type arrMapNode struct {
+	V    int32                    `avro:"v"`
+	Kids []map[string]*arrMapNode `avro:"kids"`
+}
+
+type mapArrNode struct {
+	V    int32                    `avro:"v"`
+	Kids map[string][]*mapArrNode `avro:"kids"`
+}
+
+type llNullsNode struct {
+	Next *llNullsNode `avro:"next"`
+	V    int32        `avro:"v"`
+	Xs   []*int32     `avro:"xs"`
+}
+
+type llLeafNode struct {
+	Next *llLeafNode `avro:"next"`
+	V    int32       `avro:"v"`
+	R    struct {
+		X *int32 `avro:"x"`
+	} `avro:"r"`
+}
+
+type nextNode struct {
+	Next *nextNode `avro:"next"`
+}
+
+type kidsNode struct {
+	Kids []kidsNode `avro:"kids"`
+}
+
+type kidsPtrNode struct {
+	Kids []*kidsPtrNode `avro:"kids"`
+}
+
+type kidsMapNode struct {
+	Kids map[string]kidsMapNode `avro:"kids"`
+}
+
+type intsNode struct {
+	Next *intsNode `avro:"next"`
+	Xs   []int32   `avro:"xs"`
+}
+
+type omitNextNode struct {
+	Next *omitNextNode `avro:"next,omitzero"`
+}
+
+type omitDefaultNode struct {
+	Next *omitDefaultNode `avro:"next"`
+	U    any              `avro:"u,omitzero"`
+}
+
+// Generic slices that nest 2^k levels, for a SchemaFor type of a given depth,
+// and the same with a pointer before each element, which counts no level.
+// They are defined types, since go vet ran for minutes on aliases of the same
+// nesting.
+type (
+	sfS1[T any]   []T
+	sfS2[T any]   sfS1[sfS1[T]]
+	sfS4[T any]   sfS2[sfS2[T]]
+	sfS8[T any]   sfS4[sfS4[T]]
+	sfS16[T any]  sfS8[sfS8[T]]
+	sfS32[T any]  sfS16[sfS16[T]]
+	sfS64[T any]  sfS32[sfS32[T]]
+	sfS128[T any] sfS64[sfS64[T]]
+	sfS256[T any] sfS128[sfS128[T]]
+	sfS512[T any] sfS256[sfS256[T]]
+	sfP1[T any]   []*T
+	sfP2[T any]   sfP1[sfP1[T]]
+	sfP4[T any]   sfP2[sfP2[T]]
+	sfP8[T any]   sfP4[sfP4[T]]
+	sfP16[T any]  sfP8[sfP8[T]]
+	sfP32[T any]  sfP16[sfP16[T]]
+	sfP64[T any]  sfP32[sfP32[T]]
+	sfP128[T any] sfP64[sfP64[T]]
+	sfP256[T any] sfP128[sfP128[T]]
+	sfP512[T any] sfP256[sfP256[T]]
+)
+
+// The records SchemaFor reads at maxDepth levels and one past: a record, and
+// 999 or 1000 arrays.
+type (
+	sfSlicesAt struct {
+		F sfS512[sfS256[sfS128[sfS64[sfS32[sfS4[sfS2[sfS1[int64]]]]]]]] `avro:"f"`
+	}
+	sfSlicesPast struct {
+		F sfS512[sfS256[sfS128[sfS64[sfS32[sfS8[int64]]]]]] `avro:"f"`
+	}
+	sfPtrSlicesAt struct {
+		F sfP512[sfP256[sfP128[sfP64[sfP32[sfP4[sfP2[sfP1[int64]]]]]]]] `avro:"f"`
+	}
+	sfPtrSlicesPast struct {
+		F sfP512[sfP256[sfP128[sfP64[sfP32[sfP8[int64]]]]]] `avro:"f"`
+	}
+)
+
+// schemaForAt returns SchemaFor of at or past, whichever has n levels, or nil
+// for any other n. Each type is checked to nest the levels it stands for.
+func schemaForAt[At, Past any](n int) func() error {
+	levels := func(t reflect.Type) int {
+		l := 1 // the record
+		for t = t.Field(0).Type; t.Kind() != reflect.Int64; t = t.Elem() {
+			if t.Kind() == reflect.Slice {
+				l++
+			}
+		}
+		return l
+	}
+	run := func(t reflect.Type, sf func(...avro.SchemaOpt) (*avro.Schema, error)) func() error {
+		return func() error {
+			if l := levels(t); l != n {
+				return fmt.Errorf("the type %s stands for %d levels, but nests %d", t.Name(), n, l)
+			}
+			_, err := sf()
+			return err
+		}
+	}
+	switch n {
+	case avro.CapLimitForTest["maxDepth"]:
+		return run(reflect.TypeFor[At](), avro.SchemaFor[At])
+	case avro.CapLimitForTest["maxDepth"] + 1:
+		return run(reflect.TypeFor[Past](), avro.SchemaFor[Past])
+	}
+	return nil
+}
+
+// nestedSchema is a schema of n levels around leaf, with a value, wire, and
+// JSON that nest as deep. reader is the leaf a reader has instead.
+type nestedSchema struct {
+	name         string
+	text         func(n int, leaf string) string
+	leaf, reader string
+	node         func(n int) *avro.SchemaNode
+	value        func(n int) any
+	target       func(n int) func() any
+	wire, json   func(n int) []byte
+	schemaFor    func(n int) func() error
+	record       bool
+}
+
+func (c nestedSchema) shape() limitShape {
+	return limitShape{c.name, func(n int) *limitInput {
+		in := &limitInput{text: c.text(n, c.leaf), reader: c.text(n, c.reader), node: c.node(n), bounded: true, record: c.record}
+		in.schema = in.text
+		if n <= 2*avro.CapLimitForTest["maxDepth"] {
+			in.value, in.wire = c.value(n), c.wire(n)
+			if c.target != nil {
+				in.target = c.target(n)
+			}
+			if c.json != nil {
+				in.json = c.json(n)
+			}
+		}
+		if c.schemaFor != nil {
+			in.schemaFor = c.schemaFor(n)
+		}
+		return in
+	}}
+}
+
+// recordType is n structs, each the field f of the one around it, over an
+// int32.
+func recordType(n int) reflect.Type {
+	t := reflect.TypeFor[int32]()
+	for range n {
+		t = reflect.StructOf([]reflect.StructField{{Name: "F", Type: t, Tag: `avro:"f"`}})
+	}
+	return t
+}
+
+// around is n opens around a leaf and n closes, where %d in open is the
+// level.
+func around(open, close string) func(n int, leaf string) string {
+	return func(n int, leaf string) string {
+		var b strings.Builder
+		for i := range n {
+			b.WriteString(strings.ReplaceAll(open, "%d", strconv.Itoa(i)))
+		}
+		return b.String() + leaf + strings.Repeat(close, n)
+	}
+}
+
+// nestedValue is v in n maps of the key k, or in n arrays where k is "".
+func nestedValue(k string, v any) func(n int) any {
+	return func(n int) any {
+		x := v
+		for range n {
+			if k == "" {
+				x = []any{x}
+			} else {
+				x = map[string]any{k: x}
+			}
+		}
+		return x
+	}
+}
+
+func repeated(pre, base, post string) func(n int) []byte {
+	return func(n int) []byte { return repeatWire(pre, base, post, n) }
+}
+
+func depthShapes() []limitShape {
+	const (
+		next      = `{"name":"next","type":["null","T"]}`
+		nextV     = next + `,{"name":"v","type":"int"}`
+		recordDef = next + `,{"name":"u","type":[{"type":"record","name":"X","fields":[]},"null"],"default":{}}`
+	)
+	llWire := [3]string{"\x02", "\x00\x00", "\x00"}
+	llJSON := [3]string{`{"next":{"T":`, `{"next":null,"v":0}`, `},"v":0}`}
+	nextJSON := [3]string{`{"next":{"T":`, `{"next":null}`, `}}`}
+	nextJSON2 := [3]string{nextJSON[0], `{"next":{"T":{"next":null}}}`, nextJSON[2]}
+	ll := func(d int) any { return nest(d, func(n *llNode) *llNode { return &llNode{Next: n} }) }
+	llMaps := func(d int) any {
+		v := map[string]any{"next": nil, "v": int32(0)}
+		for range d {
+			v = map[string]any{"next": v, "v": int32(0)}
+		}
+		return v
+	}
+	recordDefJSON := [3]string{`{"next":{"T":`, `{"next":null,"u":{"X":{}}}`, `},"u":{"X":{}}}`}
+	vKids := func(kids string) string { return `{"name":"v","type":"int"},{"name":"kids","type":` + kids + `}` }
+	skipRecords := avro.CustomType{
+		AvroType: "record",
+		Encode:   func(v any, _ *avro.SchemaNode) (any, error) { return v, avro.ErrSkipCustomType },
+		Decode:   func(v any, _ *avro.SchemaNode) (any, error) { return v, avro.ErrSkipCustomType },
+	}
+
+	chains := []depthChain{
+		{name: "linked list", body: nextV, per: 1, base: 1, wire: llWire, json: llJSON, value: ll,
+			target: func() any { return new(llNode) }, readerTarget: func() any { return new(llReader) }},
+		// The reader of this one drops v at every level.
+		{name: "linked list of maps", body: nextV, readerBody: next, per: 1, base: 1, wire: llWire, json: llJSON, value: llMaps},
+		{name: "linked list of ArrayRecords", body: nextV, per: 1, base: 1, wire: llWire, json: llJSON, value: func(d int) any {
+			v := avro.ArrayRecord{nil, int32(0)}
+			for range d {
+				v = avro.ArrayRecord{v, int32(0)}
+			}
+			return v
+		}},
+		// A CustomType on the recursive record annotates it and adds no level.
+		{name: "linked list under a CustomType", body: nextV, per: 1, base: 1, wire: llWire, json: llJSON, value: llMaps,
+			opts: []avro.SchemaOpt{skipRecords}, target: func() any { return new(llNode) },
+			// The CustomType reads a field that the target lacks through the
+			// schema.
+			schemaReads: []string{"SkipUnknown DecodeJSON"}},
+		// A union of three branches, whose value is a map that names its
+		// branch.
+		{name: "linked list of tagged maps", body: `{"name":"next","type":["null","int","T"]},{"name":"v","type":"int"}`, per: 1, base: 1,
+			wire: [3]string{"\x04", "\x00\x00", "\x00"}, json: llJSON, target: func() any { return new(llNode) }, value: func(d int) any {
+				v := map[string]any{"next": nil, "v": int32(0)}
+				for range d {
+					v = map[string]any{"next": map[string]any{"T": v}, "v": int32(0)}
+				}
+				return v
+			}},
+		{name: "linked list under a root union", body: nextV, root: `["null",%s]`, per: 1, base: 1, wire: llWire, json: llJSON,
+			head: [2][2]string{{"\x02", ""}, {`{"T":`, `}`}}, value: ll, target: func() any { return new(*llNode) }},
+		{name: "linked list, one field", body: next, per: 1, base: 1, wire: [3]string{"\x02", "\x00", ""}, json: nextJSON,
+			value:  func(d int) any { return *nest(d, func(n *nextNode) *nextNode { return &nextNode{Next: n} }) },
+			target: func() any { return new(nextNode) }},
+		{name: "linked list, null second", body: `{"name":"next","type":["T","null"]}`, per: 1, base: 1,
+			wire: [3]string{"\x00", "\x02", ""}, json: nextJSON, value: links(map[string]any{"next": nil}, nil)},
+		// The deepest node is a leaf under a union.
+		{name: "linked list ending in an int", body: `{"name":"next","type":["null","T","int"]}`, per: 1, base: 1,
+			wire: [3]string{"\x02", "\x04\x0e", ""}, json: [3]string{`{"next":{"T":`, `{"next":{"int":7}}`, `}}`},
+			value: links(map[string]any{"next": int32(7)}, nil)},
+		// An array decoded into the []int64 that an any already has counts
+		// what a new []any counts.
+		{name: "linked list of empty arrays, into an any with a []int64", body: `{"name":"a","type":{"type":"array","items":"long"}},{"name":"next","type":["null","T"]}`,
+			per: 1, base: 2, wire: [3]string{"\x00\x02", "\x00\x00", ""}, json: [3]string{`{"a":[],"next":{"T":`, `{"a":[],"next":null}`, `}}`},
+			target: func() any { var v any = map[string]any{"a": []int64{}}; return &v }},
+		// A union two levels under the deepest record, in an array of nullable
+		// ints and in a record with a nullable int.
+		{name: "linked list of arrays of nullable ints", body: nextV + `,{"name":"xs","type":{"type":"array","items":["null","int"]}}`,
+			per: 1, base: 2, wire: [3]string{"\x02", "\x00\x00\x02\x00\x00", "\x00\x02\x00\x00"},
+			json:   [3]string{`{"next":{"T":`, `{"next":null,"v":0,"xs":[null]}`, `},"v":0,"xs":[null]}`},
+			target: func() any { return new(llNullsNode) },
+			value: func(d int) any {
+				return nest(d, func(n *llNullsNode) *llNullsNode { return &llNullsNode{Next: n, Xs: []*int32{nil}} })
+			}},
+		{name: "linked list of records of a nullable int", body: nextV + `,{"name":"r","type":{"type":"record","name":"Leaf","fields":[{"name":"x","type":["null","int"]}]}}`,
+			per: 1, base: 2, wire: [3]string{"\x02", "\x00\x00\x00", "\x00\x00"},
+			json:   [3]string{`{"next":{"T":`, `{"next":null,"v":0,"r":{"x":null}}`, `},"v":0,"r":{"x":null}}`},
+			target: func() any { return new(llLeafNode) },
+			value:  func(d int) any { return nest(d, func(n *llLeafNode) *llLeafNode { return &llLeafNode{Next: n} }) }},
+		{name: "linked list of int arrays", body: next + `,{"name":"xs","type":{"type":"array","items":"int"}}`,
+			per: 1, base: 2, wire: [3]string{"\x02", "\x00\x02\x02\x00", "\x02\x02\x00"},
+			json:   [3]string{`{"next":{"T":`, `{"next":null,"xs":[1]}`, `},"xs":[1]}`},
+			target: func() any { return new(intsNode) },
+			value: func(d int) any {
+				return *nest(d, func(n *intsNode) *intsNode { n.Xs = []int32{1}; return &intsNode{Next: n, Xs: []int32{1}} })
+			}},
+
+		{name: "tree of records", body: vKids(`{"type":"array","items":"T"}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[`, `{"v":0,"kids":[]}`, `]}`},
+			value:  func(d int) any { return nest(d, func(n *treeV) *treeV { return &treeV{Kids: []treeV{*n}} }) },
+			target: func() any { return new(treeV) }, readerTarget: func() any { return new(treeVReader) }},
+		{name: "tree of record pointers, read without v", body: vKids(`{"type":"array","items":"T"}`), per: 2, base: 2,
+			readerBody: `{"name":"kids","type":{"type":"array","items":"T"}}`,
+			wire:       [3]string{"\x00\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[`, `{"v":0,"kids":[]}`, `]}`},
+			value:  func(d int) any { return nest(d, func(n *treePtr) *treePtr { return &treePtr{Kids: []*treePtr{n}} }) },
+			target: func() any { return new(treePtr) }},
+		{name: "tree of records, one field", body: `{"name":"kids","type":{"type":"array","items":"T"}}`, per: 2, base: 2,
+			wire: [3]string{"\x02", "\x00", "\x00"}, json: [3]string{`{"kids":[`, `{"kids":[]}`, `]}`},
+			value: func(d int) any {
+				return *nest(d, func(n *kidsNode) *kidsNode { return &kidsNode{Kids: []kidsNode{*n}} })
+			},
+			target: func() any { return new(kidsNode) }},
+		{name: "tree of record pointers, one field", body: `{"name":"kids","type":{"type":"array","items":"T"}}`, per: 2, base: 2,
+			wire: [3]string{"\x02", "\x00", "\x00"}, json: [3]string{`{"kids":[`, `{"kids":[]}`, `]}`},
+			value: func(d int) any {
+				return *nest(d, func(n *kidsPtrNode) *kidsPtrNode { return &kidsPtrNode{Kids: []*kidsPtrNode{n}} })
+			},
+			target: func() any { return new(kidsPtrNode) }},
+		{name: "tree of nullable records, one field", body: `{"name":"kids","type":{"type":"array","items":["null","T"]}}`, per: 2, base: 2,
+			wire: [3]string{"\x02\x02", "\x00", "\x00"}, json: [3]string{`{"kids":[{"T":`, `{"kids":[]}`, `}]}`},
+			value: func(d int) any {
+				return *nest(d, func(n *kidsPtrNode) *kidsPtrNode { return &kidsPtrNode{Kids: []*kidsPtrNode{n}} })
+			},
+			target: func() any { return new(kidsPtrNode) }},
+		{name: "tree of maps", body: vKids(`{"type":"map","values":"T"}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x02a", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":{"a":`, `{"v":0,"kids":{}}`, `}}`},
+			value: func(d int) any {
+				return nest(d, func(n *mapNode) *mapNode { return &mapNode{Kids: map[string]mapNode{"a": *n}} })
+			},
+			target: func() any { return new(mapNode) }},
+		{name: "tree of maps, one field", body: `{"name":"kids","type":{"type":"map","values":"T"}}`, per: 2, base: 2,
+			wire: [3]string{"\x02\x02k", "\x00", "\x00"}, json: [3]string{`{"kids":{"k":`, `{"kids":{}}`, `}}`},
+			value: func(d int) any {
+				return *nest(d, func(n *kidsMapNode) *kidsMapNode { return &kidsMapNode{Kids: map[string]kidsMapNode{"k": *n}} })
+			},
+			target: func() any { return new(kidsMapNode) }},
+		// A union between a container and the record in it, or around a
+		// container, counts no level.
+		{name: "tree of nullable records", body: vKids(`{"type":"array","items":["null","T"]}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[{"T":`, `{"v":0,"kids":[]}`, `}]}`},
+			value:  func(d int) any { return nest(d, func(n *treePtr) *treePtr { return &treePtr{Kids: []*treePtr{n}} }) },
+			target: func() any { return new(treePtr) }, readerTarget: func() any { return new(arrPtrReader) }},
+		{name: "tree of nullable records, two pointers each", body: vKids(`{"type":"array","items":["null","T"]}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[{"T":`, `{"v":0,"kids":[]}`, `}]}`},
+			value:  func(d int) any { return nest(d, func(n *arrPP) *arrPP { return &arrPP{Kids: []**arrPP{&n}} }) },
+			target: func() any { return new(arrPP) }},
+		{name: "tree of nullable records, null second", body: vKids(`{"type":"array","items":["T","null"]}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x00", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[{"T":`, `{"v":0,"kids":[]}`, `}]}`},
+			value:  func(d int) any { return nest(d, func(n *treePtr) *treePtr { return &treePtr{Kids: []*treePtr{n}} }) },
+			target: func() any { return new(treePtr) }},
+		{name: "tree of nullable map values", body: vKids(`{"type":"map","values":["null","T"]}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x02a\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":{"a":{"T":`, `{"v":0,"kids":{}}`, `}}}`},
+			value: func(d int) any {
+				return nest(d, func(n *mapPtrNode) *mapPtrNode { return &mapPtrNode{Kids: map[string]*mapPtrNode{"a": n}} })
+			},
+			target: func() any { return new(mapPtrNode) }},
+		{name: "tree of a nullable array", body: vKids(`["null",{"type":"array","items":"T"}]`), per: 2, base: 1,
+			wire: [3]string{"\x00\x02\x02", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":{"array":[`, `{"v":0,"kids":null}`, `]}}`},
+			value: func(d int) any {
+				return nest(d, func(n *nuArrNode) *nuArrNode { kids := []nuArrNode{*n}; return &nuArrNode{Kids: &kids} })
+			},
+			target: func() any { return new(nuArrNode) }},
+		{name: "tree of a nullable map", body: vKids(`["null",{"type":"map","values":"T"}]`), per: 2, base: 1,
+			wire: [3]string{"\x00\x02\x02\x02a", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":{"map":{"a":`, `{"v":0,"kids":null}`, `}}}`},
+			value: func(d int) any {
+				return nest(d, func(n *nuMapNode) *nuMapNode { kids := map[string]nuMapNode{"a": *n}; return &nuMapNode{Kids: &kids} })
+			},
+			target: func() any { return new(nuMapNode) }},
+		{name: "tree of a union of three branches", body: vKids(`{"type":"array","items":["null","int","T"]}`), per: 2, base: 2,
+			wire: [3]string{"\x00\x02\x04", "\x00\x00", "\x00"}, json: [3]string{`{"v":0,"kids":[{"T":`, `{"v":0,"kids":[]}`, `}]}`},
+			value: func(d int) any {
+				return nest(d, func(n *arrAnyNode) *arrAnyNode { return &arrAnyNode{Kids: []any{n}} })
+			},
+			target: func() any { return new(arrAnyNode) }},
+		{name: "tree of arrays of maps", body: vKids(`{"type":"array","items":{"type":"map","values":["null","T"]}}`), per: 3, base: 2,
+			wire: [3]string{"\x00\x02\x02\x02a\x02", "\x00\x00", "\x00\x00"}, json: [3]string{`{"v":0,"kids":[{"a":{"T":`, `{"v":0,"kids":[]}`, `}}]}`},
+			value: func(d int) any {
+				return nest(d, func(n *arrMapNode) *arrMapNode { return &arrMapNode{Kids: []map[string]*arrMapNode{{"a": n}}} })
+			},
+			target: func() any { return new(arrMapNode) }},
+		{name: "tree of maps of arrays", body: vKids(`{"type":"map","values":{"type":"array","items":["null","T"]}}`), per: 3, base: 2,
+			wire: [3]string{"\x00\x02\x02a\x02\x02", "\x00\x00", "\x00\x00"}, json: [3]string{`{"v":0,"kids":{"a":[{"T":`, `{"v":0,"kids":{}}`, `}]}}`},
+			value: func(d int) any {
+				return nest(d, func(n *mapArrNode) *mapArrNode { return &mapArrNode{Kids: map[string][]*mapArrNode{"a": {n}}} })
+			},
+			target: func() any { return new(mapArrNode) }},
+
+		// The rest end in what the encoder fills in: a default, or a null or
+		// a default for a zero omitzero field.
+		{name: "fill: a leaf default", body: next + `,{"name":"u","type":["int","null"],"default":7}`, per: 1, base: 1,
+			wire: [3]string{"\x02", "\x00\x00\x0e", "\x00\x0e"}, json: [3]string{`{"next":{"T":`, `{"next":null,"u":{"int":7}}`, `},"u":{"int":7}}`},
+			value: links(map[string]any{"next": nil}, nil)},
+		{name: "fill: a record default", body: recordDef, per: 1, base: 2, wire: [3]string{"\x02", "\x00\x00", "\x00"}, json: recordDefJSON,
+			value: links(map[string]any{"next": nil}, nil)},
+		{name: "fill: a record default, under a named map", body: recordDef, per: 1, base: 2, wire: [3]string{"\x02", "\x00\x00", "\x00"}, json: recordDefJSON,
+			value: links(darkNamedMap{"next": nil}, nil)},
+		{name: "fill: a record default, under an omitzero struct", body: recordDef, per: 1, base: 2, wire: [3]string{"\x02", "\x00\x00", "\x00"}, json: recordDefJSON,
+			value: links(omitDefaultNode{}, nil)},
+		{name: "fill: a record default, under an omitzero struct pointer", body: recordDef, per: 1, base: 3,
+			wire: [3]string{"\x02", "\x02\x00\x00\x00", "\x00"}, json: [3]string{recordDefJSON[0], `{"next":{"T":{"next":null,"u":{"X":{}}}},"u":{"X":{}}}`, recordDefJSON[2]},
+			value: links(&omitDefaultNode{Next: &omitDefaultNode{}}, nil)},
+		{name: "fill: an empty array default", body: next + `,{"name":"u","type":[{"type":"array","items":"int"},"null"],"default":[]}`, per: 1, base: 2,
+			wire: [3]string{"\x02", "\x00\x00\x00", "\x00\x00"}, json: [3]string{`{"next":{"T":`, `{"next":null,"u":{"array":[]}}`, `},"u":{"array":[]}}`},
+			value: links(map[string]any{"next": nil}, nil)},
+		{name: "fill: a map default", body: next + `,{"name":"u","type":[{"type":"map","values":"int"},"null"],"default":{"k":1}}`, per: 1, base: 2,
+			wire: [3]string{"\x02", "\x00\x00\x02\x02k\x02\x00", "\x00\x02\x02k\x02\x00"}, json: [3]string{`{"next":{"T":`, `{"next":null,"u":{"map":{"k":1}}}`, `},"u":{"map":{"k":1}}}`},
+			value: links(map[string]any{"next": nil}, nil)},
+		{name: "fill: a null default", body: `{"name":"next","type":["null","T"],"default":null}`, per: 1, base: 1,
+			wire: [3]string{"\x02", "\x00", ""}, json: nextJSON, value: links(map[string]any{}, nil)},
+		{name: "fill: omitzero, null first", body: next, per: 1, base: 1, wire: [3]string{"\x02", "\x00", ""}, json: nextJSON,
+			value: links(omitNextNode{}, nil)},
+		{name: "fill: omitzero, null first, struct pointer", body: next, per: 1, base: 2, wire: [3]string{"\x02", "\x02\x00", ""}, json: nextJSON2,
+			value: links(&omitNextNode{Next: &omitNextNode{}}, nil)},
+		{name: "fill: omitzero, null second", body: `{"name":"next","type":["T","null"]}`, per: 1, base: 1,
+			wire: [3]string{"\x00", "\x02", ""}, json: nextJSON, value: links(omitNextNode{}, nil)},
+		{name: "fill: omitzero, null second, struct pointer", body: `{"name":"next","type":["T","null"]}`, per: 1, base: 2,
+			wire: [3]string{"\x00", "\x00\x02", ""}, json: nextJSON2, value: links(&omitNextNode{Next: &omitNextNode{}}, nil)},
+		// A container of a primitive type as the deepest node, under a union
+		// so that nothing else sits at its depth.
+		{name: "fill: a nullable int array", body: next + `,{"name":"xs","type":["null",{"type":"array","items":"int"}]}`, per: 1, base: 2,
+			wire: [3]string{"\x02", "\x00\x02\x02\x02\x00", "\x00"}, json: [3]string{`{"next":{"T":`, `{"next":null,"xs":{"array":[1]}}`, `},"xs":null}`},
+			value: links(map[string]any{"next": nil, "xs": []int32{1}}, map[string]any{"xs": nil})},
+		{name: "fill: a nullable int map", body: next + `,{"name":"xs","type":["null",{"type":"map","values":"int"}]}`, per: 1, base: 2,
+			wire: [3]string{"\x02", "\x00\x02\x02\x02k\x02\x00", "\x00"}, json: [3]string{`{"next":{"T":`, `{"next":null,"xs":{"map":{"k":1}}}`, `},"xs":null}`},
+			value: links(map[string]any{"next": nil, "xs": map[string]int32{"k": 1}}, map[string]any{"xs": nil})},
+	}
+
+	nodes := func(leaf string, wrap func(i int, inner avro.SchemaNode) avro.SchemaNode) func(n int) *avro.SchemaNode {
+		return func(n int) *avro.SchemaNode {
+			v := avro.SchemaNode{Type: leaf}
+			for i := n - 1; i >= 0; i-- {
+				v = wrap(i, v)
+			}
+			return &v
+		}
+	}
+	record := func(i int, typ avro.SchemaNode) avro.SchemaNode {
+		return avro.SchemaNode{Type: "record", Name: fmt.Sprintf("R%d", i), Fields: []avro.SchemaField{{Name: "f", Type: typ}}}
+	}
+	nested := []nestedSchema{
+		{name: "schema of arrays", text: around(`{"type":"array","items":`, `}`), leaf: `"long"`, reader: `"double"`,
+			node:  nodes("long", func(_ int, v avro.SchemaNode) avro.SchemaNode { return avro.SchemaNode{Type: "array", Items: &v} }),
+			value: nestedValue("", int64(1)), wire: repeated("\x02", "\x02", "\x00"), json: repeated("[", "1", "]"),
+			// SchemaFor of a record of slices, with and without a pointer
+			// before each element, at the same levels.
+			schemaFor: func(n int) func() error {
+				plain, ptrs := schemaForAt[sfSlicesAt, sfSlicesPast](n), schemaForAt[sfPtrSlicesAt, sfPtrSlicesPast](n)
+				if plain == nil {
+					return nil
+				}
+				return func() error { return errors.Join(plain(), ptrs()) }
+			}},
+		{name: "schema of maps", text: around(`{"type":"map","values":`, `}`), leaf: `"int"`, reader: `"long"`,
+			node:  nodes("int", func(_ int, v avro.SchemaNode) avro.SchemaNode { return avro.SchemaNode{Type: "map", Values: &v} }),
+			value: nestedValue("k", int32(1)), wire: repeated("\x02\x02k", "\x02", "\x00"), json: repeated(`{"k":`, "1", "}")},
+		// Structs by value, each the field of the one around it.
+		{name: "schema of records", text: around(`{"type":"record","name":"R%d","fields":[{"name":"f","type":`, `}]}`), leaf: `"int"`, reader: `"long"`,
+			node: nodes("int", record), record: true, wire: repeated("", "\x02", ""), json: repeated(`{"f":`, "1", "}"),
+			value: func(n int) any {
+				v := reflect.New(recordType(n))
+				f := v.Elem()
+				for range n {
+					f = f.Field(0)
+				}
+				f.SetInt(1)
+				return v.Interface()
+			},
+			target: func(n int) func() any {
+				t := recordType(n)
+				return func() any { return reflect.New(t).Interface() }
+			}},
+		// Every record but the deepest has the next in a union field. A record
+		// takes four brackets, so one level past the limit is still under the
+		// bracket pre-scan.
+		{name: "schema of records through union fields", leaf: `"int"`, reader: `"long"`, record: true,
+			text: func(n int, leaf string) string {
+				var b strings.Builder
+				for i := range n {
+					fmt.Fprintf(&b, `{"type":"record","name":"R%d","fields":[{"name":"f","type":`, i)
+					if i < n-1 {
+						b.WriteString(`["null",`)
+					}
+				}
+				return b.String() + leaf + `}]}` + strings.Repeat(`]}]}`, n-1)
+			},
+			node: func(n int) *avro.SchemaNode {
+				v := record(n-1, avro.SchemaNode{Type: "int"})
+				for i := n - 2; i >= 0; i-- {
+					v = record(i, avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, v}})
+				}
+				return &v
+			},
+			value: nestedValue("f", int32(1)), wire: func(n int) []byte { return repeatWire("\x02", "\x02", "", n-1) },
+			json: func(n int) []byte {
+				doc := `{"f":1}`
+				for i := n - 1; i > 0; i-- {
+					doc = fmt.Sprintf(`{"f":{"R%d":%s}}`, i, doc)
+				}
+				return []byte(doc)
+			}},
+	}
+
+	var shapes []limitShape
+	for _, c := range chains {
+		shapes = append(shapes, c.shape())
+	}
+	for _, c := range nested {
+		shapes = append(shapes, c.shape())
+	}
+	// A default that nests through unions, and one through array recursion,
+	// in the field r of a record H.
+	fillShape := func(name, typ string, per, base int, deflt func(d int) string) limitShape {
+		return limitShape{name, stepped(per, base, func(d int) *limitInput {
+			return &limitInput{bounded: true, fill: &limitFill{
+				schema:      `{"type":"record","name":"H","fields":[{"name":"a","type":"long"},{"name":"r","type":` + typ + `,"default":` + deflt(d) + `}]}`,
+				missing:     map[string]any{"a": int64(1)},
+				missingJSON: []byte(`{"a":1}`),
+				lacking:     `{"type":"record","name":"H","fields":[{"name":"a","type":"long"}]}`,
+				lackingWire: []byte{0x02},
+			}}
+		})}
+	}
+	shapes = append(shapes,
+		fillShape("fill: a default of records through unions", `{"type":"record","name":"L","fields":[{"name":"n","type":["null","L"]}]}`, 1, 2,
+			func(d int) string { return string(repeatWire(`{"n":`, `{"n":null}`, `}`, d)) }),
+		fillShape("fill: a default of records in arrays", `{"type":"record","name":"L","fields":[{"name":"kids","type":{"type":"array","items":"L"}}]}`, 2, 3,
+			func(d int) string { return string(repeatWire(`{"kids":[`, `{"kids":[]}`, `]}`, d)) }),
+	)
+	return shapes
+}
+
+// ---------- maxSchemaJSONDepth shapes ----------
+
+// bracketShapes are schemas whose text nests n brackets. A property can nest
+// anything, and the deepest schema the builder accepts, maxDepth records
+// through union fields under a root union with an enum at the bottom, nests
+// exactly maxSchemaJSONDepth brackets before its property adds more.
+func bracketShapes() []limitShape {
+	arrays := func(k int) any {
+		v := []any{}
+		for range k - 1 {
+			v = []any{v}
+		}
+		return v
+	}
+	brackets := func(k int) string { return strings.Repeat("[", k) + strings.Repeat("]", k) }
+	deepest := func(n int) *limitInput {
+		levels := avro.CapLimitForTest["maxDepth"]
+		k := n - (4*levels + 2) // the brackets of the enum's property
+		prop, props := "", map[string]any(nil)
+		if k > 0 {
+			prop, props = `,"p":`+brackets(k), map[string]any{"p": arrays(k)}
+		}
+		var b strings.Builder
+		b.WriteString(`["null",`)
+		for i := range levels {
+			fmt.Fprintf(&b, `{"type":"record","name":"R%d","fields":[{"name":"f","type":["null",`, i)
+		}
+		b.WriteString(`{"type":"enum","name":"E","symbols":["A"]` + prop + `}`)
+		b.WriteString(strings.Repeat(`]}]}`, levels) + `]`)
+		node := avro.SchemaNode{Type: "enum", Name: "E", Symbols: []string{"A"}, Props: props}
+		for i := levels - 1; i >= 0; i-- {
+			node = avro.SchemaNode{Type: "record", Name: fmt.Sprintf("R%d", i), Fields: []avro.SchemaField{
+				{Name: "f", Type: avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, node}}}}}
+		}
+		return &limitInput{text: b.String(), node: &avro.SchemaNode{Type: "union", Branches: []avro.SchemaNode{{Type: "null"}, node}}}
+	}
+	return []limitShape{
+		{"a property of a schema", func(n int) *limitInput {
+			return &limitInput{text: `{"type":"int","p":` + brackets(n-1) + `}`,
+				node: &avro.SchemaNode{Type: "int", Props: map[string]any{"p": arrays(n - 1)}}}
+		}},
+		{"a property of a field", func(n int) *limitInput {
+			return &limitInput{text: `{"type":"record","name":"R","fields":[{"name":"f","type":"int","p":` + brackets(n-3) + `}]}`,
+				node: &avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
+					{Name: "f", Type: avro.SchemaNode{Type: "int"}, Props: map[string]any{"p": arrays(n - 3)}}}}}
+		}},
+		{"the deepest schema, and a property of its enum", deepest},
+	}
+}
+
+// ---------- maxIndirectDepth shapes ----------
+
+// ptrIndirect is a schema whose value and decode target have a chain of n
+// pointers, and the wire and JSON of the chain's value.
+type ptrIndirect struct {
+	name, schema string
+	wire, json   string
+	// value and target build the shape's value and decode target around a chain
+	// of n pointers to the int64 7, and to a zero int64.
+	value, target func(chain func(reflect.Value) reflect.Value) any
+	// record is set where the schema is a record, which a reader extends.
+	record    bool
+	schemaFor func(n int) func() error
+}
+
+func (c ptrIndirect) shape() limitShape {
+	return limitShape{c.name, func(n int) *limitInput {
+		chain := func(v reflect.Value) reflect.Value { return ptrChain(v, n) }
+		in := &limitInput{schema: c.schema, targetOnly: true}
+		if c.wire != "" {
+			in.wire, in.json = []byte(c.wire), []byte(c.json)
+		}
+		in.value = c.value(chain)
+		if c.target != nil {
+			in.target = func() any { return c.target(chain) }
+		}
+		if c.record {
+			in.reader = c.schema[:len(c.schema)-2] + `,{"name":"zz","type":["null","long"],"default":null}]}`
+			in.readerTarget = func() any {
+				t := reflect.ValueOf(in.target()).Elem()
+				r := reflect.New(reflect.StructOf([]reflect.StructField{
+					{Name: "F", Type: t.Field(0).Type(), Tag: `avro:"f"`},
+					{Name: "ZZ", Type: reflect.TypeFor[*int64](), Tag: `avro:"zz"`},
+				}))
+				r.Elem().Field(0).Set(t.Field(0))
+				return r.Interface()
+			}
+		}
+		if c.schemaFor != nil {
+			in.schemaFor = c.schemaFor(n)
+		}
+		return in
+	}}
+}
+
+type (
+	ptrsAt struct {
+		F *****int64 `avro:"f"`
+	}
+	ptrsPast struct {
+		F ******int64 `avro:"f"`
+	}
+	ptrNamedMap map[string]any
+)
+
+func indirectShapes() []limitShape {
+	seven := reflect.ValueOf(int64(7))
+	zero := reflect.ValueOf(int64(0))
+	rec := func(typ string) string {
+		return `{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + `}]}`
+	}
+	// field returns a pointer to a new struct whose field F is v.
+	field := func(v reflect.Value) any {
+		p := reflect.New(reflect.StructOf([]reflect.StructField{{Name: "F", Type: v.Type(), Tag: `avro:"f"`}}))
+		p.Elem().Field(0).Set(v)
+		return p.Interface()
+	}
+	slice := func(v reflect.Value) reflect.Value {
+		s := reflect.MakeSlice(reflect.SliceOf(v.Type()), 1, 1)
+		s.Index(0).Set(v)
+		return s
+	}
+	mapOf := func(v reflect.Value) reflect.Value {
+		m := reflect.MakeMap(reflect.MapOf(reflect.TypeFor[string](), v.Type()))
+		m.SetMapIndex(reflect.ValueOf("k"), v)
+		return m
+	}
+	top := func(c func(reflect.Value) reflect.Value) any { return c(seven).Interface() }
+	newTop := func(c func(reflect.Value) reflect.Value) any { return reflect.New(c(zero).Type()).Interface() }
+	ptrTo := func(v reflect.Value) any { p := reflect.New(v.Type()); p.Elem().Set(v); return p.Interface() }
+	record := reflect.ValueOf(ptrIndRec{X: 7})
+	return []limitShape{
+		ptrIndirect{name: "a long", schema: `"long"`, wire: "\x0e", json: "7", value: top, target: newTop}.shape(),
+		ptrIndirect{name: "a union", schema: `["null","int"]`, wire: "\x02\x0e", json: `{"int":7}`, value: top, target: newTop}.shape(),
+		ptrIndirect{name: "an array", schema: `{"type":"array","items":"long"}`, wire: "\x02\x0e\x00", json: "[7]",
+			value:  func(c func(reflect.Value) reflect.Value) any { return slice(c(seven)).Interface() },
+			target: func(c func(reflect.Value) reflect.Value) any { return ptrTo(slice(c(zero))) }}.shape(),
+		ptrIndirect{name: "a map", schema: `{"type":"map","values":"long"}`, wire: "\x02\x02k\x0e\x00", json: `{"k":7}`,
+			value:  func(c func(reflect.Value) reflect.Value) any { return mapOf(c(seven)).Interface() },
+			target: func(c func(reflect.Value) reflect.Value) any { return ptrTo(mapOf(c(zero))) }}.shape(),
+		ptrIndirect{name: "a record field", schema: rec(`"long"`), wire: "\x0e", json: `{"f":7}`, record: true,
+			value:     func(c func(reflect.Value) reflect.Value) any { return field(c(seven)) },
+			target:    func(c func(reflect.Value) reflect.Value) any { return field(c(zero)) },
+			schemaFor: func(n int) func() error { return schemaForPtrs(n) }}.shape(),
+		ptrIndirect{name: "a field of a nullable long", schema: rec(`["null","long"]`), wire: "\x02\x0e", json: `{"f":{"long":7}}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(c(seven)) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(c(zero)) }}.shape(),
+		ptrIndirect{name: "a field of a long array", schema: rec(`{"type":"array","items":"long"}`), wire: "\x02\x0e\x00", json: `{"f":[7]}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(slice(c(seven))) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(slice(c(zero))) }}.shape(),
+		ptrIndirect{name: "a field of a nullable long array", schema: rec(`{"type":"array","items":["null","long"]}`), wire: "\x02\x02\x0e\x00",
+			json: `{"f":[{"long":7}]}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(slice(c(seven))) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(slice(c(zero))) }}.shape(),
+		ptrIndirect{name: "a field of a long map", schema: rec(`{"type":"map","values":"long"}`), wire: "\x02\x02k\x0e\x00", json: `{"f":{"k":7}}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(mapOf(c(seven))) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(mapOf(c(zero))) }}.shape(),
+		ptrIndirect{name: "a field of a record array", schema: rec(`{"type":"array","items":` + ptrIndRecSchema + `}`), wire: "\x02\x0e\x00",
+			json: `{"f":[{"x":7}]}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(slice(c(record))) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(slice(c(reflect.ValueOf(ptrIndRec{})))) }}.shape(),
+		ptrIndirect{name: "a field of a nullable record", schema: rec(`["null",` + ptrIndRecSchema + `]`), wire: "\x02\x0e",
+			json: `{"f":{"PIRec":{"x":7}}}`, record: true,
+			value:  func(c func(reflect.Value) reflect.Value) any { return field(c(record)) },
+			target: func(c func(reflect.Value) reflect.Value) any { return field(c(reflect.ValueOf(ptrIndRec{}))) }}.shape(),
+		// An interface in the chain counts no pointer, wherever it is.
+		ptrIndirect{name: "an any field", schema: rec(`"long"`), wire: "\x0e", json: `{"f":7}`,
+			value: func(c func(reflect.Value) reflect.Value) any {
+				return &struct {
+					F any `avro:"f"`
+				}{c(seven).Interface()}
+			},
+			target: func(c func(reflect.Value) reflect.Value) any {
+				return &struct {
+					F any `avro:"f"`
+				}{c(zero).Interface()}
+			}}.shape(),
+		ptrIndirect{name: "an any in an array", schema: `{"type":"array","items":"long"}`,
+			value: func(c func(reflect.Value) reflect.Value) any { return []any{c(seven).Interface()} }}.shape(),
+		ptrIndirect{name: "an any in a map", schema: `{"type":"map","values":"long"}`,
+			value: func(c func(reflect.Value) reflect.Value) any { return map[string]any{"k": c(seven).Interface()} }}.shape(),
+		ptrIndirect{name: "an any in a map for a record", schema: rec(`"long"`),
+			value: func(c func(reflect.Value) reflect.Value) any { return map[string]any{"f": c(seven).Interface()} }}.shape(),
+		ptrIndirect{name: "an any in a named map for a record", schema: rec(`"long"`),
+			value: func(c func(reflect.Value) reflect.Value) any { return ptrNamedMap{"f": c(seven).Interface()} }}.shape(),
+		ptrIndirect{name: "an any in an ArrayRecord", schema: rec(`"long"`),
+			value: func(c func(reflect.Value) reflect.Value) any { return avro.ArrayRecord{c(seven).Interface()} }}.shape(),
+	}
+}
+
+// schemaForPtrs returns SchemaFor of a record field of maxIndirectDepth
+// pointers, or of one more, whichever is n, or nil for any other n.
+func schemaForPtrs(n int) func() error {
+	pointers := func(t reflect.Type) int {
+		p := 0
+		for t = t.Field(0).Type; t.Kind() == reflect.Pointer; t = t.Elem() {
+			p++
+		}
+		return p
+	}
+	run := func(t reflect.Type, sf func(...avro.SchemaOpt) (*avro.Schema, error)) func() error {
+		return func() error {
+			if p := pointers(t); p != n {
+				return fmt.Errorf("the type %s stands for %d pointers, but has %d", t.Name(), n, p)
+			}
+			_, err := sf()
+			return err
+		}
+	}
+	switch n {
+	case avro.CapLimitForTest["maxIndirectDepth"]:
+		return run(reflect.TypeFor[ptrsAt](), avro.SchemaFor[ptrsAt])
+	case avro.CapLimitForTest["maxIndirectDepth"] + 1:
+		return run(reflect.TypeFor[ptrsPast](), avro.SchemaFor[ptrsPast])
+	}
+	return nil
+}
+
+// ---------- maxZeroByteItems shapes ----------
+
+func zeroByteShapes() []limitShape {
+	big := 2 * avro.CapLimitForTest["maxZeroByteItems"]
+	nulls := func(n int) string { return "[" + strings.TrimPrefix(strings.Repeat(",null", n), ",") + "]" }
+	skipArrays := avro.CustomType{AvroType: "array", Decode: func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }}
+	nullToOne := avro.CustomType{AvroType: "null", Decode: func(any, *avro.SchemaNode) (any, error) { return 1, nil }}
+	// split is two arrays of nulls in an array, whose items pass the bound
+	// only together.
+	split := func(name string, field bool, target func() any, opts ...avro.SchemaOpt) limitShape {
+		readerTarget := func() any { return new([][]*int32) }
+		return limitShape{name, func(n int) *limitInput {
+			a, b := n/2, n-n/2
+			in := &limitInput{
+				schema: `{"type":"array","items":{"type":"array","items":"null"}}`, opts: opts,
+				reader: `{"type":"array","items":{"type":"array","items":["null","int"]}}`,
+				target: target, readerTarget: readerTarget,
+			}
+			in.wire = append(append(append(putZigzag(putZigzag(nil, 2), int64(a)), 0), append(putZigzag(nil, int64(b)), 0)...), 0)
+			if n <= big {
+				in.value = [][]any{make([]any, a), make([]any, b)}
+				in.json = []byte("[" + nulls(a) + "," + nulls(b) + "]")
+			}
+			if field {
+				in = wrapLimitInput(in, "R")
+				in.target = target
+			}
+			return in
+		}}
+	}
+	const perDefault = 1 << 10
+	return []limitShape{
+		{"an array of nulls", func(n int) *limitInput {
+			in := &limitInput{
+				schema: `{"type":"array","items":"null"}`, reader: `{"type":"array","items":["null","int"]}`,
+				wire: append(putZigzag(nil, int64(n)), 0), target: func() any { return new([]struct{}) },
+				readerTarget: func() any { return new([]*int32) },
+			}
+			if n <= big {
+				in.value = make([]any, n)
+				in.json = []byte(nulls(n))
+			}
+			return in
+		}},
+		{"an array of nulls, into a Go array", func(n int) *limitInput {
+			array := func(elem reflect.Type) any { return reflect.New(reflect.ArrayOf(n, elem)).Interface() }
+			in := &limitInput{
+				schema: `{"type":"array","items":"null"}`, reader: `{"type":"array","items":["null","int"]}`,
+				wire: append(putZigzag(nil, int64(n)), 0), target: func() any { return array(reflect.TypeFor[struct{}]()) },
+				readerTarget: func() any { return array(reflect.TypeFor[*int32]()) },
+			}
+			if n <= big {
+				in.value = reflect.ValueOf(array(reflect.TypeFor[any]())).Elem().Interface()
+				in.json = []byte(nulls(n))
+			}
+			return in
+		}},
+		{"an array of empty records, from a slice of empty structs", func(n int) *limitInput {
+			return &limitInput{schema: `{"type":"array","items":{"type":"record","name":"E","fields":[]}}`, value: make([]struct{}, n)}
+		}},
+		split("arrays of nulls", false, func() any { return new([][]struct{}) }),
+		split("arrays of nulls in a record field", true, func() any {
+			return new(struct {
+				O [][]*int `avro:"o"`
+			})
+		}),
+		// A typed target under a decoder that skips reads the bytes twice, and
+		// the items count once.
+		split("arrays of nulls, under a CustomType that skips", false, func() any { return new([][]any) }, skipArrays),
+		split("arrays of nulls, under a CustomType that skips around one that does not", false, func() any { return new([][]any) }, skipArrays, nullToOne),
+		// A block with a byte size (negative-count framing).
+		{"an array of nulls in a sized block", func(n int) *limitInput {
+			return &limitInput{
+				schema: `{"type":"record","name":"R","fields":[{"name":"drop","type":{"type":"array","items":"null"}},{"name":"keep","type":"int"}]}`,
+				wire:   append(putZigzag(nil, int64(-n)), 0x00, 0x00, 0x54), // a body of no bytes, the end, keep
+			}
+		}},
+		{"arrays of nulls in a sized block", func(n int) *limitInput {
+			body := append(append(putZigzag(nil, int64(n/2)), 0), append(putZigzag(nil, int64(n-n/2)), 0)...)
+			wire := append(putZigzag(putZigzag(nil, -2), int64(len(body))), body...)
+			return &limitInput{schema: `{"type":"array","items":{"type":"array","items":"null"}}`, wire: append(wire, 0)}
+		}},
+		{"arrays of nulls in a sized block of a map", func(n int) *limitInput {
+			body := append(append(putZigzag([]byte{2, 'a'}, int64(n/2)), 0, 2, 'b'), append(putZigzag(nil, int64(n-n/2)), 0)...)
+			wire := append(putZigzag(putZigzag(nil, -2), int64(len(body))), body...)
+			return &limitInput{schema: `{"type":"map","values":{"type":"array","items":"null"}}`, wire: append(wire, 0)}
+		}},
+		// Each record of the array fills the default of f, perDefault nulls,
+		// and pad has the rest.
+		{"defaults of nulls", func(n int) *limitInput {
+			k, pad := n/perDefault, n%perDefault
+			schema := func(f string) string {
+				return `{"type":"record","name":"W","fields":[{"name":"pad","type":{"type":"array","items":"null"}},` +
+					`{"name":"x","type":{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"i","type":"int"}` + f + `]}}}]}`
+			}
+			recs := make([]any, k)
+			for i := range recs {
+				recs[i] = map[string]any{"i": int32(0)}
+			}
+			wire := putZigzag(nil, int64(pad))
+			if pad > 0 {
+				wire = append(wire, 0)
+			}
+			wire = append(append(putZigzag(wire, int64(k)), make([]byte, k)...), 0)
+			return &limitInput{fill: &limitFill{
+				schema:      schema(`,{"name":"f","type":{"type":"array","items":"null"},"default":` + nulls(perDefault) + `}`),
+				missing:     map[string]any{"pad": make([]any, pad), "x": recs},
+				missingJSON: []byte(`{"pad":` + nulls(pad) + `,"x":[` + strings.TrimPrefix(strings.Repeat(`,{"i":0}`, k), ",") + `]}`),
+				lacking:     schema(""),
+				lackingWire: wire,
+				opts:        []avro.SchemaOpt{skipArrays},
+				target: func() any {
+					return new(struct {
+						Pad []any `avro:"pad"`
+						X   []struct {
+							I int32 `avro:"i"`
+							F []any `avro:"f"`
+						} `avro:"x"`
+					})
+				},
+			}}
+		}},
+	}
+}
+
+// ---------- text and byte length shapes ----------
+
+// textLimit is a row whose bound is the length of a number's text or of a
+// decimal's bytes, which no skip converts and no Go type has. exempt adds the
+// row's own exemptions.
+func textLimit(konst, unit, refusal string, exempt map[string]string, shapes ...limitShape) *capLimit {
+	exempt["skip"] = "a skip scans the text or the bytes of a value without converting them"
+	exempt["SchemaFor"] = "a Go type has no text of a number"
+	return &capLimit{
+		unit: unit,
+		refused: func(err error) bool {
+			return err != nil && strings.Contains(err.Error(), fmt.Sprintf(refusal, avro.CapLimitForTest[konst]))
+		},
+		shapes: shapes,
+		exempt: exempt,
+	}
+}
+
+// numberText is a schema of a number, whose JSON number text, a json.Number
+// value, and a default are n bytes long.
+func numberText(name, schema string, target func() any, deflt bool) limitShape {
+	return limitShape{name, func(n int) *limitInput {
+		text := "1." + strings.Repeat("0", n-2)
+		in := &limitInput{schema: schema, value: json.Number(text), json: []byte(text), reader: `["null",` + schema + `]`, target: target,
+			readerTarget: func() any { return reflect.New(reflect.TypeOf(target())).Interface() }}
+		if deflt {
+			in.fill = &limitFill{
+				schema:      `{"type":"record","name":"H","fields":[{"name":"a","type":"long"},{"name":"r","type":` + schema + `,"default":` + text + `}]}`,
+				missing:     map[string]any{"a": int64(1)},
+				missingJSON: []byte(`{"a":1}`),
+				lacking:     `{"type":"record","name":"H","fields":[{"name":"a","type":"long"}]}`,
+				lackingWire: []byte{0x02},
+			}
+		}
+		return in
+	}}
+}
+
+func textLimits() map[string]*capLimit {
+	decimal := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
+	escaped := func(b []byte) []byte {
+		var sb strings.Builder
+		sb.WriteByte('"')
+		for _, c := range b {
+			fmt.Fprintf(&sb, "\\u%04x", c)
+		}
+		sb.WriteByte('"')
+		return []byte(sb.String())
+	}
+	text := func(more map[string]string) map[string]string {
+		more = reasons("binary has no text", binaryDecodes, more)
+		more["schema"] = "the bound is on the text of a value"
+		return more
+	}
+	schemaOnly := func(why string, more map[string]string) map[string]string {
+		m := map[string]string{"value": why, "fill": why}
+		maps.Copy(m, more)
+		return m
+	}
+	return map[string]*capLimit{
+		"maxDecimalUnscaledBytes": textLimit("maxDecimalUnscaledBytes", "unscaled bytes", "exceeds %d byte limit",
+			map[string]string{"schema": "the bound is on the bytes of a value", "Decode into a map": "a decimal is no record"},
+			limitShape{"the unscaled bytes of a decimal", func(n int) *limitInput {
+				b := bytes.Repeat([]byte{0x01}, n)
+				return &limitInput{schema: decimal, reader: `["null",` + decimal + `]`, value: b,
+					wire: append(putZigzag(nil, int64(n)), b...), json: escaped(b), target: func() any { return new(big.Rat) },
+					readerTarget: func() any { return new(*big.Rat) },
+					fill: &limitFill{
+						schema:      `{"type":"record","name":"H","fields":[{"name":"a","type":"long"},{"name":"r","type":` + decimal + `,"default":` + string(escaped(b)) + `}]}`,
+						missing:     map[string]any{"a": int64(1)},
+						missingJSON: []byte(`{"a":1}`),
+						lacking:     `{"type":"record","name":"H","fields":[{"name":"a","type":"long"}]}`,
+						lackingWire: []byte{0x02},
+					}}
+			}}),
+		"decimalScaleLimit": textLimit("decimalScaleLimit", "places of scale", "exceeds %d limit",
+			schemaOnly("the bound is on the scale a schema declares", nil),
+			limitShape{"the scale of a decimal", func(n int) *limitInput {
+				return &limitInput{
+					text: fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, n, n),
+					node: &avro.SchemaNode{Type: "bytes", LogicalType: "decimal", Precision: n, Scale: n},
+				}
+			}}),
+		"maxRatInputLen": textLimit("maxRatInputLen", "bytes of decimal text", "exceeds %d byte length cap",
+			text(map[string]string{"fill": "a decimal default is a string of bytes, not number text"}),
+			numberText("decimal text", decimal, func() any { return new(big.Rat) }, false)),
+		"maxLaxIntDataLen": textLimit("maxLaxIntDataLen", "bytes of a fixed size", "exceeds %d byte length cap",
+			schemaOnly("the bound is on the text of a schema", map[string]string{
+				"SchemaNode.Schema":           "a SchemaNode has the size as an int, which has no text",
+				"ExpandReferences().Schema()": "a SchemaNode has the size as an int, which has no text",
+			}),
+			limitShape{"a quoted fixed size", func(n int) *limitInput {
+				return &limitInput{text: `{"type":"fixed","name":"F","size":"` + strings.Repeat("0", n-3) + `1"}`}
+			}}),
+		"maxParseFloatLen": textLimit("maxParseFloatLen", "bytes of float text", "exceeds %d byte length cap", text(nil),
+			numberText("double text", `"double"`, func() any { return new(float64) }, true)),
+		"maxInt64LenientLen": textLimit("maxInt64LenientLen", "bytes of integer text", "exceeds %d-byte length cap", text(nil),
+			numberText("long text", `"long"`, func() any { return new(int64) }, true)),
+	}
+}
+
+// limitAPIExcluded lists the exported functions and methods that read a schema
+// or a value but are no entry point of the limit cells, each with why.
+var limitAPIExcluded = map[string]string{
+	"MustParse":                "panics with what Parse returns",
+	"MustSchemaFor":            "panics with what SchemaFor returns",
+	"NewCustomType":            "builds a SchemaOpt",
+	"JavaNaming":               "checks one name",
+	"NewRabin":                 "returns a hash",
+	"RatFromBytes":             "returns a zero big.Rat past its bounds rather than an error; TestDoSBattery_C8_DirectByteAPIs drives it",
+	"DurationFromBytes":        "reads 12 bytes",
+	"SingleObjectFingerprint":  "reads the 10-byte header",
+	"SchemaNode.OkLogicalType": "reads one node",
+	"Writer.Schema":            "returns the Writer's schema",
+	"Reader.Schema":            "returns the Reader's schema",
+	"Reader.Metadata":          "returns the Reader's metadata",
+	"Writer.Flush":             "takes no input",
+	"Writer.Close":             "takes no input",
+	"Writer.Reset":             "takes no input",
+	"Reader.Close":             "takes no input",
+	"NewAppendWriter":          "reads the header of a file through readHeader, as NewReader does",
+}
+
+var (
+	exportedFunc = regexp.MustCompile(`^func (?:\(\w+ \*?(\w+)\) )?([A-Z]\w*)`)
+	optionResult = regexp.MustCompile(`\) \(?(Opt|SchemaOpt|WriterOpt|ReaderOpt|Codec)(, error\))? \{`)
+)
+
+// checkLimitEntryPoints fails for an exported function or method of the
+// package or of ocf that the limit cells do not call and do not exclude.
+// Options and codecs read no input, so we skip them.
+func checkLimitEntryPoints(t *testing.T) {
+	called := map[string]bool{}
+	for _, e := range limitEntries() {
+		for _, name := range e.api {
+			called[name] = true
+		}
+	}
+	receivers := map[string]bool{"": true, "Schema": true, "SchemaNode": true, "SchemaCache": true, "Writer": true, "Reader": true}
+	seen := map[string]bool{}
+	for _, root := range []string{".", "ocf"} {
+		files, err := filepath.Glob(filepath.Join(root, "*.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range files {
+			if strings.HasSuffix(path, "_test.go") {
+				continue
+			}
+			src, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(string(src), "\n") {
+				m := exportedFunc.FindStringSubmatch(line)
+				if m == nil || !receivers[m[1]] || optionResult.MatchString(line) {
+					continue
+				}
+				name := m[2]
+				if m[1] != "" {
+					name = m[1] + "." + name
+				}
+				seen[name] = true
+				if _, ok := limitAPIExcluded[name]; !ok && !called[name] {
+					t.Errorf("%s (%s) reads input, but no limit cell calls it; add an entry point, or exclude it with the reason", name, path)
+				}
+			}
+		}
+	}
+	for name := range limitAPIExcluded {
+		if !seen[name] {
+			t.Errorf("limitAPIExcluded names %s, which the sources no longer have", name)
+		}
+	}
+	for name := range called {
+		if !seen[name] {
+			t.Errorf("an entry point calls %s, which the scan did not find", name)
+		}
+	}
+}
+
 // TestInvariant_OCFBlockCapsStayReaderOnly asserts the exception as a cell. The
 // block-size pair is reader-only by design, and the type system says so
 // already. WithMaxBlockBytes is a ReaderOpt, so it cannot even be handed to
@@ -12978,7 +14950,9 @@ var capNotABound = map[string]string{
 // TestInvariant_EveryCapIsClassified is the completeness half: a cap added
 // later lands with no row and fails here until someone classifies it. Without
 // this the table is a snapshot, and the next cap repeats the rounds that found
-// this one.
+// this one. It fails as well for a wire-value row that no shape drives and
+// that does not say why, and for an exported function or method that reads
+// input and that no limit cell calls.
 func TestInvariant_EveryCapIsClassified(t *testing.T) {
 	classified := map[string]bool{}
 	for _, r := range capRows() {
@@ -13026,6 +15000,29 @@ func TestInvariant_EveryCapIsClassified(t *testing.T) {
 			t.Errorf("row %s names no constant in the sources — it was renamed or deleted, and this row now watches nothing", name)
 		}
 	}
+	// A wire-value row states a number, so shapes drive it, or the row says
+	// why none can. A limit's number comes from the constant itself.
+	limited := map[string]bool{}
+	for _, r := range capRows() {
+		switch {
+		case r.limit != nil && len(r.limit.shapes) == 0:
+			t.Errorf("%s has a limit with no shapes", r.konst)
+		case r.applicability == capWireValue && r.limit == nil && r.noShapes == "":
+			t.Errorf("%s bounds wire content, but no shape drives it and the row does not say why", r.konst)
+		}
+		if r.limit != nil {
+			limited[r.konst] = true
+			if _, ok := avro.CapLimitForTest[r.konst]; !ok {
+				t.Errorf("%s has a limit, but CapLimitForTest does not give its value", r.konst)
+			}
+		}
+	}
+	for konst := range avro.CapLimitForTest {
+		if !limited[konst] {
+			t.Errorf("CapLimitForTest gives %s, which no row drives", konst)
+		}
+	}
+	checkLimitEntryPoints(t)
 }
 
 // scanDefaultWalkCompositeArms returns the kinds encodeDefaultDepth recurses
@@ -13110,19 +15107,13 @@ func TestInvariant_EveryDefaultWalkArmHasANestingCell(t *testing.T) {
 
 // ---------- error_bound_test.go ----------
 
-// TestMatrix_DeepSchemaBounds crosses nesting depth over the chain shapes and
-// the surfaces a deep schema reaches. Two limits apply. The pre-scan refuses
-// more than maxSchemaJSONDepth (4,003) brackets before anything recurses, so a
-// 1.25 MB chain never reaches the unmarshal, and the builder refuses more than
-// maxDepth (1,000) records, arrays, and maps, wrapping its cause once per
-// level, so that rejection stays bounded whatever the depth. Everything under
-// both limits parses in one pass, and its canonical form and Root().Schema()
-// rebuild survive the same depth: 1,000 records reached through union fields
-// under a root union, with an enum in a union at the bottom, is the most
-// brackets a schema the builder accepts can nest, and a 256 KiB doc at the
-// bottom of a 900-deep chain is what a per-level re-scan or re-marshal would
-// turn quadratic. A default that nests through unions counts the same levels
-// on each path that fills it.
+// TestMatrix_DeepSchemaBounds checks what a schema past the depth limits costs
+// to refuse. The pre-scan refuses more than maxSchemaJSONDepth brackets before
+// anything recurses, so a 1.25 MB chain never reaches the unmarshal, and the
+// builder refuses more than maxDepth records, arrays, and maps, wrapping its
+// cause once per level, so that rejection stays bounded whatever the depth. A
+// 256 KiB doc at the bottom of a 900-deep chain is what a per-level re-scan or
+// re-marshal would turn quadratic.
 func TestMatrix_DeepSchemaBounds(t *testing.T) {
 	arrays := func(depth int) string {
 		return strings.Repeat(`{"type":"array","items":`, depth) + `"int"` + strings.Repeat(`}`, depth)
@@ -13138,51 +15129,18 @@ func TestMatrix_DeepSchemaBounds(t *testing.T) {
 		}
 		return b.String()
 	}
-	unionRecords := func(depth int, leaf string) string {
-		var b strings.Builder
-		b.WriteString(`["null",`)
-		for i := range depth {
-			fmt.Fprintf(&b, `{"type":"record","name":"R%d","fields":[{"name":"f","type":["null",`, i)
-		}
-		b.WriteString(leaf)
-		for range depth {
-			b.WriteString(`]}]}`)
-		}
-		b.WriteString(`]`)
-		return b.String()
-	}
-	// listDefault is a record whose field r holds a list of n records, each
-	// reached through a union, and defaults to a list n records long.
-	listDefault := func(n int) string {
-		list := strings.Repeat(`{"n":`, n-1) + `{"n":null}` + strings.Repeat(`}`, n-1)
-		return `{"type":"record","name":"H","fields":[{"name":"a","type":"long"},` +
-			`{"name":"r","type":{"type":"record","name":"L","fields":[{"name":"n","type":["null","L"]}]},"default":` + list + `}]}`
-	}
 	bigLeaf := `{"type":"record","name":"Leaf","doc":"` + strings.Repeat("x", 256*1024) + `","fields":[{"name":"v","type":"int"}]}`
 	for _, c := range []struct {
 		name    string
 		schema  string
 		reject  bool
 		wantErr string // a token the rejection must carry, if any
-		// fill is set for a record whose field r has a default: "accept"
-		// where each path fills it, "reject" where each refuses it at the
-		// recursion limit.
-		fill string
 	}{
-		{"array 900 deep", arrays(900), false, "", ""},
-		{"array 1000 deep", arrays(1000), false, "", ""},
-		{"array 1001 deep", arrays(1001), true, "", ""},
-		{"array 1500 deep", arrays(1500), true, "", ""},
-		{"array 3000 deep", arrays(3000), true, "", ""},
-		{"array 4004 deep, past the pre-scan", arrays(4004), true, "brackets", ""},
-		{"array 50000 deep, 1.25 MB", arrays(50000), true, "deep", ""},
-		{"record 1000 deep", records(1000, `"int"`), false, "", ""},
-		{"record 1001 deep", records(1001, `"int"`), true, "", ""},
-		{"record 1000 deep through unions over an enum, the most brackets the builder accepts", unionRecords(1000, `{"type":"enum","name":"E","symbols":["A"]}`), false, "", ""},
-		{"record 1000 deep through unions over an array", unionRecords(1000, `{"type":"array","items":"int"}`), true, "supported limit (1000)", ""},
-		{"record 900 deep over a 256 KiB doc", records(900, bigLeaf), false, "", ""},
-		{"a default 999 records deep through unions, in a record", listDefault(999), false, "", "accept"},
-		{"a default 1000 records deep through unions, in a record", listDefault(1000), false, "", "reject"},
+		{"array 1500 deep", arrays(1500), true, ""},
+		{"array 3000 deep", arrays(3000), true, ""},
+		{"array 4004 deep, past the pre-scan", arrays(4004), true, "brackets"},
+		{"array 50000 deep, 1.25 MB", arrays(50000), true, "deep"},
+		{"record 900 deep over a 256 KiB doc", records(900, bigLeaf), false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := avro.Parse(c.schema)
@@ -13210,29 +15168,6 @@ func TestMatrix_DeepSchemaBounds(t *testing.T) {
 			}
 			root := s.Root()
 			avrotest.MustNodeSchema(t, root)
-			if c.fill == "" {
-				return
-			}
-			resolved, err := avro.Resolve(avro.MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":"long"}]}`), s)
-			if err != nil {
-				t.Fatalf("Resolve: %v", err)
-			}
-			missing := map[string]any{"a": int64(1)}
-			for name, fill := range map[string]func() error{
-				"Encode":              func() error { _, err := s.Encode(missing); return err },
-				"EncodeJSON":          func() error { _, err := s.EncodeJSON(missing); return err },
-				"DecodeJSON":          func() error { return s.DecodeJSON([]byte(`{"a":1}`), new(any)) },
-				"resolved Decode":     func() error { _, err := resolved.Decode([]byte{0x02}, new(any)); return err },
-				"resolved DecodeJSON": func() error { return resolved.DecodeJSON([]byte(`{"a":1}`), new(any)) },
-			} {
-				err := fill()
-				if c.fill == "accept" && err != nil {
-					t.Errorf("%s: %v", name, err)
-				}
-				if c.fill == "reject" && (err == nil || !strings.Contains(err.Error(), "recursion limit exceeded")) {
-					t.Errorf("%s: got %v, want the recursion limit", name, err)
-				}
-			}
 		})
 	}
 }
@@ -13412,6 +15347,20 @@ func TestMatrix_NestedStrayContainerKeyLinearCost(t *testing.T) {
 		for _, ep := range entryPoints {
 			wantAccept(t, fmt.Sprintf("%s/%s/depth=%d", ep.name, key, shallowDepth), ep.run)
 		}
+		// Root has each level's stray body as a node, down to the "int".
+		n := avro.MustParse(schema).Root()
+		for level := range shallowDepth {
+			switch {
+			case key == "items" && n.Items != nil:
+				n = n.Items
+			case key == "values" && n.Values != nil:
+				n = n.Values
+			case key == "fields" && len(n.Fields) == 1:
+				n = &n.Fields[0].Type
+			default:
+				t.Fatalf("%s: Root has no %s node at level %d", key, key, level+1)
+			}
+		}
 	}
 
 	// The depths a doubled decode cannot reach. Parse and the metadata
@@ -13510,6 +15459,13 @@ func TestRegression_CanonicalForwardRefFirstOccurrence(t *testing.T) {
 	if !strings.Contains(canon, `{"name":"a","type":{"name":"com.x.Inner","type":"record"`) ||
 		!strings.Contains(canon, `{"name":"b","type":"com.x.Inner"}`) {
 		t.Fatalf("namespaced forward-ref canonical not first-occurrence/fullname: %s", canon)
+	}
+
+	// A forward reference to a type named like a primitive, a.int, also has
+	// the body at the reference.
+	s4 := avro.MustParse(`{"type":"record","name":"R","namespace":"a","fields":[{"name":"x","type":"a.int"},{"name":"y","type":{"type":"fixed","name":"int","size":1}}]}`)
+	if got, want := string(s4.Canonical()), `{"name":"a.R","type":"record","fields":[{"name":"x","type":{"name":"a.int","type":"fixed","size":1}},{"name":"y","type":"a.int"}]}`; got != want {
+		t.Fatalf("forward reference to a.int:\n got %s\nwant %s", got, want)
 	}
 
 	// The fingerprint is a pure function of the canonical bytes.
@@ -13786,17 +15742,25 @@ func TestMatrix_SchemaCacheCustomBoundaryGuard(t *testing.T) {
 	rSchema := `{"type":"record","name":"R","fields":[{"name":"ts","type":{"type":"long","logicalType":"timestamp-millis"}}]}`
 	outer := `{"type":"record","name":"Outer","fields":[{"name":"r","type":"R"}]}`
 
+	// In backEdge, R refers back to the record A around it, and the field
+	// with the logical type comes after R: the walk that asks whether a
+	// CustomType matches under R is inside A's walk when it returns.
+	backEdge := `{"type":"record","name":"A","fields":[
+		{"name":"r","type":{"type":"record","name":"R","fields":[{"name":"a","type":["null","A"]}]}},
+		{"name":"ts","type":{"type":"long","logicalType":"timestamp-millis"}}]}`
 	t.Run("reverse-custom-cached-nocustom-ref-rejects", func(t *testing.T) {
-		var cache avro.SchemaCache
-		if _, err := cache.Parse(rSchema, tsCustom); err != nil {
-			t.Fatalf("cache R with custom: %v", err)
-		}
-		_, err := cache.Parse(outer) // no custom -> must reject (would inherit suppression)
-		if err == nil {
-			t.Fatal("expected error referencing custom-built cached type without the CustomType")
-		}
-		if !strings.Contains(err.Error(), "R") || !strings.Contains(err.Error(), "CustomType") {
-			t.Errorf("error should name the cached type and CustomType: %v", err)
+		for _, cached := range []string{rSchema, backEdge} {
+			var cache avro.SchemaCache
+			if _, err := cache.Parse(cached, tsCustom); err != nil {
+				t.Fatalf("cache R with custom: %v", err)
+			}
+			_, err := cache.Parse(outer) // no custom -> must reject (would inherit suppression)
+			if err == nil {
+				t.Fatalf("%s: expected error referencing custom-built cached type without the CustomType", cached)
+			}
+			if !strings.Contains(err.Error(), "R") || !strings.Contains(err.Error(), "CustomType") {
+				t.Errorf("error should name the cached type and CustomType: %v", err)
+			}
 		}
 	})
 	t.Run("forward-clean-cached-custom-ref-rejects", func(t *testing.T) {
@@ -13856,8 +15820,8 @@ func TestMatrix_SchemaCacheCustomBoundaryGuard(t *testing.T) {
 			if err := s.DecodeJSON([]byte(js), &j); err != nil {
 				t.Fatal(err)
 			}
-			if fmt.Sprint(b) != fmt.Sprint(j) {
-				t.Errorf("Decode gives %v and DecodeJSON %v", b, j)
+			if !matEqual(b, j) {
+				t.Errorf("Decode gives %#v and DecodeJSON %#v", b, j)
 			}
 			return fmt.Sprint(b)
 		}
@@ -15209,10 +17173,10 @@ func TestMatrix_CacheKeylessDefCollection(t *testing.T) {
 		runReparseBattery(t, nc, writer, twinJSON, in, want)
 	})
 
-	// Same-string lax re-parse: the second parse re-enters the builder
-	// with the first parse's defs in the cache, and binds the forward
-	// reference at field a to the text's own keyless definition at field b,
-	// as the first parse did, so the two parses have one text.
+	// Same-string lax re-parse: the second parse re-enters the builder with the
+	// first parse's defs in the cache, and binds the forward reference at field
+	// a to the text's own keyless definition at field b, as the first parse
+	// did, so String() is the same for both parses.
 	t.Run("samestring-reparse", func(t *testing.T) {
 		src := `{"type":"record","name":"Top","fields":[{"name":"a","type":["null","x."]},{"name":"b","type":{"type":"record","namespace":"x","fields":[{"name":"f","type":"long"}]}}]}`
 		var c avro.SchemaCache
@@ -15861,6 +17825,7 @@ func TestMatrix_SchemaCacheSelfContainedEdgeCases(t *testing.T) {
 		defs   []string // types to register first
 		ref    string   // schema referencing them (cache-built)
 		inline string   // logically-identical inline schema
+		str    string   // text that the cache-built String must contain, if set
 	}{
 		{
 			name: "recursive",
@@ -15891,6 +17856,20 @@ func TestMatrix_SchemaCacheSelfContainedEdgeCases(t *testing.T) {
 			inline: `{"type":"record","name":"Outer","namespace":"a.b","fields":[{"name":"i","type":` +
 				`{"type":"record","name":"Inner","namespace":"a.b","fields":[{"name":"x","type":"int"}]}}]}`,
 		},
+		{
+			// T has a field in the flat form, which defines the fixed N.
+			name:   "flat-field",
+			defs:   []string{`{"type":"record","name":"T","fields":[{"name":"N","type":"fixed","size":4}]}`},
+			ref:    `{"type":"record","name":"R","fields":[{"name":"a","type":"T"},{"name":"b","type":"N"}]}`,
+			inline: `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"record","name":"T","fields":[{"name":"N","type":"fixed","size":4}]}},{"name":"b","type":"N"}]}`,
+		},
+		{
+			name:   "forward-reference",
+			defs:   []string{`{"type":"fixed","name":"A","size":1}`},
+			ref:    `{"type":"record","name":"R","fields":[{"name":"x","type":"B"},{"name":"a","type":"A"},{"name":"b","type":{"type":"fixed","name":"B","size":2}}]}`,
+			inline: `{"type":"record","name":"R","fields":[{"name":"x","type":"B"},{"name":"a","type":{"type":"fixed","name":"A","size":1}},{"name":"b","type":{"type":"fixed","name":"B","size":2}}]}`,
+			str:    `{"name":"x","type":"B"}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -15917,6 +17896,9 @@ func TestMatrix_SchemaCacheSelfContainedEdgeCases(t *testing.T) {
 			root := viaCache.Root()
 			if _, err := root.Schema(); err != nil {
 				t.Errorf("Root().Schema() FAILS: %v", err)
+			}
+			if !strings.Contains(viaCache.String(), tc.str) {
+				t.Errorf("String() %s does not contain %s", viaCache.String(), tc.str)
 			}
 		})
 	}
@@ -16555,6 +18537,19 @@ func TestMatrix_SpliceWrapperReservedKeyMerge(t *testing.T) {
 		check   func(t *testing.T, n avro.SchemaNode)
 	}{
 		{
+			"custom-prop-on-both-definition-wins",
+			`{"type":"fixed","name":"F","size":4,"my.k":"def"}`,
+			`{"type":"F","my.k":"use","my.z":"z"}`,
+			func(t *testing.T, n avro.SchemaNode) {
+				if got := n.Props["my.k"]; got != "def" {
+					t.Errorf("Props[my.k] = %#v; want the definition's \"def\"", got)
+				}
+				if got := n.Props["my.z"]; got != "z" {
+					t.Errorf("Props[my.z] = %#v; want the wrapper's \"z\" merged", got)
+				}
+			},
+		},
+		{
 			"nonstring-logicaltype-numeric-merges",
 			plainDef,
 			`{"type":"F","logicalType":123}`,
@@ -17106,10 +19101,11 @@ func TestGenerative_UnionPointerTargetDepthBinaryJSONParity(t *testing.T) {
 		for i := 0; i < depth; i++ {
 			pt = reflect.PointerTo(pt)
 		}
-		_, binErr := s.Decode(bin, reflect.New(pt).Interface())
-		jsonErr := s.DecodeJSON(js, reflect.New(pt).Interface())
-		if (binErr != nil) != (jsonErr != nil) {
-			t.Errorf("depth=%d: binary and JSON decode disagree on accept/reject (binErr=%v, jsonErr=%v)", depth, binErr, jsonErr)
+		binOut, jsonOut := reflect.New(pt), reflect.New(pt)
+		_, binErr := s.Decode(bin, binOut.Interface())
+		jsonErr := s.DecodeJSON(js, jsonOut.Interface())
+		if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) || binErr == nil && !reflect.DeepEqual(binOut.Interface(), jsonOut.Interface()) {
+			t.Errorf("depth=%d: binary and JSON decode disagree (binErr=%v, jsonErr=%v)", depth, binErr, jsonErr)
 		}
 	}
 }

@@ -132,21 +132,21 @@ func TestMetadata(t *testing.T) {
 	w := mustNewWriter(t, &buf, s, WithMetadata(map[string][]byte{
 		"my.key":  []byte("first"),
 		"another": []byte("data"),
-	}), WithMetadata(map[string][]byte{"my.key": []byte("my.value")}))
+		"":        []byte("empty"),
+	}), WithMetadata(map[string][]byte{"my.key": []byte("my.value"), "my.last": []byte("last")}))
 	mustClose(t, w)
 	// A later call's value for a key replaces an earlier one, and the header
-	// has the key once.
+	// has the key once. The keys of that call after it are kept.
 	if n := bytes.Count(buf.Bytes(), []byte("my.key")); n != 1 {
 		t.Fatalf("the header has my.key %d times, want once", n)
 	}
 
 	r := mustNewReader(t, &buf)
 	meta := r.Metadata()
-	if got := string(meta["my.key"]); got != "my.value" {
-		t.Fatalf("my.key: got %q, want %q", got, "my.value")
-	}
-	if got := string(meta["another"]); got != "data" {
-		t.Fatalf("another: got %q, want %q", got, "data")
+	for k, want := range map[string]string{"my.key": "my.value", "another": "data", "": "empty", "my.last": "last"} {
+		if got := string(meta[k]); got != want {
+			t.Errorf("%q: got %q, want %q", k, got, want)
+		}
 	}
 }
 
@@ -1685,6 +1685,11 @@ func TestSnappyDecompressBadData(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected snappy decode error")
 	}
+	// With a limit, the length that the content declares is read first, and
+	// this content does not finish declaring one.
+	if _, err := (snappyCodec{}).DecompressBounded(data, 1<<20); err == nil {
+		t.Fatal("expected snappy length error within a limit")
+	}
 }
 
 // ---------- Zstd codec ----------
@@ -1726,6 +1731,18 @@ func TestZstd(t *testing.T) {
 	out := drainAll[person](t, r)
 	if !reflect.DeepEqual(in, out) {
 		t.Fatalf("got %v, want %v", out, in)
+	}
+
+	// The Writer compresses with the encoder itself; you can also use the
+	// codec on its own.
+	c := MustZstdCodec(nil, nil)
+	defer c.Close()
+	z, err := c.Compress([]byte("hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back, err := c.Decompress(z); err != nil || string(back) != "hello" {
+		t.Fatalf("codec round trip: %q, %v", back, err)
 	}
 }
 
@@ -2644,12 +2661,12 @@ func TestRegression_OCFBlockEnvelopeInvariant(t *testing.T) {
 	}
 }
 
-// A record takes at least the least bytes its schema encodes to, so we refuse
-// a block that claims more records than its bytes can hold before its first
-// record. A record of a schema that encodes to no bytes takes none of a block,
-// so we refuse such a block past 1<<20 records, the cap Decode puts on
-// zero-byte array items. Java and fastavro write more than 4,096 such records
-// in one block, and we read them.
+// A record takes at least the least bytes its schema encodes to, so we refuse a
+// block that claims more records than fit in its bytes before its first record.
+// A record of a schema that encodes to no bytes takes none of a block, so we
+// refuse such a block past 1<<20 records, the cap Decode puts on zero-byte
+// array items. We read a block of up to 1<<20 such records, more than the 4,096
+// at which our Writer flushes them.
 func TestRegression_OCFBlockCount(t *testing.T) {
 	zigzag := func(n int64) []byte {
 		u := uint64(n<<1) ^ uint64(n>>63)
@@ -2683,10 +2700,10 @@ func TestRegression_OCFBlockCount(t *testing.T) {
 		{"zero-byte schema, count past the block's length", empty, 100_000, nil, false},
 		{"zero-byte schema, count at the cap", empty, 1 << 20, nil, false},
 		{"zero-byte schema, count past the cap", empty, 1<<20 + 1, nil, true},
-		{"one-byte schema, count the block holds", `"long"`, 3, []byte{0, 0, 0}, false},
+		{"one-byte schema, count that fits in the block", `"long"`, 3, []byte{0, 0, 0}, false},
 		{"one-byte schema, count past the block", `"long"`, 4, []byte{0, 0, 0}, true},
 		{"one-byte schema, huge count over an empty block", `"long"`, 1_000_000_000, nil, true},
-		{"eight-byte schema, count the block holds", `"double"`, 2, make([]byte, 16), false},
+		{"eight-byte schema, count that fits in the block", `"double"`, 2, make([]byte, 16), false},
 		{"eight-byte schema, count past the block", `"double"`, 3, make([]byte, 16), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -2726,9 +2743,8 @@ func TestRegression_OCFBlockCount(t *testing.T) {
 	}
 
 	t.Run("legitimate non-zero-byte schema unaffected", func(t *testing.T) {
-		// We write a legitimate OCF with 5000 long records. Count runs well
-		// past the 4096 zero-byte slack, but len(block) >= count, so the
-		// check accepts.
+		// We write a legitimate OCF with 5000 long records in one block, and
+		// the reader reads every one.
 		s := avrotest.MustParse(t, `"long"`)
 		var buf bytes.Buffer
 		w := mustNewWriter(t, &buf, s, WithBlockCount(10_000))
@@ -6349,7 +6365,7 @@ func (boundedRawCodec) DecompressBounded(src []byte, max int64) ([]byte, error) 
 // Columns:
 //   C1 header nesting/size   : deeply-nested avro.schema; metadata entry count.
 //   C2 block count / size    : declared block size vs maxBlockBytes; block
-//                              count vs what the block can hold.
+//                              count vs what fits in the block.
 //   C4 decompression amplif. : a small compressed block inflating past
 //                              WithMaxDecompressedBlockBytes.
 //   C5 error-message echo    : unknown codec name; over-cap metadata key.
@@ -6473,8 +6489,8 @@ func TestDoSBattery_OCF_C4_Decompression(t *testing.T) {
 func TestDoSBattery_OCF_C2_BlockCountSize(t *testing.T) {
 	// A zero-field record makes every datum consume zero bytes; a hostile block
 	// count then drives a near-infinite decode loop over an empty payload.
-	// Bound: readBlock refuses a count past what the block can hold, 1<<20
-	// for records of no bytes. Extreme: TestRegression_OCFBlockCount.
+	// Bound: readBlock refuses a count past what fits in the block, 1<<20 for
+	// records of no bytes. Extreme: TestRegression_OCFBlockCount.
 	zeroByteCount := ocfWith(`{"type":"record","name":"E","fields":[]}`, "null", 1_000_000_000, nil)
 	wantReject(t, "NewReader+Decode/zero-byte-record-huge-count", func() error {
 		r, err := NewReader(bytes.NewReader(zeroByteCount))
@@ -6549,9 +6565,9 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 	})
 
 	// A header whose metadata map declares a huge entry count must reject when
-	// the map is decoded (the OCF metadata map shares the core map-block bound),
-	// not loop/allocate per the claimed count. Bound: the map decode's block
-	// bound + ocfMetadataSafetyLimit.
+	// the map is decoded (the OCF metadata map shares the core map-block
+	// bound), not loop/allocate per the claimed count. Bound: the map decode's
+	// block bound.
 	var hugeMetaCount []byte
 	hugeMetaCount = append(hugeMetaCount, 'O', 'b', 'j', 1)
 	hugeMetaCount = append(hugeMetaCount, binary.AppendVarint(nil, 1<<40)...) // metadata entry count = 2^40
@@ -6591,12 +6607,13 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 		}
 	}
 	// The same DAG with the width axis turned up. Depth alone is half of what a
-	// walk over this graph can cost. A walk that recomputes a node once per path
-	// that reaches it iterates that node's own field list each time, so the cost
-	// is a product of two magnitudes the header's author chooses independently.
-	// Holding the second at two leaves the product untested. Here the chain is
-	// cyclic, and the record every path ends at is wide, making the
-	// most-revisited node also the most expensive. Width is driven at two values.
+	// walk over this graph can cost. A walk that recomputes a node once per
+	// path that reaches it iterates that node's own field list each time, so
+	// the cost is a product of two magnitudes the header's author chooses
+	// independently. Holding the second at two leaves the product untested.
+	// Here the chain is cyclic, and the record every path ends at is wide,
+	// making the most-revisited node also the most expensive. Width is driven
+	// at two values.
 	for _, width := range headerWidths {
 		wantTerminate(t, fmt.Sprintf("NewReader/wide-cyclic-header-schema/width=%d", width), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagWideCyclicHeader(16, width), "null", 0, nil)))
@@ -6608,10 +6625,9 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 	}
 
 	// The third factor: how many containers the header points at one subtree.
-	// Every array and map in the header reads its element's minimum, and a header
-	// can carry any number of them over one shared cyclic SCC. The parse computes
-	// each node's minimum once, so a container costs one read. This is the
-	// file-supplied form of the class, so it fixes the severity.
+	// Every array and map in the header reads its element's minimum, and a
+	// header can carry any number of them over one shared cyclic SCC. The parse
+	// computes each node's minimum once, so a container costs one read.
 	for _, narrays := range headerContainerCounts {
 		wantTerminate(t, fmt.Sprintf("NewReader/many-container-header-schema/n=%d", narrays), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagManyContainerHeader(narrays, 26), "null", 0, nil)))
@@ -6622,9 +6638,9 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 		})
 	}
 
-	// The same third factor with the cyclic type defined first and fully wired at
-	// parse-build (inline plus a backward name reference), so each container's
-	// items resolves to the built node.
+	// The same third factor with the cyclic type defined first and fully wired
+	// at parse-build (inline plus a backward name reference), so each
+	// container's items resolves to the built node.
 	for _, narrays := range headerContainerCounts {
 		wantTerminate(t, fmt.Sprintf("NewReader/many-container-header-schema-backward/n=%d", narrays), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagManyContainerWiredHeader(narrays, 26), "null", 0, nil)))
@@ -8692,15 +8708,10 @@ func wideSchema(t *testing.T, minBytes int) (s *avro.Schema, js string, nFields 
 	return avro.MustParse(js), js, nFields
 }
 
-// TestRegression_OCFLargeSchemaSelfReadable pins that an OCF file whose
-// avro.schema header metadata exceeds the generic 1 MiB metadata cap is still
-// readable. A wide record's JSON legitimately exceeds 1 MiB, and Java and
-// fastavro read such files. But the reader's decodeMap capped every metadata
-// value at ocfMetadataSafetyLimit (1 MiB), so the writer produced a file
-// NewReader rejected, NewAppendWriter too since it re-reads the header. That is
-// self-incompatible, and unable to read Java's large-schema files. The
-// self-describing avro.schema value now has a dedicated larger bound; the
-// schema parser's own guards bound its parse cost independently.
+// TestRegression_OCFLargeSchemaSelfReadable pins that NewReader reads an OCF
+// file whose avro.schema header value is over 1 MiB, as Java and fastavro do. A
+// wide record's JSON legitimately exceeds 1 MiB, and a cap on metadata values
+// once made NewReader refuse the files that Writer wrote.
 func TestRegression_OCFLargeSchemaSelfReadable(t *testing.T) {
 	s, js, _ := wideSchema(t, 1<<20+(64<<10)) // > 1 MiB
 	if len(js) <= 1<<20 {
@@ -8720,6 +8731,28 @@ func TestRegression_OCFLargeSchemaSelfReadable(t *testing.T) {
 	if _, err := NewReader(bytes.NewReader(buf.Bytes())); err != nil {
 		t.Fatalf("SELF-INCOMPATIBILITY: wrote a %d-byte file with a %d-byte schema it cannot read: %v",
 			buf.Len(), len(js), err)
+	}
+
+	// A schema text of exactly ocfSchemaSafetyLimit bytes, "int" padded with
+	// spaces, is written and read, and one byte more is refused on write.
+	for _, n := range []int{ocfSchemaSafetyLimit, ocfSchemaSafetyLimit + 1} {
+		buf.Reset()
+		w, err := NewWriter(&buf, avro.MustParse(`"int"`), WithSchema(`"int"`+strings.Repeat(" ", n-5)))
+		if err == nil {
+			err = w.Close()
+		}
+		if n > ocfSchemaSafetyLimit {
+			if err == nil {
+				t.Errorf("wrote a %d-byte schema, past the %d-byte limit", n, ocfSchemaSafetyLimit)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("writing a %d-byte schema: %v", n, err)
+		}
+		if _, err := NewReader(bytes.NewReader(buf.Bytes())); err != nil {
+			t.Errorf("reading a %d-byte schema: %v", n, err)
+		}
 	}
 }
 
