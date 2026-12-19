@@ -76,6 +76,16 @@ type causeError struct {
 func (e *causeError) Error() string { return e.msg + ": " + causeText(e.cause) }
 func (e *causeError) Unwrap() error { return e.cause }
 
+// boundedError is an error with a shortened message. It unwraps to the error
+// whose message it shortens.
+type boundedError struct {
+	msg string
+	err error
+}
+
+func (e *boundedError) Error() string { return e.msg }
+func (e *boundedError) Unwrap() error { return e.err }
+
 func formatGoType(t reflect.Type) string {
 	if t == nil {
 		return ""

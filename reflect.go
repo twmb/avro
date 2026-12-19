@@ -247,27 +247,45 @@ func textOutFor(v reflect.Value) (encoding.TextAppender, encoding.TextMarshaler)
 	return appender, marshaler
 }
 
-// textValue materializes v's TextAppender or TextMarshaler output as a string:
-// (text, true, nil) on success, ("", false, nil) when v has no text-out method
-// and you should fall through, ("", false, SemanticError) when the method
-// itself errored. Every text-shaped encode site uses it, so they share one wrap
-// shape and one AppendText-over-MarshalText preference.
-func textValue(v reflect.Value, avroType string) (string, bool, error) {
+// appendTextValue appends v's TextAppender or TextMarshaler output to dst:
+// (dst with the text, true, nil) on success, (dst, false, nil) when v has no
+// text-out method and you should fall through, (nil, false, SemanticError)
+// when the method itself errored. Every text-shaped encode site uses it, so
+// they share one wrap shape and one AppendText-over-MarshalText preference.
+func appendTextValue(dst []byte, v reflect.Value, avroType string) ([]byte, bool, error) {
 	a, m := textOutFor(v)
 	if a == nil && m == nil {
-		return "", false, nil
+		return dst, false, nil
 	}
-	var text []byte
 	var err error
 	if a != nil {
-		text, err = a.AppendText(nil)
+		dst, err = appendText(dst, a)
 	} else {
+		var text []byte
 		text, err = m.MarshalText()
+		dst = append(dst, text...)
 	}
 	if err != nil {
-		return "", false, &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
+		return nil, false, &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
 	}
-	return string(text), true, nil
+	return dst, true, nil
+}
+
+// appendText appends a's text to dst. We pass AppendText an empty slice over
+// dst's spare room, so an appender that appends writes in place. We copy in
+// a result that is not in place: a fresh slice, as `return []byte(s), nil`
+// gives, or a slice the appender grew past dst's capacity.
+func appendText(dst []byte, a encoding.TextAppender) ([]byte, error) {
+	n := len(dst)
+	spare := dst[n:]
+	text, err := a.AppendText(spare)
+	if err != nil {
+		return nil, err
+	}
+	if len(text) <= cap(spare) && unsafe.SliceData(text) == unsafe.SliceData(spare) {
+		return dst[:n+len(text)], nil
+	}
+	return append(dst, text...), nil
 }
 
 // implementsTextMarshaler reports whether t's value or pointer method set
@@ -523,12 +541,14 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 	return v, nil
 }
 
-// fieldByIndexZero is the read-only (encode) counterpart of fieldByIndex. We
-// walk index from v and return the target field's zero value when the path
-// crosses a nil embedded pointer, rather than panicking. So a nil embedded
-// *struct encodes its promoted fields as zero, symmetric with fieldByIndex
-// allocating them on decode.
+// fieldByIndexZero is the counterpart of fieldByIndex that leaves a nil
+// embedded pointer nil, for the encoders and for undoTagged. We walk index
+// from v and return the target field's zero value when the path crosses a nil
+// embedded pointer, rather than panicking. So a nil embedded *struct encodes
+// its promoted fields as zero, symmetric with fieldByIndex allocating them on
+// decode.
 func fieldByIndexZero(v reflect.Value, index []int) reflect.Value {
+	root := v
 	for n, i := range index {
 		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -538,7 +558,23 @@ func fieldByIndexZero(v reflect.Value, index []int) reflect.Value {
 		}
 		v = v.Field(i)
 	}
+	if !v.CanInterface() {
+		return readableField(root, v, index)
+	}
 	return v
+}
+
+// readableField returns v, the field of root at index, as a value that reflect
+// lets us call Interface and methods on. reflect refuses both on a value read
+// through an unexported field, such as an unexported embedded struct with a
+// name tag. We read v at its address, in a copy of root if root has none.
+func readableField(root, v reflect.Value, index []int) reflect.Value {
+	if !v.CanAddr() {
+		box := reflect.New(root.Type()).Elem()
+		box.Set(root)
+		v = box.FieldByIndex(index)
+	}
+	return reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
 }
 
 func fieldTypeByIndex(t reflect.Type, index []int) reflect.Type {

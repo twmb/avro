@@ -610,15 +610,9 @@ func appendAvroJSONStringValue(buf []byte, v reflect.Value, node *schemaNode) ([
 			return appendJSONString(buf, uuidToString(u)), nil
 		}
 	}
-	// Resolution order is shared with the binary encoder via
-	// avroStringValue: json.Number rejected, reflect.String,
-	// TextAppender, TextMarshaler, []byte slice. Both encoders
-	// must agree on precedence.
-	s, err := avroStringValue(v)
-	if err != nil {
-		return nil, err
-	}
-	return appendJSONString(buf, s), nil
+	// appendAvroStringJSON keeps appendAvroString's precedence, so both
+	// encoders agree.
+	return appendAvroStringJSON(buf, v)
 }
 
 func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
@@ -773,14 +767,15 @@ func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom m
 			// TextMarshaler / AppendText before the reflect.String arm
 			// (parity with serFixedUUIDReflect). MarshalText must produce a
 			// UUID hex-dash string, which parseUUID validates into 16 bytes.
-			if text, ok, err := textValue(v, "fixed"); err != nil {
+			n := len(buf)
+			if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
 				return nil, err
 			} else if ok {
-				u, err := parseUUID(text)
+				u, err := parseUUIDBytes(out[n:])
 				if err != nil {
 					return nil, err
 				}
-				return appendAvroJSONBytes(buf, u[:]), nil
+				return appendAvroJSONBytes(out[:n], u[:]), nil
 			}
 			if v.Kind() == reflect.String {
 				if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
@@ -823,8 +818,9 @@ func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom m
 
 func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
 	// Builtin string fast path, parity with serEnum: an unnamed string is
-	// text-less, so it *is* the symbol and we skip the textValue probe. A
-	// named string type falls through to textValue, so uniformity holds.
+	// text-less, so it *is* the symbol and we skip the appendTextValue probe.
+	// A named string type falls through to appendTextValue, so uniformity
+	// holds.
 	if v.Type() == stringType {
 		needle := v.String()
 		if _, ok := node.symbolIndex(needle); ok {
@@ -840,11 +836,15 @@ func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, 
 	}
 	// We try text-out first, for uniformity and name-based matching, then
 	// a named string without a text method, then the int-ordinal arm.
-	if text, ok, err := textValue(v, "enum"); err != nil {
+	n := len(buf)
+	if out, ok, err := appendTextValue(buf, v, "enum"); err != nil {
 		return nil, err
 	} else if ok {
-		if _, ok := node.symbolIndex(text); ok {
-			return appendJSONString(buf, text), nil
+		// The text is at out[n:], where the symbol we write goes, so we
+		// write the schema's copy of the symbol.
+		text := unsafe.String(unsafe.SliceData(out[n:]), len(out)-n)
+		if i, ok := node.symbolIndex(text); ok {
+			return appendJSONString(out[:n], node.symbols[i]), nil
 		}
 		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown enum symbol %q", truncForError(text))}
 	}

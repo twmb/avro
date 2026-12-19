@@ -6607,6 +6607,242 @@ func TestMatrix_NilEmbedPointerRouteAgreement(t *testing.T) {
 		}
 	}
 
+	// Every route reads and writes a tagged embed, whatever the embed's type
+	// is: a record, a type with text methods, a CustomType, or a type we
+	// know. The embed's type is exported or not, and the embed is a value, a
+	// pointer, or a nil pointer. A map with the same value is the oracle: the
+	// struct encodes as the map does, and a struct that a route decoded
+	// encodes to the bytes the route read.
+	type (
+		timeAlias     = time.Time
+		ratAlias      = big.Rat
+		durationAlias = Duration
+	)
+	at := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	// setEmbed sets the embed, field 0 of the struct behind p, where reflect
+	// sets no unexported field.
+	setEmbed := func(p, v reflect.Value) {
+		f := p.Elem().Field(0)
+		reflect.NewAt(f.Type(), f.Addr().UnsafePointer()).Elem().Set(v)
+	}
+	var encoded, decoded int
+	for _, c := range []struct {
+		typ, def string // the schema of field x, and a default for x
+		opts     []SchemaOpt
+		v, twin  any   // the embed's value, and the value a map has for x
+		structs  []any // with an unexported embed: by value, then by pointer
+	}{
+		{`{"type":"record","name":"I","fields":[{"name":"a","type":"int"}]}`, `{"a":5}`, nil, unexportedInner{7}, map[string]any{"a": 7}, []any{
+			struct {
+				unexportedInner `avro:"x"`
+			}{},
+			struct {
+				*unexportedInner `avro:"x"`
+			}{},
+		}},
+		{`"string"`, `"d"`, nil, rtStructBoth{"hi"}, "hi", []any{
+			struct {
+				rtStructBoth `avro:"x"`
+			}{},
+			struct {
+				*rtStructBoth `avro:"x"`
+			}{},
+		}},
+		{`"string"`, `"d"`, nil, textKeyPtr{"hi"}, "hi", []any{
+			struct {
+				textKeyPtr `avro:"x"`
+			}{},
+			struct {
+				*textKeyPtr `avro:"x"`
+			}{},
+		}},
+		{`{"type":"long","logicalType":"timestamp-millis"}`, `5`, nil, at, at, []any{
+			struct {
+				timeAlias `avro:"x"`
+			}{},
+			struct {
+				*timeAlias `avro:"x"`
+			}{},
+		}},
+		{`{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`, `"\u0001"`, nil, *big.NewRat(3, 2), big.NewRat(3, 2), []any{
+			struct {
+				ratAlias `avro:"x"`
+			}{},
+			struct {
+				*ratAlias `avro:"x"`
+			}{},
+		}},
+		{`{"type":"fixed","name":"d","size":12,"logicalType":"duration"}`, `"\u0001\u0000\u0000\u0000\u0002\u0000\u0000\u0000\u0003\u0000\u0000\u0000"`, nil, Duration{1, 2, 3}, Duration{1, 2, 3}, []any{
+			struct {
+				durationAlias `avro:"x"`
+			}{},
+			struct {
+				*durationAlias `avro:"x"`
+			}{},
+		}},
+		{`{"type":"long","logicalType":"rt-prim"}`, `5`, []SchemaOpt{rtCustomPrimType()}, rtCustomPrim{7}, rtCustomPrim{7}, []any{
+			struct {
+				rtCustomPrim `avro:"x"`
+			}{},
+			struct {
+				*rtCustomPrim `avro:"x"`
+			}{},
+		}},
+	} {
+		embed := reflect.TypeOf(c.v)
+		var types []reflect.Type
+		for _, st := range c.structs {
+			types = append(types, reflect.TypeOf(st))
+		}
+		// reflect builds the two structs again with an exported embed.
+		for _, et := range []reflect.Type{embed, reflect.PointerTo(embed)} {
+			types = append(types, reflect.StructOf([]reflect.StructField{{Name: "Emb", Anonymous: true, Type: et, Tag: `avro:"x"`}}))
+		}
+		// A type with no UnmarshalText does not decode from a string.
+		noDecode := c.typ == `"string"` && !implementsTextUnmarshaler(embed)
+		for _, st := range types {
+			// A pointer embed is also nil, for Encode, and set before the
+			// decode, for the decoders.
+			pointer, both := st.Field(0).Type.Kind() == reflect.Pointer, []bool{false}
+			if pointer {
+				both = []bool{false, true}
+			}
+			for _, nullable := range []bool{false, true} {
+				typ, def := c.typ, c.def
+				if nullable {
+					typ, def = `["null",`+c.typ+`]`, `null`
+				}
+				field := `{"name":"x","type":` + typ + `,"default":` + def + `}`
+				rec := `{"type":"record","name":"R","fields":[` + field + `]}`
+				s := MustParse(rec, c.opts...)
+				label := fmt.Sprintf("%s with x of %s", st, typ)
+
+				// Encode: the embed set, and a nil pointer embed.
+				for _, isNil := range both {
+					p, twin := reflect.New(st), map[string]any{"x": c.twin}
+					switch {
+					case isNil:
+						twin["x"] = nil
+					case pointer:
+						e := reflect.New(embed)
+						e.Elem().Set(reflect.ValueOf(c.v))
+						setEmbed(p, e)
+					default:
+						setEmbed(p, reflect.ValueOf(c.v))
+					}
+					same := func(what string, encode func(any, ...Opt) ([]byte, error), v, twin any) {
+						t.Helper()
+						encoded++
+						want, wantErr := encode(twin)
+						got, err := func() (b []byte, err error) {
+							defer func() {
+								if r := recover(); r != nil {
+									err = fmt.Errorf("panic: %v", r)
+								}
+							}()
+							return encode(v)
+						}()
+						if (err != nil) != (wantErr != nil) || !bytes.Equal(got, want) {
+							t.Errorf("%s of %s, nil embed %v: %x, %v; the map gives %x, %v", what, label, isNil, got, err, want, wantErr)
+						}
+					}
+					same("Encode by value", s.Encode, p.Elem().Interface(), twin)
+					same("Encode by pointer", s.Encode, p.Interface(), twin)
+					same("EncodeJSON by value", s.EncodeJSON, p.Elem().Interface(), twin)
+					same("EncodeJSON by pointer", s.EncodeJSON, p.Interface(), twin)
+					for in, wrap := range map[string]func(any) any{
+						`{"type":"array","items":%s}`: func(v any) any { return []any{v} },
+						`{"type":"map","values":%s}`:  func(v any) any { return map[string]any{"k": v} },
+					} {
+						same("Encode in "+in, MustParse(fmt.Sprintf(in, rec), c.opts...).Encode, wrap(p.Elem().Interface()), wrap(twin))
+					}
+				}
+
+				// Decode: into a zero struct, and into a pointer embed that
+				// is set already.
+				full, wfull := map[string]any{"x": c.twin}, map[string]any{"w": int64(1), "x": c.twin}
+				var dflt map[string]any
+				if err := s.DecodeJSON([]byte(`{}`), &dflt); err != nil {
+					t.Fatalf("%s: the default into a map: %v", label, err)
+				}
+				bin, doc := mustEncode(t, s, full), mustEncodeJSON(t, s, full)
+				binDflt, docDflt := mustEncode(t, s, dflt), mustEncodeJSON(t, s, dflt)
+				// wide has a field that the reader drops, and thin lacks x,
+				// so the reader's default fills x.
+				wide := MustParse(`{"type":"record","name":"R","fields":[{"name":"w","type":"long"},`+field+`]}`, c.opts...)
+				thin := MustParse(`{"type":"record","name":"R","fields":[]}`, c.opts...)
+				fromWide, fromThin := mustResolve(t, wide, s), mustResolve(t, thin, s)
+				wbin, wdoc := mustEncode(t, wide, wfull), mustEncodeJSON(t, wide, wfull)
+				union := MustParse(`[`+rec+`,"string"]`, c.opts...)
+				type route struct {
+					name    string
+					run     func(any) error
+					want    []byte
+					dfltVal bool // the route fills x from the default
+				}
+				for _, r := range []route{
+					{"Decode", func(out any) error { _, err := s.Decode(bin, out); return err }, bin, false},
+					{"DecodeJSON", func(out any) error { return s.DecodeJSON(doc, out) }, bin, false},
+					{"resolved Decode", func(out any) error { _, err := fromWide.Decode(wbin, out); return err }, bin, false},
+					{"resolved DecodeJSON", func(out any) error { return fromWide.DecodeJSON(wdoc, out) }, bin, false},
+					// The tagged form decodes the default and its object
+					// does not close, so the bare form decodes the object.
+					{"DecodeJSON after a tagged form", func(out any) error {
+						return union.DecodeJSON([]byte(`{"R":`+string(docDflt)+`,`+string(doc[1:])), out)
+					}, bin, false},
+					{"DecodeJSON, x absent", func(out any) error { return s.DecodeJSON([]byte(`{}`), out) }, binDflt, true},
+					{"resolved Decode, x absent", func(out any) error { _, err := fromThin.Decode(nil, out); return err }, binDflt, true},
+				} {
+					// A null default has no value for an embed by value.
+					if r.dfltVal && (noDecode || nullable && !pointer) {
+						continue
+					}
+					for _, alloc := range both {
+						decoded++
+						out := reflect.New(st)
+						if alloc {
+							setEmbed(out, reflect.New(embed))
+						}
+						err := r.run(out.Interface())
+						if noDecode {
+							if err == nil || !strings.HasSuffix(err.Error(), "decoding needs the Go type to implement TextUnmarshaler") {
+								t.Errorf("%s into %s, which has no UnmarshalText: %v", r.name, label, err)
+							}
+							continue
+						}
+						if got, encErr := s.Encode(out.Elem().Interface()); err != nil || encErr != nil || !bytes.Equal(got, r.want) {
+							t.Errorf("%s into %s, embed set before %v: %v; the struct encodes to %x, %v, want %x", r.name, label, alloc, err, got, encErr, r.want)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if encoded < 500 || decoded < 500 {
+		t.Fatalf("the tagged-embed cross ran %d encode cells and %d decode cells, want at least 500 of each", encoded, decoded)
+	}
+
+	// omitzero reads the embed's IsZero method: a zero instant with a zone
+	// encodes as the default, and another instant as itself.
+	type omitzeroEmbed struct {
+		timeAlias `avro:"x,omitzero"`
+	}
+	oz := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"long","logicalType":"timestamp-millis"},"default":5}]}`)
+	for _, c := range []struct {
+		v    omitzeroEmbed
+		twin time.Time
+	}{{omitzeroEmbed{time.Time{}.In(time.FixedZone("z", 0))}, time.UnixMilli(5)}, {omitzeroEmbed{at}, at}} {
+		for name, encode := range map[string]func(any, ...Opt) ([]byte, error){"Encode": oz.Encode, "EncodeJSON": oz.EncodeJSON} {
+			want, _ := encode(map[string]any{"x": c.twin})
+			for form, v := range map[string]any{"value": c.v, "pointer": &c.v} {
+				if got, err := encode(v); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("%s of an omitzero embed of %v, by %s: %x, %v, want %x", name, c.v.timeAlias, form, got, err, want)
+				}
+			}
+		}
+	}
+
 	full := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"c","type":"int"}]}`)
 	// withDefault carries a default for "a", so the JSON decoder's default-fill
 	// arm, a second fieldByIndex site, runs when "a" is absent.

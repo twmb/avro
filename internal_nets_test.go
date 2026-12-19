@@ -342,7 +342,7 @@ var censusRegistry = []censusQuestion{
 			"underlying string directly and bypass the text arm, so the EXCLUSION LIST is the sibling set",
 		answerers: []censusAnswerer{
 			{repr: "type-level gate", site: "stringFastPathEligibleEncode / Decode", file: "reflect.go"},
-			{repr: "value-level dispatch", site: "textOutFor / textValue", file: "reflect.go"},
+			{repr: "value-level dispatch", site: "textOutFor / appendTextValue", file: "reflect.go"},
 			{
 				repr: "unsafe + container fast paths", site: "usString / usFixedUUIDString / array + map fast loops", file: "unsafe.go",
 				note: "different-by-design: these CANNOT consult the value-level dispatch — they exist to skip it — so they consult the type-level gate at compile time instead, once per type rather than per value. Agreement is therefore a property of the gate's exclusion list, which is what the driver checks by encoding the same value at every position and requiring the same bytes.",
@@ -8211,8 +8211,8 @@ func FuzzBareSpecialFloat(f *testing.F) {
 }
 
 // FuzzBytesFixedUTF8RoundTrip exercises the JSON encoder bytes/fixed arms that
-// take Go strings as input. Those arms route through avroStringValue so the wire
-// form is codepoint-per-byte and round-trips. Without it, Encode("é") against
+// take Go strings as input. Those arms take the string's raw UTF-8 bytes, so the
+// wire form is codepoint-per-byte and round-trips. Without it, Encode("é") against
 // avro "bytes" serializes the UTF-8 bytes c3 a9 on binary but emits the
 // pre-mapping codepoint string on JSON. That produces JSON byte strings which
 // re-decode to two-codepoint garbage. The seeds cover multibyte runes inside

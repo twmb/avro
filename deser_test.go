@@ -8238,6 +8238,36 @@ func TestNewCustomTypeAllAvroTypes(t *testing.T) {
 			}
 		})
 	}
+	// Every kind of byte slice is bytes, and decodes on both wires.
+	type (
+		namedByte  byte
+		namedBytes []byte
+		namedSlice []namedByte
+	)
+	customBytesRoundTrip(t, func(s string) []byte { return []byte(s) }, func(a []byte) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) namedBytes { return namedBytes(s) }, func(a namedBytes) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) []namedByte { return []namedByte(s) }, func(a []namedByte) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) namedSlice { return namedSlice(s) }, func(a namedSlice) string { return string(a) })
+}
+
+// customBytesRoundTrip checks that a string goes through a NewCustomType
+// whose Avro-native type is A, and back, on both wires.
+func customBytesRoundTrip[A any](t *testing.T, to func(string) A, from func(A) string) {
+	t.Helper()
+	ct := NewCustomType("x-bytes",
+		func(s string, _ *SchemaNode) (A, error) { return to(s), nil },
+		func(a A, _ *SchemaNode) (string, error) { return from(a), nil })
+	if ct.AvroType != "bytes" {
+		t.Errorf("%T: AvroType %q, want bytes", *new(A), ct.AvroType)
+	}
+	s := MustParse(`{"type":"bytes","logicalType":"x-bytes"}`, ct)
+	var fromBinary, fromJSON string
+	if _, err := s.Decode(mustEncode(t, s, "hi"), &fromBinary); err != nil || fromBinary != "hi" {
+		t.Errorf("%T: Decode gave %q, %v", *new(A), fromBinary, err)
+	}
+	if err := s.DecodeJSON(mustEncodeJSON(t, s, "hi"), &fromJSON); err != nil || fromJSON != "hi" {
+		t.Errorf("%T: DecodeJSON gave %q, %v", *new(A), fromJSON, err)
+	}
 }
 
 func TestCustomTypePointerGoTypeEncodeError(t *testing.T) {

@@ -14654,8 +14654,8 @@ func TestMatrix_UnionDispatchMatrix(t *testing.T) {
 		// Non-whole rejects int+long, falls to first float that accepts.
 		{`["null","double","string"]`, json.Number("1.5"), expect{"double", false}, "json.Number(1.5) to double"},
 		// JSON-invalid grammar: all numeric branches reject; string
-		// also rejects json.Number explicitly (avroStringValue/
-		// appendAvroString line 805), so no branch matches and we error.
+		// also rejects json.Number explicitly (appendAvroString and
+		// appendAvroStringJSON), so no branch matches and we error.
 		{`["null","long","string"]`, json.Number("0x10"), expect{"", true}, "hex jsonNumber - all reject"},
 		// Fractional against int+long+string: int+long reject (not whole),
 		// string rejects json.Number, so we error.
@@ -17804,6 +17804,16 @@ func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
 		huge := strings.Repeat("Z", huge1MiB)
 		_, err := avro.Parse(fmt.Sprintf(`"%s"`, huge))
 		mustHaveBoundedErr(t, "Parse hostile primitive name", err)
+
+		// A shortened error still unwraps to the error it shortens.
+		errName := errors.New("bad name")
+		_, err = avro.Parse(`{"type":"record","name":"R","fields":[]}`, avro.WithLaxNames(func(string) error {
+			return fmt.Errorf("%w: %s", errName, huge)
+		}))
+		mustHaveBoundedErr(t, "Parse hostile validator error", err)
+		if !errors.Is(err, errName) {
+			t.Errorf("a shortened Parse error does not unwrap to the validator's error: %.100s", err)
+		}
 
 		_, err = avro.Parse(`"notatype"`)
 		mustHaveInformativeErr(t, "Parse short bad primitive", err, "notatype")
@@ -26011,6 +26021,12 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 		// key "a" it had, which is also a field of the record.
 		{"tagged into a new map then bare fails", `[` + recM + `,{"type":"map","values":"long"}]`, `{"R2":{"a":1,"b":2},"zz":1}`,
 			nil, func() any { m := map[string]any{"a": "mine", "own": "x"}; return &m }},
+		// The tagged record decodes into the struct, and its object does not
+		// close. Every field of the record is zero again, the unexported
+		// embedded struct with a name tag included.
+		{"tagged into a tagged unexported embed then bare fails",
+			`[{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"record","name":"I","fields":[{"name":"a","type":"int"}]}},{"name":"b","type":"int"}]},{"type":"map","values":"int"}]`,
+			`{"R":{"x":{"a":7},"b":3},"zz":1}`, nil, func() any { return &jsonUnionEmbed{} }},
 		// The int branch replaces the array branch's []any before it
 		// decodes, and the []any is back after the int overflows.
 		{"a failed branch gives the value back", `[{"type":"array","items":"long"},"int"]`, `9999999999`, nil, func() any { return []any{int64(1)} }},
@@ -26093,6 +26109,15 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 	if err := dec.DecodeJSON([]byte(`{"long":5}`), &str); err == nil || str == nil {
 		t.Errorf("a long into a fmt.Stringer with a *big.Rat: err %v, and the target has %v; want an error and the *big.Rat", err, str)
 	}
+}
+
+type jsonUnionInner struct {
+	A int32 `avro:"a"`
+}
+
+type jsonUnionEmbed struct {
+	jsonUnionInner `avro:"x"`
+	B              int32 `avro:"b"`
 }
 
 // jsonUnionFallbackR is a record with a map field, so a key that a failed

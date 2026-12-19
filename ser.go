@@ -408,12 +408,6 @@ var serPrimitive = map[string]serfn{
 // first with an error. We save that error to avoid the alloc.
 var errNonNil = errors.New("cannot encode non-nil value as null")
 
-// errAppendTextShrunk reports an encoding.TextAppender that broke its append
-// contract by returning a slice shorter than its input. We save it as a var so
-// a union try-each hitting the same violating value on several branches does
-// not allocate the message per attempt.
-var errAppendTextShrunk = errors.New("AppendText returned a slice shorter than its input")
-
 func serNull(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 	if !v.IsValid() {
 		return dst, nil
@@ -932,7 +926,7 @@ var serString = serPrim(appendAvroString)
 //
 // The text interfaces come before the string kind, so your string-kind type
 // implementing TextMarshaler encodes its marshaled form, as in
-// encoding/json. avroStringValue keeps the same precedence for JSON.
+// encoding/json. appendAvroStringJSON keeps the same precedence for JSON.
 func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 	// One Type() read serves both discriminators: we reject json.Number, and
 	// we send the builtin (unnamed) string, the common case and one that can
@@ -947,24 +941,16 @@ func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 	}
 	if a, m := textOutFor(v); a != nil {
 		// We prefer AppendText for the alloc-free inline write: reserve a
-		// single-byte length placeholder, let AppendText write straight into
-		// dst, then backfill the real header, shifting the text iff the
-		// header grew past 1 byte.
+		// single-byte length placeholder, let appendText write the text after
+		// it, then backfill the real header, shifting the text iff the header
+		// grew past 1 byte.
 		mark := len(dst)
 		dst = appendVarlong(dst, 0)
 		hdrLen := len(dst) - mark
 		var err error
-		dst, err = a.AppendText(dst)
+		dst, err = appendText(dst, a)
 		if err != nil {
 			return nil, &SemanticError{GoType: v.Type(), AvroType: "string", Err: err}
-		}
-		// An AppendText that returns a slice shorter than its input, a fresh
-		// slice instead of an append, would drive the backfill below out of
-		// bounds; we name the violation instead. A fresh return at or above
-		// the input length cannot be detected without a memcmp and replaces
-		// earlier output.
-		if len(dst) < mark+hdrLen {
-			return nil, &SemanticError{GoType: v.Type(), AvroType: "string", Err: errAppendTextShrunk}
 		}
 		textLen := len(dst) - mark - hdrLen
 		var buf [10]byte
@@ -996,30 +982,37 @@ func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 	return nil, semErrText(v, "string", false)
 }
 
-// avroStringValue resolves v to its Avro-string text as a Go string, with
-// appendAvroString's precedence. The JSON encoder always materializes the
-// string to escape it, so the alloc-free TextAppender trick does not fit.
-func avroStringValue(v reflect.Value) (string, error) {
+// appendAvroStringJSON appends v as a JSON string, with appendAvroString's
+// precedence.
+func appendAvroStringJSON(buf []byte, v reflect.Value) ([]byte, error) {
 	// One Type() read for both discriminators (see appendAvroString).
 	t := v.Type()
 	if t == jsonNumberType {
-		return "", semErr(v, "string")
+		return nil, semErr(v, "string")
 	}
 	if t == stringType {
-		return v.String(), nil
+		return appendJSONString(buf, v.String()), nil
 	}
-	if text, ok, err := textValue(v, "string"); err != nil {
-		return "", err
+	n := len(buf)
+	buf, ok, err := appendTextValue(buf, v, "string")
+	if err != nil {
+		return nil, err
 	} else if ok {
-		return text, nil
+		// The raw text is at buf[n:]. Escaping can grow it, so we append the
+		// quoted form after the raw text and then move it down over the raw
+		// text.
+		raw := buf[n:]
+		buf = appendJSONString(buf, unsafe.String(unsafe.SliceData(raw), len(raw)))
+		return buf[:n+copy(buf[n:], buf[n+len(raw):])], nil
 	}
 	if v.Kind() == reflect.String {
-		return v.String(), nil
+		return appendJSONString(buf, v.String()), nil
 	}
 	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
-		return string(v.Bytes()), nil
+		b := v.Bytes()
+		return appendJSONString(buf, unsafe.String(unsafe.SliceData(b), len(b))), nil
 	}
-	return "", semErrText(v, "string", false)
+	return nil, semErrText(v, "string", false)
 }
 
 ////////////////////
@@ -1420,10 +1413,10 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 		return nil, err
 	}
 	// Builtin string fast path: an unnamed string can carry no text-out
-	// method, so it *is* the symbol and we skip the textValue probe. This is
-	// a shortcut for the provably text-less builtin only. Named string types
-	// fall through to textValue below, so a named string with MarshalText
-	// still uses it.
+	// method, so it *is* the symbol and we skip the appendTextValue probe.
+	// This is a shortcut for the provably text-less builtin only. Named
+	// string types fall through to appendTextValue below, so a named string
+	// with MarshalText still uses it.
 	if v.Type() == stringType {
 		needle := v.String()
 		if i, ok := s.indexOfSymbol(needle); ok {
@@ -1435,11 +1428,13 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 	// one, names its symbol, which survives a Go int whose value does not
 	// match the Avro symbol order (Java's getEnumOrdinal(datum.toString())).
 	// Named string types without a text method, and plain ints, fall through.
-	if needle, ok, err := textValue(v, "enum"); err != nil {
+	n := len(dst)
+	if out, ok, err := appendTextValue(dst, v, "enum"); err != nil {
 		return nil, err
 	} else if ok {
+		needle := unsafe.String(unsafe.SliceData(out[n:]), len(out)-n)
 		if i, idxOk := s.indexOfSymbol(needle); idxOk {
-			return appendVarint(dst, int32(i)), nil
+			return appendVarint(out[:n], int32(i)), nil
 		}
 		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(needle))}
 	}
@@ -2847,14 +2842,15 @@ func serFixedUUIDReflect(dst []byte, v reflect.Value, depth int) ([]byte, error)
 	// parity with the string encoders: your struct or string-kind type with a
 	// text method derives its UUID text that way. The text must be a parseable
 	// UUID; parseUUID validates it and yields the 16 wire bytes.
-	if text, ok, err := textValue(v, "fixed"); err != nil {
+	n := len(dst)
+	if out, ok, err := appendTextValue(dst, v, "fixed"); err != nil {
 		return nil, err
 	} else if ok {
-		u, err := parseUUID(text)
+		u, err := parseUUIDBytes(out[n:])
 		if err != nil {
 			return nil, err
 		}
-		return append(dst, u[:]...), nil
+		return append(out[:n], u[:]...), nil
 	}
 	if v.Kind() == reflect.String {
 		// We take a plain string with UUID-shaped content and parse it to the

@@ -815,16 +815,16 @@ func clonePtrInt(p *int) *int {
 const maxParseErrorLen = 1024
 
 // boundErrorLen returns err unchanged if its message fits maxParseErrorLen,
-// otherwise a flattened error keeping the head (outer context) and the
-// tail (the innermost cause, e.g. "recursion limit exceeded", which the
-// wrap chain puts last) with the repeated middle elided.
+// otherwise an error that unwraps to err and whose message keeps the head
+// (outer context) and the tail (the innermost cause, e.g. "recursion limit
+// exceeded", which the wrap chain puts last) with the repeated middle elided.
 func boundErrorLen(err error) error {
 	msg := err.Error()
 	if len(msg) <= maxParseErrorLen {
 		return err
 	}
 	half := maxParseErrorLen / 2
-	return errors.New(msg[:half] + " ...[truncated]... " + msg[len(msg)-half:])
+	return &boundedError{msg[:half] + " ...[truncated]... " + msg[len(msg)-half:], err}
 }
 
 // boundJSONErrorEcho truncates user-controlled input echoed verbatim by
