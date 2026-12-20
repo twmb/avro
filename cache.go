@@ -25,24 +25,26 @@ func init() {
 // Parse schemas in dependency order: a referenced type must be parsed before
 // the schemas that reference it.
 //
-// You can parse the same schema string more than once; we return the
-// previously parsed result, so diamond dependencies (A->B->D, A->C->D) need
-// no tracking on your side. Options that change what the string compiles to,
-// custom types or [WithLaxNames], skip this deduplication and re-parse, since
-// the string alone no longer identifies the result. We normalize JSON
-// whitespace and key order when deduplicating, but not the Avro canonical
-// form: schemas differing only in formatting dedupe, while differences in
-// non-canonical fields like doc or aliases return a duplicate type error.
+// You can parse the same schema string more than once; we return the previously
+// parsed result, so diamond dependencies (A->B->D, A->C->D) need no tracking on
+// your side. Options that change what the string compiles to, custom types or
+// [WithLaxNames], skip this deduplication and re-parse, since the string alone
+// no longer identifies the result. A re-parse binds each reference as the
+// string's first parse did. We normalize JSON whitespace and key order when
+// deduplicating, but not the Avro canonical form: schemas differing only in
+// formatting dedupe, while differences in non-canonical fields like doc or
+// aliases return a duplicate type error.
 //
 // Each returned [*Schema] is fully resolved and independent of the cache. A
 // sub-schema is independent too: a node extracted from [Schema.Root] converts
 // via [SchemaNode.Schema] with every cross-parse reference resolved, so you
 // never need the cache again once Parse returns. The one exception is a schema
 // that repeats a null-namespace type inside a namespace that has already
-// defined its own type of that short name, since no schema text can name the
-// null-namespace type there. Its [Schema.String] is the text you passed, which
-// parses only through this cache, and SchemaNode.Schema of its Root tree
-// returns an error. Encode, Decode, and Resolve work.
+// defined its own type of that short name, since the Avro spec gives no name
+// for the null-namespace type there. Its [Schema.String] writes a leading dot
+// before that type's short name, as ".T" for a type T, which [Parse] reads and
+// Java and fastavro do not. SchemaNode.Schema of its Root tree returns an
+// error. Encode, Decode, and Resolve work.
 //
 // Note that if a type is defined with [WithLaxNames], you must pass
 // WithLaxNames to every later Parse that references that type. A schema
@@ -67,12 +69,12 @@ type SchemaCache struct {
 	mu    sync.Mutex
 	named *nameTable[*namedType]
 	dedup map[[32]byte]*Schema
-	// skipDedupParsed holds the schema strings this cache has parsed under
-	// options that skip dedup: custom types or WithLaxNames. It answers one
-	// question: may this string re-define a name the cache already holds? A
-	// string the cache has compiled before under any option may; a new
-	// string may not. We do not record which option, since nothing asks.
-	skipDedupParsed map[[32]byte]bool
+	// registered counts the names that the cache has registered, which
+	// numbers each name's namedType.seq.
+	registered int
+	// hideFrom has, for each schema string this cache has parsed, the seq of
+	// the first name registered by or after the string's first parse.
+	hideFrom map[[32]byte]int
 	// defs holds each registered named type's self-contained JSON
 	// definition, all attributes included, keyed by fullname. A later Parse
 	// referencing an earlier type splices the definition back in at the
@@ -106,7 +108,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	if c.named == nil {
 		c.named = &nameTable[*namedType]{fixed: true}
 		c.dedup = make(map[[32]byte]*Schema)
-		c.skipDedupParsed = make(map[[32]byte]bool)
+		c.hideFrom = make(map[[32]byte]int)
 		c.defs = &nameTable[any]{fixed: true}
 	}
 	// The tables remember the namespace strings this parse looks up, which we
@@ -138,12 +140,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		}
 	}
 
-	// allowReRegister lets a parse re-define an inherited name, granted only
-	// when the cache has already seen this exact schema string: such a
-	// re-parse re-registers the names it defined itself, which is not a
-	// conflict. A new string re-defining an inherited name still errors,
-	// custom mode included.
-	b.allowReRegister = c.dedup[h] != nil || c.skipDedupParsed[h]
+	b.hideFrom = c.hideFrom[h]
 
 	s, err := parse(schema, b)
 	if err != nil {
@@ -164,14 +161,13 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// in this schema. Binding is eager, so the wire codec holds the inherited
 	// type, and the metadata would then describe a different schema.
 	//
-	// We adopt the rebuild only when it compiles to the codec's types. A
-	// reference with no spelling that binds its type, or a rebuild that
-	// binds any reference elsewhere, keeps the original text, whose
-	// references dangle.
+	// We adopt the rebuild only when it compiles to the codec's types. Where
+	// the rebuild fails to parse or binds a reference to another type, the
+	// schema keeps the original text, whose references dangle.
 	selfContained := s.full
 	if !c.named.empty() {
 		if tree, terr := unmarshalAnyPreservePrecision(s.full); terr == nil {
-			sp := &cacheSplice{defs: c.defs, lookup: b.lookup, seen: new(nameTable[bool])}
+			sp := &cacheSplice{defs: c.defs, lookup: b.lookup, inherited: b.inherited, seen: new(nameTable[bool])}
 			tree = sp.inlineTreeDefs(tree, s.node, "")
 			if sp.spliced {
 				s.danglingText = true // until we adopt the rebuild below
@@ -219,15 +215,23 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 
 	// Named types are safe to cache unconditionally: applyCustomTypes
 	// wraps b.ser/b.deser without mutating the node's ser/deser, so
-	// cached named type nodes keep their unwrapped functions.
+	// cached named type nodes keep their unwrapped functions. A name that a
+	// string defines again keeps its seq.
+	if _, ok := c.hideFrom[h]; !ok {
+		c.hideFrom[h] = c.registered + 1
+	}
 	for k, nt := range b.named.all() {
+		if old := c.named.get(k); old != nil {
+			nt.seq = old.seq
+		} else {
+			c.registered++
+			nt.seq = c.registered
+		}
 		c.named.set(k, nt)
 	}
-	// The condition that decided whether to consult dedup decides which side
-	// to record on.
-	if skipDedup {
-		c.skipDedupParsed[h] = true
-	} else {
+	// The condition that decided whether to consult dedup decides whether we
+	// keep the result.
+	if !skipDedup {
 		c.dedup[h] = s
 	}
 	return s, nil
@@ -343,6 +347,9 @@ type cacheSplice struct {
 	// lookup returns a type the parse knows by its name. Every definition in
 	// the text, as written or spliced, names a type that lookup returns.
 	lookup func(nameKey) *namedType
+	// inherited returns a type the parse took from the cache. We write the
+	// definition only of such a type.
+	inherited func(nameKey) *namedType
 	// seen has the names the rebuild Parse has registered when it reaches the
 	// walk's position.
 	seen *nameTable[bool]
@@ -434,19 +441,19 @@ func (sp *cacheSplice) inlineTreeDefs(v any, node *schemaNode, ns string) any {
 }
 
 // ref returns what we write for the reference spelled ref, at a position in
-// namespace ns, that the parse bound to node. When the cache holds node's
-// definition and the text does not define node yet, we write the definition.
-// Otherwise we keep ref where the rebuild Parse binds it to node, and write
-// node's fullname when node has a namespace. A null-namespace type whose
-// short name binds another type here has no spelling, so we keep ref, and the
-// rebuild does not compile to the parse's types.
+// namespace ns, that the parse bound to node. When the parse inherited node
+// from the cache and the text does not define node yet, we write the cached
+// definition. Otherwise we keep ref where the rebuild Parse binds it to node,
+// and write node's fullname where it does not: dotted when node has a
+// namespace, and after a leading dot, the null-namespace escape that Parse
+// reads, when node has none.
 func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 	// With no compiled named type here, we cannot tell what the parse bound.
 	if node == nil || !isNamedKind(node.kind) {
 		return ref
 	}
 	k := node.name
-	if !sp.seen.get(k) {
+	if !sp.seen.get(k) && sp.inherited(k) != nil {
 		if def := sp.defs.get(k); def != nil {
 			sp.spliced = true
 			sp.inDef++
@@ -460,7 +467,7 @@ func (sp *cacheSplice) ref(ref string, node *schemaNode, ns string) any {
 	if k.ns != "" {
 		return node.fullname()
 	}
-	return ref
+	return "." + k.short
 }
 
 // binds reports whether the rebuild Parse binds ref, at a position in
@@ -586,12 +593,13 @@ func sameHeaderLogical(a, b *schemaNode) bool {
 // falls back to the dangling original rather than describing a different schema
 // than the wire codec.
 //
-// A dotted fullname is an exact lookup on re-parse. A null-namespace name
-// has only its bare short name, which the parser binds
-// enclosing-namespace-first, so it is safe unless an earlier definition of
-// the same short name qualified by the enclosing namespace would capture it.
-// Avro has no absolute-reference syntax for that case, and Java's toString
-// shares the limitation.
+// A dotted fullname is an exact lookup on re-parse. A null-namespace name has
+// only its bare short name, which the parser binds enclosing-namespace-first,
+// so it is safe unless an earlier definition of the same short name qualified
+// by the enclosing namespace would capture it. There we write a leading dot,
+// the null-namespace escape that Parse reads. Java's parser does not read a
+// leading dot, but Java has no way to reference a null-namespace type from a
+// namespace with a type of the same short name.
 func dupDefRef(k nameKey, ns string, seen *nameTable[bool]) (string, bool) {
 	// The "" fullname (a keyless definition with no namespace in scope) has
 	// no reference spelling, since avroBareRef rejects the empty string.
@@ -604,7 +612,7 @@ func dupDefRef(k nameKey, ns string, seen *nameTable[bool]) (string, bool) {
 	if ns == "" || !seen.get(nameKey{ns, k.short}) {
 		return k.short, true
 	}
-	return "", false
+	return "." + k.short, true
 }
 
 // rewriteFlatFieldToRef converts a flat-form field that re-defines an

@@ -4981,7 +4981,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		name           string
 		deps           []string
 		root           string
-		twin           string // "" -> inexpressible corner: binding-safe assertion only
+		twin           string
 		value          any
 		canonNoReparse bool // canonical is PCF-lossy (null-ns nested in a namespaced scope)
 	}
@@ -5097,21 +5097,16 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 	}
 
-	// Shadow corner, inexpressible: a null-namespace D is carried
-	// (self-contained) by two namespaced records F and G, while an
-	// enclosing-namespace x.D shadows its short name. The splice inlines x.D,
-	// then F (with null-ns D), then G (with null-ns D again). The duplicate
-	// null-ns D inside G's subtree then has no reference spelling: a bare "D"
-	// would re-bind to x.D at that position (refKeys binds
-	// enclosing-first), and Avro has no absolute-null reference. dupDefRef
-	// therefore declines, so no re-parseable inline twin exists. We skip the
-	// four-form check for that provable reason and assert the binding-safe check
-	// instead (matches TestMatrix_SchemaCacheShortNameShadowNoMisbind, generated
-	// here).
+	// Shadow corner: a null-namespace D is carried (self-contained) by two
+	// namespaced records F and G, while an enclosing-namespace x.D shadows its
+	// short name. The splice inlines x.D, then F (with null-ns D), then G
+	// (with null-ns D again). The duplicate null-ns D inside G's subtree is
+	// written ".D": a bare "D" would re-bind to x.D at that position
+	// (refKeys binds enclosing-first).
 	{
 		D, xF, xG, xD, A := "D", "x.F", "x.G", "x.D", "x.A"
 		cases = append(cases, fwd{
-			name: "shadow_inexpressible_corner",
+			name: "shadow_corner",
 			deps: []string{
 				mpJSON(mpFwdObj(D, "record", 1)),      // null-ns D (1 field)
 				mpJSON(mpRecObj(xF, mpField("d", D))), // x.F.d -> bare "D" (null-ns, x.D not yet defined)
@@ -5119,7 +5114,10 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 				mpJSON(mpFwdObj(xD, "record", 2)),     // shadowing x.D (2 fields)
 			},
 			root: mpJSON(mpRecObj(A, mpField("p", xD), mpField("f", xF), mpField("g", xG))),
-			twin: "",
+			twin: mpJSON(mpRecObj(A, mpField("p", mpFwdObj(xD, "record", 2)),
+				mpField("f", mpRecObj(xF, mpField("d", mpFwdObj(D, "record", 1)))),
+				mpField("g", mpRecObj(xG, mpField("d", "."+D))))),
+			canonNoReparse: true,
 			value: map[string]any{
 				"p": mpFwdVal("record", 2),
 				"f": map[string]any{"d": mpFwdVal("record", 1)},
@@ -5134,7 +5132,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 	// can define a.T, or splice a.T from a later cache parse, before or after
 	// the reference. The splice writes T's definition there, or keeps the
 	// bare "T" where it still binds T. Where a.T is already defined and T is
-	// too, no spelling binds T, and the metadata keeps the dangling original.
+	// too, the bare "T" binds a.T, so the splice writes ".T".
 	// The fixed T and the record a.T differ on the wire.
 	for _, spelling := range spellings {
 		T, aT, aS := "T", "a.T", "a.S"
@@ -5209,12 +5207,15 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 				canonNoReparse: true,
 			},
 			// The last schema is a.T itself, defined before the splice, so
-			// no reference spelling inside a.S binds the T that x defines.
+			// inside a.S only ".T" binds the T that x defines.
 			fwd{
-				name:  "cached_nullref_shadowed_inexpressible/" + spelling,
-				deps:  []string{mpJSON(mpRecObj(aS, mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", ref)))},
-				root:  mpJSON(mpRecObj(aT, mpField("s", aS))),
-				value: map[string]any{"s": map[string]any{"x": mpFwdVal("fixed", 1), "y": mpFwdVal("fixed", 1)}},
+				name: "cached_nullref_shadowed/" + spelling,
+				deps: []string{mpJSON(mpRecObj(aS, mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", ref)))},
+				root: mpJSON(mpRecObj(aT, mpField("s", aS))),
+				twin: mpJSON(mpRecObj(aT, mpField("s", mpRecObj(aS,
+					mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", "."+T))))),
+				value:          map[string]any{"s": map[string]any{"x": mpFwdVal("fixed", 1), "y": mpFwdVal("fixed", 1)}},
+				canonNoReparse: true,
 			},
 		)
 	}
@@ -5223,33 +5224,11 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		t.Run("forward/"+fc.name, func(t *testing.T) {
 			cells++
 			s := mpRunCache(t, fc.deps, fc.root)
-			if fc.twin != "" {
-				inline, err := avro.Parse(fc.twin)
-				if err != nil {
-					t.Fatalf("twin parse %q: %v", fc.twin, err)
-				}
-				mpAssertSelfContained(t, s, inline, fc.value, fc.root, fc.twin, !fc.canonNoReparse)
-				return
-			}
-			// Inexpressible corner: assert binding-safety. The node-tree wire
-			// codec must work. If String() happens to re-parse, it must describe
-			// the same schema (identical wire), never the shadowed type.
-			wire, err := s.Encode(fc.value)
+			inline, err := avro.Parse(fc.twin)
 			if err != nil {
-				t.Fatalf("wire encode (node tree must work): %v", err)
+				t.Fatalf("twin parse %q: %v", fc.twin, err)
 			}
-			var dec any
-			if _, err := s.Decode(wire, &dec); err != nil {
-				t.Fatalf("wire decode: %v", err)
-			}
-			if reparsed, err := avro.Parse(s.String()); err == nil {
-				w2, err := reparsed.Encode(fc.value)
-				if err != nil {
-					t.Errorf("String() re-parses but rejects a wire-valid value (mis-bound shadow ref): %v", err)
-				} else if !bytes.Equal(w2, wire) {
-					t.Errorf("String() re-parses but yields different wire (mis-bound shadow ref)")
-				}
-			}
+			mpAssertSelfContained(t, s, inline, fc.value, fc.root, fc.twin, !fc.canonNoReparse)
 		})
 	}
 
@@ -5295,11 +5274,10 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 	}
 
-	// A schema whose text cannot name a type it references keeps the text as
-	// given, which needs the cache to parse. Resolve still resolves it with a
-	// CustomType on the writer, and ocf refuses to write a header with it,
-	// since no reader could parse that header.
-	t.Run("dangling_text_consumers", func(t *testing.T) {
+	// A null-namespace T referenced beside a.T, which a cached a.T defines:
+	// the splice spells the reference ".T", so the text stands alone, and
+	// DecodeJSON on a resolved schema gives what Decode gives.
+	t.Run("null_namespace_namesake", func(t *testing.T) {
 		ct := avro.CustomType{AvroType: "int", Decode: func(v any, _ *avro.SchemaNode) (any, error) { return v, nil }}
 		var c avro.SchemaCache
 		for _, s := range []string{
@@ -5314,8 +5292,13 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := avro.Parse(w.String()); err == nil {
-			t.Fatalf("the writer's text parses on its own, so this case checks nothing: %s", w.String())
+		alone := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}}]}`)
+		re, err := avro.Parse(w.String())
+		if err != nil {
+			t.Fatalf("the writer's text does not parse on its own: %v\n%s", err, w.String())
+		}
+		if !bytes.Equal(w.Canonical(), alone.Canonical()) || !bytes.Equal(re.Canonical(), alone.Canonical()) {
+			t.Errorf("canonical forms: cache %s, its text %s, want %s", w.Canonical(), re.Canonical(), alone.Canonical())
 		}
 		r, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}},{"name":"extra","type":"int","default":0}]}`, ct)
 		if err != nil {
@@ -5330,18 +5313,17 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]any
+		var got, gotJ map[string]any
 		if _, err := res.Decode(wire, &got); err != nil || got["extra"] != int32(0) {
 			t.Errorf("resolved decode: %v, err %v", got, err)
 		}
-		if _, err := ocf.NewWriter(new(bytes.Buffer), w); err == nil {
-			t.Error("ocf.NewWriter wrote a header whose text does not parse on its own")
+		if err := res.DecodeJSON([]byte(`{"p":"\u0001","q":{"g":"\u0002","n":3}}`), &gotJ); err != nil || !reflect.DeepEqual(gotJ, got) {
+			t.Errorf("resolved DecodeJSON: %v, err %v; want %v, as Decode gives", gotJ, err, got)
 		}
-		// A text that defines the types in place describes the schema.
 		var file bytes.Buffer
-		fw, err := ocf.NewWriter(&file, w, ocf.WithSchema(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}}]}`))
+		fw, err := ocf.NewWriter(&file, w)
 		if err != nil {
-			t.Fatalf("ocf.NewWriter with a text that describes the schema: %v", err)
+			t.Fatalf("ocf.NewWriter: %v", err)
 		}
 		if err := fw.Encode(in); err != nil {
 			t.Fatal(err)
@@ -5360,8 +5342,8 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 		if res, err := avro.Resolve(r, w); err != nil {
 			t.Errorf("Resolve onto the cache schema: %v", err)
-		} else if _, err := ocf.NewWriter(new(bytes.Buffer), res); err == nil {
-			t.Error("ocf.NewWriter wrote a header from a resolved schema whose text does not parse on its own")
+		} else if _, err := ocf.NewWriter(new(bytes.Buffer), res); err != nil {
+			t.Errorf("ocf.NewWriter of a schema resolved onto the cache schema: %v", err)
 		}
 	})
 
@@ -5393,14 +5375,13 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 // For each case, Parse(String()) decodes the codec's wire to the same values
 // and encodes them to the same wire, Root().Schema() has the parse's
 // canonical form, and an OCF file written with the schema reads back the same
-// values. A String() that does not parse is the last schema as given, whose
-// references to cached types dangle.
+// values. String() always parses.
 //
 // Each seed replays: the case's subtest name is its seed.
 func TestGenerative_SchemaCacheSequences(t *testing.T) {
 	t.Parallel()
 	const cases = 3000
-	var checked, valued, rebuilt, kept int
+	var checked, valued, rebuilt, customs int
 	for seed := range uint64(cases) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			r := rand.New(rand.NewPCG(seed, 0xcace))
@@ -5408,21 +5389,50 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			if !ok {
 				return
 			}
-			var c avro.SchemaCache
-			for _, dep := range seq {
-				if _, err := c.Parse(dep); err != nil {
+			// We parse each string again right after its first parse, so the
+			// cache has the same other types: under WithLaxNames into c, and
+			// under cacheGenCT into cc, whose every parse registers it. The
+			// later parse must give what the first gave.
+			var c, cc avro.SchemaCache
+			var s, lax, ct, ctAgain *avro.Schema
+			var again []string
+			firsts, cts := make([]*avro.Schema, len(seq)), make([]*avro.Schema, len(seq))
+			for i, text := range append(slices.Clone(seq), top) {
+				var err, laxErr, ctErr, ctAgainErr error
+				if s, err = c.Parse(text); err != nil {
 					return // a definition split out of its scope can dangle
 				}
+				lax, laxErr = c.Parse(text, avro.WithLaxNames(nil))
+				again = cacheGenAgain(again, "WithLaxNames", text, s, nil, lax, laxErr)
+				ct, ctErr = cc.Parse(text, cacheGenCT)
+				ctAgain, ctAgainErr = cc.Parse(text, cacheGenCT)
+				again = cacheGenAgain(again, "a CustomType", text, ct, ctErr, ctAgain, ctAgainErr)
+				if i < len(seq) {
+					firsts[i], cts[i] = s, ct
+				}
 			}
-			s, err := c.Parse(top)
-			if err != nil {
-				return
+			// We parse each string again after the strings that follow it,
+			// which can define a type that a short name in the string would
+			// bind. The later parse must still give what the first gave.
+			for i, text := range seq {
+				late, err := c.Parse(text, avro.WithLaxNames(nil))
+				again = cacheGenAgain(again, "WithLaxNames after the later strings", text, firsts[i], nil, late, err)
+				if cts[i] != nil {
+					late, err = cc.Parse(text, cacheGenCT)
+					again = cacheGenAgain(again, "a CustomType after the later strings", text, cts[i], nil, late, err)
+				}
 			}
 			checked++
+			if ct != nil {
+				customs++
+			}
 			fail := func(format string, args ...any) {
 				t.Helper()
 				t.Errorf("cache parses:\n  %s\nlast: %s\nString(): %s\n"+format,
 					append([]any{strings.Join(seq, "\n  "), top, s.String()}, args...)...)
+			}
+			for _, d := range again {
+				fail("%s", d)
 			}
 
 			var vals []any
@@ -5442,13 +5452,29 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			if len(vals) > 0 {
 				valued++
 			}
+			for i, v := range vals {
+				if lax != nil {
+					var back any
+					if _, err := lax.Decode(wires[i], &back); err != nil || !matEqual(back, v) {
+						fail("the WithLaxNames parse decodes %x as %v (err %v), want %v", wires[i], back, err, v)
+					} else if enc, err := lax.Encode(back); err != nil || !bytes.Equal(enc, wires[i]) {
+						fail("the WithLaxNames parse encodes %v as %x (err %v), want %x", back, enc, err, wires[i])
+					}
+				}
+				if ct != nil && ctAgain != nil {
+					var first, back any
+					_, ferr := ct.Decode(wires[i], &first)
+					if _, err := ctAgain.Decode(wires[i], &back); err != nil || ferr != nil || !matEqual(back, first) || !matEqual(first, cacheGenConverted(v)) {
+						fail("the CustomType parses decode %x as %v (err %v) and %v (err %v), want %v", wires[i], first, ferr, back, err, cacheGenConverted(v))
+					} else if enc, err := ctAgain.Encode(back); err != nil || !bytes.Equal(enc, wires[i]) {
+						fail("the later CustomType parse encodes %v as %x (err %v), want %x", back, enc, err, wires[i])
+					}
+				}
+			}
 
 			re, reErr := avro.Parse(s.String())
 			if reErr != nil {
-				kept++
-				if got, want := mpNormJSON(t, s.String()), mpNormJSON(t, top); got != want {
-					fail("String() does not parse (%v) and is not the schema as given", reErr)
-				}
+				fail("String() does not parse: %v", reErr)
 			} else {
 				if mpNormJSON(t, s.String()) != mpNormJSON(t, top) {
 					rebuilt++
@@ -5469,15 +5495,11 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 				}
 			}
 
-			// An OCF file carries String() in its header. A header that does
-			// not parse fails the writer or the reader, which is all the
-			// dangling original can give.
+			// An OCF file carries String() in its header.
 			var buf bytes.Buffer
 			w, err := ocf.NewWriter(&buf, s)
-			if (err == nil) != (reErr == nil) {
-				fail("ocf.NewWriter err %v, where Parse(String()) err %v", err, reErr)
-			}
 			if err != nil {
+				fail("ocf.NewWriter: %v", err)
 				return
 			}
 			for _, v := range vals {
@@ -5506,13 +5528,61 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			}
 		})
 	}
-	// The value checks need a wire that decodes, the checks after
-	// Parse(String()) a rebuilt text, and the dangling original a reference
-	// that no spelling binds to its type.
-	t.Logf("%d of %d cases parse: %d decode a wire, %d rebuilt, %d kept the original", checked, cases, valued, rebuilt, kept)
-	if checked < cases/3 || valued < checked*3/4 || rebuilt < cases/4 || kept < cases/300 {
+	// The value checks need a wire that decodes, and the checks after
+	// Parse(String()) a rebuilt text.
+	t.Logf("%d of %d cases parse: %d decode a wire, %d rebuilt, %d parse with a CustomType", checked, cases, valued, rebuilt, customs)
+	if checked < cases/3 || valued < checked*3/4 || rebuilt < cases/4 || customs < checked*3/4 {
 		t.Errorf("too few cases reach the checks")
 	}
+}
+
+// cacheGenCT converts each enum symbol, so a value shows that the CustomType
+// is wired at its enum.
+var cacheGenCT = avro.CustomType{
+	AvroType: "enum",
+	Decode:   func(v any, _ *avro.SchemaNode) (any, error) { return "ct:" + v.(string), nil },
+	Encode: func(v any, _ *avro.SchemaNode) (any, error) {
+		s, _ := v.(string)
+		return strings.TrimPrefix(s, "ct:"), nil
+	},
+}
+
+// cacheGenConverted returns v, a value decoded without cacheGenCT, as a parse
+// with cacheGenCT decodes it. Every string in v is an enum symbol.
+func cacheGenConverted(v any) any {
+	switch t := v.(type) {
+	case string:
+		return "ct:" + t
+	case []any:
+		out := make([]any, len(t))
+		for i := range t {
+			out[i] = cacheGenConverted(t[i])
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, x := range t {
+			out[k] = cacheGenConverted(x)
+		}
+		return out
+	}
+	return v
+}
+
+// cacheGenAgain appends to diffs how again differs from first. first is the
+// result of the first parse of text into a cache, and again is the result of
+// parsing text into that cache again, under the options that under names.
+func cacheGenAgain(diffs []string, under, text string, first *avro.Schema, firstErr error, again *avro.Schema, againErr error) []string {
+	switch {
+	case (firstErr == nil) != (againErr == nil):
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: error %v, first error %v", text, under, againErr, firstErr))
+	case firstErr != nil:
+	case !bytes.Equal(again.Canonical(), first.Canonical()):
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: canonical form %s, first %s", text, under, again.Canonical(), first.Canonical()))
+	case again.String() != first.String():
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: String() %s, first %s", text, under, again.String(), first.String()))
+	}
+	return diffs
 }
 
 // cacheGen builds one random schema for TestGenerative_SchemaCacheSequences.

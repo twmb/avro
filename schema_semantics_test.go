@@ -15210,11 +15210,9 @@ func TestMatrix_CacheKeylessDefCollection(t *testing.T) {
 	})
 
 	// Same-string lax re-parse: the second parse re-enters the builder
-	// with the first parse's defs in the cache. Its splice walk then sees
-	// the local keyless definition after splicing the (identical)
-	// inherited one at the forward reference. dupDefRef must rewrite the
-	// local keyless definition to its dotted reference, keeping the
-	// canonical forms byte-stable across the two parses.
+	// with the first parse's defs in the cache, and binds the forward
+	// reference at field a to the text's own keyless definition at field b,
+	// as the first parse did, so the two parses have one text.
 	t.Run("samestring-reparse", func(t *testing.T) {
 		src := `{"type":"record","name":"Top","fields":[{"name":"a","type":["null","x."]},{"name":"b","type":{"type":"record","namespace":"x","fields":[{"name":"f","type":"long"}]}}]}`
 		var c avro.SchemaCache
@@ -15239,14 +15237,8 @@ func TestMatrix_CacheKeylessDefCollection(t *testing.T) {
 		if _, err := avro.Parse(s2.String(), lax); err != nil {
 			t.Fatalf("String() must re-parse: %v\nString(): %s", err, s2.String())
 		}
-		// The splice route is pinned structurally, not just coherently. The
-		// parser bound the forward reference at field a to the cached type, so
-		// the faithful metadata materializes the definition there. Field b, the
-		// local re-definition of the same fullname, becomes the dotted
-		// reference. A fallback to the as-written text would be value-coherent
-		// here but would invert the binding structure the wire used.
-		if !strings.Contains(s2.String(), `{"name":"b","type":"x."}`) {
-			t.Errorf("String() does not carry the dupDefRef-rewritten reference at field b:\n%s", s2.String())
+		if s2.String() != s1.String() {
+			t.Errorf("String() differs across the same-string re-parse:\n s1: %s\n s2: %s", s1.String(), s2.String())
 		}
 		in := map[string]any{"a": map[string]any{"f": int64(7)}, "b": map[string]any{"f": int64(8)}}
 		w1, err := s1.Encode(in)

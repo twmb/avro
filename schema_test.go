@@ -8647,14 +8647,14 @@ func TestMatrix_ResolvedSingleObjectWriterAcceptance(t *testing.T) {
 // compiled that exact string before, and not on which options either parse
 // used.
 //
-// The cache remembers a parsed string on one of two sides. A strict parse
-// stores the compiled result to hand back. A parse whose options change what
-// the string compiles to (custom types, WithLaxNames, or both) stores only
-// that it happened. The string alone no longer identifies the result. Both
-// sides answer the same question at the next parse. So the axes are the
-// options of the first parse crossed with the options of the second. We cross
-// the two documented outcomes over that: the same string re-parses, and a
-// different string redefining the same name is refused.
+// The cache remembers every parsed string, and a strict parse also stores the
+// compiled result to hand back. A parse whose options change what the string
+// compiles to (custom types, WithLaxNames, or both) stores no result, since
+// the string alone no longer identifies it. So the axes are the options of
+// the first parse crossed with the options of the second. We cross the two
+// documented outcomes over that: the same string re-parses to the schema the
+// first parse compiled, and a different string redefining the same name is
+// refused.
 //
 // Expectations come from the documented contract rather than from current
 // behavior. [SchemaCache] says parsing the same string again is allowed, that
@@ -8663,9 +8663,47 @@ func TestMatrix_ResolvedSingleObjectWriterAcceptance(t *testing.T) {
 // distinguishes which option did the skipping, which is the property under
 // test.
 func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
-	const def = `{"type":"record","name":"D","fields":[{"name":"a","type":"int"}]}`
-	// Same name, different body: a genuine conflict at every option.
-	const conflicting = `{"type":"record","name":"D","fields":[{"name":"b","type":"string"}]}`
+	schemas := []struct {
+		name string
+		def  string
+		// conflicting re-defines a name of def with a different body: a
+		// genuine conflict at every option.
+		conflicting string
+		// before is parsed strictly ahead of the first parse of def, and
+		// later between the two parses.
+		before, later string
+	}{
+		{
+			name:        "record",
+			def:         `{"type":"record","name":"D","fields":[{"name":"a","type":"int"}]}`,
+			conflicting: `{"type":"record","name":"D","fields":[{"name":"b","type":"string"}]}`,
+		},
+		{
+			// The bare X inside S binds the null-namespace X, since S.X is
+			// not defined yet. The cache has S.X at the second parse, which
+			// must bind X the same way.
+			name:        "short-name-before-namesake",
+			def:         `{"type":"record","name":"R","namespace":"S","fields":[{"name":"n","type":{"type":"fixed","name":"X","namespace":"","size":1}},{"name":"u","type":["X",{"type":"fixed","name":"X","size":2}]}]}`,
+			conflicting: `{"type":"fixed","name":"S.X","size":3}`,
+		},
+		{
+			// The bare T inside a binds the cached null-namespace T. A later
+			// string defines a.T, which the second parse must not bind.
+			name:        "short-name-before-later-namesake",
+			def:         `{"type":"record","name":"a.D","fields":[{"name":"f","type":"T"}]}`,
+			conflicting: `{"type":"record","name":"a.D","fields":[{"name":"g","type":"int"}]}`,
+			before:      `{"type":"fixed","name":"T","size":1}`,
+			later:       `{"type":"fixed","name":"a.T","size":2}`,
+		},
+	}
+	parse := func(t *testing.T, c *SchemaCache, text string) {
+		if text == "" {
+			return
+		}
+		if _, err := c.Parse(text); err != nil {
+			t.Fatalf("parse %s: %v", text, err)
+		}
+	}
 
 	ct := CustomType{AvroType: "int", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}
 	lax := WithLaxNames(func(string) error { return nil })
@@ -8684,57 +8722,65 @@ func TestMatrix_CacheReparsePermissionIsOptionBlind(t *testing.T) {
 	}
 
 	realized := 0
-	for _, first := range optionSets {
-		for _, second := range optionSets {
-			t.Run(first.name+"-then-"+second.name+"/same-string", func(t *testing.T) {
-				var c SchemaCache
-				a, err := c.Parse(def, first.opts...)
-				if err != nil {
-					t.Fatalf("first parse: %v", err)
-				}
-				b, err := c.Parse(def, second.opts...)
-				if err != nil {
-					t.Fatalf("re-parsing the same string must be allowed whatever options either parse used: %v", err)
-				}
-				// Deduplication is the documented reward for a
-				// strict pair and is withheld from every
-				// other, so we assert which one happened
-				// rather than only that no error came back.
-				sameResult := a == b
-				wantSame := !first.skips && !second.skips
-				if sameResult != wantSame {
-					t.Fatalf("returned the same *Schema = %v, want %v (dedup applies only when neither parse skips it)", sameResult, wantSame)
-				}
-			})
-			realized++
+	for _, sc := range schemas {
+		for _, first := range optionSets {
+			for _, second := range optionSets {
+				t.Run(sc.name+"/"+first.name+"-then-"+second.name+"/same-string", func(t *testing.T) {
+					var c SchemaCache
+					parse(t, &c, sc.before)
+					a, err := c.Parse(sc.def, first.opts...)
+					if err != nil {
+						t.Fatalf("first parse: %v", err)
+					}
+					parse(t, &c, sc.later)
+					b, err := c.Parse(sc.def, second.opts...)
+					if err != nil {
+						t.Fatalf("re-parsing the same string must be allowed whatever options either parse used: %v", err)
+					}
+					if !bytes.Equal(b.Canonical(), a.Canonical()) {
+						t.Fatalf("the second parse compiled %s, the first %s", b.Canonical(), a.Canonical())
+					}
+					// Deduplication is the documented reward for a
+					// strict pair and is withheld from every
+					// other, so we assert which one happened
+					// rather than only that no error came back.
+					sameResult := a == b
+					wantSame := !first.skips && !second.skips
+					if sameResult != wantSame {
+						t.Fatalf("returned the same *Schema = %v, want %v (dedup applies only when neither parse skips it)", sameResult, wantSame)
+					}
+				})
+				realized++
 
-			t.Run(first.name+"-then-"+second.name+"/conflicting-string", func(t *testing.T) {
-				var c SchemaCache
-				if _, err := c.Parse(def, first.opts...); err != nil {
-					t.Fatalf("first parse: %v", err)
-				}
-				_, err := c.Parse(conflicting, second.opts...)
-				if err == nil {
-					t.Fatal("a different string redefining a cached name must be refused")
-				}
-				// A refusal that came from somewhere else would pass a bare
-				// error check while proving nothing about the permission.
-				if !strings.Contains(err.Error(), "duplicate named type") {
-					t.Fatalf("refused, but not as a duplicate definition: %v", err)
-				}
-			})
-			realized++
+				t.Run(sc.name+"/"+first.name+"-then-"+second.name+"/conflicting-string", func(t *testing.T) {
+					var c SchemaCache
+					parse(t, &c, sc.before)
+					if _, err := c.Parse(sc.def, first.opts...); err != nil {
+						t.Fatalf("first parse: %v", err)
+					}
+					parse(t, &c, sc.later)
+					_, err := c.Parse(sc.conflicting, second.opts...)
+					if err == nil {
+						t.Fatal("a different string redefining a cached name must be refused")
+					}
+					// A refusal that came from somewhere else would pass a bare
+					// error check while proving nothing about the permission.
+					if !strings.Contains(err.Error(), "duplicate named type") {
+						t.Fatalf("refused, but not as a duplicate definition: %v", err)
+					}
+				})
+				realized++
+			}
 		}
 	}
-	if want := len(optionSets) * len(optionSets) * 2; realized != want {
+	if want := len(schemas) * len(optionSets) * len(optionSets) * 2; realized != want {
 		t.Fatalf("realized %d cells, want %d", realized, want)
 	}
 }
 
-// Two SchemaCache schemas can have one canonical form and differ: no text names
-// the null-namespace T from beside a.T, so both write it as they write a.T.
-// Resolve must not take the one for the other.
-func TestResolveSchemasWhoseTextDangles(t *testing.T) {
+// Two SchemaCache schemas that differ only in the null-namespace T beside a.T
+// have different canonical forms, and Resolve decodes with the reader's T.
+func TestResolveCacheSchemasBesideANamesake(t *testing.T) {
 	build := func(first string) *Schema {
 		var c SchemaCache
 		var s *Schema
@@ -8752,8 +8798,8 @@ func TestResolveSchemasWhoseTextDangles(t *testing.T) {
 	}
 	w := build(`{"type":"record","name":"T","fields":[{"name":"a","type":"int"}]}`)
 	r := build(`{"type":"record","name":"T","fields":[{"name":"b","type":"string","default":"d"},{"name":"a","type":"int"}]}`)
-	if !bytes.Equal(w.Canonical(), r.Canonical()) {
-		t.Fatal("the canonical forms differ, so this tests nothing")
+	if bytes.Equal(w.Canonical(), r.Canonical()) {
+		t.Errorf("one canonical form for two schemas: %s", w.Canonical())
 	}
 	wire := mustEncode(t, w, map[string]any{"p": map[string]any{"a": 1}, "q": map[string]any{"g": map[string]any{"a": 3}, "n": 5}})
 	var got any

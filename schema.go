@@ -31,9 +31,10 @@ type Schema struct {
 	node *schemaNode // full metadata tree (aliases, defaults, etc.) for schema introspection and evolution
 	full string      // original schema JSON, returned by String()
 
-	// danglingText reports that full names a type it does not define, which a
-	// SchemaCache keeps when no text can name the type. ocf refuses to write
-	// a header with such text, since no reader could parse it.
+	// danglingText reports that full names a type it does not define. A
+	// SchemaCache keeps such text where the text it rebuilds fails to parse or
+	// binds a reference to another type. ocf refuses to write a header with
+	// such text, since no reader could parse it.
 	danglingText bool
 
 	// parsed reports that Parse made this schema, so full alone describes what
@@ -1029,6 +1030,10 @@ type namedType struct {
 	// wiring of the type's nodes from it, so EncodeJSON and Resolve apply
 	// the custom types that the type's compiled encoder and decoder have.
 	custom map[*schemaNode]*customWiring
+	// seq is the order in which a SchemaCache registered the name, from 1.
+	// A parse of a string the cache parsed before compares it to
+	// builder.hideFrom.
+	seq int
 }
 
 type builder struct {
@@ -1088,12 +1093,10 @@ type builder struct {
 	// cache's own table, whose names the parse does not change: named has what
 	// this parse defines.
 	cached *nameTable[*namedType]
-	// allowReRegister permits re-defining an inherited (cached) type
-	// instead of erroring "duplicate named type". Set by SchemaCache.Parse only
-	// for parses that skip dedup and re-parse to get fresh CustomType wiring
-	// (custom parses, and re-parses of a previously-custom-parsed schema).
-	allowReRegister bool
-	depth           int // current build recursion depth, bounded by maxDepth
+	// hideFrom is the SchemaCache's hideFrom of this schema string, or 0 where
+	// no SchemaCache has parsed the string.
+	hideFrom int
+	depth    int // current build recursion depth, bounded by maxDepth
 	// skippers has the record skippers that [SkipUnknown]'s per-field
 	// skippers compile at decode time, shared across the parse's records.
 	skippers *recordSkippers
@@ -1129,19 +1132,19 @@ func (b *builder) validFullnameErr(s string) error {
 
 func (b *builder) nest() *builder {
 	return &builder{
-		named:           b.named,
-		sites:           b.sites,
-		checkName:       b.checkName,
-		customTypes:     b.customTypes,
-		custom:          b.custom,
-		customMatch:     b.customMatch,
-		overlayDone:     b.overlayDone,
-		cached:          b.cached,
-		definedSet:      b.definedSet,
-		allowReRegister: b.allowReRegister,
-		depth:           b.depth,
-		skippers:        b.skippers,
-		unionNames:      b.unionNames,
+		named:       b.named,
+		sites:       b.sites,
+		checkName:   b.checkName,
+		customTypes: b.customTypes,
+		custom:      b.custom,
+		customMatch: b.customMatch,
+		overlayDone: b.overlayDone,
+		cached:      b.cached,
+		definedSet:  b.definedSet,
+		hideFrom:    b.hideFrom,
+		depth:       b.depth,
+		skippers:    b.skippers,
+		unionNames:  b.unionNames,
 	}
 }
 
@@ -1573,7 +1576,20 @@ func (b *builder) lookup(k nameKey) *namedType {
 	if nt := b.named.get(k); nt != nil {
 		return nt
 	}
-	return b.cached.get(k)
+	return b.inherited(k)
+}
+
+// inherited returns the type under k that an earlier parse of the SchemaCache
+// defined, or nil. Where the cache parsed this schema string before, we inherit
+// only the types the cache had before that first parse, so this parse defines
+// its own types again, and a reference binds as it did there, even where a
+// later string defined a type that the reference would bind first.
+func (b *builder) inherited(k nameKey) *namedType {
+	nt := b.cached.get(k)
+	if nt != nil && b.hideFrom > 0 && nt.seq >= b.hideFrom {
+		return nil
+	}
+	return nt
 }
 
 // tryAssignNamedRef resolves a named-type reference, possibly with
@@ -1600,7 +1616,7 @@ func (b *builder) tryAssignNamedRef(name, parentNS string) (bool, error) {
 	// resolve-time custom re-application sees the inherited nodes.
 	// b.overlayDone makes repeated references walk the subtree once per
 	// parse.
-	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cached.get(resolved) != nil {
+	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.inherited(resolved) != nil {
 		b.overlayInheritedCustom(nt.node, nt.custom, b.overlayDone)
 	}
 	b.canon = aschema{primitive: resolved.short, ns: resolved.ns}
@@ -2274,7 +2290,7 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(ref nameKey, nt *namedTy
 	if b.definedSet[nt] {
 		return nil
 	}
-	if b.cached.get(ref) == nil {
+	if b.inherited(ref) == nil {
 		return nil
 	}
 	// A cached named type and the Parse referencing it must agree on whether
@@ -3208,9 +3224,9 @@ func (b *builder) bindDefinitionName(o *aobject, parentNS string, canonObj *aobj
 	}
 	o.Namespace = nil    // canonical form omits namespace
 	canonObj.key = o.key // the canonical form writes the fullname
-	// A custom (re-)parse can register an inherited name again, so that it gets
-	// fresh CustomType wiring.
-	if b.named.get(o.key) != nil || b.cached.get(o.key) != nil && !b.allowReRegister {
+	// A re-parse of a string registers the names it defined before again, so
+	// that they get this parse's CustomType wiring.
+	if b.named.get(o.key) != nil || b.inherited(o.key) != nil {
 		return fmt.Errorf("duplicate named type %q", truncForError(o.key.fullname()))
 	}
 	return nil
