@@ -985,11 +985,10 @@ type deserRecord struct {
 	// mode: map[reflect.Type]*fastRecordDeser. A reflect.Type key hashes as
 	// one pointer, and a mappingKey key hashes field by field.
 	fast [2]sync.Map
-	// node and mbw back the per-field skippers [SkipUnknown] needs; see
-	// fieldSkips. mbw is the parse's skip walk, shared by every record it
-	// built.
+	// fieldSkips compiles the per-field skippers [SkipUnknown] needs from node
+	// and skippers. skippers is the parse's, shared by every record it built.
 	node     *schemaNode
-	mbw      *minBytesWalk
+	skippers *recordSkippers
 	skipOnce sync.Once
 	skips    []skipfn
 }
@@ -1001,7 +1000,7 @@ func (s *deserRecord) fieldSkips() []skipfn {
 	s.skipOnce.Do(func() {
 		s.skips = make([]skipfn, len(s.fields))
 		for i := range s.skips {
-			s.skips[i] = buildSkip(s.node.fields[i].node, s.mbw)
+			s.skips[i] = buildSkip(s.node.fields[i].node, s.skippers)
 		}
 	})
 	return s.skips
@@ -1342,24 +1341,8 @@ const maxZeroByteItemsPerDecode = 1 << 20
 // zero-byte-element cap. The zero-byte branch uses the pre-add form, since
 // the post-add total wraps negative for a hostile count near MaxInt64.
 // minItemBytes selects the rule, not only the magnitude, and neither rule
-// is uniformly looser, so a per-item minimum may never be rounded up;
-// minBytesUnknown is the third rule.
+// is uniformly looser, so a per-item minimum may never be rounded up.
 func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int, sl *slab) error {
-	if minItemBytes == minBytesUnknown {
-		// Unknown: admit the union of what both rules admit, so an
-		// uncomputed minimum can only ever loosen. A valid wire satisfies
-		// one of them: count <= srcLen/m for a true minimum m >= 1 (hence
-		// count <= srcLen), or count <= the zero-byte cap when m is 0.
-		// Their union false-rejects neither, and it still bounds the count
-		// by the input rather than by the declared number.
-		if lim := max(int64(srcLen), int64(maxZeroByteItems)-totalItems); count > lim {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum: %w", count, srcLen, &ShortBufferError{Type: "array block", Have: srcLen})
-		}
-		if count > int64(srcLen) {
-			return sl.chargeZeroByteItems(count) // some of them take no bytes
-		}
-		return nil
-	}
 	if minItemBytes > 0 {
 		if count > int64(srcLen)/int64(minItemBytes) {
 			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
@@ -1377,17 +1360,6 @@ func (s *slab) chargeZeroByteItems(count int64) error {
 		return fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItemsPerDecode)
 	}
 	return nil
-}
-
-// mapEntryMinBytes converts a map value's minimum into the per-entry minimum
-// every map block bound uses, so no site can reach checkMapBlockBounds'
-// divisor with an unknown. Unknown collapses to a 1-byte entry, which is
-// exact: a map entry always carries its key's length varint.
-func mapEntryMinBytes(valueMin int) int {
-	if valueMin == minBytesUnknown {
-		return 1
-	}
-	return 1 + valueMin
 }
 
 // checkMapBlockBounds bounds a map block's declared entry count against the
@@ -1602,249 +1574,192 @@ func saturateSchemaMagnitude(n int) int {
 	return n
 }
 
-// schemaMinBytes returns the minimum number of wire bytes required to encode
-// one value of node's type, used at decode time to bound block counts. The
-// result is always in [0, maxSchemaMagnitude]: three callers compute 1 plus
-// it and one divides by it, so a wrapped or negative return would crash or
-// misclassify. This spins up a fresh walk for one node; computing minimums
-// for several containers in one operation must share one walk
-// (newMinBytesWalk), or the operation costs the container count times the
-// per-walk allowance.
-func schemaMinBytes(n *schemaNode) int {
-	return newMinBytesWalk().minBytesOf(n)
-}
-
-// newMinBytesWalk returns a walk carrying a full allowance and an empty memo.
-// One walk threads through all the container sites of a single operation,
-// so maxMinBytesWork bounds the operation's total min-bytes work and a
-// schema pointing N containers at one shared subtree pays once.
-func newMinBytesWalk() *minBytesWalk {
-	return &minBytesWalk{
-		path:      make(map[*schemaNode]bool),
-		done:      make(map[*schemaNode]int),
-		allowance: maxMinBytesWork,
+// setMinBytes stores on each node reachable from roots the least number of
+// bytes a value of the node encodes to. A node that has its minimum already
+// comes from an earlier parse through a SchemaCache: we read it and never write
+// it, since another goroutine may be reading that graph.
+//
+// The minimum is the least solution of these rules: null is 0, a fixed is its
+// size, a float is 4, a double is 8, and every other primitive, an enum, an
+// array, and a map is 1, where a container's 1 is the count that ends an empty
+// one. A record is the sum of its fields, and a union is 1 plus its least
+// branch. Every rule is monotone and never below its inputs, so Knuth's
+// generalization of Dijkstra's algorithm is exact: a node leaves the heap with
+// its minimum, a union enters the heap when its first branch leaves, and a
+// record enters it once all of its fields have left. Sums saturate, as every
+// schema-declared magnitude does.
+//
+// sites has the copies of named nodes that siteNodeWith made, as
+// builder.sites does. A copy has the fields of the node it copies, so it
+// waits on that node alone: a schema that references a wide record many times
+// costs one step per reference rather than the record's width.
+//
+// A node with no finite value, such as a record that must contain itself, never
+// enters the heap. We store 1 for it and set noMinBytes: no wire decodes to
+// such a node, and a positive minimum keeps an array of it on the
+// buffer-relative block bound. A later parse keeps such a node out of the heap
+// too, so a union of it and a finite branch takes the finite branch.
+func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (steps int) {
+	copyOf := make(map[*schemaNode]*schemaNode)
+	for n, copies := range sites {
+		for _, c := range copies {
+			copyOf[c] = n
+		}
 	}
-}
-
-// minBytesOf returns node n's minimum wire bytes, consuming this walk's shared
-// memo and allowance so the cost joins that of every prior container computed
-// on the same walk.
-func (w *minBytesWalk) minBytesOf(n *schemaNode) int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	v, _ := w.minBytes(n)
-	return v
-}
-
-// maxMinBytesWork bounds the work one walk may perform, counted in children
-// examined, across every container of an operation. The memo makes an
-// acyclic graph linear however many paths reach a node, but a cyclic one
-// cannot be memoized and mutually recursive levels fan out per reference;
-// this is the backstop. It is charged per child, not per node entered,
-// since a record's field count is a second author-picked magnitude.
-// Exhausting it is sound: reaching the cap requires cyclic references, and
-// the node asked about then costs at least one wire byte, so the stand-in
-// is never above the true minimum. The value sits far above what an honest
-// schema costs.
-const maxMinBytesWork = 1 << 22
-
-// minBytesUnknown is what the walk reports when it cannot compute a node's
-// minimum: an unwired forward reference, or an exhausted allowance. It is a
-// distinct rule rather than a number because checkArrayBlockBounds switches
-// between two incomparable rules on whether the minimum is 0, so no numeric
-// stand-in is safe in both directions. A reported minimum must be a sound
-// lower bound on the true per-value wire size: under-reporting only loosens
-// a bound, over-reporting changes which bound applies.
-const minBytesUnknown = -1
-
-// minBytesWalk carries the shared state of one operation's min-bytes work.
-// A named type referenced twice binds both references to one *schemaNode,
-// so the walk descends a DAG, and re-descending per reference is 2^depth
-// work on a schema whose text grows linearly; the memo bounds it. The memo
-// is separate from cycle detection, since a cycle mark must come off on the
-// way back out while a memo entry must survive. A back-edge returns a
-// conservative stand-in, so any result computed through one is a property
-// of the path rather than the node and must not be remembered; the exact
-// condition is that n's subtree is entirely cycle-free, which minBytes
-// reports alongside the value. A weaker condition is wrong in a way no cost
-// test can see, since a wrong memo is faster, so a parity check against an
-// unmemoized walk settles it.
-type minBytesWalk struct {
-	// mu guards the fields below. The skip path's share of an operation
-	// runs at decode time, inside a record's sync.Once, so two records of one
-	// resolved schema can compile concurrently on one walk. It is uncontended
-	// in steady state. Drain order is nondeterministic and need not be
-	// otherwise: an exhausted allowance yields minBytesUnknown, so which record
-	// drains the walk can only loosen a later bound.
-	mu        sync.Mutex
-	path      map[*schemaNode]bool   // the nodes currently being computed
-	done      map[*schemaNode]int    // results for nodes whose subtree has no cycle
-	allowance int                    // children left to examine; see maxMinBytesWork
-	skips     map[*schemaNode]skipfn // the skipper of each record; see skipRecord
-}
-
-// take charges n children about to be examined, reporting false once the
-// allowance cannot cover them. Mirrors walkBudget.takeNodes: an over-large
-// request drives the allowance to zero rather than partially spending it, so
-// exhaustion is permanent and every later entry takes the stand-in.
-func (w *minBytesWalk) take(n int) bool {
-	if n > w.allowance {
-		w.allowance = 0
-		return false
+	idx := make(map[*schemaNode]int)
+	var nodes []*schemaNode
+	add := func(n *schemaNode) {
+		if _, ok := idx[n]; n != nil && !ok {
+			idx[n] = len(nodes)
+			nodes = append(nodes, n)
+		}
 	}
-	w.allowance -= n
-	return true
-}
-
-// minBytesChildren is how many children entering n will examine: the cost of
-// one entry, and so what it is charged. We read it off the same fields
-// minBytesFromChildren iterates, so the charge cannot drift from the work. An
-// arm that grows a new child list has to be added to both or neither. The
-// container arms are absent from both, since an array or a map
-// answers with its own terminator byte and never descends into its element.
-func minBytesChildren(n *schemaNode) int {
-	switch n.kind {
-	case "union":
-		return len(n.branches)
-	case "record":
-		return len(n.fields)
+	for _, n := range roots {
+		add(n)
 	}
-	return 0
-}
-
-// minBytes returns node n's minimum wire bytes and whether n's subtree is
-// entirely free of cycles, the condition for remembering the result.
-func (w *minBytesWalk) minBytes(n *schemaNode) (int, bool) {
-	if n == nil {
-		// An unwired forward reference during build. Its subtree is not
-		// reachable yet, so its minimum is not merely expensive but unknown.
-		// Unknown is the only sound answer: 0 and 1 select different
-		// block-bound rules (see checkArrayBlockBounds), and this node's
-		// true minimum may be either.
-		return minBytesUnknown, false
-	}
-	if w.path[n] {
-		// A cycle through n. The stand-in is 1 because every finite value
-		// of n must somewhere decline to re-enter it, through a union's
-		// branch index or a container's terminating block count, each at
-		// least one byte of n's own encoding. The false travels back so
-		// every enclosing node knows its result came through a back-edge
-		// and must not be remembered.
-		return 1, false
-	}
-	if v, ok := w.done[n]; ok {
-		return v, true
-	}
-	// Charged before descending, and charged for the whole child list. The
-	// loops below iterate a count the schema author chose, so charging one
-	// unit for the entry would bound the number of entries and leave the work
-	// each one does unbounded.
-	if !w.take(1 + minBytesChildren(n)) {
-		// Exhausted. Unknown, not a magnitude: exhaustion is permanent and
-		// global to the walk, so every later node takes this arm, including
-		// nodes with nothing cyclic about them, whose true minimum is 0. A
-		// numeric stand-in here would be a claim about a node the walk never
-		// looked at.
-		return minBytesUnknown, false
-	}
-	w.path[n] = true
-	v, acyclic := w.minBytesFromChildren(n)
-	delete(w.path, n)
-	if acyclic {
-		w.done[n] = v
-	}
-	return v, acyclic
-}
-
-func (w *minBytesWalk) minBytesFromChildren(n *schemaNode) (int, bool) {
-	switch n.kind {
-	case "null":
-		return 0, true
-	case "boolean", "int", "long", "enum":
-		return 1, true
-	case "float":
-		return 4, true
-	case "double":
-		return 8, true
-	case "bytes", "string":
-		return 1, true
-	case "fixed":
-		// The declared size is the one magnitude here that the schema text
-		// names outright and the parser leaves unbounded. Every wrap below is
-		// built from it, so we saturate it at the point it enters.
-		return saturateSchemaMagnitude(n.size), true
-	case "array", "map":
-		return 1, true // empty-collection terminator is 1 byte
-	case "union":
-		// found, not a sentinel value: a branch minimum that happened to equal
-		// the sentinel would otherwise read as "no branches at all" and report
-		// the union as costing one byte.
-		m, found := 0, false
-		acyclic := true
-		unknown := false
+	edges := 0 // the waits below: one per field, branch, and copy
+	for i := 0; i < len(nodes); i++ {
+		n := nodes[i]
+		if n.hasMinBytes {
+			continue // so does everything it reaches
+		}
+		if c := copyOf[n]; c != nil {
+			add(c)
+			edges++
+			continue
+		}
+		edges += len(n.fields) + len(n.branches)
+		for j := range n.fields {
+			add(n.fields[j].node)
+		}
 		for _, b := range n.branches {
-			v, ba := w.minBytes(b)
-			acyclic = acyclic && ba
-			if v == minBytesUnknown {
-				unknown = true
-				continue
-			}
-			if !found || v < m {
-				m, found = v, true
-			}
+			add(b)
 		}
-		if unknown {
-			// A union never needs the unknown rule: whatever the unreadable
-			// branch costs, it is at least 0, so the union is at least its own
-			// branch-index varint. 1 is a sound lower bound and, unlike a
-			// record's, it is positive, so it keeps the buffer-relative rule
-			// that a union's guaranteed byte justifies.
-			return 1, false
-		}
-		if !found {
-			return 1, acyclic
-		}
-		return saturateSchemaMagnitude(1 + m), acyclic
-	case "record":
-		// Saturating the running sum, not just the result: every term is
-		// already in range, so `s + term` cannot wrap, and the clamp keeps it
-		// that way for the next field. A guard on the result alone would test
-		// a value the wrap already destroyed.
-		var s int
-		acyclic := true
-		unknown := false
-		for i := range n.fields {
-			v, fa := w.minBytes(n.fields[i].node)
-			acyclic = acyclic && fa
-			if v == minBytesUnknown {
-				// Keep summing the readable fields: their total is still a
-				// sound lower bound on the record, since the unknown ones
-				// contribute at least 0.
-				unknown = true
-				continue
-			}
-			s = saturateSchemaMagnitude(s + v)
-			if s == maxSchemaMagnitude {
-				// Already at the ceiling from the readable fields alone, so
-				// the ceiling is a sound lower bound whatever the rest cost.
-				return maxSchemaMagnitude, acyclic && !unknown
-			}
-		}
-		if unknown && s == 0 {
-			// Nothing readable to stand on. The record's true minimum may be
-			// 0 or positive, and those select different rules, so neither can
-			// be guessed.
-			return minBytesUnknown, false
-		}
-		if unknown {
-			// The readable fields alone guarantee s bytes; the unknown ones
-			// only add. A positive lower bound is all the buffer-relative
-			// rule needs.
-			return s, false
-		}
-		return s, acyclic
+		add(n.items)
+		add(n.values)
 	}
-	return 1, true
+
+	// A node's users are the records and unions that contain it, once per
+	// field or branch, and its copies: users has the first of them in waits,
+	// and each wait has the next, so the lists of every node share one slice.
+	// left counts what a node still waits on, and acc is the sum it has so
+	// far; the node enters the heap when left reaches 0. A union starts at its
+	// index byte and waits on one branch, since the first to leave the heap is
+	// its least, and its later branches take left below 0. A copy starts at 0
+	// and waits on the node it copies.
+	users := make([]int, len(nodes))
+	for i := range users {
+		users[i] = -1
+	}
+	waits := make([]struct{ user, next int }, 0, edges)
+	left := make([]int, len(nodes))
+	acc := make([]int, len(nodes))
+	wait := func(u int, c *schemaNode) {
+		if c != nil {
+			k := idx[c]
+			users[k], waits = len(waits), append(waits, struct{ user, next int }{u, users[k]})
+		}
+	}
+	h := make(minBytesHeap, 0, len(nodes))
+	for i, n := range nodes {
+		if n.hasMinBytes {
+			if !n.noMinBytes {
+				h.push(n.minBytes, i)
+			}
+			continue
+		}
+		if c := copyOf[n]; c != nil {
+			wait(i, c)
+			left[i] = 1
+			continue
+		}
+		switch n.kind {
+		case "record":
+			for j := range n.fields {
+				wait(i, n.fields[j].node)
+			}
+			if left[i] = len(n.fields); left[i] == 0 {
+				h.push(0, i)
+			}
+		case "union":
+			for _, b := range n.branches {
+				wait(i, b)
+			}
+			if acc[i], left[i] = 1, 1; len(n.branches) == 0 {
+				h.push(1, i) // no branch to add to its index byte
+			}
+		case "null":
+			h.push(0, i)
+		case "float":
+			h.push(4, i)
+		case "double":
+			h.push(8, i)
+		case "fixed":
+			h.push(saturateSchemaMagnitude(n.size), i)
+		default:
+			h.push(1, i)
+		}
+	}
+	for len(h) > 0 {
+		v, top := h.pop()
+		steps++
+		if nd := nodes[top]; !nd.hasMinBytes {
+			nd.minBytes, nd.hasMinBytes = v, true
+		}
+		for w := users[top]; w >= 0; w = waits[w].next {
+			steps++
+			u := waits[w].user
+			acc[u] = saturateSchemaMagnitude(acc[u] + v)
+			if left[u]--; left[u] == 0 {
+				h.push(acc[u], u)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if !n.hasMinBytes {
+			n.minBytes, n.hasMinBytes, n.noMinBytes = 1, true, true
+		}
+	}
+	return steps
+}
+
+// minBytesHeap is setMinBytes' min-heap of node indexes by minimum.
+type minBytesHeap []struct{ minBytes, node int }
+
+func (h *minBytesHeap) push(minBytes, node int) {
+	*h = append(*h, struct{ minBytes, node int }{minBytes, node})
+	s := *h
+	for k := len(s) - 1; k > 0; {
+		p := (k - 1) / 2
+		if s[p].minBytes <= s[k].minBytes {
+			break
+		}
+		s[p], s[k] = s[k], s[p]
+		k = p
+	}
+}
+
+func (h *minBytesHeap) pop() (minBytes, node int) {
+	s := *h
+	top := s[0]
+	s[0] = s[len(s)-1]
+	s = s[:len(s)-1]
+	for k := 0; ; {
+		c := 2*k + 1
+		if c >= len(s) {
+			break
+		}
+		if c+1 < len(s) && s[c+1].minBytes < s[c].minBytes {
+			c++
+		}
+		if s[k].minBytes <= s[c].minBytes {
+			break
+		}
+		s[k], s[c] = s[c], s[k]
+		k = c
+	}
+	*h = s
+	return top.minBytes, top.node
 }
 
 // fastPathSafeForElem reports whether a primitive fast loop with expected
@@ -2326,7 +2241,7 @@ type deserMap struct {
 	// through the record's compiled fields, which we look up once per block.
 	rec *deserRecord
 	// minEntryBytes is 1 (key length varint, >=1 byte for empty key)
-	// + schemaMinBytes(values). Used to bound block-count against
+	// + the values' minimum. Used to bound block-count against
 	// remaining buffer length, preventing the same memory-amplification
 	// DoS shape that the array path's minItemBytes guards against.
 	minEntryBytes int

@@ -1655,16 +1655,14 @@ func TestRegression_MapValueFastPathMatchesGeneral(t *testing.T) {
 
 // A per-element minimum selects which block-count rule applies, and the rules
 // are not ordered: zero takes the zero-byte cap, positive takes the
-// buffer-relative bound, and neither is uniformly looser. So the walk may never
-// round a minimum *up* when it cannot compute one. Reporting 1 for a type whose
-// true minimum is 0 does not loosen the bound, it moves a legitimately
-// zero-byte container onto a rule it cannot satisfy. The walk has two places it
-// cannot compute: an unwired forward reference (nil child) and an exhausted
-// allowance. Both used to report 1.
+// buffer-relative bound, and neither is uniformly looser. So a minimum may
+// never be rounded up: reporting 1 for a type whose true minimum is 0 does not
+// loosen the bound, it moves a legitimately zero-byte container onto a rule it
+// cannot satisfy.
 
-// standInSCC is a cyclic SCC deep enough that one walk over it exhausts the
-// min-bytes allowance. Defined first and fully wired, so a later container over
-// "L0" resolves to a built node on the build path.
+// standInSCC is a cyclic SCC of `levels` records, each defined inline in the
+// one before it, so a container over "L0" after it is a backward reference to
+// a built node.
 func standInSCC(levels int) string {
 	inner := `["null","L0"]`
 	for i := levels - 1; i >= 0; i-- {
@@ -1679,36 +1677,28 @@ func standInSCC(levels int) string {
 
 const standInSCCLevels = 26
 
-// TestMatrix_ZeroMinimumContainerBehindForwardRef pins the nil-child stand-in.
-// The forward reference must sit *below* the container's direct child, and that
-// is the whole shape: do not "simplify" this to an array-of-forward-reference.
-//
-// A container whose direct child is the forward reference is registered in
-// containerFixups. finalize re-derives its minimum once the reference is
-// wired, so the build-time answer is overwritten and the nil stand-in never
-// reaches the wire path. That is the "direct" control below, correct on both
-// declaration orders even without this fix. One level down, nothing
-// re-patches. The array's items is an inline record, immediately resolvable,
-// so the array is NOT a fixup. That record's own field is the forward
-// reference, so the walk sees a nil child at build, and the value it computes
-// there is the value the decoder uses forever.
+// TestMatrix_ZeroMinimumContainerBehindForwardRef encodes and decodes as many
+// zero-byte items as the cap allows, where a forward reference sits below the
+// array's items ("nested") or is the items ("direct"), in both declaration
+// orders. A minimum computed before the reference is wired would put the
+// nested array on the buffer-relative bound, which refuses its own encoder's
+// wire.
 func TestMatrix_ZeroMinimumContainerBehindForwardRef(t *testing.T) {
 	const later = `{"type":"record","name":"Later","fields":[]}` // true minimum: 0 wire bytes
 	// nested: items is an inline record whose field is the forward reference.
 	const nested = `{"type":"array","items":{"type":"record","name":"Inner","fields":[{"name":"g","type":"Later"}]}}`
-	// direct: items is the forward reference itself; the fixup re-derives it.
+	// direct: items is the forward reference itself.
 	const direct = `{"type":"array","items":"Later"}`
 
 	for _, c := range []struct {
-		name    string
-		arr     string
-		elem    func() any
-		fixedUp bool // finalize re-derives the minimum for this shape
+		name string
+		arr  string
+		elem func() any
 	}{
 		{"nested (forward ref below the container's child)", nested,
-			func() any { return map[string]any{"g": map[string]any{}} }, false},
-		{"direct (forward ref IS the container's child — control)", direct,
-			func() any { return map[string]any{} }, true},
+			func() any { return map[string]any{"g": map[string]any{}} }},
+		{"direct (forward ref IS the container's child)", direct,
+			func() any { return map[string]any{} }},
 	} {
 		for _, order := range []struct {
 			name    string
@@ -1741,9 +1731,9 @@ func TestMatrix_ZeroMinimumContainerBehindForwardRef(t *testing.T) {
 
 // ---- the class matrix ----------------------------------------------------
 
-// standInCase is one cell: a schema whose container's per-element minimum is
-// reached through a named stand-in source, with a known true minimum.
-type standInCase struct {
+// containerMinCase is one cell: a schema whose container's element has a
+// known true minimum, reached through a named source.
+type containerMinCase struct {
 	name     string
 	src      string
 	value    func(n int) map[string]any // the record value carrying n elements
@@ -1751,14 +1741,17 @@ type standInCase struct {
 	countKey string                     // field holding the container under test
 }
 
-// standInCases crosses stand-in source x container x element-true-minimum.
-// The stand-in source is the axis the bug turned on; the element's true minimum
-// is the axis that decides which rule is correct, and holding it at "positive"
-// is why an over-reporting stand-in looked harmless.
-func standInCases() []standInCase {
+// containerMinCases crosses source x container x element-true-minimum. The
+// source is what the element sits beside or below: nothing, a cyclic SCC that
+// arrays reference forward and backward, or a forward reference below the
+// element. The element's true minimum is the axis that decides which rule is
+// correct.
+func containerMinCases() []containerMinCase {
 	scc := standInSCC(standInSCCLevels)
-	drainPrefix := `{"name":"def","type":` + scc + `},{"name":"a","type":{"type":"array","items":"L0"}},`
-	drainVal := func(m map[string]any) map[string]any {
+	// The array f references L0 forward and the array a backward.
+	sccPrefix := `{"name":"f","type":{"type":"array","items":"L0"}},{"name":"def","type":` + scc + `},{"name":"a","type":{"type":"array","items":"L0"}},`
+	sccVal := func(m map[string]any) map[string]any {
+		m["f"] = []any{}
 		m["def"] = map[string]any{"f0": nil, "f1": nil}
 		m["a"] = []any{}
 		return m
@@ -1791,7 +1784,7 @@ func standInCases() []standInCase {
 		return `{"type":"record","name":"Root","fields":[` + fields + `]}`
 	}
 
-	var cs []standInCase
+	var cs []containerMinCase
 	for _, container := range []struct {
 		kind string
 		wrap func(elem string) string
@@ -1811,21 +1804,18 @@ func standInCases() []standInCase {
 			{"positive-min/int", `"int"`, intElem, false},
 		} {
 			z := `{"name":"z","type":` + container.wrap(elem.src) + `}`
-			// none: the control, nothing prevents the walk from computing.
-			cs = append(cs, standInCase{
+			cs = append(cs, containerMinCase{
 				name: "none/" + container.kind + "/" + elem.kind, src: rec(z),
 				value: container.val(elem.mk), zeroMin: elem.zero, countKey: "z",
 			})
-			// drained: the container is built after a walk-exhausting sibling.
-			cs = append(cs, standInCase{
-				name: "drained/" + container.kind + "/" + elem.kind, src: rec(drainPrefix + z),
-				value:   func(n int) map[string]any { return drainVal(container.val(elem.mk)(n)) },
+			cs = append(cs, containerMinCase{
+				name: "beside-scc/" + container.kind + "/" + elem.kind, src: rec(sccPrefix + z),
+				value:   func(n int) map[string]any { return sccVal(container.val(elem.mk)(n)) },
 				zeroMin: elem.zero, countKey: "z",
 			})
 		}
-		// nil-child: the element's own subtree holds an unwired forward
-		// reference at build. Crossed against both true minima, because the
-		// stand-in is only wrong for one of them.
+		// fwd-ref-below: a field of the element is a forward reference.
+		// Crossed against both true minima.
 		for _, elem := range []struct {
 			kind   string
 			fields string
@@ -1840,8 +1830,8 @@ func standInCases() []standInCase {
 			inner := `{"type":"record","name":"Inner","fields":[` + elem.fields + `]}`
 			z := `{"name":"z","type":` + container.wrap(inner) + `}`
 			later := `{"name":"d","type":{"type":"record","name":"Later","fields":[]}}`
-			cs = append(cs, standInCase{
-				name: "nil-child/" + container.kind + "/" + elem.kind, src: rec(z + "," + later),
+			cs = append(cs, containerMinCase{
+				name: "fwd-ref-below/" + container.kind + "/" + elem.kind, src: rec(z + "," + later),
 				value: func(n int) map[string]any {
 					m := container.val(elem.mk)(n)
 					m["d"] = map[string]any{}
@@ -1854,20 +1844,31 @@ func standInCases() []standInCase {
 	return cs
 }
 
-// TestMatrix_MinBytesStandInNeverOverReports is the class net. Its oracle is
+// TestMatrix_ContainerMinimumIsExact is the class net. Each cell's element
+// has a minimum of 0 exactly when its true minimum is 0. Its other oracle is
 // encode-implies-decode: our own encoder produces the wire, so our own decoder
-// must accept it. That is calibration-free and reads nothing off the walk's
-// current behavior.
+// must accept it. That is calibration-free.
 //
 // The DoS half runs on every cell too: a bound that stopped false-rejecting by
 // disappearing would pass the accept half alone.
-func TestMatrix_MinBytesStandInNeverOverReports(t *testing.T) {
+func TestMatrix_ContainerMinimumIsExact(t *testing.T) {
 	t.Parallel()
-	for _, c := range standInCases() {
+	for _, c := range containerMinCases() {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := Parse(c.src)
 			if err != nil {
 				t.Fatalf("parse: %v", err)
+			}
+			container := s.node.fields[s.node.fieldIdx[c.countKey]].node
+			elem := container.values
+			if container.kind == "array" {
+				elem = container.items
+				if container.zeroByteItems != c.zeroMin {
+					t.Errorf("the array's zeroByteItems is %v, want %v", container.zeroByteItems, c.zeroMin)
+				}
+			}
+			if (elem.minBytes == 0) != c.zeroMin {
+				t.Fatalf("the element's minimum is %d, and its true minimum is 0: %v", elem.minBytes, c.zeroMin)
 			}
 			// A count that exercises the rule: for a zero-minimum element the
 			// documented zero-byte cap is the only thing bounding it, so sit
@@ -2002,7 +2003,7 @@ func TestInvariant_SchemaMinBytesSaturates(t *testing.T) {
 	for _, p := range probes {
 		t.Run(p.name, func(t *testing.T) {
 			s := mustParse(t, maxIntSchema(p.schema))
-			got := schemaMinBytes(s.node)
+			got := s.node.minBytes
 			if got < 0 {
 				t.Errorf("minimum wire bytes is %d; a byte count cannot be negative, and a negative one inverts every bound derived from it", got)
 			}
@@ -2046,10 +2047,10 @@ func TestInvariant_UnionMinimumCoversItsBranches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse %s: %v", schema, err)
 		}
-		got := schemaMinBytes(s.node)
+		got := s.node.minBytes
 		cheapest := -1
 		for _, b := range s.node.branches {
-			m := schemaMinBytes(b)
+			m := b.minBytes
 			if cheapest < 0 || m < cheapest {
 				cheapest = m
 			}
@@ -2158,23 +2159,27 @@ type magnitudeSite struct {
 // while reading as coverage.
 var magnitudeSites = []magnitudeSite{
 	{
-		where: "deser.go::minBytesWalk.minBytesFromChildren", count: 2, verdict: magSaturated,
-		reason: "the producer. `1 + m` over the smallest branch and the running sum over a record's fields; " +
-			"both are clamped by saturateSchemaMagnitude, and the sum is clamped per FIELD so the next addition " +
-			"starts in range. This is the wrap that reached a divisor. The recursion's own `depth+1` is not " +
-			"reported here and must not be: depth counts path length, which the fixpoint does not taint",
+		where: "deser.go::setMinBytes", count: 1, verdict: magSaturated,
+		reason: "the producer. `acc[u] + v` is a union's index byte plus its least branch, or a record's running " +
+			"sum plus one field; both operands are saturated minimums and the result is clamped by " +
+			"saturateSchemaMagnitude, so the next addition starts in range. This is the wrap that reached a divisor",
 	},
 	{
-		where: "deser.go::mapEntryMinBytes", count: 1, verdict: magSaturated,
-		reason: "`1 + valueMin` — the SINGLE constructor of the per-entry minimum for all four map sites. " +
-			"valueMin is either a saturated minimum or minBytesUnknown, and the unknown is peeled off before " +
-			"the addition, so the operand is in [0, maxSchemaMagnitude] and the sum cannot wrap. Its whole " +
-			"job is that checkMapBlockBounds' divisor is >= 1: routing every site through here is what keeps " +
-			"an unknown from arriving as 1 + (-1) = 0",
+		where: "schema.go::builder.buildMap", count: 1, verdict: magSaturated,
+		reason: "`1 + values.minBytes`, a map entry's key length plus its value's saturated minimum, so the sum " +
+			"cannot wrap and checkMapBlockBounds' divisor is >= 1",
+	},
+	{
+		where: "resolve.go::resolveMap", count: 1, verdict: magSaturated,
+		reason: "`1 + w.values.minBytes`; see builder.buildMap",
+	},
+	{
+		where: "skip.go::skipMap", count: 1, verdict: magSaturated,
+		reason: "`1 + w.values.minBytes`; see builder.buildMap",
 	},
 	{
 		where: "deser.go::checkMapBlockBounds", count: 1, verdict: magSaturated,
-		reason: "divides by minEntryBytes, which is `1 + a saturated minimum` at all four call sites, so it is >= 1. " +
+		reason: "divides by minEntryBytes, which is `1 + a saturated minimum` at all three call sites, so it is >= 1. " +
 			"This is the division the wrap turned into a panic",
 	},
 	{
@@ -2240,6 +2245,9 @@ var magSeedFields = map[string]bool{
 	"size": true, "Size": true,
 	"precision": true, "Precision": true,
 	"scale": true, "Scale": true,
+	// A minimum is stored in a field, whose readers the return and parameter
+	// flow below cannot reach from size.
+	"minBytes": true,
 }
 
 var magArithOps = map[token.Token]bool{
@@ -2560,13 +2568,11 @@ func TestInvariant_EveryMagnitudeArithmeticSiteIsClassified(t *testing.T) {
 
 	// Anti-rot: the derivation is name-based, so a rename of the seed fields
 	// or of the producer would leave it scanning for nothing and reporting a
-	// clean table. These two functions *are* the class; if the fixpoint stops
-	// finding them, the guard is watching an empty set.
-	for _, want := range []string{"minBytesFromChildren", "maxDecimalDigits"} {
-		if !magFns[want] {
-			t.Fatalf("the taint fixpoint no longer reaches %s — the seed fields or the producer were renamed, "+
-				"and this guard is now watching nothing", want)
-		}
+	// clean table. The minimum's sum and the decimal capacity *are* the class;
+	// if the fixpoint stops finding them, the guard is watching an empty set.
+	if counts["deser.go::setMinBytes"] == 0 || !magFns["maxDecimalDigits"] {
+		t.Fatalf("the taint fixpoint no longer reaches the sum in setMinBytes or maxDecimalDigits: the seed " +
+			"fields or the producer were renamed, and this guard is now watching nothing")
 	}
 	if len(counts) == 0 {
 		t.Fatal("the derivation found no arithmetic on any magnitude at all — it has rotted")

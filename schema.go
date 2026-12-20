@@ -159,6 +159,18 @@ type schemaNode struct {
 	// EncodeJSON, as Encode does, refuses a huge slice of zero-size Go values.
 	zeroByteItems bool
 
+	// minBytes is the least number of bytes a value of this node encodes to. A
+	// decoder bounds the count of an array's or a map's block by the minBytes
+	// of its items or values. An array whose items have a minBytes of 0 counts
+	// them against maxZeroByteItems instead. hasMinBytes is set once minBytes
+	// is: setMinBytes sets both on the nodes of the parse that runs it, and
+	// only reads them on a node that an earlier parse built, which a
+	// SchemaCache shares. noMinBytes marks a node with no finite value, whose
+	// minBytes is the stand-in 1.
+	minBytes    int
+	hasMinBytes bool
+	noMinBytes  bool
+
 	// tags is a union's name-to-branch lookup and symbolIdx is an enum's
 	// symbol-to-ordinal lookup. Both live here, beside fieldIdx, rather than on
 	// the serializer, because a per-value question has to be answerable from
@@ -269,7 +281,6 @@ func Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		named:      make(map[string]*namedType),
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
-		minBytes:   newMinBytesWalk(),
 	}
 	applySchemaOpts(b, opts)
 	s, err := parse(schema, b)
@@ -907,11 +918,11 @@ type fieldMeta struct {
 	// every other kind and for a null union whose value branch is not a plain
 	// primitive. See deserNullUnionIface.
 	iface deserIfaceFn
-	// minBytes is the minimum wire bytes required to encode one value
-	// of this type. Set on the items' fieldMeta when an array is built;
-	// used by the unsafe array deser to bound block counts, and by the
-	// unsafe array ser to refuse too many zero-byte items. 0 means items
-	// can be zero-byte (array<null>, array<EmptyRecord>).
+	// minBytes is the minimum wire bytes required to encode one value of this
+	// type. Set on an array's items' fieldMeta in finalize; used by the unsafe
+	// array deser to bound block counts, and by the unsafe array ser to refuse
+	// too many zero-byte items. 0 means items are zero-byte (array<null>,
+	// array<EmptyRecord>).
 	minBytes int
 }
 
@@ -942,27 +953,25 @@ type recordFieldFixup struct {
 	props map[string]any
 }
 
-// minFixup sets an array's item minimum once every type is built, where the
-// item has a forward reference inside it, so its minimum was unknown.
+// minFixup sets the parts of an array or a map that read its element's
+// minimum, once finalize has every node's.
 type minFixup struct {
-	node *schemaNode // the item
-	set  func(int)
+	elem **schemaNode // address of arrayNode.items / mapNode.values
+	set  func(elem *schemaNode)
 }
 
 // containerFixup patches an array or map container whose element type
 // (items / values) was a forward reference. Used by both case "array"
 // and case "map" in buildComplex so the two contexts share one fixup
-// path; the only per-container variation is the min-bytes computation,
-// which a closure carries.
+// path.
 type containerFixup struct {
-	serItem     *serfn       // address of serArray.serItem / serMap.serItem
-	deserItem   *deserfn     // address of deserArray.deserItem / deserMap.deserItem
-	setMinBytes func(int)    // setter for minItemBytes (array) or 1+min (map)
-	nodeChild   **schemaNode // address of arrayNode.items / mapNode.values
-	canon       *aschema     // the canonical items or values, the name as written until finalize binds it
-	name        string       // referenced named-type name
-	parentName  string       // enclosing scope, for the namespace-qualified retry
-	ctxLabel    string       // "array" or "map" for error messages
+	serItem    *serfn       // address of serArray.serItem / serMap.serItem
+	deserItem  *deserfn     // address of deserArray.deserItem / deserMap.deserItem
+	nodeChild  **schemaNode // address of arrayNode.items / mapNode.values
+	canon      *aschema     // the canonical items or values, the name as written until finalize binds it
+	name       string       // referenced named-type name
+	parentName string       // enclosing scope, for the namespace-qualified retry
+	ctxLabel   string       // "array" or "map" for error messages
 	// props are the extra keys of a wrapped reference, which only this
 	// element's custom types get.
 	props map[string]any
@@ -1018,10 +1027,11 @@ type builder struct {
 	deser deserfn
 
 	named map[string]*namedType
-	// sites has, for a record whose fields are being built, the copies that
-	// siteNodeWith made of it for references inside its own fields.
-	// buildRecord copies the record into them again once its fields are done.
-	// Shared across nest, like named.
+	// sites has, for each named node, the copies that siteNodeWith made of it
+	// for custom-typed references to it. Once a record's fields are built,
+	// buildRecord copies the record into the copies made so far, and
+	// setMinBytes gives each copy the minimum of the node it copies. Shared
+	// across nest(), like named.
 	sites        map[*schemaNode][]*schemaNode
 	definedNamed []*namedType // named types defined by this parse (vs inherited); stamped custom-affected at finalize
 	// definedSet is the membership form of this-parse definitions. Unlike
@@ -1035,7 +1045,7 @@ type builder struct {
 	mfixups         []metaFixup
 	fieldFixups     []recordFieldFixup
 	containerFixups []containerFixup
-	minFixups       []minFixup // arrays whose item minimum waits for a forward reference
+	minFixups       []minFixup // every array and map, which read their element's minimum
 	defaultFixups   []defaultFixup
 
 	meta        fieldMeta
@@ -1070,19 +1080,9 @@ type builder struct {
 	// (custom parses, and re-parses of a previously-custom-parsed schema).
 	allowReRegister bool
 	depth           int // current build recursion depth, bounded by maxDepth
-	// minBytes is the one min-bytes walk shared across every container built
-	// in this parse. A backward reference to a cyclic type pays a full walk
-	// at build, and a schema can point any number of containers at it, so a
-	// fresh walk per container would multiply the bound by the container
-	// count. It stays separate from finalize's walk, whose memo must not see
-	// provisional results computed before forward references are wired.
-	minBytes *minBytesWalk
-	// skipWalk is the parse's walk for [SkipUnknown]'s per-field skippers,
-	// which compile at decode time. Separate from minBytes for the same reason
-	// minBytes is separate from finalize's: a walk drained by one phase must
-	// not charge another. Shared across the parse's records, since the schema
-	// picks how many there are.
-	skipWalk *minBytesWalk
+	// skippers has the record skippers that [SkipUnknown]'s per-field
+	// skippers compile at decode time, shared across the parse's records.
+	skippers *recordSkippers
 }
 
 func (b *builder) validNameErr(s string) error {
@@ -1123,8 +1123,7 @@ func (b *builder) nest() *builder {
 		definedSet:      b.definedSet,
 		allowReRegister: b.allowReRegister,
 		depth:           b.depth,
-		minBytes:        b.minBytes,
-		skipWalk:        b.skipWalk,
+		skippers:        b.skippers,
 	}
 }
 
@@ -1481,11 +1480,6 @@ func (b *builder) finalize() error {
 		m.nd.fields[m.idx].node = b.siteNodeWith(nt.node, w)
 	}
 	// Phase 1b: wire every forward-referenced array/map container child.
-	// One walk is shared across the loop: a schema can point any number of
-	// containers at one forward-referenced subtree, and a fresh walk per
-	// fixup would recompute it that many times. The graph is fully wired
-	// by this phase, so the shared memo is exact.
-	mbw := newMinBytesWalk()
 	for _, m := range b.containerFixups {
 		resolved, nt := b.resolveNamedRef(m.name, m.parentName)
 		if nt == nil {
@@ -1495,11 +1489,18 @@ func (b *builder) finalize() error {
 		w := b.refWiring(nt.node, m.props)
 		*m.serItem = customWrappedSer(w, nt.node.ser)
 		*m.deserItem = customWrappedDeser(w, nt.node.deser)
-		m.setMinBytes(mbw.minBytesOf(nt.node))
 		*m.nodeChild = b.siteNodeWith(nt.node, w)
 	}
+	// With every reference wired, each node gets its minimum, and then each
+	// array and map reads its element's.
+	roots := make([]*schemaNode, 1, 1+len(b.minFixups))
+	roots[0] = b.node
 	for _, m := range b.minFixups {
-		m.set(mbw.minBytesOf(m.node))
+		roots = append(roots, *m.elem)
+	}
+	setMinBytes(roots, b.sites)
+	for _, m := range b.minFixups {
+		m.set(*m.elem)
 	}
 	// Phase 2: field defaults, in two passes. encodeDefaultDepth fills an
 	// absent nested record field from its resolved f.defaultVal, so we resolve
@@ -1585,16 +1586,14 @@ func (b *builder) build(parentName string, s *aschema) error {
 	if b.depth >= maxDepth {
 		return fmt.Errorf("schema nests deeper than the supported limit (%d)", maxDepth)
 	}
-	// Seed the shared per-parse min-bytes walk at the root's first build, before
-	// any nest() copies the pointer, so every container built below shares it.
-	// Parse and SchemaCache.Parse seed it in their constructors; this covers a
-	// builder constructed directly (white-box tests) so the build-path container
-	// sites never dereference a nil walk. See b.minBytes.
-	if b.minBytes == nil {
-		b.minBytes = newMinBytesWalk()
+	// We seed what nest() shares at the root's first build, before any nest()
+	// copies it. Parse and SchemaCache.Parse make sites in their constructors;
+	// this covers a builder constructed directly (white-box tests).
+	if b.sites == nil {
+		b.sites = make(map[*schemaNode][]*schemaNode)
 	}
-	if b.skipWalk == nil {
-		b.skipWalk = newMinBytesWalk()
+	if b.skippers == nil {
+		b.skippers = new(recordSkippers)
 	}
 	b.depth++
 	defer func() { b.depth-- }()
@@ -1851,11 +1850,8 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	b.custom[&site] = w
 	// A record that is still being built has only the fields declared so
 	// far. buildRecord copies the record into the copy again when the fields
-	// are done, and until then minBytes answers for both alike.
-	if b.minBytes.path[node] {
-		b.minBytes.path[&site] = true
-		b.sites[node] = append(b.sites[node], &site)
-	}
+	// are done.
+	b.sites[node] = append(b.sites[node], &site)
 	return &site
 }
 
@@ -2972,19 +2968,12 @@ func (b *builder) buildRecord(o *aobject) error {
 	if len(o.extra) > 0 {
 		nd.props = o.extra
 	}
-	// The node and the parse's skip walk back dr.fieldSkips, which
-	// compiles lazily at decode time, after every field fixup has landed.
+	// dr.fieldSkips compiles from the node and the parse's skippers at decode
+	// time, after finalize has run every field fixup.
 	dr.node = nd
-	dr.mbw = b.skipWalk
+	dr.skippers = b.skippers
 	b.registerNamed(o.Name, &namedType{node: nd})
 	b.node = nd
-
-	// An array inside this record can ask for the record's minimum while the
-	// record has only some of its fields. The record costs at least that
-	// array's one byte, which is what minBytes answers for a node on its path,
-	// and minBytes remembers no answer that comes from there.
-	b.minBytes.path[nd] = true
-	defer delete(b.minBytes.path, nd)
 
 	names := make([]string, 0, len(o.Fields))
 	seenFields := make(map[string]bool, len(o.Fields))
@@ -3099,9 +3088,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		fn := site.decodeJSON
 		*site = *nd
 		site.decodeJSON = fn
-		delete(b.minBytes.path, site)
 	}
-	delete(b.sites, nd)
 	return nil
 }
 
@@ -3176,12 +3163,6 @@ func (b *builder) buildArray(parentName string, o *aobject) error {
 	// In place, since b.canon has the same Items, and a copy, so that the
 	// schema does not keep af.
 	*o.Items = af.canon
-	// One computation feeds every slot that needs the item minimum. The
-	// array readers, safe and unsafe, bound block counts with it, and the
-	// array writers, safe and unsafe, ask whether it is 0. Computing it
-	// separately is how the two readers came to hold different answers.
-	// The forward-ref fixup below patches every slot.
-	itemMin := b.minBytes.minBytesOf(af.node)
 	sa := &serArray{serItem: af.ser}
 	da := &deserArray{deserItem: af.deser, items: af.node}
 	// The same gate as the unsafe []*record field (tryCompileFieldDeser): a
@@ -3228,32 +3209,29 @@ func (b *builder) buildArray(parentName string, o *aobject) error {
 		deser:       b.deser,
 	}
 	b.node = arrayNode
-	// Every slot: da backs the safe array decode, sa the safe array encode,
-	// inner.minBytes the unsafe paths, and arrayNode EncodeJSON.
-	setMin := func(n int) {
+	// The fixup below sets the item minimum wherever an array reads it. The
+	// array readers, safe and unsafe, bound block counts with it, and the array
+	// writers ask whether it is 0: da is the safe decoder, sa the safe encoder,
+	// inner has the unsafe paths' minimum, and EncodeJSON reads arrayNode.
+	b.minFixups = append(b.minFixups, minFixup{&arrayNode.items, func(items *schemaNode) {
+		n := items.minBytes
 		da.minItemBytes, inner.minBytes = n, n
 		sa.zeroByteItems, arrayNode.zeroByteItems = n == 0, n == 0
-	}
-	setMin(itemMin)
-	if itemMin == minBytesUnknown && !isFwdRef {
-		// The item reaches a forward reference, so finalize asks again.
-		b.minFixups = append(b.minFixups, minFixup{af.node, setMin})
-	}
+	}})
 	if isFwdRef {
 		// finalize() wires the fwd-ref's resolved node. We capture
 		// pointers to every wire-side slot that depends on the
 		// resolved type so the fixup can patch them once
 		// b.named[fwdRefName] becomes available.
 		b.containerFixups = append(b.containerFixups, containerFixup{
-			serItem:     &sa.serItem,
-			deserItem:   &da.deserItem,
-			setMinBytes: setMin,
-			nodeChild:   &arrayNode.items,
-			canon:       o.Items,
-			name:        fwdRefName,
-			parentName:  parentName,
-			props:       itemProps,
-			ctxLabel:    "array",
+			serItem:    &sa.serItem,
+			deserItem:  &da.deserItem,
+			nodeChild:  &arrayNode.items,
+			canon:      o.Items,
+			name:       fwdRefName,
+			parentName: parentName,
+			props:      itemProps,
+			ctxLabel:   "array",
 		})
 	}
 	return nil
@@ -3270,11 +3248,7 @@ func (b *builder) buildMap(parentName string, o *aobject) error {
 	}
 	*o.Values = mf.canon // in place and a copy, as in buildArray
 	sm := &serMap{serItem: mf.ser}
-	// minEntryBytes = 1 (empty-key length varint) + values' minimum
-	// wire bytes. Matches deserArray.minItemBytes in spirit; bounds
-	// block-count against remaining-buffer to prevent memory
-	// amplification on hostile input.
-	dm := &deserMap{deserItem: mf.deser, minEntryBytes: mapEntryMinBytes(b.minBytes.minBytesOf(mf.node))}
+	dm := &deserMap{deserItem: mf.deser}
 	// The same gate as the unsafe []*record field (tryCompileFieldDeser): a
 	// forward reference is not wired yet, and a custom type wraps deserItem.
 	if !isFwdRef && !mf.meta.hasCustomType && mf.meta.deserRecord != nil {
@@ -3310,17 +3284,22 @@ func (b *builder) buildMap(parentName string, o *aobject) error {
 		deser:       b.deser,
 	}
 	b.node = mapNode
+	// minEntryBytes = 1 (empty-key length varint) + values' minimum wire bytes.
+	// Matches deserArray.minItemBytes in spirit; bounds block-count against
+	// remaining-buffer to prevent memory amplification on hostile input.
+	b.minFixups = append(b.minFixups, minFixup{&mapNode.values, func(values *schemaNode) {
+		dm.minEntryBytes = 1 + values.minBytes
+	}})
 	if isFwdRef {
 		b.containerFixups = append(b.containerFixups, containerFixup{
-			serItem:     &sm.serItem,
-			deserItem:   &dm.deserItem,
-			setMinBytes: func(n int) { dm.minEntryBytes = mapEntryMinBytes(n) },
-			nodeChild:   &mapNode.values,
-			canon:       o.Values,
-			name:        fwdRefName,
-			parentName:  parentName,
-			ctxLabel:    "map",
-			props:       valueProps,
+			serItem:    &sm.serItem,
+			deserItem:  &dm.deserItem,
+			nodeChild:  &mapNode.values,
+			canon:      o.Values,
+			name:       fwdRefName,
+			parentName: parentName,
+			ctxLabel:   "map",
+			props:      valueProps,
 		})
 	}
 	return nil

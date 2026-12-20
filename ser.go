@@ -1463,14 +1463,10 @@ type serArray struct {
 }
 
 // arrayZeroByteEncodeCompliance holds every array encoder to the decoder's
-// maxZeroByteItems cap. An empty encoded body means every item wrote zero
-// bytes, and the decoder rejects a cumulative count above the cap, so a
-// larger array would be a wire we cannot read back. Non-zero-byte items grow
-// the buffer, so this fires only for zero-byte element types.
-//
-// An encoder whose item schema has a minimum of 0 bytes also calls it before
-// the item loop. A slice of a zero-size Go type uses no memory at any length,
-// so a loop over its items before the check would be unbounded work.
+// maxZeroByteItems cap. Items that write no bytes write none for every value
+// of their schema, and the decoder rejects a cumulative count of them above
+// the cap, so a larger array would be a wire we cannot read back. An encoder
+// whose item schema has a minimum of 0 bytes calls it before the item loop.
 func arrayZeroByteEncodeCompliance(emptyBody bool, n int) error {
 	if emptyBody && n > maxZeroByteItems {
 		return &SemanticError{AvroType: "array", Err: fmt.Errorf(
@@ -1490,14 +1486,10 @@ func (s *serArray) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	if err := arrayZeroByteEncodeCompliance(s.zeroByteItems, l); err != nil {
 		return nil, err
 	}
-	bodyStart := len(dst)
 	for i := range l {
 		if dst, err = s.serItem(dst, v.Index(i), depth+1); err != nil {
 			return nil, err
 		}
-	}
-	if err := arrayZeroByteEncodeCompliance(len(dst) == bodyStart, l); err != nil {
-		return nil, err
 	}
 	return append(dst, 0), nil
 }

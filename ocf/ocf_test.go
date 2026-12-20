@@ -6616,14 +6616,12 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 		}
 	}
 	// The same DAG with the width axis turned up. Depth alone is half of what a
-	// walk over this graph costs. A node is recomputed once per path that reaches
-	// it, and each recomputation iterates that node's own field list, so the cost
+	// walk over this graph can cost. A walk that recomputes a node once per path
+	// that reaches it iterates that node's own field list each time, so the cost
 	// is a product of two magnitudes the header's author chooses independently.
 	// Holding the second at two leaves the product untested. Here the chain is
-	// cyclic, so nothing memoizes, and the record every path ends at is wide,
-	// making the most-revisited node also the most expensive. Width is driven at
-	// two values because a per-node charge makes the cost allowance x width while
-	// a per-child charge makes it flat. Measured 210ms at 8000 and 295ms at 16000.
+	// cyclic, and the record every path ends at is wide, making the
+	// most-revisited node also the most expensive. Width is driven at two values.
 	for _, width := range headerWidths {
 		wantTerminate(t, fmt.Sprintf("NewReader/wide-cyclic-header-schema/width=%d", width), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagWideCyclicHeader(16, width), "null", 0, nil)))
@@ -6634,14 +6632,11 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 		})
 	}
 
-	// The third factor: how many containers the header points at one subtree. The
-	// reader derives a per-element minimum for every array/map in the header, and
-	// a header can carry any number of them over one shared cyclic SCC. Depth and
-	// width are held where the per-walk bounds engage, and the count is turned up.
-	// The reader shares one walk across the header's containers, so what this
-	// rejects is a fresh walk per container, the product this battery guards. This
-	// is the file-supplied form of the class, so it fixes the severity. Measured
-	// 142ms at 220 and 135ms at 440, flat across a doubling.
+	// The third factor: how many containers the header points at one subtree.
+	// Every array and map in the header reads its element's minimum, and a header
+	// can carry any number of them over one shared cyclic SCC. The parse computes
+	// each node's minimum once, so a container costs one read. This is the
+	// file-supplied form of the class, so it fixes the severity.
 	for _, narrays := range headerContainerCounts {
 		wantTerminate(t, fmt.Sprintf("NewReader/many-container-header-schema/n=%d", narrays), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagManyContainerHeader(narrays, 26), "null", 0, nil)))
@@ -6652,14 +6647,9 @@ func TestDoSBattery_OCF_C1_Header(t *testing.T) {
 		})
 	}
 
-	// The same third factor reached by the other construction path. When the
-	// cyclic type is defined first and fully wired at parse-build (inline plus a
-	// backward name reference), each container's items resolves to the built node.
-	// The per-element minimum is then computed on the build path, not finalize.
-	// A per-container fresh walk there costs the container count times a full
-	// walk: 8.3 s at 32 containers off a 64 KB header before the build path shared
-	// the walk. The header is file-supplied, so this is the severity cell for the
-	// backward reaching-path.
+	// The same third factor with the cyclic type defined first and fully wired at
+	// parse-build (inline plus a backward name reference), so each container's
+	// items resolves to the built node.
 	for _, narrays := range headerContainerCounts {
 		wantTerminate(t, fmt.Sprintf("NewReader/many-container-header-schema-backward/n=%d", narrays), func() error {
 			r, err := NewReader(bytes.NewReader(ocfWith(dagManyContainerWiredHeader(narrays, 26), "null", 0, nil)))
@@ -6686,9 +6676,7 @@ var (
 // dagManyContainerWiredHeader defines the cyclic type first and fully wired at
 // build (each level nests the next inline and references it a second time by
 // name, deepest closes to the enclosing L0), then N arrays reference "L0" by
-// name. A backward reference resolves to the fully built node, so the reader
-// computes the per-element minimum at build. Mirrors nContainersOverWiredSCC in
-// the avro package.
+// name, each a backward reference to the fully built node.
 func dagManyContainerWiredHeader(narrays, levels int) string {
 	inner := `["null","L0"]`
 	for i := levels - 1; i >= 0; i-- {
@@ -6709,10 +6697,7 @@ func dagManyContainerWiredHeader(narrays, levels int) string {
 
 // dagManyContainerHeader builds a header record with narrays array fields, each
 // of items "L0", above a cyclic SCC L0..L{levels-1} -> L0. The count of arrays
-// is a magnitude the header author picks independently of the subtree, so the
-// walk cost is a product the reader must bound by sharing one walk across the
-// containers. Mirrors nContainersOverSCC in the avro package, which this package
-// cannot import.
+// is a magnitude the header author picks independently of the subtree.
 func dagManyContainerHeader(narrays, levels int) string {
 	var b strings.Builder
 	b.WriteString(`{"type":"record","name":"Root","fields":[`)
@@ -6735,9 +6720,9 @@ func dagManyContainerHeader(narrays, levels int) string {
 
 // dagWideCyclicHeader builds the header form of the width shape: a fan-2 chain
 // of `levels` records whose deepest member references the shallowest (one
-// strongly-connected component, so no result is memoizable) and carries `width`
-// zero-minimum filler fields. Mirrors dagWideSCC in the avro package, which
-// this package cannot import.
+// strongly-connected component) and carries `width` zero-minimum filler
+// fields. Mirrors dagWideSCC in the avro package, which this package cannot
+// import.
 func dagWideCyclicHeader(levels, width int) string {
 	var wide strings.Builder
 	wide.WriteString(`{"type":"record","name":"W","fields":[{"name":"back","type":"L0"}`)

@@ -118,7 +118,6 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 		cached:     c.named,
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
-		minBytes:   newMinBytesWalk(),
 	}
 	applySchemaOpts(b, opts)
 	hasCustomTypes := len(b.customTypes) > 0

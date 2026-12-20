@@ -5979,7 +5979,7 @@ func TestSkipUnionErrors(t *testing.T) {
 			{kind: "int"},
 		},
 	}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 
 	// Empty buffer: readVarint error.
 	_, err := skip(nil, &slab{})
@@ -6004,7 +6004,7 @@ func TestSkipUnionErrors(t *testing.T) {
 
 func TestBuildSkipUnknownType(t *testing.T) {
 	node := &schemaNode{kind: "unknown_type"}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 	_, err := skip([]byte{1, 2, 3}, &slab{})
 	if err == nil {
 		t.Fatal("expected error for unknown type")
@@ -6136,7 +6136,7 @@ func TestSkipRecordFieldError(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
 	}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 	_, err := skip(nil, &slab{})
 	if err == nil {
 		t.Fatal("expected error for truncated record field")
@@ -6519,7 +6519,7 @@ func TestSkipArrayMinInt64(t *testing.T) {
 	// After reading as negative and negating, -math.MinInt64 overflows to math.MinInt64 (still negative).
 	intNode := &schemaNode{kind: "int"}
 	arrNode := &schemaNode{kind: "array", items: intNode}
-	skip := buildSkip(arrNode, newMinBytesWalk())
+	skip := buildSkip(arrNode, new(recordSkippers))
 
 	// math.MinInt64 zigzag-encoded as varint.
 	data := appendVarlong(nil, math.MinInt64)
@@ -6532,7 +6532,7 @@ func TestSkipArrayMinInt64(t *testing.T) {
 func TestSkipMapMinInt64(t *testing.T) {
 	intNode := &schemaNode{kind: "int"}
 	mapNode := &schemaNode{kind: "map", values: intNode}
-	skip := buildSkip(mapNode, newMinBytesWalk())
+	skip := buildSkip(mapNode, new(recordSkippers))
 
 	data := appendVarlong(nil, math.MinInt64)
 	_, err := skip(data, &slab{})

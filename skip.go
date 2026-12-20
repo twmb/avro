@@ -58,26 +58,36 @@ func skipFixed(size int) skipfn {
 }
 
 type skipRecordFields struct {
-	once   sync.Once
-	fields []skipfn
-	node   *schemaNode
-	mbw    *minBytesWalk
+	once     sync.Once
+	fields   []skipfn
+	node     *schemaNode
+	skippers *recordSkippers
 }
 
-// skipRecord returns the skipper of the record w, of which mbw keeps one: a
-// record that refers to itself would otherwise compile another, and keep it,
-// for each distinct path through the data we skip.
-func skipRecord(w *schemaNode, mbw *minBytesWalk) skipfn {
-	mbw.mu.Lock()
-	defer mbw.mu.Unlock()
-	if skip := mbw.skips[w]; skip != nil {
+// recordSkippers has the skipper of each record that one parse or one
+// resolution compiles, so a record that refers to itself reuses its one skipper
+// rather than compiling and keeping a new skipper for each distinct path
+// through the data we skip.
+type recordSkippers struct {
+	// mu guards skips. A record compiles its fields at decode time, inside
+	// its sync.Once, so two records can compile at the same time.
+	mu    sync.Mutex
+	skips map[*schemaNode]skipfn
+}
+
+// skipRecord returns the skipper of the record w that rs keeps, and makes one
+// where rs has none.
+func skipRecord(w *schemaNode, rs *recordSkippers) skipfn {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if skip := rs.skips[w]; skip != nil {
 		return skip
 	}
-	s := &skipRecordFields{node: w, mbw: mbw}
-	if mbw.skips == nil {
-		mbw.skips = make(map[*schemaNode]skipfn)
+	s := &skipRecordFields{node: w, skippers: rs}
+	if rs.skips == nil {
+		rs.skips = make(map[*schemaNode]skipfn)
 	}
-	mbw.skips[w] = s.skip
+	rs.skips[w] = s.skip
 	return s.skip
 }
 
@@ -88,14 +98,9 @@ func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
 	sl.depth++
 	defer func() { sl.depth-- }()
 	s.once.Do(func() {
-		// We use the operation's walk, threaded down from Resolve, not a
-		// fresh one: the schema chooses how many records a dropped
-		// subtree references, and a per-record walk would multiply the
-		// per-walk allowance by that count. This runs at decode time on
-		// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
 		s.fields = make([]skipfn, len(s.node.fields))
 		for i := range s.node.fields {
-			s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
+			s.fields[i] = buildSkip(s.node.fields[i].node, s.skippers)
 		}
 	})
 	var err error
@@ -154,9 +159,9 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 	}
 }
 
-func skipArray(w *schemaNode, mbw *minBytesWalk) skipfn {
-	itemSkip := buildSkip(w.items, mbw)
-	minItemBytes := mbw.minBytesOf(w.items)
+func skipArray(w *schemaNode, rs *recordSkippers) skipfn {
+	itemSkip := buildSkip(w.items, rs)
+	minItemBytes := w.items.minBytes
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "array",
 			func(count, total int64, srcLen int, sl *slab) error {
@@ -166,11 +171,11 @@ func skipArray(w *schemaNode, mbw *minBytesWalk) skipfn {
 	}
 }
 
-func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
-	valueSkip := buildSkip(w.values, mbw)
+func skipMap(w *schemaNode, rs *recordSkippers) skipfn {
+	valueSkip := buildSkip(w.values, rs)
 	// minEntryBytes = 1 (key length varint, >=1 byte for an empty key) plus
 	// the value's minimum wire bytes, identical to deserMap.minEntryBytes.
-	minEntryBytes := mapEntryMinBytes(mbw.minBytesOf(w.values))
+	minEntryBytes := 1 + w.values.minBytes
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "map",
 			// Bound the block count against the remaining buffer, as deserMap
@@ -191,10 +196,10 @@ func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
 	}
 }
 
-func skipUnion(w *schemaNode, mbw *minBytesWalk) skipfn {
+func skipUnion(w *schemaNode, rs *recordSkippers) skipfn {
 	branchSkips := make([]skipfn, len(w.branches))
 	for i, br := range w.branches {
-		branchSkips[i] = buildSkip(br, mbw)
+		branchSkips[i] = buildSkip(br, rs)
 	}
 	return func(src []byte, sl *slab) ([]byte, error) {
 		if sl.depth >= maxDepth {
@@ -227,27 +232,24 @@ var primitiveSkips = map[string]skipfn{
 	"string": skipBytes,
 }
 
-// buildSkip compiles a skipper for writer node w. mbw is the one min-bytes
-// walk of the operation that reached here, and every arm passes it down,
-// including the record arm, whose compile is deferred to decode time. The
-// schema picks how many containers, branches and records there are, so a
-// per-unit allowance would be the per-walk bound times a number the schema
-// author chooses.
-func buildSkip(w *schemaNode, mbw *minBytesWalk) skipfn {
+// buildSkip compiles a skipper for writer node w. rs has the record skippers
+// of the operation that reached here, and every arm passes it down, including
+// the record arm, whose compile is deferred to decode time.
+func buildSkip(w *schemaNode, rs *recordSkippers) skipfn {
 	if f, ok := primitiveSkips[w.kind]; ok {
 		return f
 	}
 	switch w.kind {
 	case "record":
-		return skipRecord(w, mbw)
+		return skipRecord(w, rs)
 	case "enum":
 		return skipInt // an enum is its symbol index, encoded as an int
 	case "array":
-		return skipArray(w, mbw)
+		return skipArray(w, rs)
 	case "map":
-		return skipMap(w, mbw)
+		return skipMap(w, rs)
 	case "union":
-		return skipUnion(w, mbw)
+		return skipUnion(w, rs)
 	case "fixed":
 		return skipFixed(w.size)
 	default:

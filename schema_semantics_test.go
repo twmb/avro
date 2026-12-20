@@ -12863,17 +12863,6 @@ var capNotABound = map[string]string{
 	// compliance to check. Its own guards are the ones that watch the
 	// arithmetic (magnitude_arithmetic_test.go).
 	"maxSchemaMagnitude": "an arithmetic ceiling, not a bound on accepted input — nothing is refused for exceeding it",
-	// Exhausting the walk allowance refuses nothing either: the walk stops
-	// deriving a tighter per-element minimum. It falls back to the same
-	// conservative stand-in it uses for a cycle, making the block bound
-	// looser. A schema past the allowance parses, encodes and decodes exactly
-	// as before, so there is no over-allowance input to build and no
-	// producer-side compliance to check. Two guards watch it instead: one is
-	// agreement with an un-memoized walk, where an allowance low enough to
-	// change an answer would surface. The other is the width cells, where an
-	// allowance counting the wrong unit would. This one is charged per child
-	// examined, since entering a node costs its child count.
-	"maxMinBytesWork": "a walk allowance that loosens a derived bound, not a bound on accepted input — nothing is refused for exceeding it",
 	// ExpandReferences is a metadata-API transform, not a reader: it takes a
 	// tree and decides how much of it to expand. Over the ceiling it returns an
 	// unexpanded copy of the tree, so no input is refused and no producer has

@@ -50,7 +50,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	ctx := &resolveCtx{
 		seen:     make(map[nodePair]*schemaNode),
 		custom:   reader.custom,
-		minBytes: newMinBytesWalk(),
+		skippers: new(recordSkippers),
 	}
 	resolved, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
@@ -100,23 +100,22 @@ type resolvedRecord struct {
 	wireOps        []wireOp
 	defaults       []defaultOp
 	cache          sync.Map
-	// mbw is the resolution's walk, reused for the skippers [SkipUnknown]
-	// compiles lazily in wireSkips: the same walk the dropped-field skippers
-	// above were built on.
-	mbw      *minBytesWalk
+	// skippers has the resolution's record skippers. wireSkips compiles
+	// with it, as resolveRecord does for a dropped writer field.
+	skippers *recordSkippers
 	skipOnce sync.Once
 	skips    []skipfn
 }
 
-// wireSkips compiles a skipper per matched wire op, once. Only a decode into
-// a struct that omits a reader field ever asks, so we keep the compile off
-// Resolve, where it would cost one walk of the writer per field.
+// wireSkips compiles a skipper per matched wire op, once. Only a decode into a
+// struct that omits a reader field ever asks, so we compile here rather than in
+// Resolve, where every resolution would run the compile.
 func (rr *resolvedRecord) wireSkips() []skipfn {
 	rr.skipOnce.Do(func() {
 		rr.skips = make([]skipfn, len(rr.wireOps))
 		for i, op := range rr.wireOps {
 			if op.readerIdx >= 0 {
-				rr.skips[i] = buildSkip(op.wnode, rr.mbw)
+				rr.skips[i] = buildSkip(op.wnode, rr.skippers)
 			}
 		}
 	})
@@ -144,12 +143,9 @@ type defaultOp struct {
 type resolveCtx struct {
 	seen   map[nodePair]*schemaNode
 	custom map[*schemaNode]*customWiring
-	// minBytes is shared across every container this resolution derives a
-	// per-element bound for. resolveArray/resolveMap and the dropped-field
-	// skip compiler all consult it, so a writer pointing many containers at
-	// one subtree pays for that subtree once, not once per container. See
-	// newMinBytesWalk.
-	minBytes *minBytesWalk
+	// skippers has the record skippers of the dropped writer fields this
+	// resolution compiles, and of the ones [SkipUnknown] compiles later.
+	skippers *recordSkippers
 }
 
 func (ctx *resolveCtx) customDecodersFor(r *schemaNode) []func(any, *SchemaNode) (any, error) {
@@ -296,7 +292,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 	rr := &resolvedRecord{
 		readerNames:    make([]string, len(r.fields)),
 		readerNameVals: make([]reflect.Value, len(r.fields)),
-		mbw:            ctx.minBytes,
+		skippers:       ctx.skippers,
 	}
 	for i, rf := range r.fields {
 		rr.readerNames[i] = rf.name
@@ -314,7 +310,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 		if ri < 0 {
 			rr.wireOps = append(rr.wireOps, wireOp{
 				readerIdx: -1,
-				skip:      buildSkip(wf.node, ctx.minBytes),
+				skip:      buildSkip(wf.node, ctx.skippers),
 			})
 			continue
 		}
@@ -743,7 +739,7 @@ func resolveArray(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaN
 		// reader's resolved schema. Per the spec, items are encoded with the
 		// writer's type: an int-on-wire promoted to a double reader is still
 		// 1 byte minimum on the wire. Mirrors the resolveMap site below.
-		deser: (&deserArray{deserItem: resolved.deser, minItemBytes: ctx.minBytes.minBytesOf(w.items)}).deser,
+		deser: (&deserArray{deserItem: resolved.deser, minItemBytes: w.items.minBytes}).deser,
 	}
 	ctx.applyCustomToNode(nd, r)
 	return nd, nil
@@ -764,7 +760,7 @@ func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNod
 		// minEntryBytes: bound against the writer's wire format, not the
 		// reader's resolved schema (a long-on-wire promoted to a double
 		// reader is still 1 byte minimum on the wire).
-		deser: (&deserMap{deserItem: resolved.deser, minEntryBytes: mapEntryMinBytes(ctx.minBytes.minBytesOf(w.values))}).deser,
+		deser: (&deserMap{deserItem: resolved.deser, minEntryBytes: 1 + w.values.minBytes}).deser,
 	}
 	ctx.applyCustomToNode(nd, r)
 	return nd, nil

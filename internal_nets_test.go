@@ -864,7 +864,7 @@ var censusRegistry = []censusQuestion{
 			"the first stayed open for the arithmetic that actually crashed.",
 		answerers: []censusAnswerer{
 			{repr: "the accessor itself", site: "saturateSchemaMagnitude", file: "deser.go"},
-			{repr: "per-element wire minimum (fixed / union / record arms)", site: "minBytesWalk.minBytesFromChildren", file: "deser.go"},
+			{repr: "per-element wire minimum (fixed / union / record rules)", site: "setMinBytes", file: "deser.go"},
 			{repr: "decimal capacity for a fixed size", site: "maxDecimalDigits", file: "schema.go"},
 			{
 				repr: "probe-buffer allocation for a fixed logical", site: "jsonDecodeAppliesLogical", file: "json_decode.go",
@@ -880,7 +880,7 @@ var censusRegistry = []censusQuestion{
 		// to catch, and it would arrive as a count change here.
 		tells: []censusTell{
 			{pattern: `saturateSchemaMagnitude(`, files: []string{
-				"deser.go",  // the definition plus the fixed / union / record arms
+				"deser.go",  // the definition plus the fixed / union / record rules
 				"schema.go", // maxDecimalDigits
 			}},
 			{pattern: `maxSchemaMagnitude`, files: []string{

@@ -18,6 +18,7 @@ import (
 	"hash/crc32"
 	"hash/crc64"
 	"math"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10520,11 +10521,9 @@ func TestDoSBattery_C10d_SiblingKindSurfaces(t *testing.T) {
 // sibling field wired by forward reference. So a nesting-depth bound cannot
 // stand in for the memo.
 //
-// The walk this file guards, schemaMinBytes, is reached only where a container
-// asks for a per-element wire minimum. A cell that parses a bare record DAG
-// never enters it and would measure nothing. So every cost cell carries its
-// trigger explicitly, and TestInvariant_MinBytesCallSites derives the trigger
-// set from source rather than trusting this list.
+// Every parse computes each node's minimum wire bytes once, in setMinBytes, and
+// each array and map reads its element's. The cells wrap each shape in every
+// container, and in none.
 
 // ---------- schema builders ----------
 
@@ -10598,8 +10597,7 @@ func dagSelfRecursive(levels, fan int) string {
 
 // dagSingleSCC wires the deepest level back to the shallowest, so every level
 // belongs to one strongly-connected component. This is the shape a memo keyed
-// on "was this subtree cycle-free" cannot help at all. It is the reason the
-// walk carries a visit budget as well as a memo.
+// on "was this subtree cycle-free" cannot help at all.
 func dagSingleSCC(levels, fan int) string {
 	var b strings.Builder
 	b.WriteString(`{"type":"record","name":"Root","fields":[`)
@@ -10654,60 +10652,24 @@ func treeExpanded(levels, fan int) string {
 
 // ---------- triggers ----------
 
-// minBytesTrigger names a container that demands a per-element wire minimum,
-// which is the only way schemaMinBytes is entered. "none" is the control: a
-// schema shape that reaches no caller. A cell carrying it measures nothing,
-// and the matrix asserts exactly that rather than leaving it to be
-// rediscovered.
+// minBytesTrigger names a container that reads its element's minimum wire
+// bytes, or none: "bare-record" is the shape alone.
 type minBytesTrigger struct {
-	name  string
-	wrap  func(inner string) string
-	walks bool
+	name string
+	wrap func(inner string) string
 }
 
 var minBytesTriggers = []minBytesTrigger{
-	{name: "array-items", walks: true, wrap: func(s string) string {
+	{name: "array-items", wrap: func(s string) string {
 		return `{"type":"array","items":` + s + `}`
 	}},
-	{name: "map-values", walks: true, wrap: func(s string) string {
+	{name: "map-values", wrap: func(s string) string {
 		return `{"type":"map","values":` + s + `}`
 	}},
-	{name: "array-in-record", walks: true, wrap: func(s string) string {
+	{name: "array-in-record", wrap: func(s string) string {
 		return `{"type":"record","name":"Outer","fields":[{"name":"a","type":{"type":"array","items":` + s + `}}]}`
 	}},
-	{name: "bare-record", walks: false, wrap: func(s string) string { return s }},
-}
-
-// schemaAsksMinBytes reports whether the schema rooted at n contains an array
-// or a map, the only shapes that make a caller derive a per-element wire
-// minimum. Those are the only way schemaMinBytes is entered at all. Memoized,
-// because the graphs it walks are the same shared-node DAGs.
-func schemaAsksMinBytes(n *schemaNode) bool {
-	return asksMinBytesSeen(n, map[*schemaNode]bool{})
-}
-
-func asksMinBytesSeen(n *schemaNode, seen map[*schemaNode]bool) bool {
-	if n == nil || seen[n] {
-		return false
-	}
-	seen[n] = true
-	switch n.kind {
-	case "array", "map":
-		return true
-	case "union":
-		for _, b := range n.branches {
-			if asksMinBytesSeen(b, seen) {
-				return true
-			}
-		}
-	case "record", "error":
-		for i := range n.fields {
-			if asksMinBytesSeen(n.fields[i].node, seen) {
-				return true
-			}
-		}
-	}
-	return false
+	{name: "bare-record", wrap: func(s string) string { return s }},
 }
 
 // ---------- the cost pin ----------
@@ -10765,18 +10727,6 @@ func TestInvariant_SharedSchemaNodeWalkedOnce(t *testing.T) {
 						}
 						return s
 					}
-					// The trigger claim, checked rather
-					// than asserted in a comment. A cell
-					// whose schema contains no container
-					// asking for a per-element minimum
-					// never enters the walk, so it would
-					// measure nothing whatever the walk
-					// did.
-					parsed := mustParse(t, build(dagCostDepth))
-					if got := schemaAsksMinBytes(parsed.node); got != tr.walks {
-						t.Fatalf("trigger %q is registered as walks=%v but the parsed schema %s a container that asks for a per-element minimum",
-							tr.name, tr.walks, map[bool]string{true: "contains", false: "does not contain"}[got])
-					}
 					wantEveryMagnitudeTerminates(t, cell, name, func(v int) func() error {
 						s := build(v)
 						return func() error { _, err := Parse(s); return err }
@@ -10807,7 +10757,7 @@ func TestInvariant_SharingDoesNotChangeMinBytes(t *testing.T) {
 				if err != nil {
 					t.Fatalf("parse tree: %v", err)
 				}
-				got, want := schemaMinBytes(dag.node), schemaMinBytes(tree.node)
+				got, want := dag.node.minBytes, tree.node.minBytes
 				if got != want {
 					t.Errorf("shared-node form gives min %d, fully-expanded form gives %d; the two describe the same type",
 						got, want)
@@ -10817,69 +10767,11 @@ func TestInvariant_SharingDoesNotChangeMinBytes(t *testing.T) {
 	}
 }
 
-// minBytesNoMemo is the walk written without a memo: mark on entry, unmark on
-// exit, recompute per reference. It is a transcription of the algorithm, not a
-// copy of the production code: no memo, no low-water mark, no pending map. It
-// exists to be the oracle for which results the production walk is allowed to
-// remember. Exponential by construction, so every corpus schema we drive
-// through it is small.
-func minBytesNoMemo(n *schemaNode, path map[*schemaNode]bool) int {
-	if n == nil {
-		return 1
-	}
-	if path[n] {
-		return 1
-	}
-	path[n] = true
-	defer delete(path, n)
-	switch n.kind {
-	case "null":
-		return 0
-	case "boolean", "int", "long", "enum":
-		return 1
-	case "float":
-		return 4
-	case "double":
-		return 8
-	case "bytes", "string":
-		return 1
-	case "fixed":
-		return saturateSchemaMagnitude(n.size)
-	case "array", "map":
-		return 1
-	case "union":
-		m, found := 0, false
-		for _, b := range n.branches {
-			if v := minBytesNoMemo(b, path); !found || v < m {
-				m, found = v, true
-			}
-		}
-		if !found {
-			return 1
-		}
-		return saturateSchemaMagnitude(1 + m)
-	case "record":
-		var s int
-		for i := range n.fields {
-			s = saturateSchemaMagnitude(s + minBytesNoMemo(n.fields[i].node, path))
-			if s == maxSchemaMagnitude {
-				return maxSchemaMagnitude
-			}
-		}
-		return s
-	}
-	return 1
-}
-
-// TestInvariant_DagMinBytesIsExactAtScale separates the two mechanisms that
-// bound this walk, which no cost cell can tell apart. The visit budget bounds
-// cost for every shape, including one the memo cannot help with, so with the
-// memo removed the cost cells still pass. What the budget cannot do is answer
-// correctly. Past it the walk stops deriving and falls back to a stand-in, so
-// the bound comes back far too loose. The memo is what makes a schema of this
-// size come back with the real number. The expected value is arithmetic on the
-// schema's own definition: every level has `fan` fields of the next, and the
-// deepest level's fields are ints, so the minimum is fan^levels.
+// TestInvariant_DagMinBytesIsExactAtScale checks the minimum of DAGs whose
+// path count is far past anything a walk per path could finish. The expected
+// value is arithmetic on the schema's own definition: every level has `fan`
+// fields of the next, and the deepest level's fields are ints, so the minimum
+// is fan^levels.
 func TestInvariant_DagMinBytesIsExactAtScale(t *testing.T) {
 	cases := []struct {
 		levels, fan int
@@ -10898,33 +10790,225 @@ func TestInvariant_DagMinBytesIsExactAtScale(t *testing.T) {
 				t.Fatalf("cell is above the saturation ceiling, so it measures the clamp instead")
 			}
 			s := mustParse(t, dagNested(c.levels, c.fan))
-			if got := schemaMinBytes(s.node); got != want {
-				t.Errorf("minimum is %d, want %d (%d fields per level, %d levels, ints at the bottom); "+
-					"a walk that re-descends per reference cannot reach the bottom within its visit budget "+
-					"and falls back to a stand-in, which is what a number below this one means",
+			if got := s.node.minBytes; got != want {
+				t.Errorf("minimum is %d, want %d (%d fields per level, %d levels, ints at the bottom)",
 					got, want, c.fan, c.levels)
 			}
 		})
 	}
 }
 
-// TestInvariant_MemoAgreesWithUnmemoizedWalk is the oracle for which results
-// may be remembered, and the only one that can see the distinction.
-//
-// A back-edge does not return the referenced node's minimum. It returns a
-// conservative stand-in, because that computation is still running. So a
-// result reached through one is a property of the path, not of the node, and
-// remembering it answers a later entry's question with an earlier entry's
-// answer. Cost oracles cannot see that, a wrong memo being faster rather than
-// slower. The fully-expanded twin cannot either, these schemas being cyclic
-// with no finite expansion. What settles it is the walk with no memory at all:
-// whatever it computes is by definition entry-independent.
-//
-// The corpus is the shapes where the distinction exists. Mutual recursion. A
-// node whose true minimum is below the cycle stand-in: an all-null record,
-// where remembering the stand-in would make the bound too tight and reject
-// real data. And the DAG shapes for the direction where no cycle is involved.
-func TestInvariant_MemoAgreesWithUnmemoizedWalk(t *testing.T) {
+// minBytesReach returns the nodes n reaches, n included, each once.
+func minBytesReach(n *schemaNode) []*schemaNode {
+	var out []*schemaNode
+	seen := map[*schemaNode]bool{}
+	work := []*schemaNode{n}
+	for len(work) > 0 {
+		m := work[len(work)-1]
+		work = work[:len(work)-1]
+		if m == nil || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+		for i := range m.fields {
+			work = append(work, m.fields[i].node)
+		}
+		work = append(work, m.branches...)
+		work = append(work, m.items, m.values)
+	}
+	return out
+}
+
+// minBytesFixpoint is the oracle for setMinBytes: the rules setMinBytes
+// states, applied to every node n reaches until no value changes. A node
+// starts with no value. One that never gets a value has no finite value, and
+// gets the 1 that setMinBytes stores for it. A node in earlier is from an
+// earlier parse and has the minimum it stores, or no value where it is marked
+// as having none, as setMinBytes reads it.
+func minBytesFixpoint(n *schemaNode, earlier map[*schemaNode]bool) map[*schemaNode]int {
+	nodes := minBytesReach(n)
+	val := make(map[*schemaNode]int, len(nodes))
+	for _, n := range nodes {
+		if earlier[n] && !n.noMinBytes {
+			val[n] = n.minBytes
+		}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, n := range nodes {
+			if earlier[n] {
+				continue
+			}
+			v, ok := 1, true
+			switch n.kind {
+			case "null":
+				v = 0
+			case "float":
+				v = 4
+			case "double":
+				v = 8
+			case "fixed":
+				v = saturateSchemaMagnitude(n.size)
+			case "union":
+				ok = len(n.branches) == 0
+				for _, b := range n.branches {
+					if bv, has := val[b]; has && (!ok || saturateSchemaMagnitude(1+bv) < v) {
+						v, ok = saturateSchemaMagnitude(1+bv), true
+					}
+				}
+			case "record":
+				v = 0
+				for i := range n.fields {
+					fv, has := val[n.fields[i].node]
+					ok = ok && has
+					v = saturateSchemaMagnitude(v + fv)
+				}
+			}
+			if old, has := val[n]; ok && (!has || v < old) {
+				val[n], changed = v, true
+			}
+		}
+	}
+	for _, n := range nodes {
+		if _, has := val[n]; !has {
+			val[n] = 1
+		}
+	}
+	return val
+}
+
+// minBytesGraphGen writes random schemas whose records reference each other,
+// themselves included, through record fields, unions, arrays, and maps, beside
+// nulls, fixeds of zero and more bytes, and empty unions. Each record defines
+// its child records inline in its own fields, so a reference can go forward,
+// backward, or to a record still being built.
+type minBytesGraphGen struct {
+	r     *rand.Rand
+	names []string // the records a reference can name
+	pre   string   // the prefix of every name this generator defines
+	seq   int
+}
+
+func (g *minBytesGraphGen) fixed() string {
+	g.seq++
+	return fmt.Sprintf(`{"type":"fixed","name":"%sF%d","size":%d}`, g.pre, g.seq, []int{0, 1, 3, 16}[g.r.IntN(4)])
+}
+
+func (g *minBytesGraphGen) ref() string {
+	return fmt.Sprintf("%q", g.names[g.r.IntN(len(g.names))])
+}
+
+func (g *minBytesGraphGen) typ(depth int) string {
+	switch g.r.IntN(12) {
+	case 0:
+		return `"null"`
+	case 1:
+		return `"int"`
+	case 2:
+		return `"double"`
+	case 3:
+		return g.fixed()
+	case 4, 5, 6:
+		return g.ref()
+	case 7:
+		if depth < 3 {
+			return `{"type":"array","items":` + g.typ(depth+1) + `}`
+		}
+		return `"string"`
+	case 8:
+		if depth < 3 {
+			return `{"type":"map","values":` + g.typ(depth+1) + `}`
+		}
+		return `"float"`
+	case 9:
+		if g.r.IntN(4) == 0 {
+			return `[]`
+		}
+	}
+	// A union: up to three branches, each kind at most once, except that
+	// two references to two records may both be there.
+	kinds := []string{`"null"`, `"int"`, `"string"`, "fixed", "ref", "ref", "array", "map"}
+	g.r.Shuffle(len(kinds), func(i, j int) { kinds[i], kinds[j] = kinds[j], kinds[i] })
+	used := map[string]bool{}
+	var branches []string
+	for _, k := range kinds[:1+g.r.IntN(3)] {
+		switch {
+		case k == "fixed":
+			k = g.fixed()
+		case k == "ref":
+			k = g.ref()
+		case depth >= 3 && (k == "array" || k == "map"):
+			continue
+		case k == "array":
+			k = `{"type":"array","items":` + g.typ(depth+1) + `}`
+		case k == "map":
+			k = `{"type":"map","values":` + g.typ(depth+1) + `}`
+		}
+		if !used[k] {
+			used[k] = true
+			branches = append(branches, k)
+		}
+	}
+	return "[" + strings.Join(branches, ",") + "]"
+}
+
+// schema returns a record of k records, each defined inline in a field of an
+// earlier one.
+func (g *minBytesGraphGen) schema(k int) string {
+	first := len(g.names)
+	for i := range k {
+		g.names = append(g.names, fmt.Sprintf("%sR%d", g.pre, i))
+	}
+	children := make([][]int, k)
+	for i := 1; i < k; i++ {
+		p := g.r.IntN(i)
+		children[p] = append(children[p], i)
+	}
+	var record func(i int) string
+	record = func(i int) string {
+		var types []string
+		for range g.r.IntN(4) {
+			types = append(types, g.typ(1))
+		}
+		for _, c := range children[i] {
+			types = append(types, record(c))
+		}
+		g.r.Shuffle(len(types), func(a, b int) { types[a], types[b] = types[b], types[a] })
+		var b strings.Builder
+		fmt.Fprintf(&b, `{"type":"record","name":%q,"fields":[`, g.names[first+i])
+		for j, typ := range types {
+			if j > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"name":"f%d","type":%s}`, j, typ)
+		}
+		b.WriteString("]}")
+		return b.String()
+	}
+	return record(0)
+}
+
+// TestInvariant_MinBytesIsLeastFixpoint checks the minimum stored on every
+// node against minBytesFixpoint, which applies the same rules with no heap
+// until nothing changes. The corpus is the shapes where a walk's answer could
+// depend on where it entered: mutual recursion, a zero-minimum record inside a
+// cycle, a branch cheaper than the cycle beside it, records that must contain
+// themselves, and the DAG shapes. Random graphs follow, half of them parsed
+// after an earlier schema that a SchemaCache shares with them, and half with
+// a custom type that gives every reference a copy of the node it names.
+func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
+	check := func(t *testing.T, s *Schema, text string, earlier map[*schemaNode]bool) {
+		t.Helper()
+		want := minBytesFixpoint(s.node, earlier)
+		for _, n := range minBytesReach(s.node) {
+			if !n.hasMinBytes || n.minBytes != want[n] {
+				t.Errorf("%s %q stores a minimum of %d (set: %v), and the fixpoint is %d, in\n%s",
+					n.kind, n.name, n.minBytes, n.hasMinBytes, want[n], text)
+			}
+		}
+	}
+
 	mutual := `{"type":"record","name":"R","fields":[` +
 		`{"name":"a","type":{"type":"record","name":"A","fields":[` +
 		`{"name":"f","type":{"type":"record","name":"X","fields":[` +
@@ -10932,10 +11016,7 @@ func TestInvariant_MemoAgreesWithUnmemoizedWalk(t *testing.T) {
 		`{"name":"pad2","type":"double"}]}},` +
 		`{"name":"x1","type":"X"},{"name":"x2","type":"X"}]}`
 
-	// Z's minimum is 0, below the stand-in a back-edge returns, so a
-	// result remembered from inside the cycle would be too large. That is
-	// the direction that turns a loose bound into a refusal of real wire
-	// bytes.
+	// Z's minimum is 0, below the 1 a union of it costs.
 	zeroInCycle := `{"type":"record","name":"R","fields":[` +
 		`{"name":"c","type":{"type":"record","name":"C","fields":[` +
 		`{"name":"z","type":{"type":"record","name":"Z","fields":[` +
@@ -10943,9 +11024,21 @@ func TestInvariant_MemoAgreesWithUnmemoizedWalk(t *testing.T) {
 		`{"name":"back","type":["null","C"]}]}},` +
 		`{"name":"z2","type":"Z"}]}`
 
+	// A's minimum is 10 plus a union of A and a 5-byte fixed, so 16. Entered
+	// at A, a walk that answers 1 for A on its own path takes the union as 2.
+	cheaperBranch := `{"type":"record","name":"A","fields":[` +
+		`{"name":"x","type":{"type":"fixed","name":"F10","size":10}},` +
+		`{"name":"u","type":["A",{"type":"fixed","name":"F5","size":5}]}]}`
+
 	corpus := []struct{ name, schema string }{
 		{"mutual-recursion", mutual},
 		{"zero-minimum-inside-cycle", zeroInCycle},
+		{"branch-cheaper-than-the-cycle", cheaperBranch},
+		{"must-contain-itself", `{"type":"record","name":"S","fields":[{"name":"a","type":"S"},` +
+			`{"name":"b","type":{"type":"fixed","name":"F","size":16}}]}`},
+		{"must-contain-itself-through-a-union", `{"type":"record","name":"S","fields":[{"name":"u","type":["S"]},` +
+			`{"name":"m","type":{"type":"map","values":"S"}}]}`},
+		{"empty-union", `{"type":"record","name":"E","fields":[{"name":"u","type":[]},{"name":"n","type":"null"}]}`},
 		{"dag-nested", dagNested(6, 2)},
 		{"dag-nested-fan3", dagNested(4, 3)},
 		{"dag-self-recursive", dagSelfRecursive(5, 2)},
@@ -10954,42 +11047,114 @@ func TestInvariant_MemoAgreesWithUnmemoizedWalk(t *testing.T) {
 		{"all-null-record", `{"type":"record","name":"N","fields":[{"name":"a","type":"null"},{"name":"b","type":"null"}]}`},
 	}
 	for _, c := range corpus {
-		t.Run(c.name, func(t *testing.T) {
-			s := mustParse(t, c.schema)
-			var walk func(n *schemaNode, seen map[*schemaNode]bool)
-			walk = func(n *schemaNode, seen map[*schemaNode]bool) {
-				if n == nil || seen[n] {
-					return
+		t.Run(c.name, func(t *testing.T) { check(t, mustParse(t, c.schema), c.schema, nil) })
+	}
+
+	t.Run("random", func(t *testing.T) {
+		wildcard := CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }}
+		for seed := range uint64(2000) {
+			r := rand.New(rand.NewPCG(seed, 1))
+			g := &minBytesGraphGen{r: r, pre: "B"}
+			var opts []SchemaOpt
+			if seed%4 >= 2 {
+				opts = append(opts, wildcard)
+			}
+			var cache SchemaCache
+			if seed%2 == 1 {
+				a := &minBytesGraphGen{r: r, pre: "A"}
+				text := a.schema(1 + r.IntN(4))
+				s, err := cache.Parse(text, opts...)
+				if err != nil {
+					t.Fatalf("seed %d: %v\n%s", seed, err, text)
 				}
-				seen[n] = true
-				got := schemaMinBytes(n)
-				want := minBytesNoMemo(n, make(map[*schemaNode]bool))
-				if got != want {
-					t.Errorf("node %q: memoized walk says %d, a walk with no memory at all says %d — "+
-						"the memo is reusing a result that was computed for a different entry",
-						n.kind, got, want)
-				}
-				walk(n.items, seen)
-				walk(n.values, seen)
-				for _, b := range n.branches {
-					walk(b, seen)
-				}
-				for i := range n.fields {
-					walk(n.fields[i].node, seen)
+				check(t, s, text, nil)
+				g.names = a.names
+			}
+			text := g.schema(1 + r.IntN(5))
+			s, err := cache.Parse(text, opts...)
+			if err != nil {
+				t.Fatalf("seed %d: %v\n%s", seed, err, text)
+			}
+			// A node named by the earlier parse is a node the cache has, or a
+			// copy this parse made of one. Either has its minimum, and so does
+			// everything it reaches.
+			earlier := map[*schemaNode]bool{}
+			for _, n := range minBytesReach(s.node) {
+				if strings.HasPrefix(n.name, "A") {
+					for _, m := range minBytesReach(n) {
+						earlier[m] = true
+					}
 				}
 			}
-			// Every node in the schema is its own entry point, which is the
-			// whole question: the walk must give one answer per node, not one
-			// answer per route to it.
-			walk(s.node, make(map[*schemaNode]bool))
-		})
-	}
+			check(t, s, text, earlier)
+			if t.Failed() {
+				t.Fatalf("seed %d", seed)
+			}
+		}
+	})
+
+	// A later parse reads the minimum of a node from an earlier one, and never
+	// writes it. We set A's to 0, below its true 1, so what B reads is seen in
+	// B's own minimum and in its array of A. C has A's shape and is B's own,
+	// so B computes it.
+	t.Run("earlier-parse-is-read", func(t *testing.T) {
+		var cache SchemaCache
+		a, err := cache.Parse(`{"type":"record","name":"A","fields":[{"name":"x","type":"int"}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.node.minBytes = 0
+		defer func() { a.node.minBytes = 1 }()
+		b, err := cache.Parse(`{"type":"record","name":"B","fields":[{"name":"a","type":"A"},` +
+			`{"name":"as","type":{"type":"array","items":"A"}},` +
+			`{"name":"c","type":{"type":"record","name":"C","fields":[{"name":"x","type":"int"}]}},` +
+			`{"name":"cs","type":{"type":"array","items":"C"}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.node.minBytes != 0 {
+			t.Errorf("parsing B wrote %d into A's minimum", a.node.minBytes)
+		}
+		f := func(name string) *schemaNode { return b.node.fields[b.node.fieldIdx[name]].node }
+		if got := b.node.minBytes; got != 0+1+1+1 {
+			t.Errorf("B's minimum is %d, want 3 from A's 0, two arrays, and C's 1", got)
+		}
+		if !f("as").zeroByteItems || f("cs").zeroByteItems {
+			t.Errorf("zero-byte items: array of A %v, want true; array of C %v, want false", f("as").zeroByteItems, f("cs").zeroByteItems)
+		}
+	})
+
+	// S has no finite value. A later union of S and a 9-byte fixed takes the
+	// fixed, as one parse of both does, and a record of S has no value either.
+	t.Run("earlier-parse-without-a-value", func(t *testing.T) {
+		const s = `{"type":"record","name":"S","fields":[{"name":"a","type":"S"}]}`
+		const u = `["S",{"type":"fixed","name":"F9","size":9}]`
+		one := mustParse(t, `{"type":"record","name":"W","fields":[{"name":"s","type":`+s+`},{"name":"u","type":`+u+`}]}`)
+		if got := one.node.fields[1].node.minBytes; got != 10 {
+			t.Fatalf("one parse: the union's minimum is %d, want 10", got)
+		}
+		var cache SchemaCache
+		if _, err := cache.Parse(s); err != nil {
+			t.Fatal(err)
+		}
+		b, err := cache.Parse(`{"type":"record","name":"B","fields":[{"name":"u","type":` + u + `},` +
+			`{"name":"r","type":{"type":"record","name":"R","fields":[{"name":"s","type":"S"}]}}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := b.node.fields[0].node.minBytes; got != 10 {
+			t.Errorf("the union's minimum is %d, want 10", got)
+		}
+		if r := b.node.fields[1].node; !r.noMinBytes {
+			t.Errorf("R has a minimum of %d, want none", r.minBytes)
+		}
+	})
 }
 
 // TestInvariant_MinBytesSelfReadable is the second calibration-free oracle:
 // the bound may never refuse wire bytes this package's own encoder produced.
-// A memo that recorded a value derived through a cycle back-edge would
-// tighten the bound for some entry points and this is what would catch it.
+// A minimum above the true one would tighten the bound, and this is what
+// would catch it.
 func TestInvariant_MinBytesSelfReadable(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -11051,117 +11216,13 @@ func buildZeroValue(t *testing.T, n *schemaNode) any {
 	return nil
 }
 
-// ---------- the carrier enumeration ----------
+// ---------- the entry points ----------
 
-// minBytesCallSite is one place in source that asks for a per-element wire
-// minimum. The set is derived by TestInvariant_MinBytesCallSites scanning for
-// the call, not read off this table. The table only supplies the reason and
-// the entry point, and the guard fails when the two disagree in either
-// direction.
-type minBytesCallSite struct {
-	file  string
-	entry string // the public call that reaches it
-	why   string
-}
-
-var minBytesCallSites = []minBytesCallSite{
-	{file: "schema.go", entry: "Parse / MustParse / SchemaCache.Parse / SchemaFor",
-		why: "the parse-time derivations: an array's per-item minimum (ONE computation, assigned to both " +
-			"the deserArray slot and its fieldMeta twin; they are the same question, and computing it twice " +
-			"is how the two came to disagree when only one was patched by the fixup), a map's minEntryBytes, " +
-			"and the container fixup that re-derives them once a forward reference resolves"},
-	{file: "resolve.go", entry: "Resolve, and ocf.NewReader when the file's schema differs from the reader's",
-		why: "the resolver rebuilds the bound against the WRITER's wire format for a resolved array and map"},
-	{file: "skip.go", entry: "Resolve when a writer field is dropped",
-		why: "the skip compiled for a dropped writer field derives the same two bounds"},
-	{file: "deser.go", entry: "n/a, not callers",
-		why: "the definition plus the one real delegation: schemaMinBytes " +
-			"spins up a fresh walk and calls minBytesOf on it for a single standalone node"},
-}
-
-// TestInvariant_MinBytesCallSites derives the set of sites that demand a
-// per-element minimum and requires every one to be rowed with the entry point
-// that reaches it. This is what keeps the cost matrix honest: a cell whose
-// schema reaches no site on this list measures nothing at all. A NEW site
-// added without a row would be a new entry point no cost cell drives.
-func TestInvariant_MinBytesCallSites(t *testing.T) {
-	files := censusSourceFiles(t)
-	// A per-element minimum is asked for two ways now. The standalone
-	// schemaMinBytes(n) spins up a fresh walk for one node;
-	// walk.minBytesOf(n) joins the shared walk of an operation. Both are
-	// entry points into the shared-node walk and both must be rowed, so
-	// the site set is the union. A caller that switched to the shared form
-	// must not vanish from the guard.
-	found := occurrences(t, files, "schemaMinBytes(")
-	for f, lines := range occurrences(t, files, ".minBytesOf(") {
-		found[f] = append(found[f], lines...)
-	}
-	rowed := make(map[string]minBytesCallSite, len(minBytesCallSites))
-	for _, r := range minBytesCallSites {
-		rowed[r.file] = r
-	}
-	for file, lines := range found {
-		if _, ok := rowed[file]; !ok {
-			t.Errorf("schemaMinBytes is called in UNROWED file %s (lines %v).\n  A new caller is a new entry point into the shared-node walk; row it with the public call that reaches it, and give the cost matrix a cell that drives that entry point.",
-				file, lines)
-		}
-	}
-	for _, r := range minBytesCallSites {
-		if len(found[r.file]) == 0 {
-			t.Errorf("%s is rowed as a schemaMinBytes site but has none; the row has rotted", r.file)
-		}
-	}
-	// The control cell is a claim about source, so we check it against
-	// source. No caller lives in a file that compiles plain records, which
-	// is why a bare-record DAG never enters the walk.
-	if len(found["json_codec.go"]) != 0 || len(found["json_decode.go"]) != 0 {
-		t.Errorf("a JSON path now derives a per-element minimum; the cost matrix drives only the binary triggers and needs a JSON cell")
-	}
-}
-
-// TestInvariant_DagCostMatrixDrivesEveryEntryPoint crosses the derived carrier
-// set with the matrix's own cells, so an entry point that gains a caller
-// cannot stay undriven. It reads the matrix's own source rather than trusting
-// a count: the failure it prevents is a row added to minBytesCallSites with no
-// cell behind it.
-//
-// It reads the section, not the enclosing file. "cache.Parse(" is one of the
-// cells, and the schema_test.go the matrix now lives in uses that string
-// fifty-six more times outside this section. Reading the whole file would keep
-// this guard green with the cell deleted.
-func TestInvariant_DagCostMatrixDrivesEveryEntryPoint(t *testing.T) {
-	body := testFileSection(t, "schema_test.go", "schema_dag_cost_test.go")
-
-	// We cut this function out of what is searched. The want list below
-	// sits inside the very section being read, so every entry matched
-	// itself and the guard could not go red in any circumstance. Renaming
-	// all six real "ocf-header" cells left it green, and one entry,
-	// "Parse(dag)", never had a second occurrence at all, asserting
-	// nothing from the day it was written. The wants below are the cells'
-	// labels, which is what the matrix names them.
-	if i := strings.Index(body, "func "+t.Name()); i >= 0 {
-		if j := strings.Index(body[i:], "\n}\n"); j >= 0 {
-			body = body[:i] + body[i+j:]
-		}
-	}
-
-	for _, want := range []string{
-		`t, cell, "Parse"`,                      // the parse-time derivation
-		`t, cell, "SchemaCache.Parse"`,          // the cache's own parse
-		`t, cell, "Resolve/dropped-field-skip"`, // the skip compiled for a dropped writer field
-		`t, cell, "Resolve/kept-field"`,         // the resolver's rebuild of a kept container
-		`t, cell, "ocf-header/schema-parse"`,    // the container reader's, schema read from the file
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("the cost matrix no longer drives %q; every rowed entry point needs a cell", want)
-		}
-	}
-}
-
-// TestInvariant_EveryMinBytesEntryPointIsBounded drives each rowed entry
-// point with the same DAG, so no single caller can regress on its own. The
-// ocf cell is the one where the schema is supplied by the input rather than
-// by the caller, which is what sets this class's severity.
+// TestInvariant_EveryMinBytesEntryPointIsBounded drives each entry point that
+// computes or reads a minimum with the same DAG, so no single caller can
+// regress on its own. The ocf cell is the one where the schema is supplied by
+// the input rather than by the caller, which is what sets this class's
+// severity.
 func TestInvariant_EveryMinBytesEntryPointIsBounded(t *testing.T) {
 	const cell = "TestInvariant_EveryMinBytesEntryPointIsBounded"
 	dagAt := func(depth int) string { return `{"type":"array","items":` + dagNested(depth, 2) + `}` }
@@ -11211,38 +11272,10 @@ func TestInvariant_EveryMinBytesEntryPointIsBounded(t *testing.T) {
 // ---------- the width axis ----------
 
 // dagWideSCC crosses the cyclic shapes with the axis the other cost cells hold
-// constant: how many children one node has.
-//
-// dagSingleSCC and dagSelfRecursive fix fan at 2 or 3 because fan is what
-// drives depth, the number of distinct root-to-leaf paths. Every cyclic cell
-// then measures the visit allowance times two. But the work a single node
-// costs is its own child count, a second number the schema author picks
-// independently. This shape separates them. The chain stays fan-narrow, so the
-// path count still exhausts the allowance. The record every path ends at
-// carries `width` extra fields, so each recomputation of that one record pays
-// `width`.
-//
-// Three properties decide whether this shape measures anything at all. We
-// measured each at a matched text size of ~124 KB rather than reasoning about
-// it. The point: a plausible-looking variant costs milliseconds and proves the
-// opposite of what it looks like:
-//
-//   - cyclic, the enabling one: the wide record closes back to L0, so every
-//     node in the chain is in one strongly-connected component and nothing is
-//     memoizable. Point that back-edge at "int" and the same 124 KB parses in
-//     10.7 ms rather than 6.5 s, 600x, because the memo then answers each node
-//     once.
-//   - concentrated, the dominant one: a node is recomputed once per path
-//     reaching it, so revisits peak at the node every path ends at. Spreading
-//     the same total width evenly over the levels costs 435 ms against 6.5 s,
-//     15x, since spreading width over D levels makes each computation cost
-//     width/D.
-//   - zero-minimum fillers (`null`), worth 3x on top (6.5 s vs 2.2 s for
-//     `double`). Not because a wide record saturates its own running sum, 4000
-//     doubles being 32000, far under the ceiling, but because the chain above
-//     it doubles that figure per level and reaches the ceiling a dozen levels
-//     up, and a saturated sum returns early, before the field that continues
-//     the fan-out.
+// constant: how many children one node has. It is a fan-narrow chain of
+// `levels` records whose last, W, carries `width` null fields and references
+// the first, L0, so every record in the chain is in one strongly-connected
+// component, and the record every path ends at is the widest.
 func dagWideSCC(levels, fan, width int) string {
 	var wide strings.Builder
 	wide.WriteString(`{"type":"record","name":"W","fields":[{"name":"back","type":"L0"}`)
@@ -11268,38 +11301,75 @@ func dagWideSCC(levels, fan, width int) string {
 	return inner
 }
 
-// dagWideLevels / dagWideWidth are the width cell's two magnitudes. We choose
-// levels so the path count reaches the walk's allowance; a narrower chain
-// never exhausts it and the width has nothing to multiply. We choose width so
-// that allowance x width is decisively past dosBudget, while the schema text
-// stays a few hundred KB and the walk still finishes on its own.
-const (
-	dagWideLevels = 16
-	dagWideWidth  = 8000
-)
+// dagWideLevels is the chain length of the width cells: 2^16 paths reach W.
+const dagWideLevels = 16
 
-// TestInvariant_CyclicWalkCostIsBoundedByWork is the width half of the cost
-// guard. An allowance spent per node entered bounds how many nodes are
-// entered, not how much work they do. So a cap counting entries is bounded
-// only when every entry costs the same. Here they do not, a record's entry
-// iterating its own fields, and both factors are chosen by whoever wrote the
-// schema. The guard therefore has to be charged in the unit of the work.
+// TestInvariant_CyclicWalkCostIsBoundedByWork counts the steps setMinBytes
+// takes on cyclic shapes that put every record in one strongly-connected
+// component: dagWideSCC at two widths, and standInSCC at two depths. A step
+// is a heap pop or an update of a record or union through one of its fields
+// or branches, so the pass may take at most one step per node and one per
+// field or branch, however the cycles run. Its answers must not change when
+// it runs again.
+//
+// A custom type gives each reference to a named type a copy of its node, with
+// the same fields. A wide record referenced once per field would then cost
+// its width squared, so the copies cost one step each, and the parse of such
+// a schema allocates in proportion to its size.
 func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
-	const cell = "TestInvariant_CyclicWalkCostIsBoundedByWork"
-	for _, tr := range minBytesTriggers {
-		t.Run(tr.name, func(t *testing.T) {
-			// Same trigger claim the depth cells check: a shape that reaches
-			// no caller of the walk measures nothing whatever the walk does.
-			parsed := mustParse(t, tr.wrap(dagWideSCC(dagWideLevels, 2, 8)))
-			if got := schemaAsksMinBytes(parsed.node); got != tr.walks {
-				t.Fatalf("trigger %q is registered as walks=%v but the parsed schema %s a container that asks for a per-element minimum",
-					tr.name, tr.walks, map[bool]string{true: "contains", false: "does not contain"}[got])
+	for _, c := range []struct {
+		name   string
+		schema func(n int) string
+		sizes  []int
+	}{
+		{"wide-scc-width", func(w int) string { return dagWideSCC(dagWideLevels, 2, w) }, []int{80, 8000}},
+		{"stand-in-scc-levels", func(l int) string { return `{"type":"array","items":` + standInSCC(l) + `}` }, []int{26, 260}},
+	} {
+		for _, n := range c.sizes {
+			s := mustParse(t, c.schema(n))
+			nodes := minBytesReach(s.node)
+			stored := make(map[*schemaNode]int, len(nodes))
+			work := len(nodes)
+			for _, nd := range nodes {
+				stored[nd] = nd.minBytes
+				nd.hasMinBytes = false
+				work += len(nd.fields) + len(nd.branches)
 			}
-			wantEveryMagnitudeTerminates(t, cell, "Parse/wide-scc/"+tr.name, func(width int) func() error {
-				s := tr.wrap(dagWideSCC(dagWideLevels, 2, width))
-				return func() error { _, err := Parse(s); return err }
-			})
-		})
+			if steps := setMinBytes([]*schemaNode{s.node}, nil); steps > work {
+				t.Errorf("%s=%d: %d steps for %d nodes, fields, and branches", c.name, n, steps, work)
+			}
+			for _, nd := range nodes {
+				if nd.minBytes != stored[nd] {
+					t.Errorf("%s=%d: %s %q has minimum %d, and %d the first time", c.name, n, nd.kind, nd.name, nd.minBytes, stored[nd])
+					break
+				}
+			}
+		}
+	}
+
+	wildcard := CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }}
+	references := func(n int) string {
+		var b strings.Builder
+		b.WriteString(`{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"record","name":"W","fields":[`)
+		for i := range n {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			fmt.Fprintf(&b, `{"name":"f%d","type":"int"}`, i)
+		}
+		b.WriteString(`]}}`)
+		for i := range n {
+			fmt.Fprintf(&b, `,{"name":"r%d","type":["null","W"]}`, i)
+		}
+		b.WriteString(`]}`)
+		return b.String()
+	}
+	parse := func(n int) uint64 {
+		text := references(n)
+		return allocatedBytes(func() { mustParse(t, text, wildcard) })
+	}
+	if small, large := parse(1000), parse(4000); large > 8*small {
+		t.Errorf("a wide record referenced once per field: Parse allocated %d bytes at 1000 fields and %d at 4000", small, large)
 	}
 }
 
@@ -11324,8 +11394,8 @@ func TestInvariant_WideCyclicWalkReachesEveryEntryPoint(t *testing.T) {
 		ws, rs := MustParse(w), MustParse(r)
 		return func() error { _, err := Resolve(ws, rs); return err }
 	})
-	// The writer field is dropped, which compiles a skip: a separate
-	// derivation of the same per-element bound.
+	// The writer field is dropped, which compiles a skip that reads the same
+	// per-element bound.
 	wantEveryMagnitudeTerminates(t, cell, "Resolve/wide-scc-dropped-field", func(width int) func() error {
 		s := at(width)
 		w := MustParse(`{"type":"record","name":"T","fields":[{"name":"x","type":` + s + `},{"name":"y","type":"int"}]}`)
@@ -11340,78 +11410,13 @@ func TestInvariant_WideCyclicWalkReachesEveryEntryPoint(t *testing.T) {
 	})
 }
 
-// TestInvariant_MinBytesChargeCoversEveryChildArm derives the charge's set
-// from source instead of trusting the two switches to stay in step. The
-// allowance is charged by the parent, for the whole child list, before it
-// descends, so every child examination is paid for exactly once by whoever
-// performs it. That accounting is complete only while minBytesChildren counts
-// the children of exactly the kinds minBytesFromChildren descends into. They
-// are two switches over the same vocabulary, where a kind added to one alone
-// is silent. An unaccounted arm restores the unbounded product, and an
-// over-counted one spends the allowance on descents that never happen.
-func TestInvariant_MinBytesChargeCoversEveryChildArm(t *testing.T) {
-	src, err := os.ReadFile("deser.go")
-	if err != nil {
-		t.Fatalf("reading deser.go: %v", err)
-	}
-	body := func(sig string) string {
-		i := strings.Index(string(src), sig)
-		if i < 0 {
-			t.Fatalf("%q not found in deser.go — the guard is aimed at a function that no longer exists", sig)
-		}
-		rest := string(src)[i:]
-		if j := strings.Index(rest[1:], "\nfunc "); j >= 0 {
-			rest = rest[:j+1]
-		}
-		return rest
-	}
-	// caseKinds returns the quoted kind labels of every `case` arm in s for
-	// which keep reports true of the arm's body.
-	caseKinds := func(s string, keep func(arm string) bool) map[string]bool {
-		out := map[string]bool{}
-		parts := strings.Split(s, "\n\tcase ")
-		for _, p := range parts[1:] {
-			head, arm, _ := strings.Cut(p, ":")
-			if !keep(arm) {
-				continue
-			}
-			for _, lit := range strings.Split(head, ",") {
-				out[strings.Trim(strings.TrimSpace(lit), `"`)] = true
-			}
-		}
-		return out
-	}
-	charged := caseKinds(body("func minBytesChildren("), func(string) bool { return true })
-	descends := caseKinds(body("func (w *minBytesWalk) minBytesFromChildren("),
-		func(arm string) bool { return strings.Contains(arm, "w.minBytes(") })
-
-	if len(charged) == 0 || len(descends) == 0 {
-		t.Fatalf("extracted no arms (charged=%v descends=%v) — the guard cannot see what it is guarding", charged, descends)
-	}
-	for k := range descends {
-		if !charged[k] {
-			t.Errorf("minBytesFromChildren descends into %q's children but minBytesChildren does not count them: "+
-				"entering such a node costs its child count and is charged as if it cost one, "+
-				"which is the unbounded product this allowance exists to prevent", k)
-		}
-	}
-	for k := range charged {
-		if !descends[k] {
-			t.Errorf("minBytesChildren counts %q's children but minBytesFromChildren never descends into them: "+
-				"the allowance is spent on work that does not happen, tightening the bound for no reason", k)
-		}
-	}
-}
-
 // TestInvariant_MetadataSurfacesBoundedByWidth is the measured half of an
 // immunity claim rather than a read of it. The SchemaNode->JSON walk carries
 // its own allowance, and the reason it has no width residue is structural. It
 // charges takeNode at the top of every entry, ahead of the cycle and dedup
 // checks that can return early. A child then costs a unit whether or not the
-// walk descends through it. The min-bytes walk charged AFTER its memo, which
-// is exactly how a memo hit could examine a child for free. A claim like that
-// is worth no more than the probe behind it, so we drive the same wide cyclic
-// shape here.
+// walk descends through it. A claim like that is worth no more than the probe
+// behind it, so we drive the same wide cyclic shape here.
 func TestInvariant_MetadataSurfacesBoundedByWidth(t *testing.T) {
 	const cell = "TestInvariant_MetadataSurfacesBoundedByWidth"
 	at := func(width int) *Schema {
@@ -11435,192 +11440,12 @@ func TestInvariant_MetadataSurfacesBoundedByWidth(t *testing.T) {
 	})
 }
 
-// ---------- the container-count axis ----------
-
-// The two axes above, paths per walk and children per node, each hold the
-// container count at one. Every cell wraps a single array around a single DAG.
-// But schemaMinBytes runs once per container, and a schema chooses how many
-// containers point at one subtree independently of how deep or wide that
-// subtree is. So the parse cost is a product,
-//
-//	containers x paths-per-walk x children-per-node,
-//
-// and a bound capping any single factor leaves the other two to multiply. The
-// walk's memo and allowance cap paths and children within one walk. What caps
-// the container factor is that one walk is shared across all the containers of
-// an operation (newMinBytesWalk, threaded through finalize, resolve, and each
-// record's skip compile). These cells drive that shared walk with the
-// container count raised and the other two held where the per-walk bounds
-// engage.
-
-// nContainersOverSCC builds a record with narrays array fields, every one of
-// items "L0", above a cyclic SCC L0..L{levels-1} -> L0. The arrays come first,
-// so their items are forward references resolved in finalize's fixup loop,
-// which exercises the finalize reaching-path. Each extra array is ~48 bytes,
-// so the container count is caller-chosen. The SCC is un-memoizable, so a
-// fresh walk per array pays the full allowance per array.
-func nContainersOverSCC(narrays, levels int) string {
-	var b strings.Builder
-	b.WriteString(`{"type":"record","name":"Root","fields":[`)
-	for j := 0; j < narrays; j++ {
-		if j > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `{"name":"z%d","type":{"type":"array","items":"L0"}}`, j)
-	}
-	for i := 0; i < levels; i++ {
-		next := fmt.Sprintf("L%d", i+1)
-		if i == levels-1 {
-			next = "L0"
-		}
-		fmt.Fprintf(&b, `,{"name":"d%d","type":{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null","%s"]},{"name":"f1","type":["null","%s"]}]}}`, i, i, next, next)
-	}
-	b.WriteString(`]}`)
-	return b.String()
-}
-
-// nContainersOverWiredSCC builds the same cost, many containers over one
-// cyclic subtree, reached by the other construction path. The cyclic node is
-// defined first and fully wired at build. Each level nests the next inline and
-// references it a second time by name, a backward reference to the just-built
-// inline, and the deepest closes to the enclosing "L0". So both spellings bind
-// to one node, and the whole cycle is wired before any container is built. The
-// N arrays then reference "L0" backward and each resolves to the fully built
-// node, so the per-element minimum is computed at build, not finalize. A
-// per-walk cost row cannot tell this path from the forward one. Without the
-// shared build walk each array paid a full walk: 258 ms -> 7.4 s across 1..32
-// arrays before the fix.
-func nContainersOverWiredSCC(narrays, levels int) string {
-	inner := `["null","L0"]` // deepest closes the cycle to the enclosing L0
-	for i := levels - 1; i >= 0; i-- {
-		if i == levels-1 {
-			inner = fmt.Sprintf(`{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null","L0"]},{"name":"f1","type":["null","L0"]}]}`, i)
-			continue
-		}
-		inner = fmt.Sprintf(`{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null",%s]},{"name":"f1","type":["null","L%d"]}]}`, i, inner, i+1)
-	}
-	var b strings.Builder
-	b.WriteString(`{"type":"record","name":"Root","fields":[{"name":"def","type":` + inner + `}`)
-	for j := 0; j < narrays; j++ {
-		fmt.Fprintf(&b, `,{"name":"z%d","type":{"type":"array","items":"L0"}}`, j)
-	}
-	b.WriteString(`]}`)
-	return b.String()
-}
-
-// We choose containerCountN / containerCountLevels so a fresh walk per
-// container costs containers x allowance, decisively past dosBudget. One
-// shared walk pays the allowance once and finishes well under it. The two are
-// four orders of magnitude apart, so no machine noise crosses the line.
-const (
-	containerCountN      = 220
-	containerCountLevels = 26
-)
-
-// TestInvariant_MinBytesContainerCountBounded is the container-count half of the
-// cost guard, crossed through every entry point the walk is reached from. Each
-// drives many containers over one shared cyclic SCC; the shared walk pays for it
-// once, a fresh-walk-per-container regression pays for it per container.
-func TestInvariant_MinBytesContainerCountBounded(t *testing.T) {
-	const cell = "TestInvariant_MinBytesContainerCountBounded"
-
-	// Parse, forward refs: the arrays precede the SCC, so their items resolve in
-	// finalize's container-fixup loop, which shares one walk across all of them.
-	wantEveryMagnitudeTerminates(t, cell, "Parse/many-containers-forward", func(n int) func() error {
-		s := nContainersOverSCC(n, containerCountLevels)
-		return func() error { _, err := Parse(s); return err }
-	})
-	wantEveryMagnitudeTerminates(t, cell, "SchemaCache.Parse/many-containers-forward", func(n int) func() error {
-		s := nContainersOverSCC(n, containerCountLevels)
-		return func() error {
-			var c SchemaCache
-			_, err := c.Parse(s)
-			return err
-		}
-	})
-
-	// Parse, backward refs: the SCC is defined first and fully wired at
-	// build, so each array's items resolves to the built cyclic node. The
-	// minimum is computed on the build reaching-path, not finalize.
-	// Reference direction is its own axis, crossed here *with* the count
-	// rather than instead of it: varying only the direction left the count
-	// pinned.
-	wantEveryMagnitudeTerminates(t, cell, "Parse/many-containers-backward", func(n int) func() error {
-		s := nContainersOverWiredSCC(n, containerCountLevels)
-		return func() error { _, err := Parse(s); return err }
-	})
-	wantEveryMagnitudeTerminates(t, cell, "SchemaCache.Parse/many-containers-backward", func(n int) func() error {
-		s := nContainersOverWiredSCC(n, containerCountLevels)
-		return func() error {
-			var c SchemaCache
-			_, err := c.Parse(s)
-			return err
-		}
-	})
-
-	// Resolve: a reader that differs (extra field) forces resolveRecord to
-	// recurse into every array, each calling ctx.minBytes on the shared walk.
-	wantEveryMagnitudeTerminates(t, cell, "Resolve/many-containers", func(n int) func() error {
-		scc := nContainersOverSCC(n, containerCountLevels)
-		w := MustParse(scc)
-		r := MustParse(strings.Replace(scc,
-			`{"type":"record","name":"Root","fields":[`,
-			`{"type":"record","name":"Root","fields":[{"name":"extra","type":"int","default":0},`, 1))
-		return func() error { _, err := Resolve(w, r); return err }
-	})
-
-	// Skip: a dropped writer field whose subtree is the many-containers record.
-	// The skip is compiled lazily at first decode, on the resolution's own walk;
-	// this drives that compile.
-	wantEveryMagnitudeTerminates(t, cell, "Resolve+Decode/many-containers-dropped", func(n int) func() error {
-		scc := nContainersOverSCC(n, containerCountLevels)
-		wDrop := MustParse(`{"type":"record","name":"Top","fields":[{"name":"x","type":` + scc + `},{"name":"y","type":"int"}]}`)
-		rDrop := MustParse(`{"type":"record","name":"Top","fields":[{"name":"y","type":"int"}]}`)
-		// Minimal wire for wDrop: the SCC record's arrays empty, its records
-		// all null-union index 0, then y. The skip compile fires inside.
-		wire := manyContainersMinimalWire(n, containerCountLevels)
-		return func() error {
-			rs, err := Resolve(wDrop, rDrop)
-			if err != nil {
-				return err
-			}
-			var out map[string]any
-			_, err = rs.Decode(wire, &out)
-			return err
-		}
-	})
-
-	// ocf-header: the executable cell lives in ocf/dos_battery_test.go; this
-	// pins the parse of the identical header schema that reaches it.
-	wantEveryMagnitudeTerminates(t, cell, "ocf-header/many-containers", func(n int) func() error {
-		s := nContainersOverSCC(n, containerCountLevels)
-		return func() error { _, err := Parse(s); return err }
-	})
-}
-
-// manyContainersMinimalWire encodes a Top value for the skip cell: x = the SCC
-// record (narrays empty arrays + levels records of two null-union fields), then
-// y = 7. Every varint here is a single zigzag byte.
-func manyContainersMinimalWire(narrays, levels int) []byte {
-	var b []byte
-	appendZig := func(v int64) { b = append(b, byte(uint64(v)<<1)) }
-	for j := 0; j < narrays; j++ {
-		appendZig(0) // empty array block
-	}
-	for i := 0; i < levels; i++ {
-		appendZig(0) // f0 union index 0 (null)
-		appendZig(0) // f1 union index 0 (null)
-	}
-	appendZig(7) // y
-	return b
-}
-
 // ---------- budgeted_walk_census_test.go ----------
 
 // Budgeted-walk census.
 //
 // A parse/resolve/skip/metadata operation's cost is a product of factors
-// chosen independently; for the min-bytes walk it is
+// chosen independently; for the min-bytes walk that setMinBytes replaced it was
 //
 //	containers x paths-per-walk x children-per-node,
 //
@@ -11669,9 +11494,8 @@ const (
 // ...) are a fourth, uniform class we do not row individually. Each consumes
 // at least one wire byte per node and is capped by sl.depth>=maxDepth. Its
 // node count is then the input length, and no caller-chosen product hides in
-// it. The one place a wire walk touches a schema-graph cost, the skip compiler
-// asking a per-element minimum, is the minBytes row, reached through skip's
-// shared walk.
+// it. The skip compiler reads each container's stored minimum, so it walks no
+// schema graph for one.
 
 // budgetedWalk is one recursive traversal that carries cost-limiting state.
 type budgetedWalk struct {
@@ -11682,13 +11506,9 @@ type budgetedWalk struct {
 	binds   string    // the single bound that caps the PRODUCT, not one factor
 	// reachingPaths names every construction path that reaches this walk
 	// and the bound each carries. One walk can be reached by more than one
-	// path: the min-bytes walk is reached at build, at finalize, at
-	// resolve, and at skip. A bound that holds on one path but not another
-	// is invisible to the rows above, since factors/binds describe the
-	// walk, not the paths. For the multi-path walks a guard derives the
-	// paths from source and checks each is bounded
-	// (TestInvariant_MinBytesReachingPaths). A single-construction walk
-	// names its one entry.
+	// path, and a bound that holds on one path but not another is invisible
+	// to the rows above, since factors/binds describe the walk, not the
+	// paths. A single-construction walk names its one entry.
 	reachingPaths string
 }
 
@@ -11697,18 +11517,18 @@ type budgetedWalk struct {
 // both sets from source and diff them against this list.
 var budgetedWalks = []budgetedWalk{
 	// ---- schemaDAG: must bind the paths factor with a memo or a budget ----
-	{fn: "minBytes", file: "deser.go", class: schemaDAG,
-		factors:       "containers x paths-per-walk x children-per-node",
-		binds:         "one minBytesWalk SHARED per operation (containers) + done memo (paths) + per-child allowance charge (children)",
-		reachingPaths: "FOUR constructions, each shared across one operation: build (b.minBytes on the builder, forward refs fixed in finalize AND backward refs resolved to a fully-built node at build), finalize (one mbw before the container-fixup loop), resolve (ctx.minBytes) — which also carries the resolution's SKIP path, since a dropped field's record compile is deferred to decode time but joins the resolution's walk rather than starting its own — and the parse's skipWalk, which carries SkipUnknown's per-field skippers, likewise compiled at decode time and likewise shared rather than one per record. The standalone schemaMinBytes is a fifth, single-node, outside any loop and with no production caller. Guarded by TestInvariant_MinBytesReachingPaths (the set, from source) and TestInvariant_EveryReachingPathBoundIsMeasured (each path's counts, driven at two values)"},
+	{fn: "setMinBytes", file: "deser.go", class: schemaDAG,
+		factors:       "nodes + fields and branches, times log(nodes) per heap operation",
+		binds:         "the idx memo, so each node is collected once and pushed and popped at most once, and each field or branch updates its record or union once. MEASURED BY TestInvariant_CyclicWalkCostIsBoundedByWork, which counts the steps",
+		reachingPaths: "one: finalize, once per parse, after forward references are wired; Resolve and the skip compile read the stored minimums"},
 	{fn: "checkCompat", file: "compat.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) node pairs x children-per-pair",
 		binds:         "the seen map[nodePair]bool memo, threaded from CheckCompatibility with no defer-delete, so each pair is walked once",
 		reachingPaths: "one: seen created in CheckCompatibility, threaded through the whole recursive check"},
 	{fn: "resolveNode", file: "resolve.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) pairs x (children + per-container min-bytes)",
-		binds:         "ctx.seen pair memo (pairs) + ctx.minBytes shared walk (the container min-bytes factor)",
-		reachingPaths: "one: ctx (seen + minBytes) created in Resolve, threaded through the whole resolution"},
+		binds:         "ctx.seen pair memo (pairs); a container reads its writer element's stored minimum",
+		reachingPaths: "one: ctx created in Resolve, threaded through the whole resolution"},
 	{fn: "toJSONWalk", file: "schema_node.go", class: schemaDAG,
 		factors: "nodes emitted x bytes per node",
 		binds: "walkBudget (nodes + bytes), charged by takeNode at the TOP of every entry so a DAG re-descent still spends budget; visited is only cycle detection. " +
@@ -11918,7 +11738,7 @@ func TestInvariant_BudgetedWalkCensus(t *testing.T) {
 	// Guard D, marker completeness: every graph-cost marker occurrence belongs
 	// to a rowed walk or an allow-listed non-walk datum. This catches a new walk
 	// that carries cost state (the dangerous case) even under mutual recursion
-	// the recursion scan cannot see (minBytes, checkCompat, resolveNode).
+	// the recursion scan cannot see (checkCompat, resolveNode).
 	rowedFiles := make(map[string]bool)
 	for _, w := range budgetedWalks {
 		rowedFiles[w.file] = true
@@ -11961,8 +11781,8 @@ func attributed(code string, fileHostsRowedWalk bool, allow map[string]string) b
 // selfRecursiveSchemaWalks derives, from source, the set of functions that
 // take a *schemaNode or *SchemaNode and call themselves. Those are the
 // schema-graph walks a marker scan would miss if they carried no cost state.
-// Mutual-recursion walks (minBytes, checkCompat, resolveNode) are caught by
-// the marker guard instead.
+// Mutual-recursion walks (checkCompat, resolveNode) are caught by the marker
+// guard instead.
 func selfRecursiveSchemaWalks(t *testing.T, files []string) []string {
 	t.Helper()
 	sig := regexp.MustCompile(`func (?:\([^)]*\) )?(\w+)\([^)]*\*(?:schemaNode|SchemaNode)\b`)
@@ -12007,11 +11827,9 @@ var sectionBanner = regexp.MustCompile(`(?m)^// -{10} (\S+_test\.go) -{10}$`)
 // testFileSection returns the part of a consolidated test file that came from
 // orig, i.e. the text between orig's banner and the next file banner.
 //
-// A few guards below derive a claim from one file's source. Those files are
-// now sections of larger ones. Reading the whole enclosing file instead would
-// let an unrelated section satisfy the claim. The DAG-cost guard looks for
-// "cache.Parse(", which its own section uses twice and the rest of
-// schema_test.go uses fifty-six more times. So we read the section, and a
+// A few guards derive a claim from one file's source. Those files are now
+// sections of larger ones. Reading the whole enclosing file instead would let
+// an unrelated section satisfy the claim. So we read the section, and a
 // missing banner is fatal rather than silently the whole file.
 func testFileSection(t *testing.T, file, orig string) string {
 	t.Helper()
@@ -12031,333 +11849,16 @@ func testFileSection(t *testing.T, file, orig string) string {
 	return ""
 }
 
-// minBytesConstructionSite rows one place the min-bytes walk state is
-// constructed, a reaching path of the walk. The walk is one, but a schema
-// reaches it by building a container, finalizing a forward reference,
-// resolving, or compiling a dropped-field skip. The container factor is
-// bounded only if each of those constructs the walk once per operation and
-// shares it across that operation's containers. A fresh construction per
-// container is the bug the forward/backward split exposed. The `context` is a
-// source substring the construction line must contain, so a construction that
-// drifts to a per-container scope fails to match.
-type minBytesConstructionSite struct {
-	file    string
-	context string // a substring uniquely identifying the construction line
-	scope   string // what operation the constructed walk is shared across
-	// factors is what this path's one walk is shared across, and every
-	// entry carries the cell that measures it. A row may not state its
-	// bound in prose. A sentence is a claim, and the whole purpose of this
-	// census is to reject claims. The seventh row of this table once read
-	// "cross-record cost is wire-bounded". That was true, and it bounded
-	// nothing: reaching a record costs O(1) wire bytes while draining a
-	// full allowance, and no cell drove a record count.
-	//
-	// Empty only when exempt is set.
-	factors []reachFactor
-	// exempt records why this construction needs no measured factor. Legal only
-	// for a site that is not shared across anything, and the guard checks that
-	// premise itself rather than believing this string.
-	exempt string
-}
-
-// reachFactor is one caller-chosen count a shared walk is spread across, with
-// the cell that drives it.
-//
-// values must hold at least two distinct numbers. One value can only ask "does
-// this finish?". It cannot tell a bound from a cost that is merely linear with
-// a small constant, and it cannot see a factor it never varies. The cell reads
-// its values from here rather than from its own constant, so "the cell drives
-// two values" is the same fact read once, not a second claim to be checked.
-type reachFactor struct {
-	name   string
-	values []int
-	// drive runs the reaching path at one value of the factor. It returns an
-	// error rather than taking a *testing.T because it executes inside the
-	// watchdog goroutine, where t.Fatal would be illegal.
-	drive func(n int) error
-}
-
-// reachCounts are the two values we drive every reaching-path factor at. The
-// low one establishes the single-unit cost. The high one is far enough above
-// it that a per-unit walk shows up as a multiple rather than as noise.
-var reachCounts = []int{1, 48}
-
-const reachLevels = 26 // SCC depth: deep enough that one walk exhausts its allowance
-
-var minBytesConstructionSites = []minBytesConstructionSite{
-	{file: "deser.go", context: "return newMinBytesWalk().minBytesOf(n)",
-		scope:  "standalone schemaMinBytes: ONE node, outside any container loop (the only fresh-per-call form)",
-		exempt: "shared across nothing — it is the fresh-per-call form itself, and the guard below derives from source that no production code calls it, so there is no count for a cell to drive"},
-
-	{file: "schema.go", context: "minBytes:   newMinBytesWalk()",
-		scope: "the builder's b.minBytes seeded in Parse — the BUILD path (backward refs resolve to a built node here)",
-		factors: []reachFactor{{name: "containers per parse (backward refs)", values: reachCounts,
-			drive: func(n int) error {
-				_, err := Parse(nContainersOverWiredSCC(n, reachLevels))
-				return err
-			}}}},
-
-	{file: "schema.go", context: "b.minBytes = newMinBytesWalk()",
-		scope: "lazy seed at the root's first build, before any nest, so a directly-constructed (white-box) builder still shares one walk across the build path",
-		factors: []reachFactor{{name: "containers per parse (build path, same factor the Parse seed carries)", values: reachCounts,
-			drive: func(n int) error {
-				_, err := Parse(nContainersOverWiredSCC(n, reachLevels))
-				return err
-			}}}},
-
-	{file: "schema.go", context: "b.skipWalk = newMinBytesWalk()",
-		scope: "the parse's skipWalk, shared across every SkipUnknown field skipper the parse's records compile — lazily, at decode time, so it is a phase of its own and inherits neither the build walk's exhausted allowance nor its provisional memo",
-		factors: []reachFactor{{name: "records compiled per parse (lazy, at decode)", values: reachCounts,
-			drive: func(n int) error {
-				top := nRecordsOverSCC(n, reachLevels)
-				s, err := Parse(`{"type":"record","name":"Outer","fields":[{"name":"drop","type":` + top + `},{"name":"keep","type":"int"}]}`)
-				if err != nil {
-					return err
-				}
-				var out struct {
-					Keep int32 `avro:"keep"`
-				}
-				_, err = s.Decode(nRecordsOverSCCWire(n, reachLevels), &out, SkipUnknown())
-				return err
-			}}}},
-
-	{file: "schema.go", context: "mbw := newMinBytesWalk()",
-		scope: "one walk before finalize's container-fixup loop — the FINALIZE path (forward refs)",
-		factors: []reachFactor{{name: "containers per parse (forward refs)", values: reachCounts,
-			drive: func(n int) error {
-				_, err := Parse(nContainersOverSCC(n, reachLevels))
-				return err
-			}}}},
-
-	{file: "cache.go", context: "minBytes:   newMinBytesWalk()",
-		scope: "SchemaCache's builder b.minBytes — the build path via the cache",
-		factors: []reachFactor{{name: "containers per SchemaCache.Parse", values: reachCounts,
-			drive: func(n int) error {
-				var c SchemaCache
-				_, err := c.Parse(nContainersOverWiredSCC(n, reachLevels))
-				return err
-			}}}},
-
-	{file: "resolve.go", context: "minBytes: newMinBytesWalk()",
-		scope: "resolveCtx.minBytes, shared across one Resolve AND across every dropped-field skip that resolution compiles — including the record compiles deferred to decode time, which join this same walk rather than starting their own",
-		factors: []reachFactor{
-			{name: "containers per resolution", values: reachCounts,
-				drive: func(n int) error {
-					scc := nContainersOverSCC(n, reachLevels)
-					w := MustParse(scc)
-					r := MustParse(strings.Replace(scc,
-						`{"type":"record","name":"Root","fields":[`,
-						`{"type":"record","name":"Root","fields":[{"name":"extra","type":"int","default":0},`, 1))
-					_, err := Resolve(w, r)
-					return err
-				}},
-			// The factor the old skip row asserted instead of
-			// measuring. Each reference to one record compiles its
-			// own skipRecordFields. So a per-record walk
-			// multiplied the allowance by a count the schema
-			// picks, while each compile was reached with a single
-			// wire byte.
-			{name: "records compiled per resolution (lazy, at decode)", values: reachCounts,
-				drive: func(n int) error {
-					top := nRecordsOverSCC(n, reachLevels)
-					w := MustParse(`{"type":"record","name":"Outer","fields":[{"name":"drop","type":` + top + `},{"name":"keep","type":"int"}]}`)
-					r := MustParse(`{"type":"record","name":"Outer","fields":[{"name":"keep","type":"int"}]}`)
-					res, err := Resolve(w, r)
-					if err != nil {
-						return err
-					}
-					var out struct {
-						Keep int32 `avro:"keep"`
-					}
-					_, err = res.Decode(nRecordsOverSCCWire(n, reachLevels), &out)
-					return err
-				}},
-		}},
-}
-
-// nRecordsOverSCC references one record definition nrecs times, each reference
-// holding one array over a shared cyclic SCC. Every reference compiles its own
-// skipRecordFields, so this drives the record count with the container count
-// held at one, the axis the container cell holds constant.
-func nRecordsOverSCC(nrecs, levels int) string {
-	var b strings.Builder
-	b.WriteString(`{"type":"record","name":"Top","fields":[`)
-	for i := range levels {
-		next := fmt.Sprintf("L%d", i+1)
-		if i == levels-1 {
-			next = "L0"
-		}
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, `{"name":"d%d","type":{"type":"record","name":"L%d","fields":[{"name":"f0","type":["null","%s"]},{"name":"f1","type":["null","%s"]}]}}`, i, i, next, next)
-	}
-	b.WriteString(`,{"name":"r0","type":{"type":"record","name":"R","fields":[{"name":"z","type":{"type":"array","items":"L0"}}]}}`)
-	for j := 1; j < nrecs; j++ {
-		fmt.Fprintf(&b, `,{"name":"r%d","type":"R"}`, j)
-	}
-	b.WriteString(`]}`)
-	return b.String()
-}
-
-// nRecordsOverSCCWire is the minimal wire that reaches every record: two null
-// union bytes per SCC level, then one empty-array byte per reference. Reaching
-// the nth compile costs one byte, which is exactly why "the wire bounds how
-// many compile" bounds the count and not the work.
-func nRecordsOverSCCWire(nrecs, levels int) []byte {
-	w := make([]byte, 0, 2*levels+nrecs+1)
-	for range levels {
-		w = append(w, 0, 0)
-	}
-	for range nrecs {
-		w = append(w, 0)
-	}
-	return append(w, 2) // keep = 1
-}
-
-// TestInvariant_EveryReachingPathBoundIsMeasured is the rule that a bound must
-// be driven, not stated. Every reaching path names the counts its one walk is
-// shared across, and every count names a cell that drives it at two or more
-// distinct values. Both directions are mechanical, and the second is the one
-// that bites:
-//
-//   - a row with no cell fails. Prose describing why a cost is bounded is a
-//     claim, and this census exists to reject claims.
-//   - a cell that holds its row's factor constant fails. One value pins one
-//     size, and the shapes these walks get wrong are the ones that only appear
-//     once a second size is reached. The skip path was rowed with a true
-//     sentence about the wire and no cell that varied a record count, and the
-//     unbounded factor lived under it.
-//
-// Attack it both ways: delete a factor's second value and the constant-factor
-// arm fires; drop a row's factors for a sentence and the no-cell arm fires. We
-// drive each value under wantTerminate, so a walk that stops returning at the
-// top of its range surfaces as a watchdog failure rather than as a wedged
-// suite.
-func TestInvariant_EveryReachingPathBoundIsMeasured(t *testing.T) {
-	for _, site := range minBytesConstructionSites {
-		if site.exempt != "" {
-			if len(site.factors) != 0 {
-				t.Errorf("%s (%s) is exempt AND names factors — say which it is", site.file, site.context)
-			}
-			// The exemption's premise is not taken on trust: the guard below
-			// derives from source that nothing in production calls the
-			// standalone form, which is what makes "shared across nothing" true.
-			continue
-		}
-		if len(site.factors) == 0 {
-			t.Errorf("%s (%s) states its bound only in prose (%q).\nA reaching path must name the count its walk is shared across and a cell that drives it; a sentence is not a measurement.",
-				site.file, site.context, site.scope)
-			continue
-		}
-		for _, f := range site.factors {
-			name := site.file + "/" + f.name
-			seen := make(map[int]bool, len(f.values))
-			for _, v := range f.values {
-				seen[v] = true
-			}
-			if len(seen) < 2 {
-				t.Errorf("%s: cell drives %d distinct value(s) of its own factor %v.\nOne value pins one size; a walk rebuilt per unit is reached only by varying the count.",
-					name, len(seen), f.values)
-				continue
-			}
-			if f.drive == nil {
-				t.Errorf("%s: factor has values but no cell to drive them", name)
-				continue
-			}
-			for _, v := range f.values {
-				// The watchdog catches a path that stopped bounding itself and
-				// would never return.
-				wantTerminate(t, fmt.Sprintf("%s=%d", name, v), func() error { return f.drive(v) })
-			}
-		}
-	}
-}
-
-// TestInvariant_MinBytesReachingPaths is the reaching-path guard for the one
-// budgeted walk reached by more than one construction path. It derives every
-// newMinBytesWalk() construction from source and requires each to be a rowed,
-// per-operation site. It forbids a fresh-walk-per-call anywhere but the
-// standalone schemaMinBytes. And it forbids a production caller of
-// schemaMinBytes, which would rebuild the walk on every call. Attack it both
-// ways: add a newMinBytesWalk() at a new site -> unrowed; call schemaMinBytes
-// in production -> a fresh-per-call path.
-func TestInvariant_MinBytesReachingPaths(t *testing.T) {
-	files := censusSourceFiles(t)
-
-	// Derive every construction (a newMinBytesWalk() call, not the func decl) and
-	// require each to match a rowed site's context substring.
-	for _, f := range files {
-		src := readFile(t, f)
-		for i, line := range strings.Split(src, "\n") {
-			if !strings.Contains(line, "newMinBytesWalk()") || strings.Contains(line, "func newMinBytesWalk(") {
-				continue
-			}
-			rowed := false
-			for _, s := range minBytesConstructionSites {
-				if s.file == f && strings.Contains(line, s.context) {
-					rowed = true
-					break
-				}
-			}
-			if !rowed {
-				t.Errorf("%s:%d constructs a min-bytes walk that is not a rowed reaching path:\n    %s\n  Row it in minBytesConstructionSites with the operation it is shared across, or (if it is per-container) share an existing per-operation walk instead.", f, i+1, strings.TrimSpace(line))
-			}
-		}
-	}
-
-	// Every rowed construction must still exist (rot check, the other direction).
-	for _, s := range minBytesConstructionSites {
-		src := readFile(t, s.file)
-		if !strings.Contains(src, s.context) {
-			t.Errorf("minBytesConstructionSites rows %q in %s but the line is gone — the path rotted", s.context, s.file)
-		}
-	}
-
-	// The fresh-walk-per-call form (constructor immediately consumed) is
-	// legal only for the standalone single-node schemaMinBytes. Anywhere
-	// else it is a per-container path, exactly what the build finding was.
-	fresh := occurrences(t, files, "newMinBytesWalk().minBytesOf(")
-	total := 0
-	for f, lines := range fresh {
-		for _, ln := range lines {
-			total++
-			if f != "deser.go" {
-				t.Errorf("%s:%d consumes a FRESH min-bytes walk in one call — the container factor reappears if this runs per container; share a per-operation walk", f, ln)
-			}
-		}
-	}
-	if total != 1 {
-		t.Errorf("expected exactly ONE fresh-per-call min-bytes walk (the standalone schemaMinBytes); found %d — a new one is a per-container path unless proven otherwise", total)
-	}
-
-	// schemaMinBytes is that fresh-per-call standalone; a production caller would
-	// rebuild the walk each call, so there must be none (tests may use it for a
-	// single node). The set of production callers is derived, not assumed.
-	for _, f := range files {
-		src := readFile(t, f)
-		for i, line := range strings.Split(src, "\n") {
-			code := line
-			if c := strings.Index(code, "//"); c >= 0 {
-				code = code[:c]
-			}
-			if strings.Contains(code, "schemaMinBytes(") && !strings.Contains(code, "func schemaMinBytes(") {
-				t.Errorf("%s:%d calls schemaMinBytes in production — it builds a fresh walk per call; use a shared per-operation walk (b.minBytes / ctx.minBytes / the finalize or skip mbw)", f, i+1)
-			}
-		}
-	}
-}
-
 // ---- cost cells: the same driven-factor rule, one level out ---------------
 
-// The reaching-path rule above says a bound must be driven, by a cell driving
-// its factor at two or more values, because one value pins one size. That rule
-// was stated for the walk construction sites and then not applied to the cells
-// that drive a magnitude through the DoS harness. That is the same defect the
-// rule exists to catch: five cells drove one value each and the suite was
-// green. costCell is the registry that closes it. A cell's magnitudes live
-// here and the cell reads them, so the two cannot disagree, and the source
-// derivation below means a new cost cell cannot quietly skip the registry.
+// A bound must be driven, by a cell driving its factor at two or more values,
+// because one value pins one size. That rule was once stated for the walk
+// construction sites and not applied to the cells that drive a magnitude
+// through the DoS harness, and five cells drove one value each while the
+// suite was green. costCell is the registry that closes it. A cell's
+// magnitudes live here and the cell reads them, so the two cannot disagree,
+// and the source derivation below means a new cost cell cannot quietly skip
+// the registry.
 type costCell struct {
 	fn     string // the test function
 	factor string // the caller-chosen magnitude the cell drives
@@ -12395,8 +11896,7 @@ var costCells = []costCell{
 		values: []int{13, 26}},
 
 	{fn: "TestInvariant_CyclicWalkCostIsBoundedByWork",
-		factor: "dagWideSCC WIDTH — the CHILDREN factor: a per-NODE charge makes cost allowance x width, a per-CHILD charge makes it flat",
-		values: []int{80, 8000}},
+		exempt: "count oracle: asserts setMinBytes takes at most one step per node and per field or branch on dagWideSCC at widths 80 and 8000 and standInSCC at depths 26 and 260, and that a parse of a record referenced once per field allocates in proportion at 1000 and 4000 fields. Counts, not a deadline"},
 
 	{fn: "TestInvariant_WideCyclicWalkReachesEveryEntryPoint",
 		factor: "dagWideSCC WIDTH, across the entry points that do not take the schema from the caller",
@@ -12408,16 +11908,11 @@ var costCells = []costCell{
 		// budget: a parsed schema is deduped before it reaches that
 		// walk, so disabling takeNode entirely leaves this cell green.
 		// What it exercises is the Root+Schema round trip, whose last
-		// step is a re-Parse of the rendered text. That puts the
-		// min-bytes charge on its path, so neutering that charge reds
-		// it. The node budget's own cells hand-build the trees Parse
-		// cannot express.
+		// step is a re-Parse of the rendered text, which puts
+		// setMinBytes on its path. The node budget's own cells
+		// hand-build the trees Parse cannot express.
 		factor: "dagWideSCC WIDTH through the metadata surfaces — Root+Schema (render, marshal, re-Parse), String and Canonical",
 		values: []int{80, 8000}},
-
-	{fn: "TestInvariant_MinBytesContainerCountBounded",
-		factor: "CONTAINER count. Its two generator calls vary reference DIRECTION (forward/backward), which is a different axis — the count itself was pinned at 220",
-		values: []int{1, 220}},
 
 	{fn: "TestInvariant_EmbedDiamondCostFactors",
 		// The goTypeDAG walk. Its cost is paths x calls and the two
@@ -12451,21 +11946,16 @@ var costCells = []costCell{
 	// Value oracles. Named explicitly rather than left to a reader to re-derive:
 	// each varies shapes to check an answer and asserts equality, so a second
 	// magnitude would say nothing about the answer.
-	{fn: "TestInvariant_MemoAgreesWithUnmemoizedWalk",
-		exempt: "value oracle: compares the memoized walk's result against an un-memoized recomputation per node. Its oracle is equality of VALUES, and a wrong memo is one that answers differently, not one that answers slowly"},
+	{fn: "TestInvariant_MinBytesIsLeastFixpoint",
+		exempt: "value oracle: compares every node's stored minimum with a loop that applies the same rules until nothing changes. Equality of VALUES, not cost"},
 	{fn: "TestInvariant_DagMinBytesIsExactAtScale",
-		exempt: "value oracle: asserts the minimum a shared DAG reports equals the minimum its expanded TREE reports. Equality, not cost"},
+		exempt: "value oracle: asserts the minimum of a shared DAG equals fan^levels, arithmetic on its definition. Equality, not cost"},
 	{fn: "TestInvariant_MinBytesSelfReadable",
-		exempt: "value oracle: asserts a bound derived from the walk still admits wire this package's own encoder produces. Accept/reject, not cost"},
+		exempt: "value oracle: asserts a bound derived from the stored minimum still admits wire this package's own encoder produces. Accept/reject, not cost"},
 	{fn: "TestInvariant_SharingDoesNotChangeMinBytes",
-		exempt: "value oracle: asserts sharing one walk across containers does not change the ANSWER. It already sweeps fan x levels; the sweep is over SHAPES to find a disagreement, not magnitudes"},
+		exempt: "value oracle: asserts a DAG and its expanded TREE report the same minimum. It already sweeps fan x levels; the sweep is over SHAPES to find a disagreement, not magnitudes"},
 	{fn: "TestInvariant_SharedSchemaNodeWalkedOnce",
 		factor: "dagNested/dagFlat/dagSelfRecursive/dagSingleSCC DEPTH — the PATHS factor across all four sharing shapes and both fans. Its name reads like a value oracle, and the hand derivation classified it as one; it takes the DoS harness, so the exemption cross-check caught it",
-		// Two of its four shapes are cyclic and cannot be memoized at
-		// all, so they climb to one exhausted allowance between the
-		// two depths (~1.9ms at 13, ~120ms at 26). The memoizable two
-		// stay flat at ~200us. The floor is that allowance; without
-		// the charge the same shapes run for seconds.
 		values: []int{13, 26}},
 
 	{fn: "TestDoSBattery_C6_MetadataWalk",

@@ -872,8 +872,10 @@ func appendAvroJSONArray(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	// each item takes bytes here, so we return the error Encode returns for
 	// the count before we write any item. Other values take memory for each
 	// item, so any count encodes.
-	if err := arrayZeroByteEncodeCompliance(node.zeroByteItems && v.Type().Elem().Size() == 0, v.Len()); err != nil {
-		return nil, err
+	if v.Type().Elem().Size() == 0 {
+		if err := arrayZeroByteEncodeCompliance(node.zeroByteItems, v.Len()); err != nil {
+			return nil, err
+		}
 	}
 	// Native concrete fast path: a plain primitive item and an unnamed []V
 	// slice. We fall through for logical items, [N]T arrays and named slice
