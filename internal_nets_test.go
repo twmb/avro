@@ -668,14 +668,14 @@ var censusRegistry = []censusQuestion{
 			"which is precisely why no reference can be consulted about the emit side — the standing rule that " +
 			"every reader-side cap needs a producer-side compliance check is the authority there. " +
 			"What is genuinely answered more than once is WHICH BYTES, because the three wire shapes differ: on " +
-			"a bytes/decimal the payload IS the unscaled value, on a fixed/decimal it is the schema SIZE after " +
-			"padding, and on a big-decimal it is the length-prefixed INNER slice",
+			"a bytes/decimal the payload IS the unscaled value, on a fixed/decimal it is the value WITHOUT the " +
+			"padding that only extends its sign, and on a big-decimal it is the length-prefixed INNER slice",
 		answerers: []censusAnswerer{
 			{repr: "bytes/fixed decimal, both wires, consume", site: "setDecimalValue", file: "deser.go"},
 			{repr: "big-decimal inner unscaled, both wires, consume", site: "parseBigDecimalPayload", file: "deser.go"},
 			{repr: "JSON codepoint payload, consume", site: "assignBytes + the into-any arm", file: "json_decode.go"},
 			{repr: "numeric carrier -> bytes/decimal, both wires, emit", site: "decimalUnscaledBytes", file: "ser.go"},
-			{repr: "numeric carrier -> fixed/decimal, both wires, emit", site: "appendDecimalFixed (charges SIZE, the padded width)", file: "ser.go"},
+			{repr: "numeric carrier -> fixed/decimal, both wires, emit", site: "decimalUnscaledBytes (the value's own bytes; appendDecimalFixed pads after)", file: "ser.go"},
 			{repr: "numeric carrier -> big-decimal, both wires, emit", site: "buildBigDecimalPayload (charges the INNER unscaled)", file: "ser.go"},
 			{
 				repr: "opaque []byte escape, both logicals, emit", site: "chargeOpaqueDecimalBytes", file: "ser.go",
@@ -686,8 +686,8 @@ var censusRegistry = []censusQuestion{
 				note: "the only answerer whose verdict is RECORDED rather than raised: a default is pre-encoded at parse, and refusing it there would refuse the schema, which a reader that DROPS the field must still be able to parse. Four consumers read the pre-encoded bytes and each surfaces the verdict at the moment they would reach the wire (three splice sites via serRecordField.appendDefault, plus the compiled unsafe path's omitzeroErr). The JSON default arm is deliberately NOT here: it encodes the default VALUE through appendAvroJSON, so it is already charged as an ordinary emit.",
 			},
 			{
-				repr: "opaque escape -> fixed, binary and JSON, emit", site: "the size charge in serFixedDecimal.ser and the JSON fixed decimal arm", file: "ser.go + json_codec.go",
-				note: "not a separate rule: the fixed opaque arm writes exactly the schema size, the same quantity appendDecimalFixed charges for the numeric arm. It is a separate SITE only because the opaque path never reaches that builder, and neutering either one alone reds its own cells.",
+				repr: "opaque escape -> fixed, binary and JSON, emit", site: "chargeOpaqueDecimalBytes, from serFixedDecimal.ser and the JSON fixed decimal arm", file: "ser.go + json_codec.go",
+				note: "not a separate rule: the fixed's payload is charged without the padding that only extends its sign, as Decode charges it",
 			},
 		},
 		tells: []censusTell{
@@ -696,15 +696,14 @@ var censusRegistry = []censusQuestion{
 				// (one line names both, so it matches twice), the delegation
 				// line, two binary consume sites, and the RatFromBytes comment
 				// recording why that public entry keeps its own guard.
-				// ser.go 7: decimalUnscaledBytes, appendDecimalFixed,
-				// chargeOpaqueDecimalBytes, the fixed opaque arm,
+				// ser.go: decimalUnscaledBytes, chargeOpaqueDecimalBytes,
 				// buildBigDecimalPayload and chargeDecimalDefault, every emit
 				// route to the wire, plus decimalChargeLen's doc naming the
-				// function whose input it computes.
+				// function whose input it computes. The JSON emit arms ask
+				// chargeOpaqueDecimalBytes.
 				"deser.go",
 				"ser.go",
 				"json_decode.go",
-				"json_codec.go",
 			}},
 			// Rejected tell: `maxDecimalUnscaledBytes` names the constant, not
 			// the question. A new emit path that hard-codes 32<<10 instead of
@@ -4956,6 +4955,22 @@ func TestDoSBattery_C8_DirectByteAPIs(t *testing.T) {
 		got := RatFromBytes(hostile1MiB, 2)
 		if got.Sign() != 0 {
 			return errors.New("over-length unscaled not bounded to zero rat")
+		}
+		return nil
+	})
+	// The sign padding of a fixed does not count toward the bound: 1.23 and
+	// -1.23 padded to 40,000 bytes convert.
+	wantAccept(t, "RatFromBytes/sign-padded", func() error {
+		for _, c := range []struct {
+			pad  byte
+			last byte
+			want *big.Rat
+		}{{0x00, 123, big.NewRat(123, 100)}, {0xff, 0x85, big.NewRat(-123, 100)}} {
+			b := bytes.Repeat([]byte{c.pad}, 40000)
+			b[len(b)-1] = c.last
+			if got := RatFromBytes(b, 2); got.Cmp(c.want) != 0 {
+				return fmt.Errorf("padded %v: got %v", c.want, got)
+			}
 		}
 		return nil
 	})

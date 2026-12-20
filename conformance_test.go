@@ -7980,6 +7980,10 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		{"decimal scale exceeds precision", `{"type":"bytes","logicalType":"decimal","precision":2,"scale":5}`, "scale"},
 		{"decimal precision missing", `{"type":"bytes","logicalType":"decimal","scale":2}`, "precision"},
 		{"decimal fixed-precision exceeds fixed size capacity", `{"type":"fixed","name":"D","size":4,"logicalType":"decimal","precision":20,"scale":2}`, ""},
+		// A precision may name every digit that Decode reads, 78,912, and a
+		// scale may be 16,384; the nearest schemas inside both parse below.
+		{"decimal precision past the digits Decode reads", `{"type":"bytes","logicalType":"decimal","precision":78913,"scale":2}`, "precision 78913 exceeds 78912 limit"},
+		{"decimal scale past its limit", `{"type":"bytes","logicalType":"decimal","precision":20000,"scale":16385}`, "scale 16385 exceeds 16384 limit"},
 
 		// ── fixed size invariants ───────────────────────────────────
 		// NOTE: size 0 is accepted (spec: "an integer"; Java/fastavro/
@@ -8217,6 +8221,14 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 				t.Errorf("error message %q does not contain expected substring %q", err, c.wantSubstr)
 			}
 		})
+	}
+	for _, schema := range []string{
+		`{"type":"bytes","logicalType":"decimal","precision":78912,"scale":2}`,
+		`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":16384}`,
+	} {
+		if _, err := avro.Parse(schema); err != nil {
+			t.Errorf("Parse(%s): %v", schema, err)
+		}
 	}
 }
 
@@ -14475,6 +14487,10 @@ func TestMatrix_NumberGrammarParityMatrix_JSONDecode_Long(t *testing.T) {
 		{"1e3", true, "exp"},      // .eE branch, parseInt64Lenient
 		{"1.5e1", true, "exp-15"}, // .eE branch
 		{"9223372036854775807", true, "MaxInt64"},
+		// A whole number may have zeros after its point, up to 1,024
+		// characters in all.
+		{"1." + strings.Repeat("0", 1022), true, "1024 chars"},
+		{"1." + strings.Repeat("0", 1023), false, "1025 chars"},
 
 		// Scanner rejects most JSON-invalid forms BEFORE reaching the
 		// long parser. We assert overall rejection regardless of which
@@ -18154,8 +18170,8 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 // routes reach it differently, so we drive all three. A numeric carrier on
 // "decimal" is held short of the bound by its declared precision, one on
 // "big-decimal" has no precision to be held by, and the opaque []byte
-// escape has neither. A fixed carrier is a fourth route: it pads to the
-// schema's size whatever the value.
+// escape has neither. A fixed carrier is a fourth route: it pads a small value
+// to the schema's size, and the padding does not count toward the bound.
 func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 	const cap = 32 << 10 // must match maxDecimalUnscaledBytes (deser.go)
 
@@ -18172,6 +18188,18 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 	ratOfLen := func(n int) *big.Rat {
 		return new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(8*n-9)))
 	}
+	// padded is a value of one byte, last, after n-1 bytes of its sign.
+	padded := func(n int, sign, last byte) []byte {
+		b := bytes.Repeat([]byte{sign}, n)
+		b[n-1] = last
+		return b
+	}
+	// array copies b into a Go array, which Encode takes by value.
+	array := func(b []byte) any {
+		a := reflect.New(reflect.ArrayOf(len(b), reflect.TypeFor[byte]())).Elem()
+		reflect.Copy(a, reflect.ValueOf(b))
+		return a.Interface()
+	}
 
 	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	bigDec := `{"type":"bytes","logicalType":"big-decimal"}`
@@ -18187,19 +18215,25 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 			// rejects before the length is ever consulted; those cells assert
 			// only that nothing unreadable escapes, not which error fired.
 			reachesBound bool
+			// padded is true for a small value in a fixed of size n, which
+			// encodes at every n, since only its own bytes count.
+			padded bool
 		}{
-			{"bytes/decimal/opaque", bytesDec, raw(n), true},
-			{"bytes/big-decimal/rat", bigDec, ratOfLen(n), true},
-			{"bytes/big-decimal/opaque", bigDec, bigDecFraming(n), true},
-			{"fixed/decimal/rat", fixedDec, big.NewRat(5, 1), true},
-			{"fixed/decimal/opaque", fixedDec, raw(n), true},
-			{"fixed/decimal/text", fixedDec, "5", true},
-			{"bytes/decimal/rat", bytesDec, ratOfLen(n), false},
+			{"bytes/decimal/opaque", bytesDec, raw(n), true, false},
+			{"bytes/big-decimal/rat", bigDec, ratOfLen(n), true, false},
+			{"bytes/big-decimal/opaque", bigDec, bigDecFraming(n), true, false},
+			{"fixed/decimal/rat", fixedDec, big.NewRat(5, 1), true, true},
+			{"fixed/decimal/opaque", fixedDec, raw(n), true, false},
+			{"fixed/decimal/opaque/array", fixedDec, array(raw(n)), true, false},
+			{"fixed/decimal/opaque/padded", fixedDec, padded(n, 0x00, 5), true, true},
+			{"fixed/decimal/opaque/padded/array", fixedDec, array(padded(n, 0xff, 0x85)), true, true},
+			{"fixed/decimal/text", fixedDec, "5", true, true},
+			{"bytes/decimal/rat", bytesDec, ratOfLen(n), false, false},
 		} {
 			t.Run(fmt.Sprintf("%s@%+d", c.name, n-cap), func(t *testing.T) {
 				s := avrotest.MustParse(t, c.schema)
 				w, encErr := s.Encode(c.value)
-				if overCap {
+				if overCap && !c.padded {
 					if encErr == nil {
 						t.Fatalf("encode accepted a %d-byte unscaled payload (bound is %d) and produced %d wire bytes", n, cap, len(w))
 					}
@@ -18226,6 +18260,16 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 			})
 		}
 	}
+	// A big-decimal of a few bytes can say it has more than the bound.
+	t.Run("bytes/big-decimal/opaque/short", func(t *testing.T) {
+		s := avrotest.MustParse(t, bigDec)
+		b := append(zigzagEncode64(cap+1), 1, 2, 3)
+		for _, v := range []any{b, array(b)} {
+			if _, err := s.Encode(v); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeds %d byte limit", cap)) {
+				t.Errorf("Encode of a %T: %v", v, err)
+			}
+		}
+	})
 }
 
 // The producer check lives on encode, never on parse. A writer schema whose

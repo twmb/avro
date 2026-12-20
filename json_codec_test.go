@@ -2590,6 +2590,9 @@ func TestGenerative_BareScale(t *testing.T) {
 		}
 		if rng.IntN(2) == 0 {
 			lit += "." + digits(1+rng.IntN(8))
+			if big && rng.IntN(2) == 0 { // zeros that end the fraction, about the limit
+				lit += strings.Repeat("0", decimalScaleLimit+rng.IntN(60)-30)
+			}
 		}
 		exp, scale := rng.IntN(41)-20, rng.IntN(24)
 		if big {

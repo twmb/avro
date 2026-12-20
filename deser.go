@@ -1403,10 +1403,10 @@ func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
 	return nil
 }
 
-// decimalScaleLimit caps decimal/big-decimal scale and precision so a
-// hostile scale cannot drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB
-// big.Int. Java and avro-rs never eagerly evaluate 10^scale; we materialize
-// the magnitude at decode time, so the cap has to live here.
+// decimalScaleLimit caps decimal/big-decimal scale so a hostile scale cannot
+// drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB big.Int. Java and
+// avro-rs never eagerly evaluate 10^scale; we materialize the magnitude at
+// decode time, so the cap has to live here.
 const decimalScaleLimit = 1 << 14
 
 // maxRatInputLen caps the byte length boundedRatFromString routes through
@@ -1415,24 +1415,42 @@ const decimalScaleLimit = 1 << 14
 // every schema-conforming input.
 const maxRatInputLen = 1 << 17 // 128 KiB
 
-// maxDecimalUnscaledBytes caps a decimal unscaled value on decode, the
-// orthogonal axis to decimalScaleLimit. Precision is parse-capped at
-// decimalScaleLimit, so a value within the declared precision needs at most
-// ~6.6 KiB. Past that, materializing the big.Int and base-converting is
-// superlinear; Java, fastavro and avro-rs never base-convert.
+// maxDecimalUnscaledBytes caps a decimal unscaled value on decode and encode,
+// the orthogonal axis to decimalScaleLimit. Past it, materializing the big.Int
+// and base-converting is superlinear; Java, fastavro, and avro-rs never
+// base-convert.
 const maxDecimalUnscaledBytes = 32 << 10
+
+// maxDecimalPrecision is the most digits a decimal's precision may name: the
+// digits of the longest unscaled value that maxDecimalUnscaledBytes allows,
+// so every value within a schema's precision decodes.
+var maxDecimalPrecision = maxDecimalDigits(maxDecimalUnscaledBytes)
 
 // checkDecimalUnscaledLen rejects an over-long decimal unscaled value before
 // the big.Int materialization it would drive. Every decimal decode and
 // encode path on both wire formats asks it, so encode rejects exactly the
 // payloads decode rejects and a wire we produce is a wire we can read.
 func checkDecimalUnscaledLen(b []byte) error {
-	return checkDecimalUnscaledSize(len(b))
+	return checkDecimalUnscaledSize(decimalSignificantLen(b))
 }
 
-// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a caller that knows
-// the length before it has the bytes. That is a fixed carrier: its padded
-// width is the schema's size, decidable without building the payload.
+// decimalSignificantLen returns the length of b, a big-endian two's complement
+// integer, without the leading bytes that only extend its sign, such as the
+// padding of a fixed. They cost nothing to convert. Every caller compares the
+// length with maxDecimalUnscaledBytes, so we return a b within it whole.
+func decimalSignificantLen(b []byte) int {
+	if len(b) <= maxDecimalUnscaledBytes {
+		return len(b)
+	}
+	i := 0
+	for i+1 < len(b) && (b[i] == 0 && b[i+1]&0x80 == 0 || b[i] == 0xff && b[i+1]&0x80 != 0) {
+		i++
+	}
+	return len(b) - i
+}
+
+// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a caller that has the
+// length of the value rather than its bytes.
 func checkDecimalUnscaledSize(n int) error {
 	if n > maxDecimalUnscaledBytes {
 		return fmt.Errorf("decimal unscaled value of %d bytes exceeds %d byte limit", n, maxDecimalUnscaledBytes)
@@ -1508,7 +1526,9 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	if len(s) > maxRatInputLen {
 		return nil, false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
 	}
-	if !isJSONNumber(s) {
+	if isJSONNumber(s) {
+		s = trimFractionZeros(s)
+	} else {
 		// Numeric-looking but JSON-invalid input ("0x10", "+5", ".5") errors
 		// so the caller's typed path does not drop into the raw-bytes
 		// fallback. The predicate is broader than JSON's number start: '+'
@@ -1534,6 +1554,20 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		return nil, false, nil
 	}
 	return r, true, nil
+}
+
+// trimFractionZeros returns s, a JSON number, without the zeros that end its
+// fraction. They do not change the value, and each would count toward the
+// power of ten that SetString computes.
+func trimFractionZeros(s string) string {
+	mant, exp := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mant, exp = s[:i], s[i:]
+	}
+	if strings.IndexByte(mant, '.') < 0 || mant[len(mant)-1] != '0' {
+		return s
+	}
+	return strings.TrimSuffix(strings.TrimRight(mant, "0"), ".") + exp
 }
 
 // magnitudeWidestMultiplier is the largest constant factor this package
@@ -3445,7 +3479,7 @@ func bytesToRat(b []byte, scale int) *big.Rat {
 		// RatFromBytes use with hostile input.
 		return new(big.Rat)
 	}
-	if len(b) > maxDecimalUnscaledBytes {
+	if decimalSignificantLen(b) > maxDecimalUnscaledBytes {
 		// Public-API safety: the decode paths reject an over-long unscaled
 		// value (via checkDecimalUnscaledLen) before reaching here, so this
 		// fires only for direct RatFromBytes use with hostile input. Return a

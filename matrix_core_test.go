@@ -2,6 +2,7 @@ package avro_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -7537,6 +7538,8 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"finer-than-scale", "1.234", 10, 2, 0, false},
 		{"rounds-up", "1.255", 10, 2, 0, false},
 		{"float64-noise", "0.30000000000000004", 18, 2, 0, false},
+		// More zeros end the fraction than a scale can be.
+		{"fraction-zeros", "1.234" + strings.Repeat("0", 20000), 10, 2, 0, false},
 		{"negative-exponent", "-1e-3", 10, 0, 0, false},
 		{"wider-than-fixed", "1000", 2, 0, 1, false},
 		// The decoders take an unscaled value of 32768 bytes, and no more.
@@ -11764,15 +11767,18 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`)
 	cases := []struct {
 		in           string
-		magnitudeErr bool // true: the ±16384 gate fires; false: it must NOT
+		magnitudeErr bool   // true: the ±16384 gate fires; false: it must NOT
+		name         string // the subtest's name where in is too long for one
 	}{
-		{"1.5e16386", true},   // netExp 16385: one past the limit
-		{"1.5e16385", false},  // netExp 16384: at the limit, gate passes
-		{"1.5e-16384", true},  // netExp -16385: one past, negative side
-		{"1.5e-16383", false}, // netExp -16384: at the limit, negative side
+		{"1.5e16386", true, ""},   // netExp 16385: one past the limit
+		{"1.5e16385", false, ""},  // netExp 16384: at the limit, gate passes
+		{"1.5e-16384", true, ""},  // netExp -16385: one past, negative side
+		{"1.5e-16383", false, ""}, // netExp -16384: at the limit, negative side
+		// Zeros that end the fraction do not count toward the magnitude.
+		{"1234567." + strings.Repeat("0", 20000), false, "1234567.0..."},
 	}
 	for _, c := range cases {
-		t.Run(c.in, func(t *testing.T) {
+		t.Run(cmp.Or(c.name, c.in), func(t *testing.T) {
 			// Encode-side caller (string/json.Number -> decimal coercion).
 			_, err := s.AppendEncode(nil, json.Number(c.in))
 			if err == nil {

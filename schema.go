@@ -3527,11 +3527,14 @@ func (o *aobject) validateLogical() error {
 		if scale > *o.Precision {
 			return fmt.Errorf("decimal scale %d exceeds precision %d", scale, *o.Precision)
 		}
-		// DoS bound: precision/scale drive 10^scale allocations in
-		// bytesToRat / ratToUnscaled at every decode/encode. The scale is at
-		// most the precision, so the precision bound covers both.
-		if *o.Precision > decimalScaleLimit {
-			return fmt.Errorf("decimal precision %d exceeds %d limit", *o.Precision, decimalScaleLimit)
+		// The scale drives 10^scale allocations in bytesToRat and ratToUnscaled
+		// at every decode and encode, so we bound it. The precision may name
+		// every digit of the longest unscaled value that Decode reads.
+		if scale > decimalScaleLimit {
+			return fmt.Errorf("decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
+		}
+		if *o.Precision > maxDecimalPrecision {
+			return fmt.Errorf("decimal precision %d exceeds %d limit", *o.Precision, maxDecimalPrecision)
 		}
 		if o.Type == "fixed" && o.Size != nil {
 			maxDigits := maxDecimalDigits(int(*o.Size))
@@ -3573,7 +3576,7 @@ func maxDecimalDigits(size int) int {
 	// Saturate before the bit multiply: a fixed size can exceed 2^60 on a
 	// 64-bit build, where 8*size-1 wraps negative and falsely rejects a valid
 	// precision. The verdict is unchanged, since validateLogical already
-	// rejects a precision above decimalScaleLimit.
+	// rejects a precision above maxDecimalPrecision.
 	size = saturateSchemaMagnitude(size)
 	bits := magnitudeWidestMultiplier*size - 1 // sign bit excluded
 	// log10(2^bits - 1) ~ bits * log10(2)

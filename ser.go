@@ -628,9 +628,7 @@ func truncValueForError(v any) string {
 // and fastavro are arbitrary-precision here too.
 func parseInt64Lenient(s string) (int64, error) {
 	// Length cap at the entry. It bounds every downstream walk (isJSONNumber,
-	// strconv.ParseInt, boundedRatFromString) in O(1) before any per-byte work,
-	// and it bounds any error message that echoes the input. A real int64 input
-	// (decimal max 20 chars, exponent form max ~24) fits easily.
+	// strconv.ParseInt, boundedRatFromString) before any per-byte work.
 	if len(s) > maxInt64LenientLen {
 		return 0, fmt.Errorf("integer literal exceeds %d-byte length cap", maxInt64LenientLen)
 	}
@@ -638,7 +636,7 @@ func parseInt64Lenient(s string) (int64, error) {
 	// and a leading zero, so we validate first; Java and fastavro reject
 	// both at JSON parse.
 	if !isJSONNumber(s) {
-		return 0, fmt.Errorf("invalid JSON number %q", s)
+		return 0, fmt.Errorf("invalid JSON number %q", truncForError(s))
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err == nil {
@@ -651,7 +649,7 @@ func parseInt64Lenient(s string) (int64, error) {
 	// through to the arbitrary-precision path for a precise IsInt+IsInt64
 	// check and an accurate error message.
 	if errors.Is(err, strconv.ErrRange) && !strings.ContainsAny(s, ".eE") {
-		return 0, fmt.Errorf("integer literal overflows int64: %q", s)
+		return 0, fmt.Errorf("integer literal overflows int64: %q", truncForError(s))
 	}
 	if err := int64ExponentErr(s); err != nil {
 		return 0, err
@@ -661,25 +659,22 @@ func parseInt64Lenient(s string) (int64, error) {
 		return 0, perr
 	}
 	if !ok {
-		return 0, fmt.Errorf("invalid number %s", s)
+		return 0, fmt.Errorf("invalid number %s", truncForError(s))
 	}
 	if !r.IsInt() {
-		return 0, fmt.Errorf("value %s is not a whole number", s)
+		return 0, fmt.Errorf("value %s is not a whole number", truncForError(s))
 	}
 	bi := r.Num()
 	if !bi.IsInt64() {
-		return 0, fmt.Errorf("value %s overflows int64", s)
+		return 0, fmt.Errorf("value %s overflows int64", truncForError(s))
 	}
 	return bi.Int64(), nil
 }
 
-// maxInt64LenientLen caps the input length parseInt64Lenient accepts. It fires
-// at that function's entry, so every downstream walk (isJSONNumber,
-// strconv.ParseInt for pure-integer overflow, boundedRatFromString for the
-// slow-path exponent/fractional) bounds in O(1) rather than O(n). It also
-// bounds error messages that echo the input. The longest real int64 in exponent
-// form ("-9.223372036854775808e18", 24 chars) plus padding fits in 64.
-const maxInt64LenientLen = 64
+// maxInt64LenientLen caps the input length parseInt64Lenient accepts, as
+// maxParseFloatLen caps a float's. A whole number may be written with
+// zeros after its decimal point.
+const maxInt64LenientLen = maxParseFloatLen
 
 // parseInt32Lenient is parseInt64Lenient narrowed to int32, sharing the
 // arbitrary-precision parse so "1.0000000000000001" is rejected as non-whole
@@ -690,7 +685,7 @@ func parseInt32Lenient(s string) (int32, error) {
 		return 0, err
 	}
 	if n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("value %s overflows int32", s)
+		return 0, fmt.Errorf("value %s overflows int32", truncForError(s))
 	}
 	return int32(n), nil
 }
@@ -2325,12 +2320,6 @@ func appendDecimalFixed(dst, b []byte, size int, goType reflect.Type) ([]byte, e
 		return nil, &SemanticError{GoType: goType, AvroType: "fixed",
 			Err: fmt.Errorf("decimal value requires %d bytes, exceeds fixed size %d", len(b), size)}
 	}
-	// The padding below widens the payload to the schema's size, and *size* is
-	// what the decoder charges, not len(b). So a fixed wider than the bound can
-	// never carry a readable decimal, whatever the value.
-	if err := checkDecimalUnscaledSize(size); err != nil {
-		return nil, &SemanticError{GoType: goType, AvroType: "fixed", Err: err}
-	}
 	pad := byte(0)
 	if len(b) > 0 && b[0]&0x80 != 0 {
 		pad = 0xff
@@ -2367,14 +2356,23 @@ func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
 	if v.Type().Elem().Kind() != reflect.Uint8 {
 		return nil
 	}
-	// We read a bounded prefix rather than materialize the payload, which may
-	// be an unaddressable array. Only the leading varlong is ever needed.
-	const varlongMax = 10 // a zigzag varlong is 1-10 bytes (appendVarlong)
-	prefix := make([]byte, 0, varlongMax)
-	for i := 0; i < v.Len() && i < varlongMax; i++ {
-		prefix = append(prefix, byte(v.Index(i).Uint()))
+	var payload []byte
+	if v.Kind() == reflect.Slice || v.CanAddr() {
+		payload = v.Bytes()
+	} else {
+		// A payload within the bound passes unless a big-decimal's length
+		// prefix, a varlong of at most 10 bytes, says otherwise, so we copy
+		// only that much of it.
+		n := v.Len()
+		if n <= maxDecimalUnscaledBytes {
+			n = min(n, 10)
+		}
+		payload = make([]byte, n)
+		for i := range payload {
+			payload[i] = byte(v.Index(i).Uint())
+		}
 	}
-	n, ok := decimalChargeLen(prefix, v.Len(), logical)
+	n, ok := decimalChargeLen(payload, logical)
 	if !ok {
 		return nil
 	}
@@ -2384,22 +2382,24 @@ func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
 	return nil
 }
 
-// decimalChargeLen answers how many bytes the decoder will hand
-// checkDecimalUnscaledLen for a payload this long whose leading bytes are
-// prefix. On "decimal" that is the payload; on "big-decimal" it is the
-// length-prefixed inner value, read from the leading varlong. ok is false
-// when that varlong is unreadable.
-func decimalChargeLen(prefix []byte, totalLen int, logical string) (int, bool) {
+// decimalChargeLen answers how many bytes checkDecimalUnscaledLen counts in
+// payload when the decoder hands it over. On "decimal" that is the payload;
+// on "big-decimal" it is the length-prefixed inner value. ok is false when
+// the length is unreadable.
+func decimalChargeLen(payload []byte, logical string) (int, bool) {
 	if logical != "big-decimal" {
-		return totalLen, true
+		return decimalSignificantLen(payload), true
 	}
-	uLen, _, err := readVarlong(prefix)
+	uLen, rest, err := readVarlong(payload)
 	if err != nil || uLen < 0 {
 		return 0, false
 	}
-	// We clamp so the int conversion cannot overflow on a 32-bit build.
-	// Anything at or past the bound rejects identically.
-	return int(min(uLen, int64(maxDecimalUnscaledBytes)+1)), true
+	if uLen > int64(len(rest)) {
+		// We clamp so the int conversion cannot overflow on a 32-bit build.
+		// Anything at or past the bound rejects identically.
+		return int(min(uLen, int64(maxDecimalUnscaledBytes)+1)), true
+	}
+	return decimalSignificantLen(rest[:uLen]), true
 }
 
 // chargeDecimalLeaf is the producer-compliance charge for a decimal payload
@@ -2410,7 +2410,7 @@ func chargeDecimalLeaf(payload []byte, logical string) error {
 	if logical != "decimal" && logical != "big-decimal" {
 		return nil
 	}
-	n, ok := decimalChargeLen(payload, len(payload), logical)
+	n, ok := decimalChargeLen(payload, logical)
 	if !ok {
 		return nil
 	}
@@ -2549,11 +2549,8 @@ func (s *serFixedDecimal) ser(dst []byte, v reflect.Value, depth int) ([]byte, e
 	if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
 		return nil, err
 	}
-	// The opaque arm writes exactly s.size bytes, which is what the decoder
-	// charges. That is the same condition appendDecimalFixed applies to the
-	// numeric arm, so the two carriers agree on which schemas can emit at all.
-	if err := checkDecimalUnscaledSize(s.size); err != nil {
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: err}
+	if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+		return nil, err
 	}
 	return (&serSize{s.size}).ser(dst, v, depth)
 }

@@ -734,11 +734,8 @@ func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom m
 			if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
 				return nil, err
 			}
-			// The opaque arm below writes exactly node.size bytes, which is
-			// what the decoder charges, the same condition
-			// appendDecimalFixed applies to the numeric arm above.
-			if err := checkDecimalUnscaledSize(node.size); err != nil {
-				return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: err}
+			if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+				return nil, err
 			}
 		case "duration":
 			// Duration.Bytes() always emits 12 bytes, so it is only correct

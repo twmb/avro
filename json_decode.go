@@ -869,7 +869,9 @@ func bareScale(lit string) int {
 			frac++
 		}
 	}
-	if !digits || exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit {
+	// boundedRatFromString checks the exponent without the zeros that end
+	// the fraction.
+	if net := exp - frac + min(zeros, frac); !digits || net > decimalScaleLimit || net < -decimalScaleLimit {
 		return 0
 	}
 	return max(0, frac-zeros-exp)
@@ -879,19 +881,16 @@ func bareScale(lit string) int {
 // scale. It returns an error for a value the binary form cannot carry: a
 // value finer than the scale, or, on a fixed, an unscaled value wider than
 // the size, as Encode does, and an unscaled value past
-// maxDecimalUnscaledBytes, as Decode does. A fixed is charged its size, as
-// Decode charges it. We check no precision, since Decode does not.
+// maxDecimalUnscaledBytes, as Decode does. We check no precision, since
+// Decode does not.
 func bareDecimalUnscaled(r *big.Rat, scale int, node *schemaNode) (*big.Int, error) {
 	unscaled, err := ratToUnscaled(r, scale)
 	if err != nil {
 		return nil, fmt.Errorf("avro json: %w", err)
 	}
 	n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0)
-	if node.kind == "fixed" {
-		if n > node.size {
-			return nil, fmt.Errorf("avro json: decimal value requires %d bytes, exceeds fixed size %d", n, node.size)
-		}
-		n = node.size
+	if node.kind == "fixed" && n > node.size {
+		return nil, fmt.Errorf("avro json: decimal value requires %d bytes, exceeds fixed size %d", n, node.size)
 	}
 	if err := checkDecimalUnscaledSize(n); err != nil {
 		return nil, err
