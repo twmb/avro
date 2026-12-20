@@ -218,9 +218,9 @@ func genSchemaNodeCase(r *rand.Rand, base int) *genCase {
 		if base == genNestedBase {
 			g.root = genNested(r)
 			g.note("nested records referencing each other")
-			table := map[string]*SchemaNode{}
+			table := new(nameTable[*SchemaNode])
 			collectNamedTypes(g.root, table)
-			if hasShadowedName(table) {
+			if table.shadowed() {
 				g.note("shadowed short name")
 			}
 		} else if base == genShadowedBase {
@@ -254,6 +254,18 @@ func genSchemaNodeCase(r *rand.Rand, base int) *genCase {
 		}
 	}
 }
+
+// testNS returns a namespaces of its own, which marshals a namespace in Props
+// that is not a Go string as the walks do. A nil namespaces is for a tree that
+// Parse built, and a hand-built tree can have such a namespace.
+func testNS() *namespaces {
+	b := newWalkBudget()
+	return &namespaces{b: &b}
+}
+
+func nodeFullname(n *SchemaNode) string      { return testNS().fullnameOf(n) }
+func nodeIsStampedRef(n *SchemaNode) bool    { return testNS().stampedRef(n) }
+func nodeRefTargetAgrees(n *SchemaNode) bool { return testNS().agrees(n) }
 
 // genOddNames are the names that also name a kind of type.
 var genOddNames = []string{"union", "array", "map", "record", "enum", "fixed", "error"}
@@ -507,7 +519,7 @@ func (g *schemaGen) named(dst *SchemaNode, kind, ns string, depth int) {
 	if g.r.IntN(10) == 0 {
 		dst.Aliases = []string{"Al"}
 	}
-	child := nsForChildren(dst, ns)
+	child := testNS().scopeIn(dst, ns)
 	switch kind {
 	case "record", "error":
 		nf := g.r.IntN(4)
@@ -949,7 +961,7 @@ func (g *schemaGen) refCopy() {
 	// the copy differs from the record only in how it writes the type.
 	fn := nodeFullname(&d.x.Fields[d.i].Type)
 	ref := fn
-	if ns := nsForChildren(d.x, ""); ns != "" && strings.HasPrefix(fn, ns+".") && g.r.IntN(2) == 0 {
+	if ns := testNS().scopeIn(d.x, ""); ns != "" && strings.HasPrefix(fn, ns+".") && g.r.IntN(2) == 0 {
 		ref = fn[len(ns)+1:]
 	}
 	cp := *d.x
@@ -1072,7 +1084,7 @@ func (g *schemaGen) fanout(dst *SchemaNode) {
 func (g *schemaGen) wide(dst *SchemaNode) {
 	n := 32 + g.r.IntN(200)
 	*dst = SchemaNode{Type: "record", Name: "W", Namespace: genSpaces[g.r.IntN(len(genSpaces))], Fields: make([]SchemaField, n)}
-	child := nsForChildren(dst, "")
+	child := testNS().scopeIn(dst, "")
 	for i := range dst.Fields {
 		f := &dst.Fields[i]
 		f.Name = "w" + strconv.Itoa(i)
@@ -1321,7 +1333,7 @@ func genTrunc(s string) string {
 // the nodes it charged to its budget, the nodes of the JSON it built, and its
 // error.
 func genSchemaWork(n *SchemaNode) (charged, emitted int, err error) {
-	d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+	d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
 	b := newWalkBudget()
 	tree := n.toJSONDedup(d, &b)
 	return maxSchemaJSONNodes - b.nodes, genCountJSON(tree, map[uintptr]bool{}, 0), d.err
@@ -1362,7 +1374,7 @@ func genScopes(nodes []*SchemaNode) int {
 	seen := map[string]bool{"": true}
 	for _, n := range nodes {
 		if isNamedKind(n.Type) {
-			seen[nsForChildren(n, "")] = true
+			seen[testNS().scopeIn(n, "")] = true
 		}
 	}
 	return len(seen)
@@ -1494,7 +1506,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	var x *expander
 	var e0, e1 *SchemaNode
 	if !guard("ExpandReferences", func() {
-		x = newExpander(n)
+		x = newExpander(n, newWalkBudget())
 		e0 = x.clone(n)
 	}) {
 		return fails, err == nil
@@ -1573,13 +1585,13 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	// the copy sets the logicalType in place of a reference. Last, SchemaFor
 	// reads a Props value as it marshals, with no Go pointers left to count
 	// against the depth limit.
-	local, names, _ := collectTreeNames(n, map[*SchemaNode]bool{}, nil)
+	local, names, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
 	errHas := func(err error, s string) bool { return err != nil && strings.Contains(err.Error(), s) }
 	lifts := slices.ContainsFunc(far, func(m *SchemaNode) bool {
 		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { _, ok := fieldLiftBranch(&f); return ok })
 	})
 	tolerated := lifts && errHas(ferr, "two different definitions") || ferr == nil && errHas(perr, "nests deeper than the supported limit")
-	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(names) == len(local) || ferr == nil && perr == nil) {
+	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(byFullname(names)) == len(byFullname(local)) || ferr == nil && perr == nil) {
 		fail("parity", "SchemaFor", "two CustomTypes, n and n.ExpandReferences():\n  SchemaFor: %s\n  Schema of a record holding both: %s",
 			genTrunc(genOutcome(fs, ferr)), genTrunc(genOutcome(ps, perr)))
 	}
@@ -1740,17 +1752,17 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 // place where a named type of n's is not, by fullname, the type r has there,
 // or where a stamp names a type outside n that r has in another form.
 func genBindsLikeTree(n, r *SchemaNode) (desc string) {
-	local, _, _ := collectTreeNames(n, map[*SchemaNode]bool{}, nil)
+	local, _, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
 	var walk func(m, q *SchemaNode, path string, depth int) bool
 	walk = func(m, q *SchemaNode, path string, depth int) bool {
 		if m == nil || q == nil || depth > maxSchemaJSONDepth {
 			return true
 		}
-		if t := m.refTarget; t != nil && !local[nodeFullname(t)] && nodeIsStampedRef(m) {
+		if t := m.refTarget; t != nil && local.get(testNS().nameOf(t)) == nil && nodeIsStampedRef(m) {
 			// A type n defines wins over the stamp's definition of its name,
 			// inside the stamp's definition too.
-			_, names, _ := collectTreeNames(t, map[*SchemaNode]bool{}, nil)
-			if slices.ContainsFunc(slices.Collect(maps.Keys(names)), func(fn string) bool { return local[fn] }) {
+			_, names, _ := collectTreeNames(t, testNS(), map[*SchemaNode]bool{})
+			if slices.ContainsFunc(slices.Collect(maps.Keys(byFullname(names))), func(fn string) bool { return local.get(splitName(fn)) != nil }) {
 				return true
 			}
 			got := q
@@ -1820,7 +1832,7 @@ func genBindsLikeTree(n, r *SchemaNode) (desc string) {
 // under 2,000 nodes. A reference to a type on a cycle, by genCyclesOracle's
 // walk, stays.
 func genUnexpanded(n, e *SchemaNode, err error) string {
-	if _, names, twice := collectTreeNames(n, map[*SchemaNode]bool{}, nil); twice || hasShadowedName(names) {
+	if _, names, twice := collectTreeNames(n, testNS(), map[*SchemaNode]bool{}); twice || names.shadowed() {
 		return ""
 	}
 	open := map[*SchemaNode]bool{}
@@ -1840,7 +1852,7 @@ func genUnexpanded(n, e *SchemaNode, err error) string {
 		})
 	}
 	cyclic, within := genCyclesOracle(n, maxSchemaJSONDepth)
-	if err != nil || !within || genFullSize(n, "", defs, cyclic, 0) >= 2000 || genExpandedHeight(n, "", true, defs, cyclic, map[expandKey]int{}) > maxSchemaJSONDepth {
+	if err != nil || !within || genFullSize(n, "", defs, cyclic, 0) >= 2000 || genExpandedHeight(n, "", true, defs, cyclic, map[genScope]int{}) > maxSchemaJSONDepth {
 		return ""
 	}
 	var ref string
@@ -1857,18 +1869,18 @@ func genUnexpanded(n, e *SchemaNode, err error) string {
 // expands sits a level above its definition. As clone does, we follow a
 // reference only along the keys its node's kind binds. n holds no pointer
 // cycle.
-func genExpandedHeight(n *SchemaNode, ns string, follow bool, defs map[string]*SchemaNode, cyclic map[string]bool, memo map[expandKey]int) int {
+func genExpandedHeight(n *SchemaNode, ns string, follow bool, defs map[string]*SchemaNode, cyclic map[string]bool, memo map[genScope]int) int {
 	if n == nil {
 		return 0
 	}
 	if fn := genBinds(n, ns, defs); follow && fn != "" && !cyclic[fn] {
 		return 1 + genExpandedHeight(defs[fn], "", true, defs, cyclic, memo)
 	}
-	k := expandKey{n: n, ns: ns, follow: follow}
+	k := genScope{n: n, ns: ns, follow: follow}
 	if h, ok := memo[k]; ok {
 		return h
 	}
-	child, h := nsForChildren(n, ns), 0
+	child, h := testNS().scopeIn(n, ns), 0
 	h = max(genExpandedHeight(n.Items, child, follow && n.Type == "array", defs, cyclic, memo),
 		genExpandedHeight(n.Values, child, follow && n.Type == "map", defs, cyclic, memo))
 	for i := range n.Fields {
@@ -1935,7 +1947,7 @@ func genFullSize(m *SchemaNode, ns string, defs map[string]*SchemaNode, cyclic m
 	if fn := genBinds(m, ns, defs); fn != "" && !cyclic[fn] {
 		return genFullSize(defs[fn], "", defs, cyclic, depth+1)
 	}
-	size, child := 1, nsForChildren(m, ns)
+	size, child := 1, testNS().scopeIn(m, ns)
 	add := func(c *SchemaNode) {
 		if size < 2000 {
 			size += genFullSize(c, child, defs, cyclic, depth+1)
@@ -1974,7 +1986,7 @@ func genKindWalk(n *SchemaNode, visit func(m *SchemaNode, ns string)) {
 		}
 		seen[at{m, ns}] = true
 		visit(m, ns)
-		child := nsForChildren(m, ns)
+		child := testNS().scopeIn(m, ns)
 		switch {
 		case m.Type == "array":
 			walk(m.Items, child, depth+1)
@@ -2005,8 +2017,8 @@ func genKindReach(n *SchemaNode, w *schemaNode) (nodes []*SchemaNode, wires []*s
 		}
 		nodes, wires = append(nodes, m), append(wires, w)
 		if m.refTarget != nil {
-			if fn := nodeFullname(m.refTarget); w != nil && fn != w.name && misbound == "" {
-				misbound = fmt.Sprintf("%s: Root stamps %s, the parse bound %s %q", path, fn, w.kind, w.name)
+			if fn := nodeFullname(m.refTarget); w != nil && fn != w.fullname() && misbound == "" {
+				misbound = fmt.Sprintf("%s: Root stamps %s, the parse bound %s %q", path, fn, w.kind, w.fullname())
 			}
 			return
 		}
@@ -2035,7 +2047,8 @@ func genKindReach(n *SchemaNode, w *schemaNode) (nodes []*SchemaNode, wires []*s
 // their namespaces for each null-namespace one, where no type of that
 // fullname exists. It returns nil when there is none.
 func genShadowsFor(n *SchemaNode) *SchemaNode {
-	_, table, _ := collectTreeNames(n, map[*SchemaNode]bool{}, nil)
+	_, all, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
+	table := byFullname(all)
 	spaces := map[string]bool{}
 	for fn := range table {
 		if i := strings.LastIndexByte(fn, '.'); i > 0 {
@@ -2045,13 +2058,13 @@ func genShadowsFor(n *SchemaNode) *SchemaNode {
 	add := map[string]bool{}
 	for fn := range table {
 		if i := strings.LastIndexByte(fn, '.'); i >= 0 {
-			if short := fn[i+1:]; short != "" && !table[short] {
+			if short := fn[i+1:]; short != "" && table[short] == nil {
 				add[short] = true
 			}
 			continue
 		}
 		for ns := range spaces {
-			if !table[ns+"."+fn] {
+			if table[ns+"."+fn] == nil {
 				add[ns+"."+fn] = true
 			}
 		}
@@ -2084,6 +2097,14 @@ func genSchemaFor(n *SchemaNode) (*Schema, error) {
 	return SchemaFor[customHolder](CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})
 }
 
+// genScope is a node in a scope, as a walk that follows references or not
+// meets it.
+type genScope struct {
+	n      *SchemaNode
+	ns     string
+	follow bool
+}
+
 // genCyclesOracle runs, over n's tree, the recursive walk that markCycles
 // replaced, kept as an oracle. It returns the names that walk marks, and
 // whether the walk stayed within limit levels. markCycles marks the same names
@@ -2092,10 +2113,10 @@ func genSchemaFor(n *SchemaNode) (*Schema, error) {
 // bound on a nesting that markCycles walks to the end; limit lets a test
 // compare there too.
 func genCyclesOracle(n *SchemaNode, limit int) (map[string]bool, bool) {
-	x := &expander{table: map[string]*SchemaNode{}, seen: map[*SchemaNode]bool{},
-		cyclic: map[string]bool{}, onPath: map[string]bool{}, done: map[string]bool{}}
-	collectTreeNames(n, x.seen, x.table)
-	scanned := map[expandKey]bool{}
+	x := &expander{seen: map[*SchemaNode]bool{}, ns: testNS(),
+		cyclic: map[*SchemaNode]bool{}, onPath: map[*SchemaNode]bool{}, done: map[*SchemaNode]bool{}}
+	_, x.table, _ = collectTreeNames(n, x.ns, x.seen)
+	scanned := map[genScope]bool{}
 	within := true
 	var walk func(n *SchemaNode, ns string, depth int)
 	walk = func(n *SchemaNode, ns string, depth int) {
@@ -2106,19 +2127,19 @@ func genCyclesOracle(n *SchemaNode, limit int) (map[string]bool, bool) {
 			within = false
 			return
 		}
-		if t, fn := x.resolve(n, ns); t != nil {
+		if t := x.resolve(n, ns); t != nil {
 			switch {
-			case x.onPath[fn]:
-				x.cyclic[fn] = true
-			case !x.done[fn]:
-				x.onPath[fn] = true
+			case x.onPath[t]:
+				x.cyclic[t] = true
+			case !x.done[t]:
+				x.onPath[t] = true
 				walk(t, "", depth+1)
-				delete(x.onPath, fn)
-				x.done[fn] = true
+				delete(x.onPath, t)
+				x.done[t] = true
 			}
 			return
 		}
-		k := expandKey{n: n, ns: ns}
+		k := genScope{n: n, ns: ns}
 		if scanned[k] {
 			return
 		}
@@ -2126,7 +2147,7 @@ func genCyclesOracle(n *SchemaNode, limit int) (map[string]bool, bool) {
 		if again && opened == len(x.onPath) {
 			return
 		}
-		child := nsForChildren(n, ns)
+		child := testNS().scopeIn(n, ns)
 		switch {
 		case n.Type == "array":
 			walk(n.Items, child, depth+1)
@@ -2145,7 +2166,16 @@ func genCyclesOracle(n *SchemaNode, limit int) (map[string]bool, bool) {
 		scanned[k] = true
 	}
 	walk(n, "", 0)
-	return x.cyclic, within
+	return genCyclicNames(x.cyclic), within
+}
+
+// genCyclicNames returns the fullnames of the definitions in cyclic.
+func genCyclicNames(cyclic map[*SchemaNode]bool) map[string]bool {
+	names := map[string]bool{}
+	for def := range cyclic {
+		names[nodeFullname(def)] = true
+	}
+	return names
 }
 
 // genFar returns reach and every node of the definitions outside it that
@@ -2179,10 +2209,13 @@ func genCyclesDiffer(n *SchemaNode, limit int) (diff string, within bool) {
 	if !within {
 		return "", false
 	}
-	blank := func(cyclic map[string]bool) *expander {
-		x := &expander{table: map[string]*SchemaNode{}, seen: map[*SchemaNode]bool{}, cyclic: cyclic,
-			onPath: map[string]bool{}, done: map[string]bool{}, sizes: map[string]int{}}
-		collectTreeNames(n, x.seen, x.table)
+	blank := func(names map[string]bool) *expander {
+		x := &expander{seen: map[*SchemaNode]bool{}, ns: testNS(), cyclic: map[*SchemaNode]bool{},
+			onPath: map[*SchemaNode]bool{}, done: map[*SchemaNode]bool{}, sizes: map[*SchemaNode]int{}}
+		_, x.table, _ = collectTreeNames(n, x.ns, x.seen)
+		for fn := range names {
+			x.cyclic[x.table.get(splitName(fn))] = true
+		}
 		return x
 	}
 	x := blank(map[string]bool{})
@@ -2199,9 +2232,9 @@ func genCyclesDiffer(n *SchemaNode, limit int) (diff string, within bool) {
 		}
 		return "markCycles set cut on a tree that sizeOf expands", true
 	}
-	if !maps.Equal(x.cyclic, want) {
+	if got := genCyclicNames(x.cyclic); !maps.Equal(got, want) {
 		return fmt.Sprintf("markCycles marked %v, the recursive walk %v",
-			slices.Sorted(maps.Keys(x.cyclic)), slices.Sorted(maps.Keys(want))), true
+			slices.Sorted(maps.Keys(got)), slices.Sorted(maps.Keys(want))), true
 	}
 	return "", true
 }

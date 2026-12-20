@@ -119,6 +119,10 @@ type CustomType struct {
 	// particular, do not mutate schema.Props or schema.Symbols, whose
 	// slices and maps alias the parser's internal state: concurrent writes
 	// from multiple goroutines decoding the same [*Schema] will race.
+	//
+	// For a named type, the schema argument's Name is the type's short name
+	// and its Namespace is the type's namespace, as [Schema.Root] reports
+	// them.
 	Encode func(v any, schema *SchemaNode) (any, error)
 
 	// Decode converts a raw Avro-native value to your Go value. We call

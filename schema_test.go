@@ -511,7 +511,7 @@ func TestDuplicateEnumSymbol(t *testing.T) {
 
 func TestBuildNilSchema(t *testing.T) {
 	b := &builder{
-		named: make(map[string]*namedType),
+		named: new(nameTable[*namedType]),
 	}
 	err := b.build("", nil)
 	if err == nil {
@@ -521,7 +521,7 @@ func TestBuildNilSchema(t *testing.T) {
 
 func TestBuildEmptySchema(t *testing.T) {
 	b := &builder{
-		named: make(map[string]*namedType),
+		named: new(nameTable[*namedType]),
 	}
 	err := b.build("", &aschema{})
 	if err == nil {
@@ -1100,6 +1100,17 @@ func TestMatrix_NamedTypeNotPrimitiveName(t *testing.T) {
 	if _, err := Parse(`{"type":"enum","name":"int","namespace":"a","symbols":["A"]}`); err != nil {
 		t.Errorf("namespaced a.int enum should be accepted: %v", err)
 	}
+	// A reference to a.null is no null branch, so a union that opens with one
+	// gives its field no implicit null default, where ["null","int"] does.
+	for _, c := range []struct {
+		first       string
+		wantDefault bool
+	}{{"null", true}, {"a.null", false}} {
+		s := MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"fixed","name":"null","namespace":"a","size":1}},{"name":"f","type":["` + c.first + `","int"]}]}`)
+		if _, err := s.Encode(map[string]any{"d": []byte{1}}); (err == nil) != c.wantDefault {
+			t.Errorf("a union that opens with %s: Encode without the field gave error %v, want a default %v", c.first, err, c.wantDefault)
+		}
+	}
 }
 
 // Avro §Aliases: "any string is accepted as an alias", so a reader can alias
@@ -1602,6 +1613,21 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	rows = append(rows, row{"namespace-spelled-three-ways", []SchemaField{
 		{Name: "a", Type: spelled("X", "a", nil)}, {Name: "b", Type: spelled("a.X", "", nil)}, {Name: "c", Type: spelled("X", "", map[string]any{"namespace": "a"})},
 	}, false})
+	// Two copies of a null-namespace N, one with a namespace in Props that a
+	// parse reads as "", first or second, and one with none. A namespace in
+	// Props that is no string, which the parse refuses, conflicts.
+	plainN := SchemaNode{Type: "fixed", Name: "N", Size: 1}
+	propsN := func(ns any) SchemaNode {
+		return SchemaNode{Type: "fixed", Name: "N", Size: 1, Props: map[string]any{"namespace": ns}}
+	}
+	for _, ns := range []any{"", []byte{}} {
+		name := fmt.Sprintf("props-namespace-empty-%T", ns)
+		rows = append(rows, row{name, []SchemaField{{Name: "a", Type: propsN(ns)}, {Name: "b", Type: plainN}}, false},
+			row{name + "-repeated", []SchemaField{{Name: "a", Type: plainN}, {Name: "b", Type: propsN(ns)}}, false})
+	}
+	rows = append(rows, row{"props-namespace-not-a-string-repeated", []SchemaField{
+		{Name: "a", Type: plainN}, {Name: "b", Type: propsN(5)},
+	}, true})
 	// Where only the second copy defines D, we write D at the first
 	// reference to it, and a decimal beside that reference lifts nothing.
 	// Two later copies that define D differently conflict.
@@ -1913,8 +1939,9 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	type rowValue struct{ V int64 }
 	type rowHolder struct{ M rowValue }
 	namedLogical := func(s *Schema) string {
-		table := map[string]*SchemaNode{}
-		collectNamedTypes(s.Root(), table)
+		defs := new(nameTable[*SchemaNode])
+		collectNamedTypes(s.Root(), defs)
+		table := byFullname(defs)
 		names := make([]string, 0, len(table))
 		for fn := range table {
 			names = append(names, fn)
@@ -2509,10 +2536,10 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 				// call count, after checking that collectTreeNames met
 				// each node once.
 				expandCalls := func(n *SchemaNode) int {
-					x := &expander{table: map[string]*SchemaNode{}, cyclic: map[string]bool{},
-						onPath: map[string]bool{}, done: map[string]bool{}, sizes: map[string]int{}}
+					x := &expander{ns: testNS(), cyclic: map[*SchemaNode]bool{},
+						onPath: map[*SchemaNode]bool{}, done: map[*SchemaNode]bool{}, sizes: map[*SchemaNode]int{}}
 					seen := map[*SchemaNode]bool{}
-					collectTreeNames(n, seen, x.table)
+					_, x.table, _ = collectTreeNames(n, x.ns, seen)
 					if len(seen) != len(genReach(n)) {
 						t.Errorf("collectTreeNames met %d nodes of %d", len(seen), len(genReach(n)))
 					}
@@ -2568,7 +2595,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 				}
 				top.Fields[k] = SchemaField{Name: "d", Type: SchemaNode{Type: "fixed", Name: "D", Size: 1}}
 				top.Fields[k+1] = SchemaField{Name: "r", Type: SchemaNode{Type: "D"}}
-				if x := newExpander(top); x.expand || x.calls > 16*(k+3) {
+				if x := newExpander(top, newWalkBudget()); x.expand || x.calls > 16*(k+3) {
 					t.Errorf("%s: %d cycles: %d calls, expand %v", name, k, x.calls, x.expand)
 				}
 			}
@@ -2586,7 +2613,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 		for _, sh := range nestedRecursionShapes {
 			for _, k := range []int{100, 3900} {
 				top := nestedRecursion(k, sh)
-				x := newExpander(top)
+				x := newExpander(top, newWalkBudget())
 				if bound := 8 * len(x.seen); x.calls > bound {
 					t.Errorf("%s at %d levels: %d calls over %d nodes, bound %d", sh.name, k, x.calls, len(x.seen), bound)
 				}
@@ -2624,7 +2651,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 			leaf = &leaf.Fields[0].Type
 		}
 		sub := *leaf
-		if x := newExpander(&sub); x.calls > 8*len(x.seen)+8*900 {
+		if x := newExpander(&sub, newWalkBudget()); x.calls > 8*len(x.seen)+8*900 {
 			t.Errorf("extracted innermost record: %d calls over %d nodes", x.calls, len(x.seen))
 		}
 	})
@@ -2641,7 +2668,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 				}
 				n = SchemaNode{Type: "record", Name: fmt.Sprintf("D%d", i), Fields: []SchemaField{{Name: "a", Type: xi(SchemaNode{Type: n.Name})}, {Name: "b", Type: xi(n)}}}
 			}
-			d, b := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}, newWalkBudget()
+			d, b := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}, newWalkBudget()
 			n.toJSONDedup(d, &b)
 			if nodes, charged := len(genReach(&n)), maxSchemaJSONNodes-b.nodes; d.err != nil || charged > 8*nodes {
 				t.Errorf("%d levels: charged %d nodes for %d, err %v", k, charged, nodes, d.err)
@@ -2683,7 +2710,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 			t.Errorf("%s; the recursive walk within its limit: %v", diff, within)
 		}
 		for _, c := range []struct{ k, chain, steps int }{{3900, 60, 3 * 3900 * 60}, {3000, 400, 0}} {
-			x := newExpander(build(c.k, c.chain))
+			x := newExpander(build(c.k, c.chain), newWalkBudget())
 			if bound := 8*len(x.seen) + c.steps; x.calls > bound {
 				t.Errorf("%d records around a chain of %d: %d calls over %d nodes, bound %d", c.k, c.chain, x.calls, len(x.seen), bound)
 			}
@@ -3392,7 +3419,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			for i := range 40 {
 				cur = SchemaNode{Type: "record", Name: fmt.Sprintf("V%d", i), Fields: []SchemaField{{Name: "a", Type: cur}, {Name: "b", Type: cur}}}
 			}
-			d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+			d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
 			b := newWalkBudget()
 			cur.toJSONDedup(d, &b)
 			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 16*40 {
@@ -3415,7 +3442,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			for i := range 600 {
 				top.Fields = append(top.Fields, SchemaField{Name: fmt.Sprintf("r%d", i), Type: SchemaNode{Type: "array", Items: &cp}})
 			}
-			d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+			d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
 			b := newWalkBudget()
 			top.toJSONDedup(d, &b)
 			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 4*(2000+600) {
@@ -3435,7 +3462,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 				return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: name, Type: d()}, {Name: "b", Type: d()}}}
 			}
 			left := func(n *SchemaNode) (int, error) {
-				d := &deduper{defined: map[string]*SchemaNode{}, visited: map[*SchemaNode]int{}}
+				d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
 				b := newWalkBudget()
 				n.toJSONDedup(d, &b)
 				return b.bytes, d.err
@@ -3501,10 +3528,22 @@ func allocatedBytes(fn func()) uint64 {
 	return m1.TotalAlloc - m0.TotalAlloc
 }
 
-// collectNamedTypes puts each named type that n's tree defines in table, by
-// fullname.
-func collectNamedTypes(n *SchemaNode, table map[string]*SchemaNode) {
-	collectLocalNames(n, func(fn string, def *SchemaNode) { table[fn] = def }, map[*SchemaNode]bool{}, 0, nil)
+// collectNamedTypes puts each named type that n's tree defines in table.
+func collectNamedTypes(n *SchemaNode, table *nameTable[*SchemaNode]) {
+	collectLocalNames(n, testNS(), table.set, map[*SchemaNode]bool{}, 0, nil)
+}
+
+// byFullname returns the names in t as a map from fullname.
+func byFullname[V any](t *nameTable[V]) map[string]V {
+	m := make(map[string]V)
+	for k, v := range t.all() {
+		fn := k.short
+		if k.ns != "" {
+			fn = k.ns + "." + k.short
+		}
+		m[fn] = v
+	}
+	return m
 }
 
 // genReach returns the nodes n reaches through Items, Values, Fields, and
@@ -3709,6 +3748,173 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			}
 		}
 	})
+	// A reference ".N" names the null-namespace N. A dotted WithName moves N
+	// to x.N, unless N is inside a namespace or the tree defines an x.N, and
+	// the reference follows it. Without WithName, a ".N" inside q, which has a
+	// q.N of its own, names N.
+	t.Run("escaped-reference", func(t *testing.T) {
+		moved := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"fixed","name":"N","size":1}},{"name":"b","type":".N"}]}`).Root()
+		movedByHand := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "fixed", Name: "N", Size: 1}},
+			{Name: "b", Type: SchemaNode{Type: ".N"}}}}
+		stayed := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"record","name":"Q","namespace":"q","fields":[
+			{"name":"n","type":{"type":"fixed","name":"N","namespace":"","size":1}}]}},{"name":"b","type":".N"}]}`).Root()
+		besideXN := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"record","name":"Q","namespace":"q","fields":[
+			{"name":"n","type":{"type":"fixed","name":"N","namespace":"","size":1}}]}},{"name":"c","type":{"type":"fixed","name":"x.N","size":2}},{"name":"b","type":".N"}]}`).Root()
+		inQ := &SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "a", Type: SchemaNode{Type: "fixed", Name: "N", Size: 1}},
+			{Name: "q", Type: SchemaNode{Type: "record", Name: "Q", Namespace: "q", Fields: []SchemaField{
+				{Name: "d", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "q", Size: 2}}, {Name: "r", Type: SchemaNode{Type: ".N"}}}}}}}
+		for _, c := range []struct {
+			name string
+			tree *SchemaNode
+			opts []SchemaOpt
+			want string // the reference in the canonical form
+		}{
+			{"moved", moved, []SchemaOpt{WithName("x.Y")}, `{"name":"b","type":"x.N"}`},
+			{"moved-by-hand", movedByHand, []SchemaOpt{WithName("x.Y")}, `{"name":"b","type":"x.N"}`},
+			{"stayed", stayed, []SchemaOpt{WithName("x.Y")}, `{"name":"b","type":"N"}`},
+			{"stayed-beside-x.N", besideXN, []SchemaOpt{WithName("x.Y")}, `{"name":"b","type":"N"}`},
+			{"inside-a-namespace-with-its-own-N", inQ, nil, `{"name":"r","type":"N"}`},
+		} {
+			s, err := SchemaFor[customHolder](append(c.opts, CustomType{GoType: reflect.TypeFor[customValue](), Schema: c.tree})...)
+			if err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			} else if !strings.Contains(string(s.Canonical()), c.want) {
+				t.Errorf("%s: %s, want %s", c.name, s.Canonical(), c.want)
+			}
+		}
+	})
+	// A CustomType's Schema can name a type N that another CustomType's Schema
+	// or a Go type defines. A dotted WithName moves N to x.N, unless N is
+	// inside a namespace, and each reference follows it, whichever field
+	// SchemaFor infers first. Without WithName, SchemaFor rejects the name N
+	// inside q, which has a q.N, since a null-namespace N exists too; once N
+	// moves, the name binds q.N, as a parse binds it. A Type or a doc that
+	// starts as our marks do stays as written.
+	t.Run("reference-from-another-CustomType", func(t *testing.T) {
+		type defFirst struct {
+			D unionNamedDef
+			R unionNamedRef
+		}
+		type refFirst struct {
+			R unionNamedRef
+			D unionNamedDef
+		}
+		fixed := func(name, ns string, size int) SchemaNode {
+			return SchemaNode{Type: "fixed", Name: name, Namespace: ns, Size: size}
+		}
+		record := func(name, ns string, fields ...SchemaNode) *SchemaNode {
+			r := &SchemaNode{Type: "record", Name: name, Namespace: ns, Doc: nullMark + name}
+			for i, f := range fields {
+				r.Fields = append(r.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: f})
+			}
+			return r
+		}
+		// Each def defines N, named by its argument, at path from the field D,
+		// and some define q.N at qPath.
+		type def struct {
+			name        string
+			ct          func(n string) *SchemaNode // nil where SchemaFor infers the record unionNamedDef
+			path, qPath []string
+			moved       bool
+		}
+		defs := []def{
+			{"top", func(n string) *SchemaNode { f := fixed(n, "", 1); return &f }, nil, nil, true},
+			{"top-beside-q.N", func(n string) *SchemaNode { return record("W", "", fixed(n, "", 1), fixed(n, "q", 2)) }, []string{"f0"}, []string{"f1"}, true},
+			{"inside-p", func(n string) *SchemaNode { return record("P", "p", fixed(n, "", 1)) }, []string{"f0"}, nil, false},
+			{"inside-p-beside-q.N", func(n string) *SchemaNode { return record("P", "p", fixed(n, "", 1), fixed(n, "q", 2)) }, []string{"f0"}, []string{"f1"}, false},
+			{"inferred", nil, nil, nil, true},
+		}
+		refs := []struct {
+			name string
+			ref  func(n string) *SchemaNode
+			path []string // from the field R to the reference
+		}{
+			{".N", func(n string) *SchemaNode { return &SchemaNode{Type: "." + n} }, nil},
+			{"N", func(n string) *SchemaNode { return &SchemaNode{Type: n} }, nil},
+			{"N-in-q", func(n string) *SchemaNode { return record("Q", "q", SchemaNode{Type: n}) }, []string{"f0"}},
+			{".N-in-q", func(n string) *SchemaNode { return record("Q", "q", SchemaNode{Type: "." + n}) }, []string{"f0"}},
+			{"N-with-props-in-q", func(n string) *SchemaNode {
+				return record("Q", "q", SchemaNode{Type: n, Props: map[string]any{"p": "v"}})
+			}, []string{"f0"}},
+			{"N-in-null-namespace-in-q", func(n string) *SchemaNode { return record("Q", "q", *record("M", "", SchemaNode{Type: n})) }, []string{"f0", "f0"}},
+			{"null-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: nullMark + n} }, nil},
+			{"name-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: nameMark + n} }, nil},
+			{"dot-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: dotMark + n} }, nil},
+		}
+		// at returns the node that the path of fields names from the top record.
+		at := func(s *Schema, path ...string) *schemaNode {
+			n := s.node
+			for _, p := range path {
+				i, ok := n.fieldIdx[p]
+				if !ok {
+					return nil
+				}
+				n = n.fields[i].node
+			}
+			return n
+		}
+		for _, d := range defs {
+			names := []string{"N", "union"} // union takes the path of a stand-in
+			if d.ct == nil {
+				names = []string{"unionNamedDef"}
+			}
+			for _, n := range names {
+				for _, r := range refs {
+					for _, refFirstOrder := range []bool{false, true} {
+						var noneErr error
+						for i, opt := range []SchemaOpt{nil, WithName("Y"), WithName("x.Y")} {
+							opts := []SchemaOpt{CustomType{GoType: reflect.TypeFor[unionNamedRef](), Schema: r.ref(n)}}
+							if d.ct != nil {
+								opts = append(opts, CustomType{GoType: reflect.TypeFor[unionNamedDef](), Schema: d.ct(n)})
+							}
+							if opt != nil {
+								opts = append(opts, opt)
+							}
+							run := SchemaFor[defFirst]
+							if refFirstOrder {
+								run = SchemaFor[refFirst]
+							}
+							s, err := run(opts...)
+							if i == 0 {
+								noneErr = err
+							}
+							var shadow nullRefError
+							inQ := opt == WithName("x.Y") && d.moved && errors.As(noneErr, &shadow)
+							want := append([]string{"D"}, d.path...)
+							if inQ {
+								want = append([]string{"D"}, d.qPath...)
+							}
+							c := fmt.Sprintf("%s/%s/%s/ref-first=%v with %v", d.name, n, r.name, refFirstOrder, opt)
+							switch {
+							case (err == nil) != (noneErr == nil || inQ):
+								t.Errorf("%s: %v; without WithName: %v", c, err, noneErr)
+							case err != nil:
+							case at(s, want...) == nil || at(s, append([]string{"R"}, r.path...)...) != at(s, want...):
+								t.Errorf("%s: the reference does not name the type that D defines at %v: %s", c, want[1:], s)
+							case r.path != nil && !strings.Contains(s.String(), `"doc":"\u0000null:Q"`):
+								t.Errorf("%s: the doc of Q changed: %s", c, s)
+							}
+						}
+					}
+				}
+			}
+		}
+	})
+	// A dotted WithName moves N to x.N, so a copy of N inside n, which has an
+	// n.N of its own, names x.N.
+	t.Run("moved-by-WithName", func(t *testing.T) {
+		n := SchemaNode{Type: "fixed", Name: "N", Size: 1}
+		tree := &SchemaNode{Type: "record", Name: "Outer", Fields: []SchemaField{{Name: "f0", Type: n}, {Name: "f1", Type: SchemaNode{
+			Type: "record", Name: "Inner", Namespace: "n", Fields: []SchemaField{
+				{Name: "g0", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "n", Size: 2}}, {Name: "g1", Type: n}}}}}}
+		s, err := SchemaFor[customHolder](WithName("x.Y"), CustomType{GoType: reflect.TypeFor[customValue](), Schema: tree})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := `{"name":"g1","type":"x.N"}`; !strings.Contains(string(s.Canonical()), want) {
+			t.Errorf("%s, want %s", s.Canonical(), want)
+		}
+	})
 	walkers := []struct {
 		name string
 		run  func(*SchemaNode) (*Schema, error)
@@ -3744,7 +3950,7 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			}
 			seen[n] = true
 			for _, f := range n.fields {
-				if n.name == "b.R" && (f.name == "x" || f.name == "y") {
+				if n.fullname() == "b.R" && (f.name == "x" || f.name == "y") {
 					kinds = append(kinds, f.name+":"+f.node.kind)
 				}
 				walk(f.node)
@@ -3859,7 +4065,7 @@ func TestMatrix_SchemaNodeSameShortNameDistinctNamespaces(t *testing.T) {
 // mirrors parse()'s body after the unmarshal, so the front-end (old
 // json.Unmarshaler vs new parseSchemaTree) is the only variable.
 func buildFromAschema(schema string, orig *aschema) (*Schema, error) {
-	b := &builder{named: make(map[string]*namedType)}
+	b := &builder{named: new(nameTable[*namedType])}
 	if err := b.build("", orig); err != nil {
 		return nil, err
 	}
@@ -3983,8 +4189,8 @@ func TestCheckCompatNilSchema(t *testing.T) {
 
 func TestCheckCompatCycleDetection(t *testing.T) {
 	// We pre-populate seen to trigger the cycle return.
-	r := &schemaNode{kind: "record", name: "R", fields: nil}
-	w := &schemaNode{kind: "record", name: "R", fields: nil}
+	r := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: nil}
+	w := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: nil}
 	seen := make(map[nodePair]bool)
 	seen[nodePair{r, w}] = true
 	err := checkCompat(r, w, nil, seen)
@@ -4083,11 +4289,13 @@ func tagProbeNames(u *schemaNode) []string {
 		if b == nil {
 			continue
 		}
-		names = append(names, b.kind, b.name, unqualified(b.name))
+		names = append(names, b.kind, b.fullname(), b.name.short)
 		if b.logical != "" {
-			names = append(names, b.kind+"."+b.logical, unqualified(b.name)+"."+b.logical)
+			names = append(names, b.kind+"."+b.logical, b.name.short+"."+b.logical)
 		}
-		names = append(names, b.aliases...)
+		for _, a := range b.aliases {
+			names = append(names, a.fullname())
+		}
 		names = append(names, b.bareAliases...)
 	}
 	return names
@@ -4292,9 +4500,9 @@ func TestInvariant_EveryUnionNodeCarriesItsTagTable(t *testing.T) {
 				// Not merely present: the same answers a fresh build gives. A
 				// stale table (one finalize never rebuilt) or one copied from a
 				// different union is present and wrong.
-				fresh := new(unionTags)
+				fresh := &unionTags{names: n.tags.names}
 				std := unionStandardNames(n.branches)
-				log := make([]string, len(n.branches))
+				log := make([]tagName, len(n.branches))
 				for i, b := range n.branches {
 					if b != nil {
 						_, log[i] = unionBranchNames(b)
@@ -4306,10 +4514,14 @@ func TestInvariant_EveryUnionNodeCarriesItsTagTable(t *testing.T) {
 						label, len(n.tags.byName), len(fresh.byName))
 					return
 				}
-				for name, idx := range fresh.byName {
-					if got, ok := n.tags.byName[name]; !ok || got != idx {
-						t.Errorf("%s: tag %q resolves to branch %d, a fresh build says %d (present=%v)",
-							label, name, got, idx, ok)
+				for ns, shorts := range n.tags.names.ids {
+					for short := range shorts {
+						name := nameKey{ns, short}.fullname()
+						idx, want := fresh.branchByName(name)
+						if got, ok := n.tags.branchByName(name); ok != want || got != idx {
+							t.Errorf("%s: tag %q resolves to branch %d, a fresh build says %d (present=%v)",
+								label, name, got, idx, ok)
+						}
 					}
 				}
 			case "enum":
@@ -4317,12 +4529,12 @@ func TestInvariant_EveryUnionNodeCarriesItsTagTable(t *testing.T) {
 				want := enumSymbolIndex(n.symbols)
 				if (want == nil) != (n.symbolIdx == nil) {
 					t.Errorf("%s: enum %q has %d symbols; symbolIdx present=%v, want present=%v (threshold %d)",
-						label, n.name, len(n.symbols), n.symbolIdx != nil, want != nil, enumIndexMin)
+						label, n.fullname(), len(n.symbols), n.symbolIdx != nil, want != nil, enumIndexMin)
 					return
 				}
 				for sym, idx := range want {
 					if got, ok := n.symbolIdx[sym]; !ok || got != idx {
-						t.Errorf("%s: enum %q symbol %q -> %d, want %d (present=%v)", label, n.name, sym, got, idx, ok)
+						t.Errorf("%s: enum %q symbol %q -> %d, want %d (present=%v)", label, n.fullname(), sym, got, idx, ok)
 					}
 				}
 			}
@@ -4371,14 +4583,14 @@ func TestRegression_ResolvedUnionCarriesTheReaderTagTable(t *testing.T) {
 	}
 	// The table addresses the slice the node holds, so a name must land on the
 	// branch that slice has at that index.
-	idx, ok := n.tags.byName["a.R"]
+	idx, ok := n.tags.branchByName("a.R")
 	if !ok {
 		t.Fatal(`the resolved union's table does not resolve "a.R"`)
 	}
 	if idx < 0 || idx >= len(n.branches) {
 		t.Fatalf("table index %d is out of range for %d branches — the table belongs to a different union", idx, len(n.branches))
 	}
-	if got := n.branches[idx]; got == nil || got.name != "a.R" {
+	if got := n.branches[idx]; got == nil || got.fullname() != "a.R" {
 		t.Fatalf(`table sent "a.R" to branch %d, which is %s`, idx, nodeDesc(got))
 	}
 	if findUnionBranch(n, "a.R") != scanUnionBranch(n, "a.R") {
@@ -8632,7 +8844,7 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 	if _, err := cache.Parse(`{"type":"record","name":"Out","fields":[{"name":"m","type":{"type":"record","name":"Mid","fields":[{"name":"i","type":{"type":"record","name":"In","fields":[{"name":"h","type":"Hash"}]}}]}}]}`); err != nil {
 		t.Fatal(err)
 	}
-	before := deepCopyTree(cache.defs).(map[string]any)
+	before := deepCopyTree(byFullname(cache.defs)).(map[string]any)
 	for i, order := range [][3]string{{"In", "Mid", "Out"}, {"Out", "Mid", "In"}} {
 		s, err := cache.Parse(fmt.Sprintf(`{"type":"record","name":"Use%d","fields":[{"name":"a","type":%q},{"name":"b","type":%q},{"name":"c","type":%q}]}`, i, order[0], order[1], order[2]))
 		if err != nil {
@@ -8642,7 +8854,7 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 			t.Errorf("%v: the spliced text does not parse on its own: %v", order, err)
 		}
 		for name, def := range before {
-			if !reflect.DeepEqual(def, cache.defs[name]) {
+			if !reflect.DeepEqual(def, cache.defs.get(splitName(name))) {
 				t.Fatalf("%v: the splice changed the cache's definition of %s", order, name)
 			}
 		}
@@ -11004,7 +11216,7 @@ func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
 		for _, n := range minBytesReach(s.node) {
 			if !n.hasMinBytes || n.minBytes != want[n] {
 				t.Errorf("%s %q stores a minimum of %d (set: %v), and the fixpoint is %d, in\n%s",
-					n.kind, n.name, n.minBytes, n.hasMinBytes, want[n], text)
+					n.kind, n.fullname(), n.minBytes, n.hasMinBytes, want[n], text)
 			}
 		}
 	}
@@ -11080,7 +11292,7 @@ func TestInvariant_MinBytesIsLeastFixpoint(t *testing.T) {
 			// everything it reaches.
 			earlier := map[*schemaNode]bool{}
 			for _, n := range minBytesReach(s.node) {
-				if strings.HasPrefix(n.name, "A") {
+				if strings.HasPrefix(n.name.short, "A") {
 					for _, m := range minBytesReach(n) {
 						earlier[m] = true
 					}
@@ -11340,7 +11552,7 @@ func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 			}
 			for _, nd := range nodes {
 				if nd.minBytes != stored[nd] {
-					t.Errorf("%s=%d: %s %q has minimum %d, and %d the first time", c.name, n, nd.kind, nd.name, nd.minBytes, stored[nd])
+					t.Errorf("%s=%d: %s %q has minimum %d, and %d the first time", c.name, n, nd.kind, nd.fullname(), nd.minBytes, stored[nd])
 					break
 				}
 			}

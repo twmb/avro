@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"math/big"
 	"net/url"
 	"os"
@@ -1722,6 +1723,41 @@ func TestRegression_SchemaForDottedCustomSchemaControl(t *testing.T) {
 	}
 }
 
+// Marker Go types: the first defines a named type, such as the type named
+// "union", and a CustomType for the second references it.
+type (
+	unionNamedDef struct{ X int64 }
+	unionNamedRef struct{ X int64 }
+)
+
+// TestSchemaForCustomSchemaReferencesUnionNamedType: one CustomType's Schema
+// can reference a type that another CustomType's Schema defines. A reference
+// to a type named "union" that carries a property waits for the whole tree
+// before SchemaFor writes it, and a pointer field puts it inside a union.
+func TestSchemaForCustomSchemaReferencesUnionNamedType(t *testing.T) {
+	type holder struct {
+		D unionNamedDef
+		R *unionNamedRef
+	}
+	def := CustomType{GoType: reflect.TypeFor[unionNamedDef](), Schema: &SchemaNode{Type: "fixed", Name: "union", Size: 1}}
+	ref := func(p any) CustomType {
+		return CustomType{GoType: reflect.TypeFor[unionNamedRef](), Schema: &SchemaNode{Type: "union", Props: map[string]any{"p": p}}}
+	}
+	s, err := SchemaFor[holder](def, ref("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := mustParse(t, `{"type":"record","name":"holder","fields":[{"name":"D","type":{"type":"fixed","name":"union","size":1}},
+		{"name":"R","type":["null",{"type":"union","p":"x"}],"default":null}]}`)
+	if !bytes.Equal(s.Canonical(), want.Canonical()) || !strings.Contains(s.String(), `"p":"x"`) {
+		t.Errorf("got %s, want %s", s, want)
+	}
+	// A property json cannot write fails the build.
+	if _, err := SchemaFor[holder](def, ref(rtNamedFloat(math.NaN()))); err == nil || !strings.Contains(err.Error(), "NaN") {
+		t.Errorf("a NaN property: %v, want an error that names NaN", err)
+	}
+}
+
 // ---------- schema_for_straykey_test.go ----------
 
 // Marker Go types for the stray-structural-key pins. Identity only matters
@@ -2890,8 +2926,8 @@ func rtRunCell(c rtCell) (built bool, div *rtDivergence) {
 // repeated [N]byte has its first name. A CustomType's GoType has the kind its
 // Schema declares, with the fullname that o gives it.
 func rtCheckNames(s *Schema, st reflect.Type, o scopeOpt, customs []CustomType) error {
-	if top := o.top(); s.node.kind != "record" || s.node.name != top {
-		return fmt.Errorf("top is %s %q, want record %q", s.node.kind, s.node.name, top)
+	if top := o.top(); s.node.kind != "record" || s.node.fullname() != top {
+		return fmt.Errorf("top is %s %q, want record %q", s.node.kind, s.node.fullname(), top)
 	}
 	w := rtNameWalk{o: o, ns: namespaceOf(o.top()), customs: customs, seen: make(map[*schemaNode]bool), fixed: make(map[reflect.Type]string)}
 	for i := range st.NumField() {
@@ -2918,8 +2954,8 @@ type rtNameWalk struct {
 }
 
 func (w *rtNameWalk) expect(n *schemaNode, kind, full string) error {
-	if n.kind != kind || n.name != full {
-		return fmt.Errorf("the node is %s %q, want %s %q", n.kind, n.name, kind, full)
+	if n.kind != kind || n.fullname() != full {
+		return fmt.Errorf("the node is %s %q, want %s %q", n.kind, n.fullname(), kind, full)
 	}
 	return nil
 }
@@ -2964,7 +3000,7 @@ func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
 		case name == "":
 			name = fmt.Sprintf("fixed_%d", t.Len())
 		}
-		if unqualified(w.fixed[t]) != name {
+		if splitName(w.fixed[t]).short != name {
 			w.fixed[t] = avroFullName(w.ns, name)
 		}
 		return w.expect(n, "fixed", w.fixed[t])
@@ -2990,7 +3026,7 @@ func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
 		}
 		w.seen[n] = true
 		defer func(ns string) { w.ns = ns }(w.ns)
-		w.ns = namespaceOf(n.name)
+		w.ns = n.name.ns
 		for i := range t.NumField() {
 			f := t.Field(i)
 			if !f.IsExported() {
@@ -3003,7 +3039,7 @@ func (w *rtNameWalk) check(t reflect.Type, uuid bool, n *schemaNode) error {
 			}
 			idx, ok := n.fieldIdx[name]
 			if !ok {
-				return fmt.Errorf("%s has no field %q", n.name, name)
+				return fmt.Errorf("%s has no field %q", n.fullname(), name)
 			}
 			if err := w.check(f.Type, strings.Contains(tag, ",uuid"), n.fields[idx].node); err != nil {
 				return err
@@ -4891,8 +4927,8 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if x := s.node.fields[1].node.fields[0].node; x.name != "b.N" {
-					t.Errorf("x binds %s %q, want the fixed b.N: %s", x.kind, x.name, s)
+				if x := s.node.fields[1].node.fields[0].node; x.fullname() != "b.N" {
+					t.Errorf("x binds %s %q, want the fixed b.N: %s", x.kind, x.fullname(), s)
 				}
 			}
 			tr := &SchemaNode{Type: "record", Name: "T", Namespace: "b", Fields: []SchemaField{
@@ -4930,8 +4966,8 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 				{GoType: partner, Schema: &SchemaNode{Type: "record", Name: "S", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: c.ref}}, {Name: "s", Type: c.beside}}}}})
 			if err != nil {
 				t.Errorf("%s: %v", c.name, err)
-			} else if x := s.node.fields[1].node.fields[0].node; x.name != c.want {
-				t.Errorf("%s: x binds %s %q, want %s: %s", c.name, x.kind, x.name, c.want, s)
+			} else if x := s.node.fields[1].node.fields[0].node; x.fullname() != c.want {
+				t.Errorf("%s: x binds %s %q, want %s: %s", c.name, x.kind, x.fullname(), c.want, s)
 			}
 		}
 
@@ -4949,7 +4985,7 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 		if err != nil {
 			t.Errorf("bytes before a.bytes: %v", err)
 		} else if v := s.node.fields[0].node.fields[0].node; v.kind != "bytes" {
-			t.Errorf("v became %s %q, want bytes: %s", v.kind, v.name, s)
+			t.Errorf("v became %s %q, want bytes: %s", v.kind, v.fullname(), s)
 		}
 	})
 
@@ -5024,8 +5060,8 @@ func TestMatrix_SchemaForCustomSchemaScope(t *testing.T) {
 						continue
 					}
 					assertScopeFullnames(t, s, want)
-					if b := s.node.fields[1].node; b.name != nsB+"."+c.short || b.kind != "fixed" {
-						t.Errorf("%s: b binds %s %q, want the fixed %s.%s: %s", sc.label, b.kind, b.name, nsB, c.short, s)
+					if b := s.node.fields[1].node; b.fullname() != nsB+"."+c.short || b.kind != "fixed" {
+						t.Errorf("%s: b binds %s %q, want the fixed %s.%s: %s", sc.label, b.kind, b.fullname(), nsB, c.short, s)
 					}
 					if got := findNodeAliases(*s.Root(), c.short); alias != "" && !reflect.DeepEqual(got, []string{"Old"}) {
 						t.Errorf("%s %s: alias not applied: %#v", c.short, sc.label, got)

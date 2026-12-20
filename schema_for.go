@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math/big"
 	"reflect"
 	"slices"
@@ -43,11 +42,17 @@ type schemaOpts struct {
 // standIns are the nodes that renderCustomSchemaTree writes as a stand-in: a
 // union node with Props and no Branches, which names a type where another
 // CustomType defines one, and otherwise drops its Props, as Schema does. The
-// stand-in is an object with the key key, whose value indexes nodes.
+// stand-in is an object with the key key, whose value indexes nodes. Inside a
+// definition that stays out of home, the node's Type is behind nameMark, so
+// that it follows a type named union that moves to home.
 type standIns struct {
 	key   string
 	nodes []*SchemaNode
 	home  string // the namespace that null-namespace types take; see deduper.home
+
+	// kept has the short names that a CustomType's Schema defines in home
+	// itself. resolve reads it, since no null-namespace type moves to these.
+	kept map[string]bool
 
 	// pending are copies of a named type in a CustomType's Schema that we
 	// found equal while such a union node in them was an empty union. We
@@ -217,7 +222,8 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 // and repeated by name, as SchemaNode.Schema converts a tree, so v may define
 // one type on many fields. It returns an error for two different definitions
 // of one name, and for a reference to a null-namespace type that a parse would
-// bind to another type. We put back the nodes that standIns has.
+// bind to another type. We put back the nodes that standIns has, and write the
+// references that markNull marked.
 func dedupNamedTypes(v any, standIns *standIns) (any, error) {
 	v, err := asParsed(v)
 	if err != nil {
@@ -225,22 +231,23 @@ func dedupNamedTypes(v any, standIns *standIns) (any, error) {
 	}
 	n := nodeFromJSON(v, "", make(strayShapeMemo), nil)
 	standIns.put(&n)
-	d := &deduper{defined: make(map[string]*SchemaNode), visited: make(map[*SchemaNode]int), inferred: true}
 	budget := newWalkBudget()
+	d := &deduper{defined: new(nameTable[*SchemaNode]), visited: make(map[*SchemaNode]int), inferred: true, ns: &namespaces{b: &budget}}
+	standIns.resolve(&n, d.ns)
 	tree := n.toJSONDedup(d, &budget)
 	if d.err == nil && standIns != nil {
 		// The copies name a type that moved to home by its short name.
 		names := d.allNames
 		if standIns.home != "" && len(standIns.pending) > 0 {
-			names = maps.Clone(names)
-			for fn := range d.allNames {
-				if short, ok := strings.CutPrefix(fn, standIns.home+"."); ok && !strings.Contains(short, ".") {
-					names[short] = true
+			names = names.clone()
+			for k, def := range d.allNames.all() {
+				if k.ns == standIns.home {
+					names.set(nameKey{"", k.short}, def)
 				}
 			}
 		}
 		for _, p := range standIns.pending {
-			again := &deduper{localNames: d.localNames, allNames: names, shadowed: d.shadowed, lifts: map[string]map[string]any{nodeFullname(p.prev): p.prevLift}}
+			again := &deduper{localNames: d.localNames, allNames: names, shadowed: d.shadowed, ns: d.ns, lifts: map[*SchemaNode]map[string]any{p.prev: p.prevLift}}
 			if again.compareRepeat(p.prev, p.r, &budget); again.err != nil {
 				return nil, &causeError{"avro: SchemaFor: CustomType.Schema", again.err}
 			}
@@ -319,7 +326,7 @@ func pinCustomSchemaScope(v any) {
 // marshal as structure.
 func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
 	d := &deduper{
-		defined:  make(map[string]*SchemaNode),
+		defined:  new(nameTable[*SchemaNode]),
 		visited:  make(map[*SchemaNode]int),
 		qualify:  true,
 		standIns: standIns,
@@ -332,24 +339,21 @@ func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
 	if d.err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", d.err}
 	}
+	if d.home != "" {
+		if standIns.kept == nil {
+			standIns.kept = make(map[string]bool)
+		}
+		for k := range d.allNames.all() {
+			if k.ns == d.home {
+				standIns.kept[k.short] = true
+			}
+		}
+	}
 	tree, err := asParsed(tree)
 	if err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", err}
 	}
-	if d.home == "" {
-		return tree, nil
-	}
-	return mapTree(tree, func(leaf any) any {
-		s, _ := leaf.(string)
-		name, ok := strings.CutPrefix(s, nullMark)
-		switch {
-		case !ok:
-			return leaf
-		case d.moved[name]:
-			return d.home + "." + name
-		}
-		return name
-	}), nil
+	return tree, nil
 }
 
 // MustSchemaFor is like [SchemaFor] but panics on error.

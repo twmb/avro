@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -168,11 +169,11 @@ var censusRegistry = []censusQuestion{
 	{
 		id:        "Q2",
 		question:  "What fullname does this named-type DEFINITION occupy?",
-		authority: "the wire builder's registration (schema.go, resolveScope feeding registerNamed) — every other representation must land on the same string, because the fullname is what a reference binds to. resolveScope is the one rule; the three representations differ only in where they read the name and the attribute from",
+		authority: "the wire builder's registration (schema.go, scopeKey feeding registerNamed) — every other representation must land on the same string, because the fullname is what a reference binds to. scopeKey is the one rule; the three representations differ only in where they read the name and the attribute from",
 		answerers: []censusAnswerer{
-			{repr: "as-written aschema → compiled schemaNode", site: "builder namespace qualification → resolveScope → schemaNode.name", file: "schema.go"},
-			{repr: "metadata SchemaNode", site: "nodeFullname → resolveScope", file: "schema_node.go"},
-			{repr: "cache raw JSON tree", site: "nodeFullnameTree → treeScope → resolveScope", file: "cache.go"},
+			{repr: "as-written aschema → compiled schemaNode", site: "builder namespace qualification → scopeKey → schemaNode.name", file: "schema.go"},
+			{repr: "metadata SchemaNode", site: "namespaces.fullnameOf → scopeKey", file: "schema_node.go"},
+			{repr: "cache raw JSON tree", site: "treeScope → scopeKey", file: "cache.go"},
 			{
 				repr: "pre-Parse any tree", site: "SchemaFor's namespace joins", file: "schema_for.go",
 				note: "not driven by the census: SchemaFor COMPOSES a tree rather than reading one, so it has no definition in hand to ask about. Its output is checked instead by handing the emitted schema to Parse — the authority above — in the SchemaFor round-trip suites.",
@@ -181,15 +182,11 @@ var censusRegistry = []censusQuestion{
 		tells: []censusTell{
 			{pattern: `+ "." +`, files: []string{
 				"schema_for.go", // SchemaFor composition
-				"schema.go",     // resolveScope, the one definition-side join; the logical key join is not this question
+				"schema.go",     // nameKey.fullname, the one definition-side join; the logical key join is not this question
 				// Not an answerer: an error field-path join, not a schema name.
 				"errors.go",
 				// Not an answerer: a kind.logicalType lookup key.
 				"json_codec.go",
-			}},
-			{pattern: `+"."+`, files: []string{
-				"schema.go", // scopedRefKeys: the binding side of the same rule
-				"cache.go",  // dupDefRef: which spelling re-binds after a splice
 			}},
 		},
 	},
@@ -602,7 +599,7 @@ var censusRegistry = []censusQuestion{
 				"schema_node.go",
 			}},
 			// Rejected tell: `n.refTarget` marks the stamp, which is
-			// nodeRefTargetAgrees's question. That one is asked beside this
+			// namespaces.agrees's question. That one is asked beside this
 			// one at the same call site, so counting it would make this
 			// question fire on stamp changes.
 			//
@@ -1514,7 +1511,7 @@ func TestCensus_Q2_DefinitionFullnameAgreement(t *testing.T) {
 				opts = append(opts, WithLaxNames(func(string) error { return nil }))
 			}
 			s := mustParse(t, text, opts...)
-			compiled := s.node.fields[0].node.name
+			compiled := s.node.fields[0].node.fullname()
 
 			root := s.Root()
 			metadata := nodeFullname(&root.Fields[0].Type)
@@ -1523,7 +1520,7 @@ func TestCensus_Q2_DefinitionFullnameAgreement(t *testing.T) {
 			if err := json.Unmarshal([]byte(inner), &tree); err != nil {
 				t.Fatalf("inner is not valid JSON: %v", err)
 			}
-			cacheTree := nodeFullnameTree(tree.(map[string]any), "ns")
+			cacheTree := treeScope(tree.(map[string]any), "ns").fullname()
 
 			got := map[string]string{
 				"compiled schemaNode (authority)": compiled,
@@ -4859,6 +4856,116 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 		}
 	}); cached > 3*parse {
 		t.Errorf("SchemaCache.Parse allocated %d bytes for nested definitions, where Parse allocated %d", cached, parse)
+	}
+
+	// Every reference to a type in a long namespace shares the type's full
+	// name. Resolve of a schema with itself builds no canonical form, which
+	// writes the full name at every reference.
+	var long strings.Builder
+	long.WriteString(`{"type":"record","name":"N","namespace":"` + strings.Repeat("a", 1<<20) + `","fields":[{"name":"v","type":"int"}`)
+	for i := range 200 {
+		fmt.Fprintf(&long, `,{"name":"r%d","type":["null","N"]}`, i)
+	}
+	long.WriteString(`]}`)
+	var m0, m1 runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m0)
+	ls := MustParse(long.String())
+	runtime.GC()
+	runtime.ReadMemStats(&m1)
+	if kept := int64(m1.HeapAlloc) - int64(m0.HeapAlloc); kept > 32<<20 {
+		t.Errorf("Parse kept %d bytes for 200 references to a type in a 1 MiB namespace", kept)
+	}
+	if b := allocatedBytes(func() { _, _ = Resolve(ls, ls) }); b > 1<<20 {
+		t.Errorf("Resolve of a schema with itself allocated %d bytes", b)
+	}
+	// A reference costs its short name, not the namespace around it, so each
+	// walk allocates a few copies of the text however many references it
+	// has. The cache's second schema references the type of its first, which
+	// the cache splices in.
+	text := long.String()
+	var c SchemaCache
+	if _, err := c.Parse(text); err != nil {
+		t.Fatal(err)
+	}
+	uses := strings.Replace(text, `"name":"N"`, `"name":"M"`, 1)
+	root := ls.Root()
+	// A namespace in Props that is not a string costs once per node too,
+	// where the stamp of each reference names the type that has it.
+	props := ls.Root()
+	props.Namespace, props.Props = "", map[string]any{"namespace": []byte(strings.Repeat("a", 1<<20))}
+	for _, op := range []struct {
+		name string
+		fn   func() error
+	}{
+		{"Parse", func() error { _, err := Parse(text); return err }},
+		{"Root().Schema()", func() error { _, err := ls.Root().Schema(); return err }},
+		{"ExpandReferences", func() error { root.ExpandReferences(); return nil }},
+		{"SchemaCache.Parse", func() error { _, err := c.Parse(uses); return err }},
+		{"Schema() with the namespace in Props", func() error { _, err := props.Schema(); return err }},
+		{"ExpandReferences with the namespace in Props", func() error { props.ExpandReferences(); return nil }},
+	} {
+		var err error
+		if b := allocatedBytes(func() { err = op.fn() }); err != nil {
+			t.Errorf("%s: %v", op.name, err)
+		} else if b > 32*uint64(len(text)) {
+			t.Errorf("%s allocated %d bytes for 200 references to a type in a 1 MiB namespace", op.name, b)
+		}
+	}
+	// Each of the 200 references is a union, and the parse reads the name of
+	// the type in the tag tables once, not once per union.
+	unions, read := 0, 0
+	forEachSchemaNode(ls.node, func(n *schemaNode) {
+		if n.kind == "union" {
+			unions, read = unions+1, n.tags.names.read
+		}
+	})
+	if unions != 200 || read > 2*len(text) {
+		t.Errorf("Parse read %d bytes of names for the tag tables of %d unions that name a type in a 1 MiB namespace", read, unions)
+	}
+	runtime.KeepAlive(ls)
+
+	// Every definition in a namespace shares the namespace's string, and we
+	// build a fullname only where we write it, so many definitions in a long
+	// namespace cost a few copies of the text. Resolve of two parses compares
+	// their canonical forms, and Fingerprint hashes one, without writing
+	// either whole.
+	ns := strings.Repeat("a", 128<<10)
+	for _, shape := range []struct{ name, def string }{
+		{"plain", `{"type":"fixed","name":"F#","size":1}`},
+		{"in a union", `["null",{"type":"fixed","name":"F#","size":1}]`},
+		{"with an alias", `{"type":"fixed","name":"F#","aliases":["A#"],"size":1}`},
+	} {
+		var defs strings.Builder
+		defs.WriteString(`{"type":"record","name":"R","namespace":"` + ns + `","fields":[`)
+		for i := range 128 {
+			if i > 0 {
+				defs.WriteByte(',')
+			}
+			fmt.Fprintf(&defs, `{"name":"f%d","type":%s}`, i, strings.ReplaceAll(shape.def, "#", strconv.Itoa(i)))
+		}
+		defs.WriteString(`]}`)
+		text := defs.String()
+		w, r := MustParse(text), MustParse(text)
+		for _, op := range []struct {
+			name string
+			fn   func() error
+		}{
+			{"Parse", func() error { _, err := Parse(text); return err }},
+			{"Resolve", func() error { _, err := Resolve(w, r); return err }},
+			{"Fingerprint", func() error { w.Fingerprint(NewRabin()); return nil }},
+			{"Parse with a CustomType", func() error {
+				_, err := Parse(text, CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }})
+				return err
+			}},
+		} {
+			var err error
+			if b := allocatedBytes(func() { err = op.fn() }); err != nil {
+				t.Errorf("%s, %s: %v", op.name, shape.name, err)
+			} else if b > 16*uint64(len(text)) {
+				t.Errorf("%s allocated %d bytes for 128 definitions %s in a 128 KiB namespace, a %d byte text", op.name, b, shape.name, len(text))
+			}
+		}
 	}
 
 	// Schema walks a failing tree again in sorted key order, and prints each

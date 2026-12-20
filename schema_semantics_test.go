@@ -1874,9 +1874,7 @@ func TestMatrix_ReservedAttributeEnumerationIsNotVacuous(t *testing.T) {
 func propsCaptureCustom(typ, name string, dst *map[string]any) avro.CustomType {
 	return avro.CustomType{
 		Encode: func(v any, schema *avro.SchemaNode) (any, error) {
-			// The callback node's Name may be the short name or the
-			// namespace-qualified fullname, so match either.
-			if schema.Type == typ && (name == "" || schema.Name == name || strings.HasSuffix(schema.Name, "."+name)) {
+			if schema.Type == typ && (name == "" || schema.Name == name) {
 				*dst = schema.Props
 			}
 			return nil, avro.ErrSkipCustomType
@@ -5596,23 +5594,26 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 	}
 
 	// A hand-built named record R whose namespace comes from its Namespace
-	// field, only from its Props, or from its Namespace "a.b" over Props
-	// "x.y". R holds a named type G at fields g and h: g defines G, and Schema
-	// writes h as a reference. G is in the null namespace, in its own
-	// Namespace "c.d" over Props "z.w", or in "c.d" only from its Props. A
-	// namespace that Props supply acts as the node's namespace: it scopes the
-	// node's children and is part of every fullname Schema writes, as does one
-	// of another Go type that marshals as a string. The same schema written as
-	// text is the oracle. A Props namespace that marshals as anything else
+	// field, only from its Props, as a string or as a 2,000-byte []byte, or
+	// from its Namespace "a.b" over Props "x.y". R holds a named type G at
+	// fields g and h: g defines G, and Schema writes h as a reference. G is in
+	// the null namespace, in its own Namespace "c.d" over Props "z.w", or in
+	// "c.d" or a 2,000-byte namespace only from its Props. A namespace that
+	// Props supply acts as the node's namespace: it scopes the node's children
+	// and is part of every fullname Schema writes, as does one of another Go
+	// type that marshals as a string, however long. The same schema written
+	// as text is the oracle. A Props namespace that marshals as anything else
 	// supplies nothing: Schema writes it rather than the null namespace's ""
 	// escape, and the parse rejects it.
 	type ownString string
+	long := strings.Repeat("c", 1998) + ".d"
 	for _, parent := range []struct {
 		label, ns string // ns is the namespace R ends up in
 		node      avro.SchemaNode
 	}{
 		{"field", "x.y", avro.SchemaNode{Type: "record", Name: "R", Namespace: "x.y"}},
 		{"props", "x.y", avro.SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": "x.y"}}},
+		{"props-bytes-2000", long, avro.SchemaNode{Type: "record", Name: "R", Props: map[string]any{"namespace": []byte(long)}}},
 		{"field-over-props", "a.b", avro.SchemaNode{Type: "record", Name: "R", Namespace: "a.b", Props: map[string]any{"namespace": "x.y"}}},
 	} {
 		for _, child := range []struct {
@@ -5625,7 +5626,8 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 			{"record", `"type":"record","fields":[{"name":"x","type":"int"}]`,
 				avro.SchemaNode{Type: "record", Name: "G", Fields: []avro.SchemaField{{Name: "x", Type: avro.SchemaNode{Type: "int"}}}}, []byte{0x00}},
 		} {
-			for _, cns := range []string{"null", "field", "props", "props-bytes", "props-own-string", "props-nan", "props-nonstring"} {
+			for _, cns := range []string{"null", "field", "props", "props-bytes", "props-own-string", "props-nan", "props-nonstring",
+				"props-2000", "props-bytes-2000", "props-own-string-2000"} {
 				t.Run(fmt.Sprintf("hand-built-scope/%s/%s/%s", parent.label, child.label, cns), func(t *testing.T) {
 					g, ns, full := child.node, "", "G"
 					switch cns {
@@ -5642,6 +5644,12 @@ func TestMatrix_RootLogicalTypeReporting(t *testing.T) {
 						g.Props, ns, full = map[string]any{"namespace": math.NaN()}, "NaN", "NaN.G"
 					case "props-nonstring":
 						g.Props = map[string]any{"namespace": int64(5)}
+					case "props-2000":
+						g.Props, ns, full = map[string]any{"namespace": long}, long, long+".G"
+					case "props-bytes-2000":
+						g.Props, ns, full = map[string]any{"namespace": []byte(long)}, long, long+".G"
+					case "props-own-string-2000":
+						g.Props, ns, full = map[string]any{"namespace": ownString(long)}, long, long+".G"
 					}
 					rec := parent.node
 					rec.Fields = []avro.SchemaField{{Name: "g", Type: g}, {Name: "h", Type: g}}
@@ -15706,7 +15714,7 @@ func TestMatrix_EmptyNameTaggedUnion(t *testing.T) {
 			schema:  `["null",{"type":"enum","name":"","namespace":"ok","symbols":["A","B"]}]`,
 			wantTag: `{"ok.":"A"}`,
 			// The "" key routes through the unique-short-name fallback
-			// (unqualified("ok.") is ""), the same input leniency every
+			// (the short name of "ok." is ""), the same input leniency every
 			// namespaced branch's short name gets. The kind never tags a
 			// named branch (goavro/Java: the envelope key is the fullname).
 			mapKeys:  []string{"ok.", ""},

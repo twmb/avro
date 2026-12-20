@@ -1154,7 +1154,7 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 			root.Fields = append(root.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: r})
 		}
 		root.Fields = append(root.Fields, SchemaField{Name: "ref", Type: SchemaNode{Type: "ns0.R"}})
-		if x := newExpander(root); x.calls > 2*maxExpandedNodes {
+		if x := newExpander(root, newWalkBudget()); x.calls > 2*maxExpandedNodes {
 			t.Errorf("stray %v: %d calls over a tree of %d nodes", stray, x.calls, 600*3+2556)
 		}
 	}
@@ -1190,6 +1190,34 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 			t.Errorf("a tree that expands to %d nodes, one past the ceiling, came back at %d nodes, not its own %d", want, out, in)
 		}
 	}
+
+	// A namespace that a Props value supplies is marshaled within a budget. A
+	// tree whose namespace fits the budget expands, and one a byte over it
+	// expands nothing, rather than read the namespace as "" and expand the
+	// reference G, which names no type of the tree.
+	ns := []byte("x.y")
+	need := newWalkBudget()
+	valueWalkLimit(reflect.ValueOf(ns), maxSchemaJSONDepth, &need)
+	need = walkBudget{nodes: maxSchemaJSONNodes - need.nodes, bytes: maxSchemaJSONBytes - need.bytes}
+	tree := &SchemaNode{Type: "record", Name: "T", Fields: []SchemaField{
+		{Name: "g", Type: SchemaNode{Type: "fixed", Name: "G", Size: 1, Props: map[string]any{"namespace": ns}}},
+		{Name: "dotted", Type: SchemaNode{Type: "x.y.G"}},
+		{Name: "bare", Type: SchemaNode{Type: "G"}},
+	}}
+	for _, over := range []bool{false, true} {
+		b := need
+		if over {
+			b.bytes--
+		}
+		e := newExpander(tree, b).clone(tree)
+		dotted, bare := e.Fields[1].Type.Type, e.Fields[2].Type.Type
+		switch {
+		case !over && (dotted != "fixed" || bare != "G"):
+			t.Errorf("within the budget, x.y.G became %q and G became %q; want the definition and the reference", dotted, bare)
+		case over && (dotted != "x.y.G" || bare != "G"):
+			t.Errorf("a byte over the budget, x.y.G became %q and G became %q; want both as written", dotted, bare)
+		}
+	}
 }
 
 // TestExpandReferencesSizeSaturates: the ceiling is decided from a count, and
@@ -1199,11 +1227,11 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 func TestExpandReferencesSizeSaturates(t *testing.T) {
 	r := mustParse(t, expandDoublingSchema(40)).Root()
 	x := &expander{
-		table:  map[string]*SchemaNode{},
-		cyclic: map[string]bool{},
-		onPath: map[string]bool{},
-		done:   map[string]bool{},
-		sizes:  map[string]int{},
+		table:  new(nameTable[*SchemaNode]),
+		cyclic: map[*SchemaNode]bool{},
+		onPath: map[*SchemaNode]bool{},
+		done:   map[*SchemaNode]bool{},
+		sizes:  map[*SchemaNode]int{},
 	}
 	collectNamedTypes(r, x.table)
 	x.markCycles(r)
@@ -1214,11 +1242,11 @@ func TestExpandReferencesSizeSaturates(t *testing.T) {
 	// return the cap".
 	small := mustParse(t, expandDoublingSchema(3)).Root()
 	y := &expander{
-		table:  map[string]*SchemaNode{},
-		cyclic: map[string]bool{},
-		onPath: map[string]bool{},
-		done:   map[string]bool{},
-		sizes:  map[string]int{},
+		table:  new(nameTable[*SchemaNode]),
+		cyclic: map[*SchemaNode]bool{},
+		onPath: map[*SchemaNode]bool{},
+		done:   map[*SchemaNode]bool{},
+		sizes:  map[*SchemaNode]int{},
 	}
 	collectNamedTypes(small, y.table)
 	y.markCycles(small)
@@ -1268,7 +1296,7 @@ func TestExpandReferencesDeepTree(t *testing.T) {
 	// reference that makes them run.
 	top := &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{
 		{Name: "d", Type: SchemaNode{Type: "fixed", Name: "D", Size: 1}}, {Name: "r", Type: SchemaNode{Type: "D"}}, {Name: "deep", Type: *deep}}}
-	if x := newExpander(top); len(x.seen) > maxSchemaJSONDepth+3 || x.calls > maxSchemaJSONDepth+5 {
+	if x := newExpander(top, newWalkBudget()); len(x.seen) > maxSchemaJSONDepth+3 || x.calls > maxSchemaJSONDepth+5 {
 		t.Errorf("the passes met %d nodes in %d calls, of a chain %d deep", len(x.seen), x.calls, maxSchemaJSONDepth+200)
 	}
 }

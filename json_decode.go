@@ -1383,7 +1383,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 			}
 			if idx < 0 {
 				if ctx.rejectKeys {
-					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.name), truncForError(key))
+					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.fullname()), truncForError(key))
 				}
 				if err := ctx.scanner.skipValue(); err != nil {
 					return err
@@ -1401,7 +1401,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 					}
 					if prev != key {
 						return fmt.Errorf("avro json: record %q field %q resolved from both %q and %q in the same JSON object",
-							truncForError(node.name), truncForError(node.fields[idx].name), truncForError(prev), truncForError(key))
+							truncForError(node.fullname()), truncForError(node.fields[idx].name), truncForError(prev), truncForError(key))
 					}
 				}
 				seen[idx] = true
@@ -1434,7 +1434,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 			continue
 		}
 		if !f.hasDefault {
-			return fmt.Errorf("avro json: record %q missing required field %q", truncForError(node.name), truncForError(f.name))
+			return fmt.Errorf("avro json: record %q missing required field %q", truncForError(node.fullname()), truncForError(f.name))
 		}
 		if fillDefault != nil {
 			if err := fillDefault(i); err != nil {
@@ -1881,7 +1881,7 @@ func (ctx *jsonDecoder) decodeBranchInto(v reflect.Value, union, branch *schemaN
 // unionEmitTag keeps the key byte-identical to the encode side's.
 func (ctx *jsonDecoder) wrapBranch(v reflect.Value, union, branch *schemaNode) {
 	if ctx.slab.taggedUnions {
-		wrapEnvelope(v, unionEmitTag(union, branch, ctx.slab.tagLogicalTypes))
+		wrapEnvelope(v, unionEmitTag(union, branch, ctx.slab.tagLogicalTypes).text())
 	}
 }
 

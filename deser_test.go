@@ -6487,7 +6487,7 @@ func TestEncodeDefaultMapValueError(t *testing.T) {
 func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
-		name: "R",
+		name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: false},
 		},
@@ -6501,7 +6501,7 @@ func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 func TestEncodeDefaultRecordFieldSubError(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
-		name: "R",
+		name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
@@ -6564,13 +6564,13 @@ func TestResolveNodeError(t *testing.T) {
 func TestResolveRecordFieldError(t *testing.T) {
 	// Call resolveRecord directly with incompatible field types.
 	r := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
 	}
 	w := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		},
@@ -6584,14 +6584,14 @@ func TestResolveRecordFieldError(t *testing.T) {
 func TestResolveRecordDefaultError(t *testing.T) {
 	// Call resolveRecord directly with a field whose default has no bytes.
 	r := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: true},
 		},
 		serRecord: &serRecord{fields: []serRecordField{{name: "a", defaultErr: errTooDeep}}},
 	}
 	w := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: nil,
 	}
 	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
@@ -6602,8 +6602,8 @@ func TestResolveRecordDefaultError(t *testing.T) {
 
 func TestResolveEnumNoDefault(t *testing.T) {
 	// Call resolveEnum directly: writer has symbol not in reader, no default.
-	r := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B"}}
-	w := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B", "C"}}
+	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}}
+	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
 	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for writer symbol not in reader")
@@ -6612,8 +6612,8 @@ func TestResolveEnumNoDefault(t *testing.T) {
 
 func TestResolveEnumBadDefault(t *testing.T) {
 	// Call resolveEnum directly: reader has default not in its own symbols.
-	r := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B"}, enumDef: "MISSING", hasEnumDef: true}
-	w := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B", "C"}}
+	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}, enumDef: "MISSING", hasEnumDef: true}
+	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
 	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for invalid enum default")
@@ -6670,11 +6670,11 @@ func TestResolveReaderUnionError(t *testing.T) {
 func TestResolveReaderUnionBranchError(t *testing.T) {
 	// Call resolveReaderUnion directly: matching branch found but resolveNode fails.
 	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		}},
 	}}
-	w := &schemaNode{kind: "record", name: "R", fields: []fieldNode{
+	w := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 		{name: "a", node: &schemaNode{kind: "boolean"}},
 	}}
 	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
@@ -6701,12 +6701,12 @@ func TestResolveUnionUnionNoMatch(t *testing.T) {
 func TestResolveUnionUnionBranchError(t *testing.T) {
 	// Call resolveUnionUnion directly: branch matches by kind but resolveNode fails.
 	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		}},
 	}}
 	w := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		}},
 	}}
@@ -7304,11 +7304,11 @@ func oracleTier(r, w *schemaNode) matchTierOracle {
 					return oracleExact
 				}
 			}
-			if unqualified(r.name) == unqualified(w.name) {
+			if r.name.short == w.name.short {
 				return oracleUnqualified
 			}
 			for _, a := range r.bareAliases {
-				if a == unqualified(w.name) {
+				if a == w.name.short {
 					return oracleUnqualified
 				}
 			}
@@ -7428,8 +7428,8 @@ func nodeDesc(n *schemaNode) string {
 	if n == nil {
 		return "<no branch>"
 	}
-	if n.name != "" {
-		return fmt.Sprintf("%s(%s)", n.kind, n.name)
+	if n.name != (nameKey{}) {
+		return fmt.Sprintf("%s(%s)", n.kind, n.fullname())
 	}
 	return n.kind
 }
@@ -8200,21 +8200,31 @@ func TestCustomTypeBackedByRecord(t *testing.T) {
 }
 
 func TestCustomTypeSchemaProps(t *testing.T) {
-	s, _ := Parse(`{"type":"record","name":"R","fields":[
-		{"name":"ts","type":{"type":"long","connect.name":"io.debezium.time.Timestamp"}}
+	// A named type's node names it as Root does: its short name, and its
+	// namespace apart.
+	names := map[string][2]string{}
+	s, _ := Parse(`{"type":"record","name":"R","namespace":"ns","fields":[
+		{"name":"ts","type":{"type":"long","connect.name":"io.debezium.time.Timestamp"}},
+		{"name":"f","type":{"type":"fixed","name":"F","size":1}}
 	]}`, CustomType{
 		Decode: func(v any, sn *SchemaNode) (any, error) {
+			if sn.Name != "" {
+				names[sn.Type] = [2]string{sn.Name, sn.Namespace}
+			}
 			if sn.Props["connect.name"] == "io.debezium.time.Timestamp" {
 				return time.UnixMilli(v.(int64)).UTC(), nil
 			}
 			return nil, ErrSkipCustomType
 		},
 	})
-	data, _ := s.Encode(map[string]any{"ts": int64(1687221496000)})
+	data, _ := s.Encode(map[string]any{"ts": int64(1687221496000), "f": []byte{1}})
 	var v any
 	s.Decode(data, &v)
 	if ts := v.(map[string]any)["ts"].(time.Time); ts.UnixMilli() != 1687221496000 {
 		t.Errorf("got %v", ts)
+	}
+	if want := map[string][2]string{"record": {"R", "ns"}, "fixed": {"F", "ns"}}; !reflect.DeepEqual(names, want) {
+		t.Errorf("callback names %v, want %v", names, want)
 	}
 }
 
@@ -9380,7 +9390,7 @@ func TestInvariant_HiddenStateOnPublicStructs(t *testing.T) {
 	// test; adding a name here requires doing the same.
 	composableWithHiddenState := map[string]string{
 		"CustomType": "needsAvroType is fail-loud only: it can make Parse REJECT (when AvroType is empty), never silently substitute a value — pinned by TestInvariant_CustomTypeHiddenStateFailsLoud",
-		"SchemaNode": "refTarget (with refNS, the scope it was resolved in — the two are one stamp and are only meaningful together) is consulted only while the name resolver still binds the node's exported Type to it (nodeRefTargetAgrees), so an edited Type always wins — pinned by TestNodeRefSchema_EditedTypeIgnoresStaleStamp. " +
+		"SchemaNode": "refTarget (with refNS, the scope it was resolved in — the two are one stamp and are only meaningful together) is consulted only while the name resolver still binds the node's exported Type to it (namespaces.agrees), so an edited Type always wins — pinned by TestNodeRefSchema_EditedTypeIgnoresStaleStamp. " +
 			"present is PRESENCE-ONLY and value-transparent: one bit per attribute whose body can be its own destination's zero, deciding whether such an attribute gets written at all, never what any attribute says — so the value a caller sets is the value that comes back for every input, pinned by TestInvariant_PresenceStateIsValueTransparent",
 		"SchemaField": "docSet is the field-level twin of SchemaNode's, and carries the same proof: presence-only and value-transparent — pinned by TestInvariant_PresenceStateIsValueTransparent",
 	}

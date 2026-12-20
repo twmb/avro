@@ -5102,7 +5102,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 	// enclosing-namespace x.D shadows its short name. The splice inlines x.D,
 	// then F (with null-ns D), then G (with null-ns D again). The duplicate
 	// null-ns D inside G's subtree then has no reference spelling: a bare "D"
-	// would re-bind to x.D at that position (scopedRefKeys binds
+	// would re-bind to x.D at that position (refKeys binds
 	// enclosing-first), and Avro has no absolute-null reference. dupDefRef
 	// therefore declines, so no re-parseable inline twin exists. We skip the
 	// four-form check for that provable reason and assert the binding-safe check

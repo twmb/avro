@@ -2735,7 +2735,7 @@ func TestInvariant_UnionTagTiersAreDerived(t *testing.T) {
 	if n := strings.Count(lookup, "range unionTagTiers"); n != 0 {
 		t.Errorf("findUnionBranch walks the tier slice %d times, want 0 — it must ask the table the walk already built", n)
 	}
-	if !strings.Contains(lookup, "union.tags.byName[name]") {
+	if !strings.Contains(lookup, "union.tags.branchByName(name)") {
 		t.Error("findUnionBranch no longer reads unionTags.byName; the per-value question has to be answered by the table")
 	}
 	builder := funcBody(t, "schema.go", "fillUnionTagTables")
@@ -2894,7 +2894,7 @@ func TestInvariant_GuardedTiersRefuseAmbiguity(t *testing.T) {
 		}
 		if b := findUnionBranch(s.node, c.tag); b != nil {
 			t.Errorf("tier %q: %q is claimed by two branches yet resolved to %q — a guarded tier must refuse it",
-				c.tier, c.tag, b.name)
+				c.tier, c.tag, b.fullname())
 		}
 		// The other wire has to refuse it too, or a caller gets a value on one
 		// and an error on the other. Probed through the public encoder rather

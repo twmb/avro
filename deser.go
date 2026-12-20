@@ -167,14 +167,14 @@ var numSlabOK = func() bool {
 // compare each element's type word with that of the last element whose type
 // is never a target, and ask isTarget only for an element of another type.
 // names are the envelope keys of a union with TaggedUnions, or nil.
-func hasTarget(s []any, names []string) bool {
+func hasTarget(s []any, names []tagName) bool {
 	if !numSlabOK || names != nil {
 		for _, x := range s {
 			// With TaggedUnions, an envelope of an earlier decode stands
 			// for the value inside it.
 			if m, ok := x.(map[string]any); ok && len(m) == 1 && names != nil {
 				for k, in := range m {
-					if slices.Contains(names, k) {
+					if isTag(names, k) {
 						x = in
 					}
 				}
@@ -412,8 +412,8 @@ type deserUnion struct {
 	// are always full length, a branch with no logical type or whose qualified
 	// spelling another branch owns repeating its standard name, since
 	// maybeWrap indexes without a length check.
-	branchNames  []string
-	logicalNames []string
+	branchNames  []tagName
+	logicalNames []tagName
 	// noWrap disables maybeWrap. Set by resolveWriterUnion when the
 	// reader is non-union: wrapping there would leak the writer's branch
 	// name onto a target that has no union to dispatch through.
@@ -441,7 +441,7 @@ type unionShape struct {
 	// names are the keys a TaggedUnions envelope of the union has: each
 	// branch's name and its logical name. A one-key map with another key
 	// is not an envelope.
-	names []string
+	names []tagName
 }
 
 // unionClass returns the unionShape class of one branch.
@@ -558,7 +558,7 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 		if w, ok := x.(map[string]any); ok && len(w) == 1 && tagged {
 			for k, in := range w {
 				// The rules apply to the value inside an envelope.
-				if slices.Contains(u.names, k) {
+				if isTag(u.names, k) {
 					tagged, env, direct = false, true, false
 					x = in
 				}
@@ -719,7 +719,7 @@ func (s *deserUnion) maybeWrap(v reflect.Value, sl *slab, idx int32) {
 	if sl.tagLogicalTypes {
 		name = s.logicalNames[idx]
 	}
-	wrapEnvelope(v, name)
+	wrapEnvelope(v, name.text())
 }
 
 // deserNullUnion handles ["null", T] unions. The branch index is a varint:
@@ -1834,7 +1834,7 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 	// have a target takes the generic loop below.
 	useFastIface := iface && s.fastIfaceLoop != nil
 	// envNames are the envelope keys of a union of items with TaggedUnions.
-	var envNames []string
+	var envNames []tagName
 	if useFastIface && sl.taggedUnions && s.items != nil && s.items.kind == "union" {
 		envNames = unionShapeOf(s.items).names
 	}

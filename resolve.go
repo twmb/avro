@@ -1,7 +1,6 @@
 package avro
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -44,7 +43,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	}
 	// A text that names a type it does not define can have the canonical form
 	// of a schema that names another type there.
-	if bytes.Equal(reader.Canonical(), writer.Canonical()) && (writer == reader || !writer.danglingText && !reader.danglingText) {
+	if writer == reader || canonEqual(reader.c, writer.c) && !writer.danglingText && !reader.danglingText {
 		return reader, nil
 	}
 	ctx := &resolveCtx{
@@ -165,6 +164,7 @@ func maybeWrapResolvedNode(r *schemaNode, ctx *resolveCtx) *schemaNode {
 	nd := &schemaNode{
 		kind:  r.kind,
 		name:  r.name,
+		full:  r.full,
 		ser:   r.ser,
 		deser: r.deser,
 	}
@@ -365,6 +365,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 	nd := &schemaNode{
 		kind:        "record",
 		name:        r.name,
+		full:        r.full,
 		aliases:     r.aliases,
 		bareAliases: r.bareAliases,
 		fields:      r.fields,
@@ -677,9 +678,9 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 			identity = false
 			if !r.hasEnumDef {
 				return nil, &CompatibilityError{
-					Path:       r.name,
-					ReaderType: r.name,
-					WriterType: w.name,
+					Path:       r.fullname(),
+					ReaderType: r.fullname(),
+					WriterType: w.fullname(),
 					Detail:     fmt.Sprintf("writer symbol %q not in reader and no default", truncForError(ws)),
 				}
 			}
@@ -710,6 +711,7 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 	nd := &schemaNode{
 		kind:        "enum",
 		name:        r.name,
+		full:        r.full,
 		aliases:     r.aliases,
 		bareAliases: r.bareAliases,
 		symbols:     r.symbols,
@@ -775,8 +777,8 @@ func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNod
 // and you see the mismatch at config time rather than mid-stream.
 func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
-	bnames := make([]string, len(w.branches))
-	lnames := make([]string, len(w.branches))
+	bnames := make([]tagName, len(w.branches))
+	lnames := make([]tagName, len(w.branches))
 	for i, wb := range w.branches {
 		resolved, err := resolveNode(r, wb, path, ctx)
 		if err != nil {
@@ -794,6 +796,7 @@ func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 	return &schemaNode{
 		kind:  r.kind,
 		name:  r.name,
+		full:  r.full,
 		ser:   r.ser,
 		deser: du.deser,
 	}, nil
@@ -824,7 +827,7 @@ func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 	// unionEmitTag, resolved against the reader union, whose other branches
 	// may own the logical spelling.
 	bn, _ := unionBranchNames(rb)
-	wrap := &deserUnion{branchNames: []string{bn}, logicalNames: []string{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
+	wrap := &deserUnion{branchNames: []tagName{bn}, logicalNames: []tagName{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
 	inner := unionBranchDeser(rb, resolved.deser)
 	deser := func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 		return wrap.branch(src, v, sl, 0, inner)
@@ -844,8 +847,8 @@ func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 // branch to its best matching reader branch.
 func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
-	bnames := make([]string, len(w.branches))
-	lnames := make([]string, len(w.branches))
+	bnames := make([]tagName, len(w.branches))
+	lnames := make([]tagName, len(w.branches))
 	// Built once for the whole loop: this asks per writer branch, and the
 	// answer is a property of the reader union.
 	readerBranches := newReaderBranchLookup(r)

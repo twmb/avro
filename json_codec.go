@@ -1256,7 +1256,7 @@ func appendUnionBranch(buf []byte, v reflect.Value, union, branch *schemaNode, c
 	tagged := cfg.tagged && branch.kind != "null"
 	if tagged {
 		buf = append(buf, '{')
-		buf = appendJSONString(buf, unionEmitTag(union, branch, cfg.tagLogical))
+		buf = appendJSONString(buf, unionEmitTag(union, branch, cfg.tagLogical).text())
 		buf = append(buf, ':')
 	}
 	items := cfg.zeroByteItems
@@ -1381,26 +1381,64 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	return nil, unionNoMatch(v, lastErr)
 }
 
+// tagName is a union tag: a branch's name or its logical qualifier. A named
+// branch's tag is its fullname, which we build when we first write it.
+type tagName struct {
+	s    string      // the tag, where node is nil
+	node *schemaNode // the named branch whose fullname is the tag
+}
+
+func (t tagName) text() string {
+	if t.node != nil {
+		return t.node.fullname()
+	}
+	return t.s
+}
+
+func (t tagName) key() nameKey {
+	if t.node != nil {
+		return t.node.name
+	}
+	return splitName(t.s)
+}
+
+// is reports whether s spells t.
+func (t tagName) is(s string) bool {
+	if t.node != nil {
+		return t.node.name.is(s)
+	}
+	return s == t.s
+}
+
+func isTag(names []tagName, s string) bool {
+	for _, t := range names {
+		if t.is(s) {
+			return true
+		}
+	}
+	return false
+}
+
 // unionBranchName returns the Avro JSON type name for a union branch: a
 // named type answers to its declared name, everything else to its kind.
 // [branchIsNamedKind] is the one place that set of kinds is written down.
-func unionBranchName(node *schemaNode) string {
+func unionBranchName(node *schemaNode) tagName {
 	if branchIsNamedKind(node) {
-		return node.name
+		return tagName{node: node}
 	}
-	return node.kind
+	return tagName{s: node.kind}
 }
 
 // unionBranchNames returns a branch's standard and logical names. The
 // "<kind>.<logicalType>" qualifier applies only to a primitive-backed
 // logical; a named fixed carrying a logical keeps its declared name as both,
 // as goavro and Java emit it.
-func unionBranchNames(node *schemaNode) (standard, logical string) {
+func unionBranchNames(node *schemaNode) (standard, logical tagName) {
 	standard = unionBranchName(node)
-	// standard != node.kind exactly when the branch is a named type
+	// standard has a node exactly when the branch is a named type
 	// (record/enum/fixed), whose name supersedes any logical qualifier.
-	if node.logical != "" && standard == node.kind && !isComplexKind(node.kind) {
-		logical = node.kind + "." + node.logical
+	if node.logical != "" && standard.node == nil && !isComplexKind(node.kind) {
+		logical = tagName{s: node.kind + "." + node.logical}
 	} else {
 		logical = standard
 	}
@@ -1413,17 +1451,17 @@ func unionBranchNames(node *schemaNode) (standard, logical string) {
 // "bytes.decimal". An exact branch name outranks a logical qualifier, so
 // emitting the qualifier would hand the decoder a tag it routes to the other
 // branch; the colliding branch falls back to its unqualified name instead.
-func unionLogicalTagOwnedElsewhere(standard []string, i int, ln string) bool {
+func unionLogicalTagOwnedElsewhere(standard []tagName, i int, ln tagName) bool {
 	for j, bn := range standard {
-		if j != i && bn == ln {
+		if j != i && bn.key() == ln.key() {
 			return true
 		}
 	}
 	return false
 }
 
-func unionStandardNames(branches []*schemaNode) []string {
-	out := make([]string, len(branches))
+func unionStandardNames(branches []*schemaNode) []tagName {
+	out := make([]tagName, len(branches))
 	for i, b := range branches {
 		if b != nil {
 			out[i] = unionBranchName(b)
@@ -1436,9 +1474,9 @@ func unionStandardNames(branches []*schemaNode) []string {
 // fillUnionTagTables builds every branch's logical tag at parse, into the
 // union's tags and into deserUnion.logicalNames, so we read it there and a
 // value never builds "long.timestamp-millis".
-func unionEmitTag(union, branch *schemaNode, tagLogical bool) string {
+func unionEmitTag(union, branch *schemaNode, tagLogical bool) tagName {
 	bn := unionBranchName(branch)
-	if !tagLogical || branch.logical == "" || bn != branch.kind {
+	if !tagLogical || branch.logical == "" || bn.node != nil {
 		return bn // no primitive logical qualifier to look up
 	}
 	for i, b := range union.branches {
@@ -1483,13 +1521,20 @@ func tierMatches(tier unionTagTier, b *schemaNode, name string) bool {
 		name[len(head)+len(tier.sep):] == tail
 }
 
-// tierClaim builds b's claim under tier. Parse-time only.
-func tierClaim(tier unionTagTier, b *schemaNode) (string, bool) {
+// tierClaim builds b's claim under tier. Parse-time only. A claim of head
+// alone is head's own string, which unionNames numbers by its address.
+func tierClaim(tier unionTagTier, b *schemaNode) (nameKey, bool) {
+	if tier.name == unionTagTiers[0].name && branchIsNamedKind(b) {
+		return b.name, true // the fullname, unbuilt
+	}
 	head, tail, ok := tier.claim(b)
 	if !ok {
-		return "", false
+		return nameKey{}, false
 	}
-	return head + tier.sep + tail, true
+	if tier.sep == "" && tail == "" {
+		return splitName(head), true
+	}
+	return splitName(head + tier.sep + tail), true
 }
 
 // unionTagTiers is the tag namespace, most specific first.
@@ -1501,7 +1546,7 @@ var unionTagTiers = []unionTagTier{
 		// is exact.
 		name: "exact name",
 		claim: func(b *schemaNode) (string, string, bool) {
-			return unionBranchName(b), "", true
+			return unionBranchName(b).text(), "", true
 		},
 	},
 	{
@@ -1536,7 +1581,7 @@ var unionTagTiers = []unionTagTier{
 			if !branchIsNamedKind(b) {
 				return "", "", false
 			}
-			return unqualified(b.name), "", true
+			return b.name.short, "", true
 		},
 	},
 }
@@ -1551,7 +1596,7 @@ func findUnionBranch(union *schemaNode, name string) *schemaNode {
 	// which keeps this constant per value. A hand-assembled node with no
 	// table falls through to the walk.
 	if union.tags != nil {
-		i, ok := union.tags.byName[name]
+		i, ok := union.tags.branchByName(name)
 		if !ok {
 			return nil
 		}
