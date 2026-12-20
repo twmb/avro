@@ -6,8 +6,8 @@ import (
 )
 
 // skipfn advances past an encoded Avro value without storing it. We thread the
-// slab through purely to share the recursion-depth bound with deserfn
-// (sl.depth); skips otherwise don't need it.
+// slab through to share the recursion-depth bound (sl.depth) and the count of
+// zero-byte items (sl.zeroByteItems) with deserfn.
 type skipfn func(src []byte, sl *slab) ([]byte, error)
 
 func skipNull(src []byte, _ *slab) ([]byte, error) {
@@ -73,6 +73,10 @@ type recordSkippers struct {
 	// its sync.Once, so two records can compile at the same time.
 	mu    sync.Mutex
 	skips map[*schemaNode]skipfn
+	// walk is set where the schema has an array of zero-byte items. Decode
+	// counts those items, so with walk set, the skip reads every block item by
+	// item and never jumps a block by its byte size.
+	walk bool
 }
 
 // skipRecord returns the skipper of the record w that rs keeps, and makes one
@@ -118,11 +122,13 @@ func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
 // blockType labels readBlockHeader errors ("array" or "map"). The value-path
 // block walkers pass the same labels, so both paths report identical text for
 // identical corruption; readBlockHeader's formats append their own "block".
-// Negative-count byte-size framing fast-skips the whole block via byteSize.
-// Otherwise totalGuard (when non-nil) gates the per-block count, and inner
-// runs for each item or entry.
+// blockGuard checks the count of each block, a block with a byte size
+// (negative-count framing) included, so that the skip refuses every count that
+// the value path refuses. We skip a block with a byte size whole, unless walk
+// is set, and run inner for each item or entry of any other block.
 func skipBlocks(src []byte, sl *slab, blockType string,
-	totalGuard func(count, total int64, srcLen int, sl *slab) error,
+	blockGuard func(count int64, srcLen int, sl *slab) error,
+	walk bool,
 	inner func(src []byte, sl *slab) ([]byte, error),
 ) ([]byte, error) {
 	if sl.depth >= maxDepth {
@@ -130,7 +136,6 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 	}
 	sl.depth++
 	defer func() { sl.depth-- }()
-	var total int64
 	for {
 		count, byteSize, rest, end, err := readBlockHeader(src, blockType, true)
 		if err != nil {
@@ -140,16 +145,13 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 		if end {
 			return src, nil
 		}
-		if byteSize > 0 {
+		if err := blockGuard(count, len(src), sl); err != nil {
+			return nil, err
+		}
+		if byteSize > 0 && !walk {
 			// Negative-count framing: skip the whole block by byte-size.
 			src = src[byteSize:]
 			continue
-		}
-		if totalGuard != nil {
-			if err := totalGuard(count, total, len(src), sl); err != nil {
-				return nil, err
-			}
-			total += count
 		}
 		for range int(count) {
 			if src, err = inner(src, sl); err != nil {
@@ -164,10 +166,10 @@ func skipArray(w *schemaNode, rs *recordSkippers) skipfn {
 	minItemBytes := w.items.minBytes
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "array",
-			func(count, total int64, srcLen int, sl *slab) error {
-				return checkArrayBlockBounds(count, total, srcLen, minItemBytes, sl)
+			func(count int64, srcLen int, sl *slab) error {
+				return checkArrayBlockBounds(count, srcLen, minItemBytes, sl)
 			},
-			itemSkip)
+			rs.walk, itemSkip)
 	}
 }
 
@@ -183,9 +185,10 @@ func skipMap(w *schemaNode, rs *recordSkippers) skipfn {
 			// truncates a count above 2^31 on a 32-bit build and mis-frames
 			// what follows. minEntryBytes is at least 1, so a legitimate
 			// block is never rejected.
-			func(count, _ int64, srcLen int, _ *slab) error {
+			func(count int64, srcLen int, _ *slab) error {
 				return checkMapBlockBounds(count, srcLen, minEntryBytes)
 			},
+			rs.walk,
 			func(src []byte, sl *slab) ([]byte, error) {
 				src, err := skipBytes(src, sl) // the entry key
 				if err != nil {
@@ -202,11 +205,6 @@ func skipUnion(w *schemaNode, rs *recordSkippers) skipfn {
 		branchSkips[i] = buildSkip(br, rs)
 	}
 	return func(src []byte, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
 		idx, src, err := readVarint(src)
 		if err != nil {
 			return nil, err

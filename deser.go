@@ -93,7 +93,7 @@ type slab struct {
 	// wrapDeserWithCustomDecoders.
 	customMatches int
 	// zeroByteItems counts the array items of zero bytes that this call has
-	// read; see maxZeroByteItemsPerDecode.
+	// read; see maxZeroByteItems.
 	zeroByteItems int64
 	// bypassCustom, when set, makes a custom-decoder wrapper skip its probe and
 	// chain and decode straight through its base deserializer. A no-match
@@ -351,8 +351,8 @@ func (sl *slab) put() {
 // If you reuse v, copy out what you need before you decode into v again.
 //
 // We limit what a few bytes of src can make us allocate. Array items that take
-// no bytes, such as nulls, are limited to 4,096 in one array and 1,048,576 in
-// one Decode, and a big-decimal's scale is limited to 16,384.
+// no bytes, such as nulls, are limited to 1,048,576 in one value, all its
+// arrays together, and a big-decimal's scale is limited to 16,384.
 //
 // To produce JSON from decoded *any data use [Schema.EncodeJSON], not a
 // generic JSON encoder: EncodeJSON is schema-aware and converts decoded values
@@ -543,7 +543,7 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 	direct = true
 	// We follow the pointers the decoders follow, a pointer and a pointer in
 	// an any, without allocating one.
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() == reflect.Pointer && !v.IsNil() {
 			v = v.Elem()
 			continue
@@ -564,6 +564,9 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 		}
 		replace := u.replaces(x, c)
 		if p := reflect.ValueOf(x); !replace && p.Kind() == reflect.Pointer && !p.IsNil() {
+			if !followsIndirect(p, &ptrs) {
+				break
+			}
 			if env {
 				t.env, t.inside = v, x
 			}
@@ -666,11 +669,6 @@ func readerShape(r *schemaNode, custom map[*schemaNode]*customWiring, branches .
 }
 
 func (s *deserUnion) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if sl.depth >= maxDepth {
-		return nil, errTooDeep
-	}
-	sl.depth++
-	defer func() { sl.depth-- }()
 	idx, src, err := readVarint(src)
 	if err != nil {
 		return nil, err
@@ -768,14 +766,6 @@ func readNullUnionIndex(src []byte, valIdx int, nullByte, valByte byte) (bool, [
 // wire-format bytes for the null and value branches.
 func deserNullUnionAt(u *deserUnion, valIdx int, nullByte, valByte byte) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		// The union is a schema node and costs one depth unit, as on every
-		// other path; without the bump a ["null", Self] list would decode
-		// deeper than it can encode.
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
 		isVal, src, err := readNullUnionIndex(src, valIdx, nullByte, valByte)
 		if err != nil {
 			return nil, err
@@ -814,11 +804,6 @@ func deserNullUnionIface(meta *fieldMeta, fn deserfn) deserIfaceFn {
 				return nil, nil, err
 			}
 			return cell.Interface(), src, nil
-		}
-		// deserNullUnionAt bumps the depth around T's decode. A primitive T
-		// never reads the depth, so the check alone does the same here.
-		if sl.depth >= maxDepth {
-			return nil, nil, errTooDeep
 		}
 		isVal, src, err := readNullUnionIndex(src, valIdx, nullByte, valByte)
 		if err != nil {
@@ -1131,7 +1116,7 @@ func (s *deserRecord) deser(src []byte, v reflect.Value, sl *slab) ([]byte, erro
 		return src, nil
 	}
 	if k != reflect.Struct && (k != reflect.Map || t.Key().Kind() != reflect.String) {
-		return nil, &SemanticError{GoType: t, AvroType: "record"}
+		return nil, semErr(v, "record")
 	}
 	if k == reflect.Map {
 		return s.deserMapTarget(src, v, sl)
@@ -1319,46 +1304,42 @@ type deserArray struct {
 	// Used to tightly bound block counts: count > len(src)/minItemBytes
 	// rejects DoS-sized counts. 0 means items can take 0 wire bytes
 	// (e.g. array<null>, array<EmptyRecord>); the maxZeroByteItems
-	// absolute cap applies in that case.
+	// cap applies in that case.
 	minItemBytes int
 }
 
-// maxZeroByteItems caps the cumulative element count for arrays whose
-// items take 0 wire bytes (array<null>, array<EmptyRecord>, etc.). Without
-// this cap a 10-byte input claiming 10 billion nulls would allocate a
-// 160 GiB []any. Hardcoded rather than configurable: legitimate use of
-// zero-byte arrays with more than a few thousand elements is essentially
-// always a schema-design problem.
-const maxZeroByteItems = 4 << 10
+// maxZeroByteItems caps the array items that take 0 wire bytes
+// (array<null>, array<EmptyRecord>, etc.) in one value, all its arrays
+// together. Without it a 10-byte input claiming 10 billion nulls would
+// allocate a 160 GiB []any, and an array of such arrays claims many items for
+// every two bytes. Encode, EncodeJSON, Decode, and DecodeJSON each count the
+// items of a value against it, so none writes a value another refuses.
+const maxZeroByteItems = 1 << 20
 
-// maxZeroByteItemsPerDecode caps the zero-byte items of every array in one
-// Decode together. An array of arrays can claim maxZeroByteItems for every two
-// bytes, where an input of 1 KiB would otherwise allocate tens of MiB.
-const maxZeroByteItemsPerDecode = 1 << 20
+var errZeroByteItems = fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItems)
 
 // checkArrayBlockBounds validates a block's count against the
-// buffer-relative cap for non-zero-minimum items and the cumulative
-// zero-byte-element cap. The zero-byte branch uses the pre-add form, since
-// the post-add total wraps negative for a hostile count near MaxInt64.
+// buffer-relative cap for non-zero-minimum items and the zero-byte item cap.
 // minItemBytes selects the rule, not only the magnitude, and neither rule
 // is uniformly looser, so a per-item minimum may never be rounded up.
-func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int, sl *slab) error {
+func checkArrayBlockBounds(count int64, srcLen int, minItemBytes int, sl *slab) error {
 	if minItemBytes > 0 {
 		if count > int64(srcLen)/int64(minItemBytes) {
 			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
 		}
 		return nil
 	}
-	if count > int64(maxZeroByteItems)-totalItems {
-		return fmt.Errorf("array of zero-byte items exceeds %d-element limit", maxZeroByteItems)
-	}
 	return sl.chargeZeroByteItems(count)
 }
 
+// chargeZeroByteItems counts count more zero-byte items against
+// maxZeroByteItems. We compare before we add, since a hostile count near
+// MaxInt64 would wrap the sum negative.
 func (s *slab) chargeZeroByteItems(count int64) error {
-	if s.zeroByteItems += count; s.zeroByteItems > maxZeroByteItemsPerDecode {
-		return fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItemsPerDecode)
+	if count > maxZeroByteItems-s.zeroByteItems {
+		return errZeroByteItems
 	}
+	s.zeroByteItems += count
 	return nil
 }
 
@@ -1847,7 +1828,6 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 	// array. Negative means |N| elements follow, and the next varint is
 	// the block's byte size, for skipping without decoding.
 	var err error
-	var totalItems int64
 	for {
 		count, _, rest, end, headerErr := readBlockHeader(src, "array", false)
 		if headerErr != nil {
@@ -1870,10 +1850,9 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes, sl); err != nil {
+		if err := checkArrayBlockBounds(count, len(src), s.minItemBytes, sl); err != nil {
 			return nil, err
 		}
-		totalItems += count
 		n := int(count)
 		start := len(anys)
 		if !iface {
@@ -2065,6 +2044,13 @@ func (s *deserArray) deserFixedArray(src []byte, v reflect.Value, sl *slab) ([]b
 				return nil, &SemanticError{GoType: v.Type(), AvroType: "array", Err: fmt.Errorf("expected %d elements, got %d", arrLen, idx)}
 			}
 			return src, nil
+		}
+		// DecodeJSON counts the items up to the array's length before it
+		// finds one too many, so we count those first too.
+		if s.minItemBytes == 0 {
+			if err := sl.chargeZeroByteItems(min(count, int64(arrLen-idx))); err != nil {
+				return nil, err
+			}
 		}
 		// Compare in int64-sized arithmetic before narrowing to int.
 		// idx+int(count) > arrLen wraps for huge count (e.g. count
@@ -2289,7 +2275,7 @@ func (s *deserMap) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) 
 	} else {
 		t := v.Type()
 		if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
-			return nil, &SemanticError{GoType: t, AvroType: "map"}
+			return nil, semErr(v, "map")
 		}
 		mapTyp = t
 		elemTyp = t.Elem()
@@ -2879,7 +2865,7 @@ func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *sl
 		v.Set(reflect.ValueOf(json.Number(strconv.FormatFloat(f, 'g', -1, bits))))
 		return nil
 	}
-	return &SemanticError{GoType: v.Type(), AvroType: avroType}
+	return semErr(v, avroType)
 }
 
 // setBytesValue sets v to a fresh copy of b, handling interface, []byte,
@@ -2895,12 +2881,12 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 		return setIface(v, reflect.ValueOf(sl.bytes(b, len(b))), avroType)
 	case reflect.Slice:
 		if v.Type().Elem().Kind() != reflect.Uint8 {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType}
+			return semErr(v, avroType)
 		}
 		v.SetBytes(sl.bytes(b, len(b)))
 	case reflect.Array:
 		if v.Type().Elem().Kind() != reflect.Uint8 {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType}
+			return semErr(v, avroType)
 		}
 		if v.Len() != len(b) {
 			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", len(b), v.Len())}
@@ -2915,7 +2901,7 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 		}
 		return setStringTarget(v, string(b), avroType)
 	default:
-		return &SemanticError{GoType: v.Type(), AvroType: avroType}
+		return semErr(v, avroType)
 	}
 	return nil
 }
@@ -2990,7 +2976,7 @@ func setIntegerWire[T int32 | int64](v reflect.Value, val T, avroType string) er
 		v.Set(reflect.ValueOf(json.Number(strconv.FormatInt(v64, 10))))
 		return nil
 	}
-	return &SemanticError{GoType: v.Type(), AvroType: avroType}
+	return semErr(v, avroType)
 }
 
 func setLongValue(v reflect.Value, val int64) error { return setIntegerWire(v, val, "long") }
@@ -3164,7 +3150,7 @@ func setDecimalValue(v reflect.Value, b []byte, scale int, avroType string) (boo
 // includes the big.Rat of Decode(src, r) for an r of type *big.Rat, which we
 // cannot tell from the address of a field.
 func ratTarget(v reflect.Value) *big.Rat {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Pointer:
 			if v.IsNil() || !v.CanInterface() {

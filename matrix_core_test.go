@@ -2484,8 +2484,8 @@ func TestMatrix_GenerativeJSONNumberBoundary(t *testing.T) {
 // Pointer-indirection depth x container context.
 //
 // The codec peels a pointer/interface chain on both the encode input and the
-// decode target, capped at maxIndirectDepth. A chain bottoming at a non-pointer
-// base within the cap is accepted, one level deeper rejected. That single cap
+// decode target, capped at maxIndirectDepth pointers. A chain bottoming at a
+// non-pointer base within the cap is accepted, one pointer more rejected. That single cap
 // must hold at every context and across every path: binary encode, JSON encode,
 // natural and resolved decode of both wires. Otherwise a wire one path
 // emits is one another path refuses. The bug shape is a context-local peel that
@@ -2496,20 +2496,21 @@ func TestMatrix_GenerativeJSONNumberBoundary(t *testing.T) {
 // value/wire sweeps, where depth carries no wire bytes. Only crossing depth
 // with context exposes it.
 //
-// We cross depth {0, 1, at-cap, past-cap} x context {top, record field,
-// 2-branch null union, 3+-branch union, array, map} x base primitive x
-// {binary, JSON} encode x {binary, JSON} wire x {natural, resolved}
-// decode. That asserts (a) all six paths agree on accept/reject against the
-// explicit cap, so a "reject everything" regression is caught too, (b) an
-// accepted value round-trips to the identical base on every path, and (c)
-// pointer wrapping is wire-invariant.
+// We cross depth {0, 1, at-cap, past-cap} x context {top, record field, any
+// record field, any field of a null union, 2-branch null union, 3+-branch
+// union, array, map} x base primitive x {binary, JSON} encode x {binary, JSON}
+// wire x {natural, resolved} decode. That asserts (a) all six paths agree on
+// accept/reject against the explicit cap, so a "reject everything" regression
+// is caught too, (b) an accepted value round-trips to the identical base on
+// every path, and (c) pointer wrapping is wire-invariant.
 // ===========================================================================
 
 // ptrIndirectCap mirrors the package-internal maxIndirectDepth (reflect.go):
-// the deepest pointer/interface chain the codec peels. A chain bottoming at a
-// non-pointer base within this many levels round-trips on every path; one level
-// deeper is rejected on every path. If the internal cap changes, the past-cap
-// entry in the depth list below changes with it.
+// the most pointers the codec peels, where an interface in the chain counts
+// none. A chain bottoming at a non-pointer base within this many pointers
+// round-trips on every path; one pointer more is rejected on every path. If
+// the internal cap changes, the past-cap entry in the depth list below changes
+// with it.
 const ptrIndirectCap = 5
 
 // ptrTypeOf wraps base in depth pointer levels (depth 0 => base unchanged).
@@ -2613,6 +2614,9 @@ type ptrCtx struct {
 	input  func(b ptrBase, depth int) reflect.Value // context-shaped encode input
 	target func(b ptrBase, depth int) reflect.Value // a *context-shaped fresh decode target
 	check  func(t *testing.T, b ptrBase, target reflect.Value)
+	// naturalOnly is set where the target has a value the decode follows,
+	// which realResolved does not pass on, so only the natural decodes run.
+	naturalOnly bool
 }
 
 // ptrFieldStruct is a one-field record struct whose field is a depth-deep
@@ -2621,6 +2625,40 @@ func ptrFieldStruct(b ptrBase, depth int) reflect.Type {
 	return reflect.StructOf([]reflect.StructField{
 		{Name: "F", Type: ptrTypeOf(b.sample.Type(), depth), Tag: `avro:"f"`},
 	})
+}
+
+// anyField is the context of a record field of type any that has the chain,
+// where an interface counts no level of the cap. The field's type is what
+// typ returns, and its wire is prefix and then the base's. The target's any
+// has a chain to a zero base, which the decode follows; at depth 0 it has the
+// zero base, which the decode replaces with a value of its own Go type, so we
+// compare what the target encodes to.
+func anyField(label string, typ func(b ptrBase) string, prefix []byte) ptrCtx {
+	type rec struct {
+		F any `avro:"f"`
+	}
+	schema := func(b ptrBase) string {
+		return fmt.Sprintf(`{"type":"record","name":"PtrRec","fields":[{"name":"f","type":%s}]}`, typ(b))
+	}
+	wire := func(b ptrBase) []byte { return append(slices.Clip(prefix), b.wire...) }
+	return ptrCtx{
+		label:  label,
+		schema: schema,
+		wire:   wire,
+		input: func(b ptrBase, depth int) reflect.Value {
+			return reflect.ValueOf(rec{ptrChain(b.sample, depth).Interface()})
+		},
+		target: func(b ptrBase, depth int) reflect.Value {
+			return reflect.ValueOf(&rec{ptrChain(reflect.New(b.sample.Type()).Elem(), depth).Interface()})
+		},
+		check: func(t *testing.T, b ptrBase, target reflect.Value) {
+			t.Helper()
+			if got, err := avro.MustParse(schema(b)).Encode(target.Interface()); err != nil || !bytes.Equal(got, wire(b)) {
+				t.Fatalf("%s round-trip encodes to %x, %v; want %x", label, got, err, wire(b))
+			}
+		},
+		naturalOnly: true,
+	}
 }
 
 func ptrCtxs() []ptrCtx {
@@ -2673,6 +2711,8 @@ func ptrCtxs() []ptrCtx {
 				}
 			},
 		},
+		anyField("any-field", func(b ptrBase) string { return b.avro }, nil),
+		anyField("any-field-union-null2", func(b ptrBase) string { return fmt.Sprintf(`["null",%s]`, b.avro) }, []byte{0x02}),
 		{
 			label:  "array",
 			schema: func(b ptrBase) string { return fmt.Sprintf(`{"type":"array","items":%s}`, b.avro) },
@@ -2810,6 +2850,9 @@ func TestMatrix_GenerativePointerIndirection(t *testing.T) {
 							{"json/resolved", func(target any) error { return res.DecodeJSON(cjson, target) }},
 						}
 						for _, dp := range decPaths {
+							if pc.naturalOnly && strings.HasSuffix(dp.name, "/resolved") {
+								continue
+							}
 							target := pc.target(b, depth)
 							err := dp.dec(target.Interface())
 							if (err == nil) != accept {
@@ -7415,7 +7458,8 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 	//
 	// cap-straddle is the case those six cannot express. The zero-byte element cap
 	// is the only arm the running total participates in. It only shows when
-	// the two blocks are individually under the cap and jointly over it.
+	// the two blocks are individually under the cap, 1<<20 items, and jointly
+	// over it.
 	type boundCase struct {
 		name        string
 		lead, count int64
@@ -7426,7 +7470,7 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 			boundCase{fmt.Sprintf("first-block/count=%d", c), 0, c},
 			boundCase{fmt.Sprintf("second-block/count=%d", c), 1, c})
 	}
-	cases = append(cases, boundCase{"cap-straddle", 2000, 2500})
+	cases = append(cases, boundCase{"cap-straddle", 1 << 19, 1<<19 + 1})
 
 	for _, e := range elems {
 		{
@@ -10195,7 +10239,7 @@ func frameVariants(items [][]byte) map[string][]byte {
 }
 
 // manyBlocks is the block count the framing matrix drives its cost check at.
-// It stays under the 4096 cap on zero-byte items.
+// It stays under the cap of 1<<20 zero-byte items.
 const manyBlocks = 4000
 
 // allocatedBy returns the bytes fn allocates.
@@ -10891,7 +10935,7 @@ func TestMatrix_HostileSizeDecodeMessages(t *testing.T) {
 // equal the value-path verdict. The fragment's static type matches the known
 // field's schema, so a difference can only come from JSON-grammar strictness,
 // the skip path being schema-less. We drive the corpus both as a leaf field and
-// nested inside a skipped container, reaching the recursive skip validators.
+// nested inside a skipped container, reaching the skip's validation there.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_JSONStrictnessParityKnownVsSkip(t *testing.T) {
@@ -10958,7 +11002,7 @@ func TestMatrix_JSONStrictnessParityKnownVsSkip(t *testing.T) {
 }
 
 // TestMatrix_JSONStrictnessParityNested drives the same corpus nested inside a
-// skipped container, exercising skipArrayStrict/skipObjectStrict recursion. The
+// skipped container, exercising the skip of a nested array and object. The
 // malformed fragment sits one level down in an unknown field.
 func TestMatrix_JSONStrictnessParityNested(t *testing.T) {
 	skip := avro.MustParse(
@@ -10974,8 +11018,7 @@ func TestMatrix_JSONStrictnessParityNested(t *testing.T) {
 	for _, c := range frags {
 		t.Run(c.frag, func(t *testing.T) {
 			// The malformed fragment is the value of an unknown field's
-			// nested array and object. The recursive skip validators must
-			// reach it there.
+			// nested array and object. The skip must validate it there.
 			for _, wrap := range []string{
 				`{"keep":1,"x":[%s]}`,     // inside skipped array
 				`{"keep":1,"x":{"y":%s}}`, // inside skipped object
@@ -15922,7 +15965,7 @@ func TestRegression_ArrayNullUnionPointerElementReuseAcrossDecodePaths(t *testin
 // Generative self-readability net (the scale axis).
 //
 // The combinatorial matrix sweeps shape at small scale. Every DoS cap lives at
-// large scale (maxZeroByteItems=4096, ocfMetadataSafetyLimit=1 MiB,
+// large scale (maxZeroByteItems=1<<20, ocfMetadataSafetyLimit=1 MiB,
 // decimalScaleLimit=16384, errTooDeep=1000), so a small-value generator
 // structurally never reaches one. That blind spot is where reader-side caps
 // with no producer-side compliance hide: an encoder that emits wire its own
@@ -15956,10 +15999,11 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	}
 	var gens []gen
 
-	// Zero-byte-item arrays across the maxZeroByteItems boundary.
+	// Zero-byte-item arrays across the maxZeroByteItems boundary, and past
+	// the 4096 items in one array that once had a cap of its own.
 	for _, item := range []string{"null", "emptyrecord", "size0fixed"} {
 		itemSchema, itemVal := zeroByteItem(item)
-		for _, n := range []int{4095, 4096, 4097, 10000} {
+		for _, n := range []int{4097, 1 << 20, 1<<20 + 1} {
 			gens = append(gens, gen{
 				label:  fmt.Sprintf("array<%s>×%d", item, n),
 				schema: fmt.Sprintf(`{"type":"array","items":%s}`, itemSchema),
@@ -16229,7 +16273,7 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	// typed struct fields. Each wrapper holds the same zero-byte array element
 	// type as a typed slice field, swept across the cap.
 	for _, uc := range unsafeArrayCases() {
-		for _, n := range []int{4096, 4097, 10000} {
+		for _, n := range []int{4097, 1 << 20, 1<<20 + 1} {
 			t.Run(fmt.Sprintf("unsafe-field/%s×%d", uc.label, n), func(t *testing.T) {
 				s := avro.MustParse(uc.schema)
 				ptr := uc.value(n) // &struct{ A []ElemT }{...}, addressable -> unsafe path

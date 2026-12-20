@@ -170,6 +170,10 @@ type optConfig struct {
 	// default; appendAvroJSONUnion reads it. Every encode builds its own
 	// optConfig, so only that encode's goroutine writes it.
 	inDefault int
+	// zeroByteItems counts the items that the encode has written of arrays
+	// whose items encode to no bytes; AppendEncodeJSON refuses a value with
+	// more than maxZeroByteItems of them.
+	zeroByteItems int
 }
 
 func parseOpts(opts []Opt) optConfig {
@@ -222,7 +226,11 @@ func (s *Schema) EncodeJSON(v any, opts ...Opt) ([]byte, error) {
 // AppendEncodeJSON is like [Schema.EncodeJSON] but appends to dst.
 func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error) {
 	cfg := parseOpts(opts)
-	return appendAvroJSON(dst, reflect.ValueOf(v), s.node, &cfg, s.custom, 0)
+	out, err := appendAvroJSON(dst, reflect.ValueOf(v), s.node, &cfg, s.custom, 0)
+	if err == nil && cfg.zeroByteItems > maxZeroByteItems {
+		return nil, errZeroByteItems
+	}
+	return out, err
 }
 
 // DecodeJSON decodes Avro JSON from src into v. We unwrap union wrappers,
@@ -371,12 +379,12 @@ func dropAliasingOpts(opts []Opt) []Opt {
 	return opts
 }
 
-// kindNests reports whether a node of this kind can contain another node. The
-// JSON encoder and decoder charge a level of nesting only to a node that can
-// contain another node, as the binary deserializers do. A leaf at the limit
-// ends the nesting and is not refused.
+// kindNests reports whether a node of this kind counts a level against
+// maxDepth: a record, an array, or a map, the kinds that can recurse. The JSON
+// encoder and decoder charge only these, as the binary paths do. A leaf at the
+// limit ends the nesting and is not refused.
 func kindNests(kind string) bool {
-	return kind == "union" || unionBranchRecurses(kind)
+	return unionBranchRecurses(kind)
 }
 
 // appendAvroJSON is the single-pass Avro JSON encoder: we walk the Go value and
@@ -410,8 +418,6 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	// value so a branch's custom encoder with a pointer GoType matches. A
 	// custom type never matches a union node itself.
 	if node.kind == "union" {
-		// depth passes unchanged: appendAvroJSONUnion is a same-level
-		// dispatch hop and recurses into branches at depth+1.
 		return appendAvroJSONUnion(buf, v, node, cfg, custom, depth)
 	}
 	// The custom encode conversion runs before dereferencing, so a custom
@@ -426,8 +432,9 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 		}
 	}
 	// We dereference pointers and interfaces, capped at maxIndirectDepth
-	// so a self-referential interface (var p any; p = &p) terminates.
-	for range maxIndirectDepth {
+	// pointers so a self-referential interface (var p any; p = &p)
+	// terminates.
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
 			break
 		}
@@ -443,11 +450,11 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 		}
 		v = v.Elem()
 	}
-	// A value still behind a pointer or interface is past the depth we
-	// follow, and gets the plain sentinel indirect returns for it on the
-	// binary wire. The "null" schema decides for itself below, as serNull
-	// does: a nil pointer at this layer is still null.
-	if k := v.Kind(); node.kind != "null" && (k == reflect.Pointer || k == reflect.Interface) {
+	// A value that is still a pointer is past the depth we follow, and gets the
+	// plain sentinel indirect returns for it on the binary wire. The "null"
+	// schema decides for itself below, as serNull does: a nil pointer at this
+	// layer is still null.
+	if node.kind != "null" && v.Kind() == reflect.Pointer {
 		return nil, errIndirectDeep
 	}
 
@@ -491,7 +498,7 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	case "map":
 		return appendAvroJSONMap(buf, v, node, cfg, custom, depth)
 	case "record":
-		// depth unchanged: same-level dispatch hop (see the union case).
+		// depth unchanged: appendAvroJSON checked this node above.
 		return appendAvroJSONRecord(buf, v, node, cfg, custom, depth)
 
 	// "union" is dispatched before the peel loop above (un-peeled value).
@@ -868,14 +875,14 @@ func appendAvroJSONArray(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	if (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) || v.Type() == arrayRecordType {
 		return nil, semErr(v, "array")
 	}
-	// A slice of zero-size Go values takes no memory however long it is, but
-	// each item takes bytes here, so we return the error Encode returns for
-	// the count before we write any item. Other values take memory for each
-	// item, so any count encodes.
-	if v.Type().Elem().Size() == 0 {
-		if err := arrayZeroByteEncodeCompliance(node.zeroByteItems, v.Len()); err != nil {
-			return nil, err
-		}
+	// We refuse an array past the cap before we write any of its items, since a
+	// slice of zero-size Go values takes no memory however long it is. We count
+	// its items toward the total that AppendEncodeJSON checks.
+	if err := arrayZeroByteEncodeCompliance(node.zeroByteItems, v.Len()); err != nil {
+		return nil, err
+	}
+	if node.zeroByteItems {
+		cfg.zeroByteItems += v.Len()
 	}
 	// Native concrete fast path: a plain primitive item and an unnamed []V
 	// slice. We fall through for logical items, [N]T arrays and named slice
@@ -1075,11 +1082,6 @@ func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) 
 		return nil, errors.New("missing key")
 	}
 	if f.defaultVal == nil {
-		// A null for a union is charged the union's level, because nothing
-		// below walks the null.
-		if kindNests(f.node.kind) && fillTooDeep(depth, 1) {
-			return nil, errTooDeep
-		}
 		return append(buf, "null"...), nil
 	}
 	// Binary's encodeDefaultDepth takes no custom parameter for the same
@@ -1223,9 +1225,6 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 					}
 					continue
 				case ozNull:
-					if fillTooDeep(depth, 1) {
-						return nil, recordFieldError(v.Type(), f.name, errTooDeep)
-					}
 					buf = append(buf, "null"...)
 					continue
 				}
@@ -1256,8 +1255,11 @@ func appendUnionBranch(buf []byte, v reflect.Value, union, branch *schemaNode, c
 		buf = appendJSONString(buf, unionEmitTag(union, branch, cfg.tagLogical))
 		buf = append(buf, ':')
 	}
-	out, err := appendAvroJSON(buf, v, branch, cfg, custom, depth+1)
+	items := cfg.zeroByteItems
+	out, err := appendAvroJSON(buf, v, branch, cfg, custom, depth)
 	if err != nil {
+		// The caller can try another branch, which writes its own items.
+		cfg.zeroByteItems = items
 		return nil, err
 	}
 	if tagged {
@@ -1278,7 +1280,7 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	// level. isNilValue and unionTypeNameForValue peel internally on their own,
 	// so only the tagged-map check needs a peeled view here.
 	tv := v
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(tv, &ptrs); {
 		if tv.Kind() != reflect.Pointer && tv.Kind() != reflect.Interface {
 			break
 		}

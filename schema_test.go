@@ -3027,7 +3027,7 @@ func TestRegression_RootQuotedFixedSize(t *testing.T) {
 // schema is never false-rejected.
 func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 	wantBytes := fmt.Sprintf("supported %d bytes", maxSchemaJSONBytes)
-	wantNodes := fmt.Sprintf("supported %d nodes", maxSchemaJSONNodes)
+	wantNodes := fmt.Sprintf("supported %d nodes, enum symbols, aliases, and default and property values together", maxSchemaJSONNodes)
 
 	// huge is one byte past the output-size budget: any single emission of
 	// it trips the byte bound alone. We allocate it once and share it by
@@ -11571,6 +11571,10 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "distinct nodes x registered custom types",
 		binds:         "the visited map[*schemaNode]bool memo (mark on entry, return on hit)",
 		reachingPaths: "one: visited created per findCustomTypeMatchInSubtree call at build"},
+	{fn: "hasZeroByteArray", file: "schema.go", class: schemaDAG,
+		factors:       "distinct definitions x children per definition",
+		binds:         "the seen memo (mark on entry, return on hit), which keys a record by its fields slice, so the copies that custom types make of a record for each reference count once",
+		reachingPaths: "one: seen created per parse that built an array of zero-byte items or reads a SchemaCache, after finalize, to decide whether AppendEncode counts zero-byte items"},
 
 	// ---- goTypeDAG: bound is compile-time fixedness + per-type sync.Map ----
 	{fn: "walkPromotedFields", file: "reflect.go", class: goTypeDAG,
@@ -12671,11 +12675,10 @@ func TestMatrix_WalkBudgetMapKeyMatchesJSONKeyResolver(t *testing.T) {
 // decode, binary decode-into-any, JSON encode, JSON decode. And the safe and
 // unsafe variants must agree.
 //
-// The bound counts one increment per parent-to-child schema edge. A
-// linked-list record has two edges per link, so it costs 2 depth units per
-// link on every path; a tree has two per level. The absolute value is a
-// deliberate DoS bound. We pin only that the trip depth is identical across
-// directions and container shapes.
+// The bound counts a record, an array, and a map as one level each, and a
+// union as none. A linked list costs one level per link on every path, and a
+// tree two. We pin that every path trips where the value passes maxDepth
+// levels.
 //
 // Why an oracle with hand-assembled wire rather than an encode-then-decode
 // round trip: a round trip can only feed decode the depth encode produced. It
@@ -12719,9 +12722,8 @@ func largestOK(t *testing.T, name string, hi int, ok func(d int) error) int {
 	return -1
 }
 
-// hiProbe is the upper search bound. It sits comfortably above maxDepth, so
-// even the deepest-counting path (2 units per level, so it trips near
-// maxDepth/2 in levels) is reached, with headroom.
+// hiProbe is the upper search bound. It sits above maxDepth, so a linked list,
+// which counts one level per link, reaches the limit.
 const hiProbe = maxDepth + 50
 
 //////////////////////////////////////////////////////////////////////
@@ -12886,12 +12888,9 @@ func mapJSON(d int) []byte {
 //
 // These shapes interpose a union schema node between a container and the
 // recursive child, or wrap a container branch in a nullable field union. The
-// union is its own schema node and must cost exactly one depth unit on every
-// path. The encode-side fast paths once got this wrong two ways. The array
-// fast path entered the record straight from the array depth, skipping that
-// node entirely. Or encode charged the union edge without guarding the union
-// node, a fence-post that tripped one level deeper than decode. Decode and
-// JSON always charge the union node, and these probes pin encode to agree.
+// union counts no level on every path. The encode-side fast paths for these
+// shapes count levels themselves, and once disagreed with decode by a level,
+// so these probes pin the paths to agree.
 //
 // We exercise each carrier in both null-position orderings where the Go-type
 // plumbing allows, and through both the unsafe compiled-field path and the
@@ -13309,8 +13308,11 @@ func mapArrNUJSON(d int) []byte {
 // Resolve returns the reader directly for identical schemas. Empty
 // readerSchema skips the resolved probe.
 type shapeProbe struct {
-	name             string
-	schema           string
+	name   string
+	schema string
+	// levels is how many records, arrays, and maps the value at depth d
+	// nests, the levels maxDepth counts.
+	levels           func(d int) int
 	encodeVal        func(d int) any
 	wire             func(d int) []byte
 	json             func(d int) []byte
@@ -13369,6 +13371,56 @@ func runShape(t *testing.T, p shapeProbe) map[string]int {
 	return out
 }
 
+// shapeEntry is an entry point that runShape does not walk. wrap is the levels
+// it adds around the shape: one for the record that holds it as a field that
+// the decode skips. noLimit is set for the JSON skip, which reads no schema.
+type shapeEntry struct {
+	name    string
+	wrap    int
+	noLimit bool
+	run     func(d int) error
+}
+
+func shapeEntries(t *testing.T, p shapeProbe) []shapeEntry {
+	t.Helper()
+	s := MustParse(p.schema)
+	soe, err := s.AppendSingleObject(nil, p.encodeVal(0))
+	if err != nil {
+		t.Fatalf("%s: AppendSingleObject: %v", p.name, err)
+	}
+	header := soe[:10]
+	w := MustParse(`{"type":"record","name":"W","fields":[{"name":"a","type":"long"},{"name":"x","type":` + p.schema + `}]}`)
+	dropped, err := Resolve(w, MustParse(`{"type":"record","name":"W","fields":[{"name":"a","type":"long"}]}`))
+	if err != nil {
+		t.Fatalf("%s: Resolve: %v", p.name, err)
+	}
+	wWire := func(d int) []byte { return append([]byte{0x02}, p.wire(d)...) }
+	wJSON := func(d int) []byte { return append(append([]byte(`{"a":1,"x":`), p.json(d)...), '}') }
+	type wa struct {
+		A int64 `avro:"a"`
+	}
+	entries := []shapeEntry{
+		{name: "AppendSingleObject", run: func(d int) error { _, err := s.AppendSingleObject(nil, p.encodeVal(d)); return err }},
+		{name: "DecodeSingleObject", run: func(d int) error {
+			_, err := s.DecodeSingleObject(append(header[:10:10], p.wire(d)...), new(any))
+			return err
+		}},
+		{name: "DecodeJSON/typed", run: func(d int) error { return s.DecodeJSON(p.json(d), p.newTyped()) }},
+		{name: "SkipUnknown/Decode", wrap: 1, run: func(d int) error { _, err := w.Decode(wWire(d), new(wa), SkipUnknown()); return err }},
+		{name: "SkipUnknown/DecodeJSON", wrap: 1, noLimit: true, run: func(d int) error { return w.DecodeJSON(wJSON(d), new(wa), SkipUnknown()) }},
+		{name: "dropped/Decode", wrap: 1, run: func(d int) error { _, err := dropped.Decode(wWire(d), new(any)); return err }},
+		{name: "dropped/DecodeJSON", wrap: 1, run: func(d int) error { return dropped.DecodeJSON(wJSON(d), new(any)) }},
+	}
+	if p.readerSchema != "" {
+		rs, err := Resolve(s, MustParse(p.readerSchema))
+		if err != nil {
+			t.Fatalf("%s: Resolve: %v", p.name, err)
+		}
+		entries = append(entries, shapeEntry{name: "resolved/DecodeJSON", run: func(d int) error { return rs.DecodeJSON(p.json(d), new(any)) }})
+	}
+	return entries
+}
+
 // llReaderSchema / treeReaderSchema add one defaulted field so Resolve builds
 // the resolving deser (rather than returning the reader directly for an
 // identical schema). That exercises the resolved decode path on the recursive
@@ -13397,9 +13449,19 @@ type treeVReader struct {
 
 func TestDepthUniformityOracle(t *testing.T) {
 	t.Parallel()
+	// A linked list nests d+1 records, and one more level where its last
+	// record holds a record or an array. A tree nests a record and a
+	// container for each of its d+1 nodes, and the last container is empty,
+	// or null and so no level. A tree of two containers per node nests both
+	// for each node, and its last record holds one empty container.
+	links := func(d int) int { return d + 1 }
+	twoPer := func(d int) int { return 2*d + 2 }
+	twoPerNullEnd := func(d int) int { return 2*d + 1 }
+	threePer := func(d int) int { return 3*d + 2 }
 	shapes := []shapeProbe{
 		{
 			name:             "linked-list",
+			levels:           links,
 			schema:           llSchema,
 			encodeVal:        func(d int) any { return llValue(d) },
 			wire:             llWire,
@@ -13409,7 +13471,18 @@ func TestDepthUniformityOracle(t *testing.T) {
 			newResolvedTyped: func() any { return new(llReader) },
 		},
 		{
+			// The root is a union, which counts no level.
+			name:      "root-union-linked-list",
+			levels:    links,
+			schema:    `["null",` + llSchema + `]`,
+			encodeVal: func(d int) any { return llValue(d) },
+			wire:      func(d int) []byte { return append([]byte{0x02}, llWire(d)...) },
+			json:      func(d int) []byte { return append(append([]byte(`{"LL":`), llJSON(d)...), '}') },
+			newTyped:  func() any { return new(*llNode) },
+		},
+		{
 			name:             "tree-value-elem",
+			levels:           twoPer,
 			schema:           treeSchema,
 			encodeVal:        func(d int) any { return treeVValue(d) },
 			wire:             treeWire,
@@ -13420,6 +13493,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "tree-ptr-elem",
+			levels:    twoPer,
 			schema:    treeSchema, // same schema "T"; struct uses []*T
 			encodeVal: func(d int) any { return treePtrValue(d) },
 			wire:      treeWire,
@@ -13428,6 +13502,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "map-recursive",
+			levels:    twoPer,
 			schema:    mapSchema,
 			encodeVal: func(d int) any { return mapValue(d) },
 			wire:      mapWire,
@@ -13443,6 +13518,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 			// straight from the array depth, accepting ~1.5x the depth its
 			// own decoder could read. Carries a resolved-decode probe.
 			name:             "array-of-nullunion",
+			levels:           twoPer,
 			schema:           arrNUSchema,
 			encodeVal:        arrNUValue,
 			wire:             arrNUWire,
@@ -13455,6 +13531,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 			// Same schema, []**N: declines the unsafe array fast path,
 			// driving the reflect serArray.ser + serNullUnionAt serItem.
 			name:      "array-of-nullunion-reflect",
+			levels:    twoPer,
 			schema:    arrNUPPSchema,
 			encodeVal: arrNUPPValue,
 			wire:      arrNUPPWire,
@@ -13463,6 +13540,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "array-of-nullsecond-union",
+			levels:    twoPer,
 			schema:    arrNSSchema,
 			encodeVal: arrNSValue,
 			wire:      arrNSWire,
@@ -13471,6 +13549,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "map-of-nullunion",
+			levels:    twoPer,
 			schema:    mapNUSchema,
 			encodeVal: mapNUValue,
 			wire:      mapNUWire,
@@ -13479,6 +13558,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "field-nullunion-of-array",
+			levels:    twoPerNullEnd,
 			schema:    nuArrSchema,
 			encodeVal: nuArrValue,
 			wire:      nuArrWire,
@@ -13487,6 +13567,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "field-nullunion-of-map",
+			levels:    twoPerNullEnd,
 			schema:    nuMapSchema,
 			encodeVal: nuMapValue,
 			wire:      nuMapWire,
@@ -13495,6 +13576,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "array-of-multibranch-union",
+			levels:    twoPer,
 			schema:    arrMBSchema,
 			encodeVal: arrMBValue,
 			wire:      arrMBWire,
@@ -13503,6 +13585,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "array-of-map-of-nullunion",
+			levels:    threePer,
 			schema:    arrMapNUSchema,
 			encodeVal: arrMapNUValue,
 			wire:      arrMapNUWire,
@@ -13511,6 +13594,7 @@ func TestDepthUniformityOracle(t *testing.T) {
 		},
 		{
 			name:      "map-of-array-of-nullunion",
+			levels:    threePer,
 			schema:    mapArrNUSchema,
 			encodeVal: mapArrNUValue,
 			wire:      mapArrNUWire,
@@ -13532,15 +13616,28 @@ func TestDepthUniformityOracle(t *testing.T) {
 						p.name, path, got, want, depths)
 				}
 			}
-			// Budget sanity: the bound must land near maxDepth (it
-			// was normalized, not gutted). Shapes cost 2-4
-			// edges/level, so the trip lands between maxDepth/2
-			// and maxDepth/4 levels (the nested array<map<union>>
-			// combos are the deepest-counting, ~4 edges/level, so
-			// ~maxDepth/4). We allow generous slack but reject a
-			// collapse to e.g. tens of levels.
-			if want < maxDepth/5 {
-				t.Errorf("%s: trip depth %d collapsed far below the budget (maxDepth=%d)", p.name, want, maxDepth)
+			// The trip depth is the deepest value of at most maxDepth
+			// levels.
+			if p.levels(want) > maxDepth || p.levels(want+1) <= maxDepth {
+				t.Errorf("%s: trip depth %d nests %d levels, and %d nests %d; want the last at most %d",
+					p.name, want, p.levels(want), want+1, p.levels(want+1), maxDepth)
+			}
+			// The other entry points take the same value, so we check them
+			// on each side of where it passes the limit.
+			for _, e := range shapeEntries(t, p) {
+				d := 0
+				for p.levels(d+1)+e.wrap <= maxDepth {
+					d++
+				}
+				if err := e.run(d); err != nil {
+					t.Errorf("%s/%s: depth %d, %d levels: %v", p.name, e.name, d, p.levels(d)+e.wrap, err)
+				}
+				switch err := e.run(d + 1); {
+				case e.noLimit && err != nil:
+					t.Errorf("%s/%s: depth %d, %d levels: %v", p.name, e.name, d+1, p.levels(d+1)+e.wrap, err)
+				case !e.noLimit && !isTooDeep(err):
+					t.Errorf("%s/%s: depth %d, %d levels: got %v, want the recursion limit", p.name, e.name, d+1, p.levels(d+1)+e.wrap, err)
+				}
 			}
 		})
 	}

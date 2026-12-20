@@ -762,7 +762,6 @@ var censusRegistry = []censusQuestion{
 				"deser.go",
 				"json_decode.go",
 				"unsafe.go",
-				"resolve.go",
 				"reflect.go",
 				"custom_type.go",
 				"errors.go",
@@ -4096,12 +4095,13 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		return err
 	})
 
-	// Arrays of such arrays, each under that cap: two bytes claim 4,096 nulls,
-	// so the items of one value have a cap together, on every way to read them.
-	nested := func(arrays int) []byte {
-		wire := appendVarlong(nil, int64(arrays))
-		for range arrays {
-			wire = append(appendVarlong(wire, maxZeroByteItems), 0)
+	// Arrays of such arrays: two bytes claim any count of nulls, so the
+	// items of all the arrays in one value count together against the cap,
+	// on every way to read them.
+	nested := func(counts ...int64) []byte {
+		wire := appendVarlong(nil, int64(len(counts)))
+		for _, n := range counts {
+			wire = append(appendVarlong(wire, n), 0)
 		}
 		return append(wire, 0)
 	}
@@ -4142,13 +4142,14 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			return err
 		},
 	} {
-		wantAccept(t, "Decode/array<array<null>>/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode / maxZeroByteItems)) })
-		wantReject(t, "Decode/array<array<null>>-over-the-cap/"+name, func() error { return decode(nested(maxZeroByteItemsPerDecode/maxZeroByteItems + 1)) })
+		wantAccept(t, "Decode/array<array<null>>/"+name, func() error { return decode(nested(maxZeroByteItems/2, maxZeroByteItems/2)) })
+		wantRejectIs(t, "Decode/array<array<null>>-over-the-cap/"+name, errZeroByteItems, func() error { return decode(nested(maxZeroByteItems/2, maxZeroByteItems/2+1)) })
 	}
 
-	// DecodeJSON reads such items only from a default, which each record of the
-	// text fills again.
-	filled := MustParse(`{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":"null"},"default":[null`+strings.Repeat(",null", maxZeroByteItems-1)+`]}]}}`, skipArrays)
+	// DecodeJSON counts the items of a default, which each record of the text
+	// fills again, as Decode counts them.
+	const perDefault = 1 << 10
+	filled := MustParse(`{"type":"array","items":{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":"null"},"default":[null`+strings.Repeat(",null", perDefault-1)+`]}]}}`, skipArrays)
 	decodeFilled := func(records int) func() error {
 		return func() error {
 			return filled.DecodeJSON([]byte(`[{}`+strings.Repeat(",{}", records-1)+`]`), new([]struct {
@@ -4156,8 +4157,8 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			}))
 		}
 	}
-	wantAccept(t, "DecodeJSON/defaults-of-nulls", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems))
-	wantReject(t, "DecodeJSON/defaults-of-nulls-over-the-cap", decodeFilled(maxZeroByteItemsPerDecode/maxZeroByteItems+1))
+	wantAccept(t, "DecodeJSON/defaults-of-nulls", decodeFilled(maxZeroByteItems/perDefault))
+	wantRejectIs(t, "DecodeJSON/defaults-of-nulls-over-the-cap", errZeroByteItems, decodeFilled(maxZeroByteItems/perDefault+1))
 
 	// Encode holds an array of zero-byte items to the same cap, and must
 	// reject an over-cap array before it encodes any item. A slice of a
@@ -4222,7 +4223,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			_, err := c.s.Encode(c.v())
 			return err
 		})
-		if ok && (err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds")) {
+		if ok && !errors.Is(err, errZeroByteItems) {
 			t.Errorf("%s: got %v, want the zero-byte item cap error", name, err)
 		}
 	}
@@ -4233,7 +4234,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 	// encode, so any other error means an item came first. Only after that
 	// is a huge slice safe to hand it.
 	arrEmpty := MustParse(`{"type":"array","items":{"type":"record","name":"E","fields":[]}}`)
-	if _, err := arrEmpty.EncodeJSON(make([][0]int, maxZeroByteItems+1)); err == nil || !strings.Contains(err.Error(), "zero-byte items exceeds") {
+	if _, err := arrEmpty.EncodeJSON(make([][0]int, maxZeroByteItems+1)); !errors.Is(err, errZeroByteItems) {
 		t.Errorf("EncodeJSON/array<empty-record>-over-cap: got %v, want the zero-byte cap error before any item", err)
 	} else {
 		wantReject(t, "EncodeJSON/array<empty-record>-huge-slice", func() error {
@@ -4241,10 +4242,70 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			return err
 		})
 	}
+	// One array of nulls at the cap, and one past it: Encode, EncodeJSON,
+	// Decode, and DecodeJSON each count the items, and refuse the same count.
+	// The encoders return one error and the decoders another: an encoder
+	// refuses one array past the cap with a *SemanticError, and a value whose
+	// arrays pass the cap only together, once it is written, with the bare
+	// error, which names no field.
+	zeroByteCap := func(name string, s *Schema, n int, total bool, val func(n int) any, bin func(n int) []byte, js func(n int) []byte) {
+		t.Helper()
+		over := n > maxZeroByteItems
+		errs := make(map[string]error)
+		_, errs["Encode"] = s.Encode(val(n))
+		_, errs["EncodeJSON"] = s.EncodeJSON(val(n))
+		_, errs["Decode"] = s.Decode(bin(n), new(any))
+		errs["DecodeJSON"] = s.DecodeJSON(js(n), new(any))
+		for path, err := range errs {
+			if !over && err != nil || over && !errors.Is(err, errZeroByteItems) {
+				t.Errorf("%s/%s of %d zero-byte items: %v", path, name, n, err)
+			}
+		}
+		if !over {
+			return
+		}
+		if errs["Encode"].Error() != errs["EncodeJSON"].Error() || errs["Decode"].Error() != errs["DecodeJSON"].Error() {
+			t.Errorf("%s: the encoders return %v and %v, the decoders %v and %v", name, errs["Encode"], errs["EncodeJSON"], errs["Decode"], errs["DecodeJSON"])
+		}
+		var se *SemanticError
+		if semantic := errors.As(errs["Encode"], &se); total && errs["Encode"] != errZeroByteItems || !total && !semantic {
+			t.Errorf("%s: Encode returned %#v, want the bare error for a total and a *SemanticError for one array: %v", name, errs["Encode"], total)
+		}
+	}
+	nullsJSON := func(n int) []byte { return []byte("[null" + strings.Repeat(",null", n-1) + "]") }
+	for _, n := range []int{maxZeroByteItems, maxZeroByteItems + 1} {
+		zeroByteCap("array<null>", arrNull, n, false, func(n int) any { return make([]any, n) },
+			func(n int) []byte { return append(appendVarlong(nil, int64(n)), 0) }, nullsJSON)
+	}
+	// The defaults walk checks each array of a default alone, so a default
+	// with one array past the cap has the verdict that both encoders return
+	// for the field. A default whose arrays pass the cap only together has
+	// none, and both encoders refuse the total once the value is written.
+	for _, c := range []struct {
+		arrays  []int
+		verdict bool
+	}{
+		{[]int{maxZeroByteItems + 1}, true},
+		{[]int{maxZeroByteItems / 2, maxZeroByteItems/2 + 1}, false},
+	} {
+		var lits []string
+		for _, n := range c.arrays {
+			lits = append(lits, string(nullsJSON(n)))
+		}
+		s := MustParse(`{"type":"record","name":"D","fields":[{"name":"d","type":{"type":"array","items":{"type":"array","items":"null"}},"default":[` + strings.Join(lits, ",") + `]}]}`)
+		if got := s.node.serRecord.fields[0].defaultErr; c.verdict != errors.Is(got, errZeroByteItems) {
+			t.Errorf("a default of arrays of %v zero-byte items has the verdict %v", c.arrays, got)
+		}
+		_, errB := s.Encode(map[string]any{})
+		_, errJ := s.EncodeJSON(map[string]any{})
+		if !errors.Is(errB, errZeroByteItems) || errJ == nil || errB.Error() != errJ.Error() || !c.verdict && errB != errZeroByteItems {
+			t.Errorf("a default of arrays of %v zero-byte items: Encode returned %v, EncodeJSON %v", c.arrays, errB, errJ)
+		}
+	}
 	// Each item schema with an empty binary form, and the nearest that has
-	// none: Encode refuses one item past the cap exactly where the binary form
-	// is empty. Every item of an []any takes memory, so EncodeJSON writes any
-	// count, and DecodeJSON reads the count back.
+	// none, in an array beside one of maxZeroByteItems-1 nulls: one item more
+	// than the cap is refused on every path exactly where the binary form is
+	// empty.
 	for _, item := range []struct {
 		schema string
 		val    any
@@ -4258,68 +4319,99 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		{`{"type":"fixed","name":"F1","size":1}`, []byte{0}, false},
 		{`["null"]`, nil, false},
 	} {
-		s := MustParse(`{"type":"array","items":` + item.schema + `}`)
-		for _, n := range []int{maxZeroByteItems, maxZeroByteItems + 1} {
-			vals := slices.Repeat([]any{item.val}, n)
-			if _, err := s.Encode(vals); (err != nil) != (item.empty && n > maxZeroByteItems) {
-				t.Errorf("Encode/array<%s> of %d: got %v", item.schema, n, err)
+		items := MustParse(`{"type":"array","items":` + item.schema + `}`)
+		one, err := items.Encode([]any{item.val})
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemWire := one[1 : len(one)-1] // between the count and the end
+		oneJSON, err := items.EncodeJSON([]any{item.val})
+		if err != nil {
+			t.Fatal(err)
+		}
+		itemJSON := string(oneJSON[1 : len(oneJSON)-1])
+		s := MustParse(`{"type":"record","name":"P","fields":[{"name":"pad","type":{"type":"array","items":"null"}},{"name":"a","type":{"type":"array","items":` + item.schema + `}}]}`)
+		const pad = maxZeroByteItems - 1
+		padWire := append(appendVarlong(nil, pad), 0)
+		padJSON := `{"pad":` + string(nullsJSON(pad)) + `,"a":[`
+		for _, n := range []int{1, 2} {
+			name := fmt.Sprintf("%d nulls and array<%s> of %d", pad, item.schema, n)
+			total := n
+			if item.empty {
+				total += pad
 			}
-			js, err := s.EncodeJSON(vals)
-			if err != nil {
-				t.Errorf("EncodeJSON/array<%s> of %d: %v", item.schema, n, err)
-				continue
-			}
-			var got []any
-			if err := s.DecodeJSON(js, &got); err != nil || len(got) != n {
-				t.Errorf("DecodeJSON/array<%s> of %d: got %d items, %v", item.schema, n, len(got), err)
-			}
+			zeroByteCap(name, s, total, true, func(int) any {
+				return map[string]any{"pad": make([]any, pad), "a": slices.Repeat([]any{item.val}, n)}
+			}, func(int) []byte {
+				wire := appendVarlong(padWire, int64(n))
+				for range n {
+					wire = append(wire, itemWire...)
+				}
+				return append(wire, 0)
+			}, func(int) []byte {
+				return []byte(padJSON + itemJSON + strings.Repeat(","+itemJSON, n-1) + "]}")
+			})
 		}
 	}
 
 	// A record R that holds an array of R, before or after its other field, and
-	// behind a union, a map, or another record. R always costs a byte, so an
-	// array past the cap encodes, and decodes to as many items.
+	// behind a union, a map, or another record. R always costs a byte, so its
+	// items do not count, and two of them encode and decode beside an array of
+	// as many nulls as the cap allows.
 	type recur struct {
 		Kids []recur `avro:"kids"`
 		X    int32   `avro:"x"`
 	}
-	const over = maxZeroByteItems + 1
-	kidsFirst := MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}},{"name":"x","type":"int"}]}`)
+	const over = 2
+	// The unsafe path for a slice of pointers checks the cap as well.
+	type recurPtr struct {
+		Kids []*recurPtr `avro:"kids"`
+		X    int32       `avro:"x"`
+	}
+	kidPtrs := make([]*recurPtr, over)
+	for i := range kidPtrs {
+		kidPtrs[i] = new(recurPtr)
+	}
+	const kidsFirst = `{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}},{"name":"x","type":"int"}]}`
 	leaf := map[string]any{"kids": []any{}, "x": int32(1)}
 	for _, c := range []struct {
-		name string
-		s    *Schema
-		v    any
+		name   string
+		schema string
+		opts   []SchemaOpt
+		v      any
 	}{
-		{"kids-first", kidsFirst, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
-		{"kids-first-struct", kidsFirst, &recur{Kids: make([]recur, over)}},
-		{"kids-first-record-decoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+		{"kids-first", kidsFirst, nil, map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
+		{"kids-first-struct", kidsFirst, nil, &recur{Kids: make([]recur, over)}},
+		{"kids-first-struct-pointers", kidsFirst, nil, &recurPtr{Kids: kidPtrs}},
+		{"kids-first-record-decoder", kidsFirst, []SchemaOpt{CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}},
 			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
-		{"kids-first-record-encoder", MustParse(kidsFirst.String(), CustomType{AvroType: "record", Encode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}),
+		{"kids-first-record-encoder", kidsFirst, []SchemaOpt{CustomType{AvroType: "record", Encode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}},
 			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
-		{"kids-last", MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+		{"kids-last", `{"type":"record","name":"R","fields":[{"name":"x","type":"int"},{"name":"kids","type":{"type":"array","items":"R"}}]}`, nil,
 			map[string]any{"kids": slices.Repeat([]any{leaf}, over), "x": int32(1)}},
-		{"kids-only", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`),
+		{"kids-only", `{"type":"record","name":"R","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}`, nil,
 			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": []any{}}}, over)}},
-		{"in-a-union", MustParse(`{"type":"record","name":"R","fields":[{"name":"kids","type":["null",{"type":"array","items":"R"}]}]}`),
+		{"in-a-union", `{"type":"record","name":"R","fields":[{"name":"kids","type":["null",{"type":"array","items":"R"}]}]}`, nil,
 			map[string]any{"kids": slices.Repeat([]any{map[string]any{"kids": nil}}, over)}},
-		{"in-a-map", MustParse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"R"}}}]}`),
+		{"in-a-map", `{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"R"}}}]}`, nil,
 			map[string]any{"m": map[string]any{"k": slices.Repeat([]any{map[string]any{"m": map[string]any{}}}, over)}}},
-		{"in-a-record", MustParse(`{"type":"record","name":"R","fields":[{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}}]}`),
+		{"in-a-record", `{"type":"record","name":"R","fields":[{"name":"s","type":{"type":"record","name":"S","fields":[{"name":"kids","type":{"type":"array","items":"R"}}]}}]}`, nil,
 			map[string]any{"s": map[string]any{"kids": slices.Repeat([]any{map[string]any{"s": map[string]any{"kids": []any{}}}}, over)}}},
 	} {
-		wire, err := c.s.Encode(c.v)
+		s := MustParse(`{"type":"record","name":"W","fields":[{"name":"pad","type":{"type":"array","items":"null"}},{"name":"r","type":`+c.schema+`}]}`, c.opts...)
+		v := map[string]any{"pad": make([]any, maxZeroByteItems), "r": c.v}
+		wire, err := s.Encode(v)
 		if err != nil {
 			t.Errorf("recursive array, %s: Encode of %d items: %v", c.name, over, err)
 			continue
 		}
-		var got any
-		if _, err := c.s.Decode(wire, &got); err != nil || strings.Count(fmt.Sprint(got), "map[") < over {
+		var got map[string]any
+		if _, err := s.Decode(wire, &got); err != nil || strings.Count(fmt.Sprint(got["r"]), "map[") < over {
 			t.Errorf("recursive array, %s: Decode of %d items: %v", c.name, over, err)
 		}
-		if js, err := c.s.EncodeJSON(c.v); err != nil {
+		if js, err := s.EncodeJSON(v); err != nil {
 			t.Errorf("recursive array, %s: EncodeJSON of %d items: %v", c.name, over, err)
-		} else if err := c.s.DecodeJSON(js, &got); err != nil {
+		} else if err := s.DecodeJSON(js, &got); err != nil {
 			t.Errorf("recursive array, %s: DecodeJSON of %d items: %v", c.name, over, err)
 		}
 	}
@@ -4361,6 +4453,20 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			return nil
 		}
 	})
+	// A block that negative-count framing gives a byte size counts too: the
+	// value path reads its items, and the skip counts them before it jumps the
+	// block, so both refuse one item past the cap and take the cap.
+	nullWriter := MustParse(`{"type":"record","name":"R","fields":[{"name":"drop","type":{"type":"array","items":"null"}},{"name":"keep","type":"int"}]}`)
+	sized := func(n int64) []byte {
+		return append(append(dosVarlong(-n), dosVarlong(1)...), 0x00, 0x00, 0x54) // one byte of body, the end, keep
+	}
+	for name, decode := range map[string]func([]byte) error{
+		"value": func(b []byte) error { _, err := nullWriter.Decode(b, new(any)); return err },
+		"skip":  func(b []byte) error { _, err := dropNull.Decode(b, new(any)); return err },
+	} {
+		wantAccept(t, "Decode/sized-block-array<null>-at-the-cap/"+name, func() error { return decode(sized(maxZeroByteItems)) })
+		wantRejectIs(t, "Decode/sized-block-array<null>-over-the-cap/"+name, errZeroByteItems, func() error { return decode(sized(maxZeroByteItems + 1)) })
+	}
 
 	// array<int>: minItemBytes=1, so checkArrayBlockBounds rejects any count
 	// past the remaining buffer (overflow-safe division form).
@@ -4908,6 +5014,14 @@ func TestDoSBattery_C7_CyclicGoType(t *testing.T) {
 		}
 		return nil
 	})
+	// The pointers past a nil one count toward maxIndirectDepth with those
+	// before it.
+	wantAccept(t, "Decode/nil-pointers-past-the-bound-are-no-any", func() error {
+		if !intoAny(reflect.ValueOf(new(****any))) || intoAny(reflect.ValueOf(new(*****any))) {
+			return errors.New("five pointers, the first set, end at an any, and six pass the bound")
+		}
+		return nil
+	})
 
 	// A deep-but-finite pointer chain past maxIndirectDepth must also terminate
 	// (the bound is depth, not cyclicity) rather than walking/allocating the
@@ -5124,6 +5238,93 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 // C13: defaults that encode to far more than their text.
 //////////////////////////////////////////////////////////////////////////////
 
+// edgeR0 to edgeR20 are the records of the edge of the defaults bound in
+// TestDoSBattery_C13_DefaultExpansion, and edgeT and edgePast are its records
+// at and past the edge.
+type edgeR0 struct {
+	X string `avro:"x,default=\"x\""`
+}
+type edgeR1 struct {
+	A []edgeR0 `avro:"a,default=[{},{}]"`
+}
+type edgeR2 struct {
+	A []edgeR1 `avro:"a,default=[{},{}]"`
+}
+type edgeR3 struct {
+	A []edgeR2 `avro:"a,default=[{},{}]"`
+}
+type edgeR4 struct {
+	A []edgeR3 `avro:"a,default=[{},{}]"`
+}
+type edgeR5 struct {
+	A []edgeR4 `avro:"a,default=[{},{}]"`
+}
+type edgeR6 struct {
+	A []edgeR5 `avro:"a,default=[{},{}]"`
+}
+type edgeR7 struct {
+	A []edgeR6 `avro:"a,default=[{},{}]"`
+}
+type edgeR8 struct {
+	A []edgeR7 `avro:"a,default=[{},{}]"`
+}
+type edgeR9 struct {
+	A []edgeR8 `avro:"a,default=[{},{}]"`
+}
+type edgeR10 struct {
+	A []edgeR9 `avro:"a,default=[{},{}]"`
+}
+type edgeR11 struct {
+	A []edgeR10 `avro:"a,default=[{},{}]"`
+}
+type edgeR12 struct {
+	A []edgeR11 `avro:"a,default=[{},{}]"`
+}
+type edgeR13 struct {
+	A []edgeR12 `avro:"a,default=[{},{}]"`
+}
+type edgeR14 struct {
+	A []edgeR13 `avro:"a,default=[{},{}]"`
+}
+type edgeR15 struct {
+	A []edgeR14 `avro:"a,default=[{},{}]"`
+}
+type edgeR16 struct {
+	A []edgeR15 `avro:"a,default=[{},{}]"`
+}
+type edgeR17 struct {
+	A []edgeR16 `avro:"a,default=[{},{}]"`
+}
+type edgeR18 struct {
+	A []edgeR17 `avro:"a,default=[{},{}]"`
+}
+type edgeR19 struct {
+	A []edgeR18 `avro:"a,default=[{},{}]"`
+}
+type edgeR20 struct {
+	A []edgeR19 `avro:"a,default=[{},{}]"`
+}
+
+type edgeT struct {
+	R  edgeR20           `avro:"r"`
+	T8 edgeR8            `avro:"t8,default={}"`
+	T3 edgeR3            `avro:"t3,default={}"`
+	U3 edgeR3            `avro:"u3,default={}"`
+	V2 edgeR2            `avro:"v2,default={}"`
+	M  map[string]edgeR4 `avro:"m,default={\"k\":{}}"`
+	L  int64             `avro:"l,default=0"`
+}
+
+type edgePast struct {
+	R  edgeR20           `avro:"r"`
+	T8 edgeR8            `avro:"t8,default={}"`
+	T3 edgeR3            `avro:"t3,default={}"`
+	U3 edgeR3            `avro:"u3,default={}"`
+	V2 edgeR2            `avro:"v2,default={}"`
+	M  map[string]edgeR4 `avro:"m,default={\"k\":{}}"`
+	L  int64             `avro:"l,default=64"`
+}
+
 // A default of {} takes every field from its own default, so a schema's text
 // says nothing about how much its defaults encode to. maxDefaultWork bounds
 // the bytes, and the values of no bytes, of one parse's defaults together.
@@ -5151,6 +5352,73 @@ func TestDoSBattery_C13_DefaultExpansion(t *testing.T) {
 		}
 		return `{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"array","items":{"type":"record","name":"W","fields":[` + strings.Join(fields, ",") + `]}},"default":[{}` + strings.Repeat(`,{}`, n-1) + `]}]}`
 	}
+	// These defaults encode to 20 MiB, past maxDefaultWork alone, and fit
+	// because the bound adds the size of the defaults.
+	long := make([]string, 10)
+	for i := range long {
+		long[i] = fmt.Sprintf(`{"name":"f%d","type":"string","default":"%s"}`, i, strings.Repeat("s", 2<<20))
+	}
+	wantAccept(t, "Parse/defaults-as-long-as-the-text", func() error {
+		_, err := Parse(`{"type":"record","name":"L","fields":[` + strings.Join(long, ",") + `]}`)
+		return err
+	})
+	// A default that fills nothing from another default fits however much it
+	// encodes. Each of these longs encodes to 10 bytes, so they encode to more
+	// than maxDefaultWork.
+	bigLongs := `{"type":"record","name":"B","fields":[{"name":"w","type":{"type":"array","items":"long"},"default":[` +
+		strings.Repeat("9223372036854775807,", maxDefaultWork/10) + `9223372036854775807]}]}`
+	if _, err := Parse(bigLongs); err != nil {
+		t.Errorf("a default of %d large longs: %v", maxDefaultWork/10+1, err)
+	}
+	// The last value of a default counts too: a 4-byte string encodes to 5
+	// bytes and is one value, so 6 is room for it and 5 is not.
+	for room, fits := range map[int]bool{5: false, 6: true} {
+		r := room
+		_, _, _, err := encodeDefaultCharged("abcd", MustParse(`"string"`).node, &r)
+		if (err == nil) != fits || err != nil && !strings.Contains(err.Error(), "for each value and key in them and the bytes of their strings and keys, counting each value as one more byte") {
+			t.Errorf("a 4-byte string default with room %d: %v", room, err)
+		}
+	}
+	// The bound is the same whatever the spacing of a schema's text, and
+	// whichever way we parse the schema. These defaults encode to exactly
+	// maxDefaultWork plus their size, which counts m's key, and a default of
+	// 64 for l, a varint a byte longer than 0, is a byte past it.
+	edge := `{"type":"record","name":"R0","fields":[{"name":"x","type":"string","default":"x"}]}`
+	for i := 1; i <= 20; i++ {
+		edge = fmt.Sprintf(`{"type":"record","name":"R%d","fields":[{"name":"a","type":{"type":"array","items":%s},"default":[{},{}]}]}`, i, edge)
+	}
+	edge = `{"type":"record","name":"T","fields":[{"name":"r","type":` + edge + `},{"name":"t8","type":"R8","default":{}},` +
+		`{"name":"t3","type":"R3","default":{}},{"name":"u3","type":"R3","default":{}},{"name":"v2","type":"R2","default":{}},` +
+		`{"name":"m","type":{"type":"map","values":"R4"},"default":{"k":{}}},{"name":"l","type":"long","default":`
+	spaced := func(s string) string { return strings.ReplaceAll(s, ",", ",\n"+strings.Repeat(" ", 4096)) }
+	verdict := func(path string, fits bool, err error) {
+		t.Helper()
+		if (err == nil) != fits || err != nil && !strings.Contains(err.Error(), "for each value and key in them") {
+			t.Errorf("%s: fits %v, got %v", path, fits, err)
+		}
+	}
+	for _, text := range []string{edge, spaced(edge)} {
+		for _, c := range []struct {
+			text string
+			fits bool
+		}{{text + `0}]}`, true}, {text + `64}]}`, false}} {
+			_, err := Parse(c.text)
+			verdict("Parse", c.fits, err)
+			_, err = new(SchemaCache).Parse(c.text)
+			verdict("SchemaCache.Parse", c.fits, err)
+		}
+	}
+	root := MustParse(edge + `0}]}`).Root()
+	_, err := root.Schema()
+	verdict("Root().Schema()", true, err)
+	root.Fields[len(root.Fields)-1].Default = int64(64)
+	_, err = root.Schema()
+	verdict("Root().Schema() with l 64", false, err)
+	_, err = SchemaFor[edgeT]()
+	verdict("SchemaFor", true, err)
+	_, err = SchemaFor[edgePast]()
+	verdict("SchemaFor with l 64", false, err)
+
 	wantAccept(t, "Parse/items-of-a-wide-record", func() error { _, err := Parse(items(1000)); return err })
 	wantReject(t, "Parse/items-of-a-wider-record", func() error { _, err := Parse(items(40_000)); return err })
 
@@ -5807,6 +6075,10 @@ func TestCoverage_RatFromBytesHostileScale(t *testing.T) {
 // why the rule was duplicated. The sharing is explicit here rather than left to
 // two comments agreeing with each other.
 func RaceRelaxedForTest(normal time.Duration) time.Duration { return raceRelaxed(normal) }
+
+// ErrZeroByteItemsForTest is the error of the zero-byte item cap, for the
+// tests of package avro_test to match.
+var ErrZeroByteItemsForTest = errZeroByteItems
 
 // ---------- fuzz_test.go ----------
 
@@ -6487,7 +6759,7 @@ func checkSkipped(t *testing.T, s *Schema, doc []byte, opts ...Opt) {
 		return
 	}
 	skip := jsonScanner{data: doc}
-	if err := skip.skipValue(0); err != nil || skip.pos != ctx.scanner.pos {
+	if err := skip.skipValue(); err != nil || skip.pos != ctx.scanner.pos {
 		t.Errorf("schema %s, JSON %q decodes to %d, and a skip stops at %d: %v", s, doc, ctx.scanner.pos, skip.pos, err)
 	}
 }

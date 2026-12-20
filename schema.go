@@ -86,6 +86,11 @@ type Schema struct {
 	// passes a nil slab, so scalar decodes stay allocation-free even when GC
 	// has drained the pool. false is the safe default.
 	slabFree bool
+
+	// zeroByteSkip skips a value of the schema, and is nil unless the schema
+	// has an array of zero-byte items. AppendEncode runs it over what it
+	// wrote, to count those items as Decode counts them.
+	zeroByteSkip skipfn
 }
 
 // customWiring bundles the per-node custom-type artifacts. We allocate one
@@ -270,9 +275,13 @@ func MustParse(schema string, opts ...SchemaOpt) *Schema {
 // may self-reference. We fully validate: unknown types, duplicate names,
 // invalid defaults, and so on all return errors.
 //
-// We limit what a small schema can cost. A decimal's precision and scale are
-// limited to 16,384, and a schema's defaults, which can fill in each other, to
-// 16 MiB once encoded.
+// We limit what a small schema can cost. A decimal's scale is limited to 16,384
+// and its precision to 78,912, and the encoded size of a schema's defaults,
+// which can fill in each other, to 16 MiB plus 32 bytes for each value and
+// object key in them and the bytes of each string and key. A default that
+// fills in nothing always encodes within that size. Checking the defaults
+// takes one step for each schema that a value in them is tried against, such
+// as each branch of a union, and the steps have the same bound.
 //
 // To parse schemas that reference named types from other schemas, use
 // [SchemaCache].
@@ -328,9 +337,9 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 
 func parse(schema string, b *builder) (*Schema, error) {
 	// We bound nesting depth with a single linear scan before building. The
-	// build's maxDepth guard fires per schema node, but the JSON bracket
-	// nesting can run deeper than the node depth (and json.Decode has its
-	// own ~10000 limit). This O(input) pre-scan rejects pathologically deep
+	// build's maxDepth guard fires per record, array, and map, but the JSON
+	// bracket nesting can run deeper than that (and json.Decode has its own
+	// ~10000 limit). This O(input) pre-scan rejects pathologically deep
 	// input up front. (Parse itself is O(n) via parseSchemaTree: a single
 	// generic decode, no per-node subtree re-scan.)
 	if err := checkSchemaNestingDepth(schema); err != nil {
@@ -356,16 +365,61 @@ func parse(schema string, b *builder) (*Schema, error) {
 		customBaked: len(b.custom) > 0 || b.sawInheritedCustom,
 	}
 	s.slabFree = slabFreeKinds[b.node.kind] && !s.customBaked
+	// An array of zero-byte items is one this parse built, or one in a type of
+	// an earlier parse that a SchemaCache shares, so we walk only where there
+	// can be one.
+	if (b.zeroByteArrays || b.cached != nil) && hasZeroByteArray(b.node, make(map[any]bool)) {
+		b.skippers.walk = true
+		s.zeroByteSkip = buildSkip(b.node, &recordSkippers{walk: true})
+	}
 	return s, nil
 }
 
+// hasZeroByteArray reports whether n reaches an array whose items encode to no
+// bytes. seen has the nodes we have looked at, so that we stop at a recursive
+// schema. seen keys a record by its fields, which every copy that a custom type
+// makes of the record shares, and any other node by itself.
+func hasZeroByteArray(n *schemaNode, seen map[any]bool) bool {
+	if n == nil || n.kind == "record" && len(n.fields) == 0 {
+		return false
+	}
+	var key any = n
+	if n.kind == "record" {
+		key = &n.fields[0]
+	}
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	switch n.kind {
+	case "array":
+		return n.zeroByteItems || hasZeroByteArray(n.items, seen)
+	case "map":
+		return hasZeroByteArray(n.values, seen)
+	case "record":
+		for i := range n.fields {
+			if hasZeroByteArray(n.fields[i].node, seen) {
+				return true
+			}
+		}
+	case "union":
+		for _, b := range n.branches {
+			if hasZeroByteArray(b, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // maxSchemaJSONDepth bounds the raw JSON bracket nesting of a schema string,
-// a coarse early reject rather than the semantic depth limit. One schema
-// level carries at most three JSON brackets (a record object, its fields
-// array, a field object), so a build-acceptable schema reaches a bracket
-// depth of at most 3*maxDepth and the pre-scan never rejects a schema the
-// builder would accept.
-const maxSchemaJSONDepth = maxDepth * 4
+// which we check before we decode the text. A level of maxDepth takes at most
+// four brackets: a union, a record in it, the record's fields, and a field.
+// Below the deepest record, a field's union, an enum in it, and the enum's
+// symbols take three more. So the pre-scan never refuses a schema whose types
+// the builder accepts. A property or a default value nests within the same
+// bound, so one on a deep node has fewer brackets left.
+const maxSchemaJSONDepth = 4*maxDepth + 3
 
 // checkSchemaNestingDepth is one linear pass counting '{'/'[' nesting against
 // maxSchemaJSONDepth, skipping brackets inside JSON strings (backslash escapes
@@ -954,10 +1008,11 @@ type recordFieldFixup struct {
 }
 
 // minFixup sets the parts of an array or a map that read its element's
-// minimum, once finalize has every node's.
+// minimum, once finalize has every node's. set reports whether the container
+// is an array whose items encode to no bytes.
 type minFixup struct {
 	elem **schemaNode // address of arrayNode.items / mapNode.values
-	set  func(elem *schemaNode)
+	set  func(elem *schemaNode) bool
 }
 
 // containerFixup patches an array or map container whose element type
@@ -1047,6 +1102,10 @@ type builder struct {
 	containerFixups []containerFixup
 	minFixups       []minFixup // every array and map, which read their element's minimum
 	defaultFixups   []defaultFixup
+
+	// zeroByteArrays is set in finalize where this parse built an array whose
+	// items encode to no bytes.
+	zeroByteArrays bool
 
 	meta        fieldMeta
 	canon       aschema
@@ -1500,12 +1559,15 @@ func (b *builder) finalize() error {
 	}
 	setMinBytes(roots, b.sites)
 	for _, m := range b.minFixups {
-		m.set(*m.elem)
+		if m.set(*m.elem) {
+			b.zeroByteArrays = true
+		}
 	}
 	// Phase 2: field defaults, in two passes. encodeDefaultDepth fills an
 	// absent nested record field from its resolved f.defaultVal, so we resolve
 	// every field's default before encoding any default's bytes.
-	var r defaultResolver
+	budget := maxDefaultWork + defaultsSize(b.defaultFixups)
+	r := defaultResolver{limit: budget}
 	for _, m := range b.defaultFixups {
 		f := &m.nd.fields[m.idx]
 		val, err := r.resolveDefault(m.val, f.node)
@@ -1514,7 +1576,7 @@ func (b *builder) finalize() error {
 		}
 		f.defaultVal = val
 	}
-	room := maxDefaultWork
+	room := budget
 	for _, m := range b.defaultFixups {
 		f, srf := &m.nd.fields[m.idx], &m.nd.serRecord.fields[m.idx]
 		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node, &room)
@@ -1564,10 +1626,12 @@ func (s *aschema) unionTypeName() (string, error) {
 	// union, which a union may not immediately contain (Java: "Nested
 	// union" fires for any union-typed member, zero branches included).
 	if s.union != nil {
-		return "union", errors.New("unions cannot immediately contain other unions")
+		return "union", errNestedUnion
 	}
 	return s.object.Type, nil
 }
+
+var errNestedUnion = errors.New("unions cannot immediately contain other unions")
 
 type unknownPrimitiveError struct{ p string }
 
@@ -1583,8 +1647,12 @@ func (b *builder) build(parentName string, s *aschema) error {
 	if s == nil || s.primitive == "" && s.object == nil && s.union == nil {
 		return errors.New("schema is not a primitive, complex, nor union")
 	}
-	if b.depth >= maxDepth {
-		return fmt.Errorf("schema nests deeper than the supported limit (%d)", maxDepth)
+	if o := s.object; o != nil && (kindNests(o.Type) || o.Type == "error") {
+		if b.depth >= maxDepth {
+			return fmt.Errorf("schema nests deeper than the supported limit (%d)", maxDepth)
+		}
+		b.depth++
+		defer func() { b.depth-- }()
 	}
 	// We seed what nest() shares at the root's first build, before any nest()
 	// copies it. Parse and SchemaCache.Parse make sites in their constructors;
@@ -1595,8 +1663,6 @@ func (b *builder) build(parentName string, s *aschema) error {
 	if b.skippers == nil {
 		b.skippers = new(recordSkippers)
 	}
-	b.depth++
-	defer func() { b.depth-- }()
 
 	var err error
 	switch {
@@ -1696,7 +1762,7 @@ func unionBranchDeser(branch *schemaNode, deser deserfn) deserfn {
 // intoAny reports whether a decode into v ends at an any, through any pointers,
 // rather than at a Go type of its own or an interface with methods.
 func intoAny(v reflect.Value) bool {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Interface:
 			p := v.Elem()
@@ -1707,8 +1773,10 @@ func intoAny(v reflect.Value) bool {
 		case reflect.Pointer:
 			if v.IsNil() {
 				t := v.Type().Elem()
-				for i := 0; i < maxIndirectDepth && t.Kind() == reflect.Pointer; i++ {
-					t = t.Elem()
+				for ; t.Kind() == reflect.Pointer; t = t.Elem() {
+					if ptrs++; ptrs > maxIndirectDepth {
+						return false
+					}
 				}
 				return t.Kind() == reflect.Interface && t.NumMethod() == 0
 			}
@@ -1917,13 +1985,13 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 			if !v.IsValid() {
 				return v, nil
 			}
-			// Dereference pointers and interface wrappers so GoType
-			// matching compares against the concrete type. Check GoType
-			// at each level so pointer-valued GoTypes (e.g. *url.URL)
-			// match before the pointer is stripped. Capped at
-			// maxIndirectDepth so a self-referential interface
-			// (var p any; p = &p) can't spin forever here.
-			for range maxIndirectDepth {
+			// Dereference pointers and interface wrappers so GoType matching
+			// compares against the concrete type. Check GoType at each level so
+			// pointer-valued GoTypes (e.g. *url.URL) match before the pointer
+			// is stripped. Capped at maxIndirectDepth pointers so a
+			// self-referential interface (var p any; p = &p) can't spin forever
+			// here.
+			for ptrs := 0; followsIndirect(v, &ptrs); {
 				if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
 					break
 				}
@@ -2226,6 +2294,11 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	}
 
 	for i, us := range s.union {
+		// A union counts no depth, so we refuse a nested union before we
+		// build it, rather than recurse into it.
+		if us.union != nil {
+			return errNestedUnion
+		}
 		u := b.nest()
 		// The name captureFwdRef hands back comes from either the
 		// bare-string form (where us.primitive is set) or the wrapped form
@@ -2434,7 +2507,7 @@ func (t *unionTags) prefer(v reflect.Value) (first, then []int, only bool) {
 	}
 	if t.byGo != nil {
 		p := v
-		for range maxIndirectDepth {
+		for ptrs := 0; followsIndirect(p, &ptrs); {
 			if k := p.Kind(); k != reflect.Pointer && k != reflect.Interface {
 				break
 			}
@@ -3055,7 +3128,6 @@ func (b *builder) buildRecord(o *aobject) error {
 			// default as the null encoding.
 			fn.hasDefault = true
 			sr.fields[fieldIdx].defaultBytes = []byte{0} // varint 0 = null branch
-			sr.fields[fieldIdx].defaultNest = 1          // the union
 			sr.fields[fieldIdx].hasDefault = true
 		}
 		dr.fields = append(dr.fields, drf)
@@ -3213,10 +3285,11 @@ func (b *builder) buildArray(parentName string, o *aobject) error {
 	// array readers, safe and unsafe, bound block counts with it, and the array
 	// writers ask whether it is 0: da is the safe decoder, sa the safe encoder,
 	// inner has the unsafe paths' minimum, and EncodeJSON reads arrayNode.
-	b.minFixups = append(b.minFixups, minFixup{&arrayNode.items, func(items *schemaNode) {
+	b.minFixups = append(b.minFixups, minFixup{&arrayNode.items, func(items *schemaNode) bool {
 		n := items.minBytes
 		da.minItemBytes, inner.minBytes = n, n
 		sa.zeroByteItems, arrayNode.zeroByteItems = n == 0, n == 0
+		return n == 0
 	}})
 	if isFwdRef {
 		// finalize() wires the fwd-ref's resolved node. We capture
@@ -3287,8 +3360,9 @@ func (b *builder) buildMap(parentName string, o *aobject) error {
 	// minEntryBytes = 1 (empty-key length varint) + values' minimum wire bytes.
 	// Matches deserArray.minItemBytes in spirit; bounds block-count against
 	// remaining-buffer to prevent memory amplification on hostile input.
-	b.minFixups = append(b.minFixups, minFixup{&mapNode.values, func(values *schemaNode) {
+	b.minFixups = append(b.minFixups, minFixup{&mapNode.values, func(values *schemaNode) bool {
 		dm.minEntryBytes = 1 + values.minBytes
+		return false
 	}})
 	if isFwdRef {
 		b.containerFixups = append(b.containerFixups, containerFixup{
@@ -3884,7 +3958,7 @@ func pickedBranch(val any, union *schemaNode) (int, any, error) {
 // else, so the wire, the JSON, and Root all have the same branch.
 func (r *defaultResolver) resolveDefault(val any, node *schemaNode) (any, error) {
 	val, err := r.resolve(val, node, false)
-	if r.steps > maxDefaultWork {
+	if r.steps > r.limit {
 		return nil, errDefaultSteps // whatever a union made of it
 	}
 	return val, err
@@ -3901,6 +3975,7 @@ type defaultResolver struct {
 	unions int
 	done   map[defaultSite]resolvedDefault
 	steps  int
+	limit  int // the most steps; see maxDefaultWork
 }
 
 type defaultSite struct {
@@ -3928,7 +4003,7 @@ func (r *defaultResolver) errorf(format string, args ...any) error {
 // resolve resolves val at node. inUnion reports whether node is a branch of a
 // union, where a string is never a number.
 func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any, error) {
-	if r.steps++; r.steps > maxDefaultWork {
+	if r.steps++; r.steps > r.limit {
 		return nil, errDefaultSteps
 	}
 	switch node.kind {

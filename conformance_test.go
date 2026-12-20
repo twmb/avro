@@ -17984,7 +17984,6 @@ func (mapOrderKey) MarshalText() ([]byte, error) { return nil, errors.New("no te
 // input once passes by chance, so each row repeats its input.
 func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
 	t.Parallel()
-	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
 	// Two Props values that Schema refuses for different reasons, under keys
 	// a and b, and the same two inside one map value.
 	bad := func() map[string]any {
@@ -18015,16 +18014,6 @@ func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
 			_, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"int"},"default":{"a":"x","b":true}}]}`)
 			return err
 		}, `record field "m": invalid default: map key "a": int default: expected number, got string`},
-		// Two map entries of a field default each carry an array the decoder
-		// would refuse, and Encode reports the first when it fills the field.
-		{"map-default-deferred-encode", func() error {
-			s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"null"}},"default":{"a":` + nulls(4097) + `,"b":` + nulls(4098) + `}}]}`)
-			if err != nil {
-				return err
-			}
-			_, err = s.Encode(map[string]any{})
-			return err
-		}, `avro: field m: array of 4097 zero-byte items exceeds the decoder's 4096-element limit`},
 		{"node-props", schemaErr(&avro.SchemaNode{Type: "int", Props: bad()}), badText},
 		{"field-props", schemaErr(&avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
 			{Name: "f", Type: avro.SchemaNode{Type: "int"}, Props: bad()}}}), badText},
@@ -18457,7 +18446,7 @@ func TestRegression_ReaderSideDecimalDefaultFillRejectsAtDecode(t *testing.T) {
 // not. So we pin the wire branch index.
 func TestMatrix_UnionDefaultComplianceDoesNotMoveTheBranch(t *testing.T) {
 	const unscaledCap = 32 << 10
-	const zeroByteCap = 4 << 10
+	const zeroByteCap = 1 << 20
 	cpLit := func(n int) string {
 		var sb strings.Builder
 		sb.WriteByte('"')
@@ -24202,14 +24191,14 @@ func TestRegression_CustomTypeRecursiveDepthUniform(t *testing.T) {
 	// A depth the plain (no-custom) schema encodes must also encode with the
 	// custom applied: the custom must not lower the bound.
 	plainMax := 0
-	for d := 0; d <= 600; d++ {
+	for d := 0; d <= 1100; d++ {
 		if _, e := plain.Encode(mk(d)); e != nil {
 			break
 		}
 		plainMax = d
 	}
 	probe := plainMax - 50 // comfortably inside the plain bound, far above a depth+1 bound
-	if probe < 350 {
+	if probe < 900 {
 		t.Fatalf("plain bound unexpectedly low (%d); test assumptions stale", plainMax)
 	}
 	b, err := s.Encode(mk(probe))

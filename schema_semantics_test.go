@@ -11135,32 +11135,34 @@ func TestMatrix_JSONRejectUnknownKeys(t *testing.T) {
 	}
 }
 
-// TestRegression_JSONSkipDepthBounded confirms the strict (now recursive)
-// skip validator keeps the old iterative skipCompound's DoS resistance. A
-// pathologically deep skipped value errors rather than overflowing the stack.
-// A skipped value's nesting counts with the records around it, so one depth
-// limit bounds the document, and a scalar at the limit ends the nesting there.
+// TestRegression_JSONSkipDepthBounded confirms that a skipped value of any
+// depth costs no stack. The skip loops, keeping a byte for each open bracket,
+// so it needs no depth limit of its own: a deep skipped value decodes, and one
+// that is not valid JSON at its bottom, or does not close, still errors.
 func TestRegression_JSONSkipDepthBounded(t *testing.T) {
 	reader := avro.MustParse(`["null",{"type":"record","name":"Leaf","fields":[{"name":"known","type":"long"}]},{"type":"record","name":"R","fields":[{"name":"r","type":["null","Leaf","R"]}]}]`)
-	// nested puts a Leaf with the skipped value x under `records` levels of
-	// R, each a union and a record, so the Leaf is at depth 2+2*records.
+	// nested puts a Leaf with the skipped value x under `records` levels of R.
 	nested := func(records int, x string) string {
 		return strings.Repeat(`{"R":{"r":`, records) + `{"Leaf":{"known":42,"x":` + x + `}}` + strings.Repeat(`}}`, records)
 	}
-	arrays := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+	const deep = 1 << 20
+	arrays := func(inner string) string { return strings.Repeat("[", deep) + inner + strings.Repeat("]", deep) }
+	objects := strings.Repeat(`{"k":`, deep) + "1" + strings.Repeat("}", deep)
 	for _, c := range []struct {
-		name string
-		doc  string
-		ok   bool
+		name    string
+		doc     string
+		wantErr string
 	}{
-		{"a deep skipped value", nested(0, arrays(100000)), false},
-		{"a skipped value under records, deeper than the limit together", nested(250, arrays(600)), false},
-		{"the same skipped value under fewer records", nested(150, arrays(600)), true},
-		{"a skipped scalar at the limit", nested(499, `7`), true},
+		{"a deep skipped array", nested(0, arrays("")), ""},
+		{"a deep skipped object", nested(0, objects), ""},
+		{"a deep skipped value under records", nested(250, arrays("7")), ""},
+		{"a deep skipped value with an invalid number at its bottom", nested(0, arrays("1.2.3")), "invalid JSON number"},
+		{"a deep skipped value that does not close", nested(0, strings.Repeat("[", deep)+"7"), "expected ',' or ']'"},
 	} {
 		var out any
-		if err := reader.DecodeJSON([]byte(c.doc), &out); (err == nil) != c.ok {
-			t.Errorf("%s: got error %v, want success %v", c.name, err, c.ok)
+		err := reader.DecodeJSON([]byte(c.doc), &out)
+		if c.wantErr == "" && err != nil || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+			t.Errorf("%s: got error %v, want %q", c.name, err, c.wantErr)
 		}
 	}
 }
@@ -11667,31 +11669,33 @@ func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 	})
 
 	t.Run("array-of-null-zero-byte-cap", func(t *testing.T) {
-		// Zero-byte items make the count the only cost driver. The absolute
-		// cap (maxZeroByteItems = 4096) must hold on the skip path exactly
-		// as on the value path. This is a foreign writer's wire, since our
-		// own encoder refuses to produce an over-cap array.
+		// Zero-byte items make the count the only cost driver. The cap
+		// (maxZeroByteItems, 1<<20 items in one value) must hold on the skip
+		// path exactly as on the value path. This is a foreign writer's wire,
+		// since our own encoder refuses to produce an over-cap array.
+		const zeroByteCap = 1 << 20
+		const capErr = "more than 1048576 zero-byte items"
 		res := censusResolve(t, `{"type":"array","items":"null"}`)
 		natural := avro.MustParse(`{"type":"array","items":"null"}`)
 
-		atCap := putZigzag(putZigzag(nil, 4096), 0)
+		atCap := putZigzag(putZigzag(nil, zeroByteCap), 0)
 		censusAssertSkip(t, res, censusSkipWire(atCap))
 		var got []any
-		if _, err := natural.Decode(atCap, &got); err != nil || len(got) != 4096 {
+		if _, err := natural.Decode(atCap, &got); err != nil || len(got) != zeroByteCap {
 			t.Fatalf("natural at-cap: err=%v len=%d", err, len(got))
 		}
 
-		overCap := putZigzag(putZigzag(nil, 4097), 0)
-		censusAssertSkipErr(t, res, censusSkipWire(overCap), "zero-byte items exceeds")
+		overCap := putZigzag(putZigzag(nil, zeroByteCap+1), 0)
+		censusAssertSkipErr(t, res, censusSkipWire(overCap), capErr)
 		if _, err := natural.Decode(overCap, &got); err == nil ||
-			!strings.Contains(err.Error(), "zero-byte items exceeds") {
+			!strings.Contains(err.Error(), capErr) {
 			t.Fatalf("natural over-cap: err=%v", err)
 		}
 
-		// The cap is cumulative across blocks: 4096 in one block plus 1 in
+		// The cap is cumulative across blocks: the cap in one block plus 1 in
 		// the next must reject (a per-block check would pass both).
-		cumulative := putZigzag(putZigzag(putZigzag(nil, 4096), 1), 0)
-		censusAssertSkipErr(t, res, censusSkipWire(cumulative), "zero-byte items exceeds")
+		cumulative := putZigzag(putZigzag(putZigzag(nil, zeroByteCap), 1), 0)
+		censusAssertSkipErr(t, res, censusSkipWire(cumulative), capErr)
 	})
 }
 
@@ -12239,6 +12243,7 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 		{"timestamp-millis out of range", `{"type":"long","logicalType":"timestamp-millis"}`, time.Date(300000000, 1, 1, 0, 0, 0, 0, time.UTC)},
 		{"date out of range", `{"type":"int","logicalType":"date"}`, time.Date(6000000, 1, 1, 0, 0, 0, 0, time.UTC)},
 		{"time-millis duration out of range", `{"type":"int","logicalType":"time-millis"}`, 700 * time.Hour},
+		{"one array of zero-byte items past the cap", `{"type":"array","items":"null"}`, make([]any, 1<<20+1)},
 	}
 	for _, row := range semantic {
 		t.Run("semantic/"+row.name, func(t *testing.T) {
@@ -12258,6 +12263,17 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 		{"pointer chain past the cap", `"string"`, ptrChain(reflect.ValueOf("x"), ptrIndirectCap+1).Interface()},
 		{"pointer chain past the cap, array element", `{"type":"array","items":"int"}`, []any{ptrChain(reflect.ValueOf(int32(1)), ptrIndirectCap+1).Interface()}},
 		{"invalid UUID string into fixed-uuid", `{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`, "zz"},
+		// The encoders check the total of a value's zero-byte items once the
+		// value is written, and name no field. A union picks the same branch
+		// on both: here the first, whose arrays pass the cap together, though
+		// the second, whose items are not zero-byte, would take the value.
+		{"zero-byte items of two arrays past the cap together",
+			`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"array","items":"null"}},{"name":"b","type":{"type":"array","items":"null"}}]}`,
+			map[string]any{"a": make([]any, 1<<19), "b": make([]any, 1<<19+1)}},
+		{"zero-byte items past the cap together, in a union's first branch",
+			`[{"type":"record","name":"A","fields":[{"name":"a","type":{"type":"array","items":"null"}},{"name":"b","type":{"type":"array","items":"null"}}]},` +
+				`{"type":"record","name":"B","fields":[{"name":"a","type":{"type":"array","items":["null","int"]}},{"name":"b","type":{"type":"array","items":["null","int"]}}]}]`,
+			map[string]any{"a": make([]any, 600_000), "b": make([]any, 600_000)}},
 	}
 	for _, row := range plain {
 		t.Run("plain/"+row.name, func(t *testing.T) {
@@ -12315,6 +12331,38 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 			t.Errorf("want plain wire-content error, got %v (SemanticError=%v)", err, errors.As(err, &se))
 		}
 	})
+	t.Run("decode/zero-byte items past the cap are plain on both wires", func(t *testing.T) {
+		for _, row := range []struct {
+			name     string
+			items    string // null, or a union whose null takes a byte
+			n        int
+			target   func() any
+			zeroByte bool // both wires refuse with the plain error of the cap
+		}{
+			{"any", `"null"`, 1<<20 + 1, func() any { return new(any) }, true},
+			// Both wires find an item past the length before an item past the cap.
+			{"a Go array one item short", `"null"`, 1<<20 + 1, func() any { return new([1 << 20]struct{}) }, false},
+			{"a Go array past the cap", `"null"`, 1<<20 + 2, func() any { return new([1<<20 + 1]struct{}) }, true},
+			{"a Go array of one-byte items", `["null","int"]`, 1<<20 + 1, func() any { return new([1<<20 + 1]*int32) }, false},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				s := avrotest.MustParse(t, `{"type":"array","items":`+row.items+`}`)
+				wire := putZigzag(nil, int64(row.n))
+				if row.items != `"null"` {
+					wire = append(wire, make([]byte, row.n)...)
+				}
+				_, errB := s.Decode(append(wire, 0), row.target())
+				errJ := s.DecodeJSON([]byte("[null"+strings.Repeat(",null", row.n-1)+"]"), row.target())
+				if fmt.Sprint(errB) != fmt.Sprint(errJ) {
+					t.Fatalf("binary: %v\njson: %v", errB, errJ)
+				}
+				var se *avro.SemanticError
+				if row.zeroByte && (!errors.Is(errB, avro.ErrZeroByteItemsForTest) || errors.As(errB, &se)) {
+					t.Errorf("want one plain wire-content error on both wires, got %v", errB)
+				}
+			})
+		}
+	})
 
 	// Record positions mask family identity: recordFieldError wraps every
 	// field error into a *SemanticError with the field path. Even the
@@ -12356,10 +12404,9 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 //   - Expectations come from the rule, not from what the code does today. The
 //     invariant is per-wire self-consistency: if Encode on a wire succeeds
 //     then Decode on that same wire must, and no more. It is deliberately NOT
-//     "the cap rejects on every wire": maxZeroByteItems is binary-only,
-//     because JSON text cannot amplify. Demanding uniform rejection would
-//     encode a false invariant and fail a correct implementation. EncodeJSON
-//     applies it only to a Go slice of zero-size elements, which can amplify.
+//     "the cap rejects on every wire": a cap may bound one wire alone, and
+//     demanding uniform rejection would encode a false invariant and fail a
+//     correct implementation.
 //   - A cap added later lands with no row and fails until someone classifies it
 //     (TestInvariant_EveryCapIsClassified). Without that the table is a snapshot
 //     of today's caps and the next one repeats the last four rounds.
@@ -12414,7 +12461,7 @@ func codepointDefault(b []byte) string {
 }
 
 func capRows() []capRow {
-	const zeroByteCap = 4 << 10
+	const zeroByteCap = 1 << 20
 	const unscaledCap = 32 << 10
 	raw := func(n int) []byte { return bytes.Repeat([]byte{0x01}, n) }
 	nulls := func(n int) string {
@@ -12441,7 +12488,7 @@ func capRows() []capRow {
 		{
 			konst:         "maxZeroByteItems",
 			applicability: capWireValue,
-			reason:        "bounds the cumulative count of zero-byte array items the decoder accepts; refuses wire content, so both carriers must comply",
+			reason:        "bounds the zero-byte array items of one value, all its arrays together, on every encoder and decoder; refuses wire content, so both carriers must comply",
 			driver: &capDriver{
 				inner:          `{"type":"array","items":"null"}`,
 				overCapDefault: func() string { return nulls(zeroByteCap + 1) },
@@ -12449,12 +12496,6 @@ func capRows() []capRow {
 				overCapValue:   func() any { return anyNulls(zeroByteCap + 1) },
 				atCapValue:     func() any { return anyNulls(zeroByteCap) },
 			},
-		},
-		{
-			konst:         "maxZeroByteItemsPerDecode",
-			applicability: capWireValue,
-			reason: "bounds the zero-byte items of all the arrays in one value together. Encode does not charge it: a value past it " +
-				"has over a million items that carry nothing, which no one writes, and each array in it is under maxZeroByteItems",
 		},
 		{
 			konst:         "maxDefaultWork",
@@ -12578,10 +12619,11 @@ func capRows() []capRow {
 				"into a generic tree has always drawn. On the two callers that decode a whole schema it is the looser of two " +
 				"bounds and never the one that fires: Parse runs the far tighter bracket pre-scan first, and SchemaCache.Parse " +
 				"normalizes before parse() but then hands the same text to it, so a schema too deep for the pre-scan is refused " +
-				"either way. It binds ALONE on the two callers the pre-scan never covers. One of them, a preserved field default, " +
-				"is text an earlier parse already accepted. The other, a struct-tag default, is arbitrary text an author typed and " +
-				"is the one place this bound decides a user's input by itself — there is no producer counterpart there, because " +
-				"nothing in this package emits that text",
+				"either way. It is the first bound on the two callers the pre-scan never covers. One of them, a preserved field " +
+				"default, is text an earlier parse already accepted. The other, a struct-tag default, is arbitrary text an author " +
+				"typed; SchemaFor refuses a tag default nested past this bound, and Parse's bracket pre-scan refuses one nested less " +
+				"that, inside the record SchemaFor builds around it, passes maxSchemaJSONDepth. There is no producer counterpart, " +
+				"because nothing in this package emits that text",
 		},
 		{
 			konst:         "maxParseFloatLen",
@@ -13005,16 +13047,19 @@ func TestInvariant_EveryDefaultWalkArmHasANestingCell(t *testing.T) {
 
 // ---------- error_bound_test.go ----------
 
-// TestMatrix_DeepSchemaBounds crosses nesting depth over the two chain shapes
-// and the surfaces a deep schema reaches. Two limits apply. The pre-scan
-// refuses more than maxSchemaJSONDepth (4000) brackets before anything
-// recurses, so a 1.25 MB chain never reaches the unmarshal, and the builder
-// refuses more than maxDepth (1000) levels, wrapping its cause once per
+// TestMatrix_DeepSchemaBounds crosses nesting depth over the chain shapes and
+// the surfaces a deep schema reaches. Two limits apply. The pre-scan refuses
+// more than maxSchemaJSONDepth (4,003) brackets before anything recurses, so a
+// 1.25 MB chain never reaches the unmarshal, and the builder refuses more than
+// maxDepth (1,000) records, arrays, and maps, wrapping its cause once per
 // level, so that rejection stays bounded whatever the depth. Everything under
 // both limits parses in one pass, and its canonical form and Root().Schema()
-// rebuild survive the same depth: a 999-deep record chain is the densest
-// schema the builder accepts, and a 256 KiB doc at the bottom of a 900-deep
-// chain is what a per-level re-scan or re-marshal would turn quadratic.
+// rebuild survive the same depth: 1,000 records reached through union fields
+// under a root union, with an enum in a union at the bottom, is the most
+// brackets a schema the builder accepts can nest, and a 256 KiB doc at the
+// bottom of a 900-deep chain is what a per-level re-scan or re-marshal would
+// turn quadratic. A default that nests through unions counts the same levels
+// on each path that fills it.
 func TestMatrix_DeepSchemaBounds(t *testing.T) {
 	arrays := func(depth int) string {
 		return strings.Repeat(`{"type":"array","items":`, depth) + `"int"` + strings.Repeat(`}`, depth)
@@ -13030,24 +13075,58 @@ func TestMatrix_DeepSchemaBounds(t *testing.T) {
 		}
 		return b.String()
 	}
+	unionRecords := func(depth int, leaf string) string {
+		var b strings.Builder
+		b.WriteString(`["null",`)
+		for i := range depth {
+			fmt.Fprintf(&b, `{"type":"record","name":"R%d","fields":[{"name":"f","type":["null",`, i)
+		}
+		b.WriteString(leaf)
+		for range depth {
+			b.WriteString(`]}]}`)
+		}
+		b.WriteString(`]`)
+		return b.String()
+	}
+	// listDefault is a record whose field r holds a list of n records, each
+	// reached through a union, and defaults to a list n records long.
+	listDefault := func(n int) string {
+		list := strings.Repeat(`{"n":`, n-1) + `{"n":null}` + strings.Repeat(`}`, n-1)
+		return `{"type":"record","name":"H","fields":[{"name":"a","type":"long"},` +
+			`{"name":"r","type":{"type":"record","name":"L","fields":[{"name":"n","type":["null","L"]}]},"default":` + list + `}]}`
+	}
 	bigLeaf := `{"type":"record","name":"Leaf","doc":"` + strings.Repeat("x", 256*1024) + `","fields":[{"name":"v","type":"int"}]}`
 	for _, c := range []struct {
 		name    string
 		schema  string
 		reject  bool
 		wantErr string // a token the rejection must carry, if any
+		// fill is set for a record whose field r has a default: "accept"
+		// where each path fills it, "reject" where each refuses it at the
+		// recursion limit.
+		fill string
 	}{
-		{"array 900 deep", arrays(900), false, ""},
-		{"array 1100 deep", arrays(1100), true, ""},
-		{"array 1500 deep", arrays(1500), true, ""},
-		{"array 3000 deep", arrays(3000), true, ""},
-		{"array 4001 deep, past the pre-scan", arrays(4001), true, ""},
-		{"array 50000 deep, 1.25 MB", arrays(50000), true, "deep"},
-		{"record 999 deep, the densest the builder accepts", records(999, `"int"`), false, ""},
-		{"record 900 deep over a 256 KiB doc", records(900, bigLeaf), false, ""},
+		{"array 900 deep", arrays(900), false, "", ""},
+		{"array 1000 deep", arrays(1000), false, "", ""},
+		{"array 1001 deep", arrays(1001), true, "", ""},
+		{"array 1500 deep", arrays(1500), true, "", ""},
+		{"array 3000 deep", arrays(3000), true, "", ""},
+		{"array 4004 deep, past the pre-scan", arrays(4004), true, "brackets", ""},
+		{"array 50000 deep, 1.25 MB", arrays(50000), true, "deep", ""},
+		{"record 1000 deep", records(1000, `"int"`), false, "", ""},
+		{"record 1001 deep", records(1001, `"int"`), true, "", ""},
+		{"record 1000 deep through unions over an enum, the most brackets the builder accepts", unionRecords(1000, `{"type":"enum","name":"E","symbols":["A"]}`), false, "", ""},
+		{"record 1000 deep through unions over an array", unionRecords(1000, `{"type":"array","items":"int"}`), true, "supported limit (1000)", ""},
+		{"record 900 deep over a 256 KiB doc", records(900, bigLeaf), false, "", ""},
+		{"a default 999 records deep through unions, in a record", listDefault(999), false, "", "accept"},
+		{"a default 1000 records deep through unions, in a record", listDefault(1000), false, "", "reject"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, err := avro.Parse(c.schema)
+			var cache avro.SchemaCache
+			if _, cerr := cache.Parse(c.schema); (cerr == nil) != (err == nil) {
+				t.Errorf("Parse returned %v, and SchemaCache.Parse returned %v", err, cerr)
+			}
 			if c.reject {
 				if err == nil {
 					t.Fatal("parsed; the depth is past a limit and must be refused")
@@ -13068,6 +13147,29 @@ func TestMatrix_DeepSchemaBounds(t *testing.T) {
 			}
 			root := s.Root()
 			avrotest.MustNodeSchema(t, root)
+			if c.fill == "" {
+				return
+			}
+			resolved, err := avro.Resolve(avro.MustParse(`{"type":"record","name":"H","fields":[{"name":"a","type":"long"}]}`), s)
+			if err != nil {
+				t.Fatalf("Resolve: %v", err)
+			}
+			missing := map[string]any{"a": int64(1)}
+			for name, fill := range map[string]func() error{
+				"Encode":              func() error { _, err := s.Encode(missing); return err },
+				"EncodeJSON":          func() error { _, err := s.EncodeJSON(missing); return err },
+				"DecodeJSON":          func() error { return s.DecodeJSON([]byte(`{"a":1}`), new(any)) },
+				"resolved Decode":     func() error { _, err := resolved.Decode([]byte{0x02}, new(any)); return err },
+				"resolved DecodeJSON": func() error { return resolved.DecodeJSON([]byte(`{"a":1}`), new(any)) },
+			} {
+				err := fill()
+				if c.fill == "accept" && err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+				if c.fill == "reject" && (err == nil || !strings.Contains(err.Error(), "recursion limit exceeded")) {
+					t.Errorf("%s: got %v, want the recursion limit", name, err)
+				}
+			}
 		})
 	}
 }

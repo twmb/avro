@@ -1128,6 +1128,9 @@ func TestMatrix_SchemaForNarrowIntDefaultBounds(t *testing.T) {
 			if tc.reject && err == nil {
 				t.Fatal("expected SchemaFor to reject out-of-range default")
 			}
+			if tc.reject && strings.Count(err.Error(), `"x"`) != 1 {
+				t.Errorf("the error names field x other than once: %v", err)
+			}
 			if !tc.reject && err != nil {
 				t.Fatalf("expected SchemaFor to accept in-range default, got: %v", err)
 			}
@@ -1473,17 +1476,50 @@ func TestRegression_SchemaForRecursiveNonStructTypeErrors(t *testing.T) {
 	})
 }
 
-// The depth bound must not false-reject ordinary nested non-struct containers,
-// a handful of pointer/slice/map levels, far under the cap. This is the "still
-// accepted" side of the boundary.
+// The depth bound must not false-reject nested non-struct containers: a
+// handful of pointer, slice, and map levels, or as many arrays as maxDepth
+// allows, where a pointer and a leaf count no level. Past that, the schema
+// does not build.
 func TestSchemaForNestedNonStructContainersStillBuild(t *testing.T) {
 	type R struct {
 		A [][]int32                    `avro:"a"`
 		B map[string][]*int64          `avro:"b"`
 		C map[string]map[string]string `avro:"c"`
 	}
-	if _, err := SchemaFor[R](); err != nil {
-		t.Fatalf("ordinary nested containers must build, got: %v", err)
+	// nested wraps int64 in n slices, each of a pointer to the next when ptr
+	// is set.
+	nested := func(n int, ptr bool) reflect.Type {
+		t := reflect.TypeFor[int64]()
+		for range n {
+			if ptr {
+				t = reflect.PointerTo(t)
+			}
+			t = reflect.SliceOf(t)
+		}
+		return t
+	}
+	// inRecord is a record whose one field has the type t.
+	inRecord := func(t reflect.Type) reflect.Type {
+		return reflect.StructOf([]reflect.StructField{{Name: "X", Type: t, Tag: `avro:"x"`}})
+	}
+	for _, c := range []struct {
+		name string
+		t    reflect.Type
+		ok   bool
+	}{
+		{"ordinary nested containers", reflect.TypeFor[R](), true},
+		{"a record and 999 slices of pointers", inRecord(nested(999, true)), true},
+		{"a record and 1000 slices of pointers", inRecord(nested(1000, true)), false},
+		{"1000 slices", nested(1000, false), true},
+		{"1001 slices", nested(1001, false), false},
+	} {
+		_, err := schemaFor(c.t, WithName("R"))
+		if c.ok && err != nil {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if !c.ok && (err == nil || !strings.Contains(err.Error(), "nests")) {
+			t.Errorf("%s: got %v, want an error that the type nests too deeply", c.name, err)
+		}
 	}
 }
 

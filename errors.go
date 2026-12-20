@@ -85,7 +85,13 @@ func formatGoType(t reflect.Type) string {
 
 func (e *SemanticError) Unwrap() error { return e.Err }
 
+// semErr is the error for a value v that cannot be avroType. A v that is still
+// a pointer is one past maxIndirectDepth pointers, since we follow pointers
+// before we look at a value, and we name that limit.
 func semErr(v reflect.Value, avroType string) error {
+	if v.Kind() == reflect.Pointer {
+		return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: errIndirectDeep}
+	}
 	return &SemanticError{GoType: v.Type(), AvroType: avroType}
 }
 

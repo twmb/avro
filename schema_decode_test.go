@@ -107,22 +107,27 @@ func oracleCacheNormalize(schema string) string {
 // offset accounting (InputOffset) rather than the consumed count the
 // implementation computes. That keeps the oracle answerable from stdlib alone,
 // and it still crosses the arithmetic the implementation uses to find the same
-// boundary.
-func oracleTagDefault(raw string) any {
+// boundary. JSON nested past the decoder's limit is refused rather than taken
+// as text, as stdlib's depth error says.
+func oracleTagDefault(raw string) (any, error) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.UseNumber()
 	var v any
 	if err := dec.Decode(&v); err != nil {
-		return raw
+		// JSON nested too deep is refused, not taken as text.
+		if strings.Contains(err.Error(), "exceeded max depth") {
+			return nil, err
+		}
+		return raw, nil
 	}
 	for _, c := range raw[dec.InputOffset():] {
 		switch c {
 		case ' ', '\t', '\n', '\r':
 		default:
-			return raw
+			return raw, nil
 		}
 	}
-	return v
+	return v, nil
 }
 
 // ---------------------------------------------------------------------
@@ -301,8 +306,8 @@ var decodeSites = []decodeSite{
 	},
 	{
 		name:   "SchemaFor struct-tag default",
-		run:    func(in string) (any, error) { return tagDefaultValue(in), nil },
-		oracle: func(in string) (any, error) { return oracleTagDefault(in), nil },
+		run:    func(in string) (any, error) { return tagDefaultValue(in) },
+		oracle: func(in string) (any, error) { return oracleTagDefault(in) },
 	},
 }
 
@@ -646,15 +651,23 @@ func TestMatrix_SchemaForTagDefaultAcceptSet(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(strings.NewReplacer(" ", "_", "\t", "_tab_", "\n", "_nl_").Replace(c.body), func(t *testing.T) {
-			got := tagDefaultValue(c.body)
+			got, err := tagDefaultValue(c.body)
 			want := c.want
 			if c.wantRaw {
 				want = c.body
 			}
-			if !reflect.DeepEqual(want, got) {
+			if err != nil || !reflect.DeepEqual(want, got) {
 				t.Fatalf("%s: want %#v, got %#v (%s)", c.body, want, got, c.why)
 			}
 		})
+	}
+
+	// A body nested past the decoder's limit is JSON we refuse, not text, so
+	// even a string field does not take it as a string default.
+	deeper := strings.Repeat("[", maxJSONValueNesting+1) + strings.Repeat("]", maxJSONValueNesting+1)
+	st := reflect.StructOf([]reflect.StructField{{Name: "F", Type: reflect.TypeFor[string](), Tag: reflect.StructTag(`avro:"f,default=` + deeper + `"`)}})
+	if _, err := schemaForType(st, WithName("R")); err == nil || !strings.Contains(err.Error(), "exceeded max depth") || strings.Count(err.Error(), `"f"`) != 1 {
+		t.Fatalf("a string field's default nested past the limit: %v, want the depth error naming field f once", err)
 	}
 }
 
@@ -983,9 +996,9 @@ func FuzzSchemaTagDefaultParity(f *testing.F) {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
-		want := oracleTagDefault(in)
-		got := tagDefaultValue(in)
-		if !reflect.DeepEqual(want, got) {
+		want, wantErr := oracleTagDefault(in)
+		got, err := tagDefaultValue(in)
+		if (wantErr == nil) != (err == nil) || !reflect.DeepEqual(want, got) {
 			t.Fatalf("tag default differs for %q\n stdlib %#v\n shared %#v", in, want, got)
 		}
 	})

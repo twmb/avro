@@ -813,7 +813,7 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 	if applied, err := setDecimalRat(v, r, scale, node.kind); applied {
 		return true, err
 	}
-	return true, &SemanticError{GoType: v.Type(), AvroType: node.kind}
+	return true, semErr(v, node.kind)
 }
 
 // bareFinerError is the error for a bare number finer than the decimal's
@@ -927,6 +927,9 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 		arr = arr[:0]
 		if ctx.scanner.peek() != ']' {
 			for {
+				if err := ctx.chargeZeroByteItem(node); err != nil {
+					return err
+				}
 				arr = slices.Grow(arr, 1)[:len(arr)+1]
 				if err := ctx.decodeValue(reflect.ValueOf(&arr[len(arr)-1]).Elem(), node.items); err != nil {
 					return err
@@ -954,6 +957,9 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 			for {
 				if idx >= arrLen {
 					return &SemanticError{GoType: v.Type(), AvroType: "array", Err: fmt.Errorf("expected %d elements, got more", arrLen)}
+				}
+				if err := ctx.chargeZeroByteItem(node); err != nil {
+					return err
 				}
 				// A nil pointer element whose item fails stays nil.
 				ev := v.Index(idx)
@@ -990,6 +996,16 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 	return ctx.decodeTypedSlice(v, node)
 }
 
+// chargeZeroByteItem counts an item of the array node against
+// maxZeroByteItems when the array's items encode to no bytes, as Decode
+// counts the item.
+func (ctx *jsonDecoder) chargeZeroByteItem(node *schemaNode) error {
+	if !node.zeroByteItems {
+		return nil
+	}
+	return ctx.slab.chargeZeroByteItems(1)
+}
+
 // decodeTypedSlice decodes each element in place, as the binary decoder does.
 // Grow keeps the elements of the old backing array. When the decode fails or
 // panics, the deferred call gives a nil pointer element whose item was
@@ -1014,6 +1030,9 @@ func (ctx *jsonDecoder) decodeTypedSlice(v reflect.Value, node *schemaNode) erro
 	v.SetLen(0)
 	if ctx.scanner.peek() != ']' {
 		for n := 0; ; n++ {
+			if err := ctx.chargeZeroByteItem(node); err != nil {
+				return err
+			}
 			if n == v.Cap() {
 				v.Grow(1)
 			}
@@ -1360,7 +1379,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 				if ctx.rejectKeys {
 					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.name), truncForError(key))
 				}
-				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
+				if err := ctx.scanner.skipValue(); err != nil {
 					return err
 				}
 			} else {
@@ -1565,7 +1584,7 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 			if mapping.unmapped(idx) {
 				// Its JSON must be valid. We do not check it as f's type, as
 				// the binary decoder cannot for a field it skips.
-				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
+				if err := ctx.scanner.skipValue(); err != nil {
 					return recordFieldError(v.Type(), f.name, err)
 				}
 				return nil
@@ -1675,7 +1694,9 @@ func (ctx *jsonDecoder) decodeUnion(v reflect.Value, node *schemaNode) error {
 }
 
 func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) error {
-	savedPos := ctx.scanner.pos
+	// We read the object again where its first reading fails, and the
+	// zero-byte items it charged count once.
+	savedPos, savedItems := ctx.scanner.pos, ctx.slab.zeroByteItems
 	// We keep the tagged interpretation's decode error so the final message
 	// names the real reason when the bare fallback also fails.
 	var taggedErr error
@@ -1730,7 +1751,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 					again := false
 					if ctx.restart && ctx.tagging == 0 {
 						ctx.restart = false
-						ctx.scanner.pos = valuePos
+						ctx.scanner.pos, ctx.slab.zeroByteItems = valuePos, savedItems
 						closes := ctx.closesAfterValue()
 						if closes && !under {
 							return err
@@ -1750,7 +1771,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 						}
 					}
 					if again {
-						ctx.scanner.pos = savedPos
+						ctx.scanner.pos, ctx.slab.zeroByteItems = savedPos, savedItems
 						return ctx.decodeUnionObject(v, node)
 					}
 					if ctx.restart {
@@ -1772,7 +1793,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 	}
 
 	// The tagged interpretation failed: backtrack and try bare.
-	ctx.scanner.pos = savedPos
+	ctx.scanner.pos, ctx.slab.zeroByteItems = savedPos, savedItems
 	if err := ctx.decodeUnionBare(v, node, '{'); err != nil {
 		if taggedErr != nil {
 			return fmt.Errorf("%w (tagged-form: %s)", err, causeText(taggedErr))
@@ -1868,12 +1889,12 @@ func (ctx *jsonDecoder) undoTagged(target reflect.Value, branch *schemaNode, val
 	// Follow the pointers the decode followed, a pointer in an any included,
 	// and look at the map or slice an any has.
 	v := target
-	for range maxIndirectDepth {
+	for ptrs := 0; ; {
 		next := v
 		if v.Kind() == reflect.Interface && !v.IsNil() {
 			next = v.Elem()
 		}
-		if next.Kind() != reflect.Pointer || next.IsNil() {
+		if next.Kind() != reflect.Pointer || next.IsNil() || !followsIndirect(next, &ptrs) {
 			v = next
 			break
 		}
@@ -1896,7 +1917,7 @@ func (ctx *jsonDecoder) undoTagged(target reflect.Value, branch *schemaNode, val
 		if ctx.scanner.expect('{') == nil && ctx.scanner.peek() != '}' {
 			for {
 				key, err := ctx.consumeSlabString()
-				if err != nil || ctx.scanner.expect(':') != nil || ctx.scanner.skipValue(ctx.slab.depth) != nil {
+				if err != nil || ctx.scanner.expect(':') != nil || ctx.scanner.skipValue() != nil {
 					break
 				}
 				del(key)

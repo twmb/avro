@@ -319,21 +319,43 @@ var (
 	errIndirectDeep = errors.New("avro: pointer/interface chain on input is cyclic or nests deeper than supported")
 )
 
-// maxIndirectDepth bounds the indirect/indirectAlloc unwrap loops. A
-// self-referential interface (`var p any; p = &p`) is a real cycle in Go that
-// would otherwise spin forever in reflect.Value.Elem(). Five levels of
-// pointer/interface wrapping is a generous cap; deeper chains error.
+// maxIndirectDepth bounds the pointers that a walk of pointers and interfaces
+// follows. A self-referential interface (`var p any; p = &p`) is a real cycle
+// in Go that would otherwise spin forever in reflect.Value.Elem(). Five
+// pointers is a generous cap; deeper chains error.
 const maxIndirectDepth = 5
 
+// followsIndirect reports whether a walk of pointers and interfaces may follow
+// v, where ptrs counts the pointers the walk has followed. Only a pointer
+// counts: what an interface has is never another interface, so every cycle
+// goes through a pointer, and maxIndirectDepth pointers end any walk.
+func followsIndirect(v reflect.Value, ptrs *int) bool {
+	if v.Kind() != reflect.Pointer {
+		return true
+	}
+	*ptrs++
+	return *ptrs <= maxIndirectDepth
+}
+
+// indirect returns the value under v's pointers and interfaces, or the error
+// for a nil or for more than maxIndirectDepth pointers. It counts pointers in
+// its own switch rather than through followsIndirect, since the binary
+// serializers call it on each value they encode, and a count whose address goes
+// to followsIndirect stays in memory.
 func indirect(v reflect.Value) (reflect.Value, error) {
-	for range maxIndirectDepth {
+	for ptrs := 0; ; {
 		switch v.Kind() {
 		case reflect.Invalid:
 			// Defensive: an invalid Value (reflect.ValueOf(nil) somewhere
 			// internally) ends up here instead of panicking on a later
 			// v.Type() call. We treat it as nil.
 			return v, errIndirectNil
-		case reflect.Pointer, reflect.Interface:
+		case reflect.Pointer:
+			if ptrs++; ptrs > maxIndirectDepth {
+				return v, errIndirectDeep
+			}
+			fallthrough
+		case reflect.Interface:
 			if v.IsNil() {
 				return v, errIndirectNil
 			}
@@ -341,16 +363,6 @@ func indirect(v reflect.Value) (reflect.Value, error) {
 		default:
 			return v, nil
 		}
-	}
-	// A base reached at exactly the cap is accepted, matching indirectAlloc,
-	// isNilValue, and serNull; otherwise a maxIndirectDepth-deep pointer
-	// value would decode but fail to encode. Only a still-indirect value is
-	// too deep.
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		return v, errIndirectDeep
-	default:
-		return v, nil
 	}
 }
 
@@ -410,7 +422,7 @@ func nilPointerBelow(v reflect.Value) reflect.Value {
 }
 
 func indirectAlloc(v reflect.Value) reflect.Value {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Pointer:
 			if v.IsNil() {

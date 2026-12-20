@@ -261,7 +261,7 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 // definitions outside the tree that it references:
 //
 //   - the expanded tree would hold more than 262,144 nodes, counting each
-//     occurrence of a body, or nest deeper than 4,000 levels
+//     occurrence of a body, or nest deeper than 4,003 levels
 //   - a node holds itself
 //   - one short name is defined in the null namespace and in another namespace
 //   - references from two Root calls bring in two definitions of one fullname
@@ -1767,7 +1767,7 @@ func (d *deduper) fail(err error) {
 }
 
 func errSchemaTreeNodes() error {
-	return fmt.Errorf("avro: SchemaNode tree expands to more than the supported %d nodes", maxSchemaJSONNodes)
+	return fmt.Errorf("avro: SchemaNode tree expands to more than the supported %d nodes, enum symbols, aliases, and default and property values together", maxSchemaJSONNodes)
 }
 
 func errSchemaTreeBytes() error {
@@ -2144,7 +2144,7 @@ func boundedSerializableValue(d *deduper, depth int, b *walkBudget, v any) any {
 		d.fail(fmt.Errorf("avro: SchemaNode default/property value nests deeper than the supported limit (%d)", maxSchemaJSONDepth))
 		return nil
 	case valueWalkTooWide:
-		d.fail(fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d nodes", maxSchemaJSONNodes))
+		d.fail(fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d nodes, enum symbols, aliases, and default and property values together in its tree", maxSchemaJSONNodes))
 		return nil
 	case valueWalkTooLarge:
 		d.fail(fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d bytes", maxSchemaJSONBytes))

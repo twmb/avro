@@ -4458,14 +4458,14 @@ func TestRegression_DecodeArrayOfNullCappedAtLimit(t *testing.T) {
 // must still fail.
 func TestRegression_DecodeArrayOfNullCumulativeAcrossBlocks(t *testing.T) {
 	sch := MustParse(`{"type":"array","items":"null"}`)
-	// Two blocks of 3000 each (sum 6000 > cap 4096).
+	// Two blocks, each under the cap, and the cap one item short of their sum.
 	var data []byte
-	data = binary.AppendVarint(data, 3000)
-	data = binary.AppendVarint(data, 3000)
+	data = binary.AppendVarint(data, maxZeroByteItems/2)
+	data = binary.AppendVarint(data, maxZeroByteItems/2+1)
 	data = binary.AppendVarint(data, 0)
 	var got []any
-	if _, err := sch.Decode(data, &got); err == nil {
-		t.Fatalf("expected cumulative cap error, got success with len=%d", len(got))
+	if _, err := sch.Decode(data, &got); !errors.Is(err, errZeroByteItems) {
+		t.Fatalf("expected cumulative cap error, got %v with len=%d", err, len(got))
 	}
 }
 
@@ -7651,7 +7651,8 @@ func TestRegression_UnsafeDecodeDepthBounded(t *testing.T) {
 	}
 
 	// Node has a *Node field, so decoding into an addressable &Node routes
-	// through the unsafe null-union-record/record path that bumps sl.depth.
+	// through the unsafe null-union-record path to the record, which bumps
+	// sl.depth.
 	type Node struct {
 		Child *Node `avro:"child"`
 		V     int32 `avro:"v"`
@@ -9775,6 +9776,8 @@ var foreignBufferDecodeSites = map[string]string{
 	"deserMap: d.deser: d.encodedDefault":         "same buffer and same rule as deserInterface",
 	"deserStruct: d.deser: d.encodedDefault":      "same buffer and same rule as deserInterface; a struct target is not a different contract",
 	"deserArrayRecord: d.deser: d.encodedDefault": "same buffer and same rule as deserInterface; an ArrayRecord target is not a different contract",
+
+	"encode: s.zeroByteSkip: out[len(dst):]": "what this encode just wrote; a skip decodes no value and keeps nothing of the buffer, so no alias can reach it",
 }
 
 // fallbackImporter tries compiled export data first and re-asks a source

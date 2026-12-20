@@ -29,8 +29,9 @@ import (
 //
 // The axes decide which arm runs, not which value: carrier shape, container
 // shape, nesting parity, and wire path. Parity is what makes the recursion
-// guards reachable at all. Each schema level costs one depth unit, so a
-// node's distance from the root decides which node lands on the limit depth.
+// guards reachable at all. A record, an array, and a map each cost one depth
+// unit, so a node's distance from the root decides which node lands on the
+// limit depth.
 
 // ---------------------------------------------------------------------------
 // Timestamp scaling: the int64 overflow boundary on both sides.
@@ -708,19 +709,21 @@ func darkSameBranchShape(wire, meta any) bool {
 // ---------------------------------------------------------------------------
 // The recursion limit, across container shapes and nesting parity.
 //
-// Every schema level costs one depth unit. A recursive schema therefore puts
-// its record nodes on one parity and its union / array / map nodes on the
-// other. Only whichever lands *on* the limit trips, so a single recursive
-// shape exercises exactly one guard. We shift the whole tree by one level to
-// reach the other. The assertion is the same on both sides. Deep input is
-// refused with the recursion-limit error and nothing panics. Shallow input of
-// the same shape round-trips.
+// A record, an array, and a map each cost one depth unit, and a union costs
+// none. A recursive schema of a record and a container therefore puts its
+// records on one parity and its arrays or maps on the other. Only whichever
+// lands *on* the limit trips, so a single recursive shape exercises exactly
+// one guard. We shift the whole tree by one level to reach the other. The
+// assertion is the same on both sides. Deep input is refused with the
+// recursion-limit error and nothing panics. Shallow input of the same shape
+// round-trips.
 //
-// A leaf is not a level: only a node that holds another node is charged. For
-// every shape here, the deepest value Encode accepts is the deepest
-// EncodeJSON accepts, and each wire decodes what it wrote there. Two shapes
-// end in a leaf, one supplied and one filled from a default, since a leaf is
-// what a wire that charged every node would refuse one level early.
+// A leaf is not a level: only a record, an array, or a map is charged. For
+// every shape here, the deepest value Encode accepts nests the most levels
+// that fit in the limit, it is the deepest EncodeJSON accepts, and each wire
+// decodes what it wrote there. Two shapes end in a leaf, one supplied and one
+// filled from a default, since a leaf is what a wire that charged every node
+// would refuse one level early.
 // ---------------------------------------------------------------------------
 
 type darkNullNext struct {
@@ -770,6 +773,15 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 
 	const deep = 1200 // > the package's depth limit
 	const shallow = 4
+	const maxDepth = 1000 // the package's depth limit
+
+	// A value nested d levels by mk has d+1 records, or two levels for each
+	// where a record holds a container, and its last record can hold one or
+	// two more levels.
+	nodes := func(d int) int { return d + 1 }
+	nodesAndOne := func(d int) int { return d + 2 }
+	nodesAndTwo := func(d int) int { return d + 3 }
+	twoPerNode := func(d int) int { return 2*d + 2 }
 
 	// links nests innermost under d records that are maps. Each level also
 	// carries every key of extra.
@@ -799,6 +811,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 
 	shapes := []struct {
 		name string
+		// levels is how many records, arrays, and maps the value that mk
+		// builds at d nests, with what the encoder fills in.
+		levels func(d int) int
 		// body is the recursive record's field list, named "T". The writer
 		// form appends one extra trailing field, so the reader must skip
 		// through the same depth.
@@ -818,8 +833,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 		json func(d int) string
 	}{
 		{
-			name: "null-union-record",
-			body: `{"name":"next","type":["null","T"]}`,
+			name:   "null-union-record",
+			levels: nodes,
+			body:   `{"name":"next","type":["null","T"]}`,
 			mk: func(d int) any {
 				root := &darkNullNext{}
 				cur := root
@@ -856,8 +872,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 			},
 		},
 		{
-			name: "array-record",
-			body: `{"name":"kids","type":{"type":"array","items":"T"}}`,
+			name:   "array-record",
+			levels: twoPerNode,
+			body:   `{"name":"kids","type":{"type":"array","items":"T"}}`,
 			mk: func(d int) any {
 				cur := darkArrKids{}
 				for range d {
@@ -896,8 +913,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 			},
 		},
 		{
-			name: "array-ptr-record",
-			body: `{"name":"kids","type":{"type":"array","items":"T"}}`,
+			name:   "array-ptr-record",
+			levels: twoPerNode,
+			body:   `{"name":"kids","type":{"type":"array","items":"T"}}`,
 			mk: func(d int) any {
 				cur := &darkPtrKids{}
 				for range d {
@@ -907,8 +925,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 			},
 		},
 		{
-			name: "array-null-union-record",
-			body: `{"name":"kids","type":{"type":"array","items":["null","T"]}}`,
+			name:   "array-null-union-record",
+			levels: twoPerNode,
+			body:   `{"name":"kids","type":{"type":"array","items":["null","T"]}}`,
 			mk: func(d int) any {
 				cur := &darkPtrKids{}
 				for range d {
@@ -918,8 +937,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 			},
 		},
 		{
-			name: "map-record",
-			body: `{"name":"kids","type":{"type":"map","values":"T"}}`,
+			name:   "map-record",
+			levels: twoPerNode,
+			body:   `{"name":"kids","type":{"type":"map","values":"T"}}`,
 			mk: func(d int) any {
 				cur := darkMapKids{Kids: map[string]darkMapKids{}}
 				for range d {
@@ -931,8 +951,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 		{
 			// The deepest node is a leaf under a union: the innermost record
 			// holds the int branch.
-			name: "record-or-int-union",
-			body: `{"name":"next","type":["null","T","int"]}`,
+			name:   "record-or-int-union",
+			levels: nodes,
+			body:   `{"name":"next","type":["null","T","int"]}`,
 			mk: func(d int) any {
 				var cur any = int32(7)
 				for range d + 1 {
@@ -955,8 +976,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 		{
 			// The deepest node is a leaf filled from a default: no level
 			// supplies "u".
-			name: "leaf-default",
-			body: `{"name":"next","type":["null","T"]},{"name":"u","type":["int","null"],"default":7}`,
+			name:   "leaf-default",
+			levels: nodes,
+			body:   `{"name":"next","type":["null","T"]},{"name":"u","type":["int","null"],"default":7}`,
 			mk: func(d int) any {
 				var cur any
 				for range d + 1 {
@@ -967,34 +989,36 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 		},
 		// The rest end in a value the encoder fills in or writes through a
 		// loop of its own: a default, a null for an omitted or zero field,
-		// or a container of a primitive type. A decoder charges each one a
-		// level, so an encoder that did not would write what it cannot read.
-		{name: "fill/default-record/map", body: recordDefault, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-record/named-map", body: recordDefault, mk: links(darkNamedMap{"next": nil}, nil)},
-		{name: "fill/default-record/omitzero-struct", body: recordDefault, mk: links(darkOmitDefault{}, nil)},
-		{name: "fill/default-record/omitzero-struct-pointer", body: recordDefault, mk: links(&darkOmitDefault{Next: &darkOmitDefault{}}, nil)},
-		{name: "fill/default-empty-array", body: nextOnly + `,{"name":"u","type":[{"type":"array","items":"int"},"null"],"default":[]}`, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-map", body: nextOnly + `,{"name":"u","type":[{"type":"map","values":"int"},"null"],"default":{"k":1}}`, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-null", body: `{"name":"next","type":["null","T"],"default":null}`, mk: links(map[string]any{}, nil), wire: chainWire(2, 0)},
+		// or a container of a primitive type. A decoder charges a level for
+		// each record, array, and map in one, so an encoder that did not
+		// would write what it cannot read.
+		{name: "fill/default-record/map", levels: nodesAndOne, body: recordDefault, mk: links(map[string]any{"next": nil}, nil)},
+		{name: "fill/default-record/named-map", levels: nodesAndOne, body: recordDefault, mk: links(darkNamedMap{"next": nil}, nil)},
+		{name: "fill/default-record/omitzero-struct", levels: nodesAndOne, body: recordDefault, mk: links(darkOmitDefault{}, nil)},
+		{name: "fill/default-record/omitzero-struct-pointer", levels: nodesAndTwo, body: recordDefault, mk: links(&darkOmitDefault{Next: &darkOmitDefault{}}, nil)},
+		{name: "fill/default-empty-array", levels: nodesAndOne, body: nextOnly + `,{"name":"u","type":[{"type":"array","items":"int"},"null"],"default":[]}`, mk: links(map[string]any{"next": nil}, nil)},
+		{name: "fill/default-map", levels: nodesAndOne, body: nextOnly + `,{"name":"u","type":[{"type":"map","values":"int"},"null"],"default":{"k":1}}`, mk: links(map[string]any{"next": nil}, nil)},
+		{name: "fill/default-null", levels: nodes, body: `{"name":"next","type":["null","T"],"default":null}`, mk: links(map[string]any{}, nil), wire: chainWire(2, 0)},
 		// A zero omitzero field takes its default, which a union with null
 		// first always has, and otherwise the null branch.
-		{name: "fill/omitzero/null-first/struct", body: nextOnly, mk: links(darkOmitNext{}, nil)},
-		{name: "fill/omitzero/null-first/struct-pointer", body: nextOnly, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
-		{name: "fill/omitzero/null-second/struct", body: nullSecond, mk: links(darkOmitNext{}, nil), wire: chainWire(0, 2)},
-		{name: "fill/omitzero/null-second/struct-pointer", body: nullSecond, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
+		{name: "fill/omitzero/null-first/struct", levels: nodes, body: nextOnly, mk: links(darkOmitNext{}, nil)},
+		{name: "fill/omitzero/null-first/struct-pointer", levels: nodesAndOne, body: nextOnly, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
+		{name: "fill/omitzero/null-second/struct", levels: nodes, body: nullSecond, mk: links(darkOmitNext{}, nil), wire: chainWire(0, 2)},
+		{name: "fill/omitzero/null-second/struct-pointer", levels: nodesAndOne, body: nullSecond, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
 		// A container of a primitive type as the deepest node, under a union
 		// so that nothing else sits at its depth.
 		{
-			name: "fill/primitive-array", body: nextOnly + `,{"name":"xs","type":["null",{"type":"array","items":"int"}]}`,
+			name: "fill/primitive-array", levels: nodesAndOne, body: nextOnly + `,{"name":"xs","type":["null",{"type":"array","items":"int"}]}`,
 			mk: links(map[string]any{"next": nil, "xs": []int32{1}}, map[string]any{"xs": nil}),
 		},
 		{
-			name: "fill/primitive-map", body: nextOnly + `,{"name":"xs","type":["null",{"type":"map","values":"int"}]}`,
+			name: "fill/primitive-map", levels: nodesAndOne, body: nextOnly + `,{"name":"xs","type":["null",{"type":"map","values":"int"}]}`,
 			mk: links(map[string]any{"next": nil, "xs": map[string]int32{"k": 1}}, map[string]any{"xs": nil}),
 		},
 		{
-			name: "null-union-with-primitive-array",
-			body: `{"name":"next","type":["null","T"]},{"name":"xs","type":{"type":"array","items":"int"}}`,
+			name:   "null-union-with-primitive-array",
+			levels: nodesAndOne,
+			body:   `{"name":"next","type":["null","T"]},{"name":"xs","type":{"type":"array","items":"int"}}`,
 			mk: func(d int) any {
 				cur := &darkPrimArr{Xs: []int32{1}}
 				for range d {
@@ -1054,6 +1078,9 @@ func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
 					} else {
 						hi = mid
 					}
+				}
+				if at, past := sh.levels(lo)+shift, sh.levels(lo+1)+shift; at > maxDepth || past <= maxDepth {
+					t.Fatalf("Encode accepts depth %d, %d levels, and refuses %d levels; want it to accept the most levels up to %d", lo, at, past, maxDepth)
 				}
 				bin, err := s.Encode(mk(lo))
 				if err != nil {

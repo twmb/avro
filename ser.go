@@ -20,12 +20,14 @@ import (
 
 type serfn func([]byte, reflect.Value, int) ([]byte, error)
 
-// maxDepth bounds recursion in the encoder and the decoder. On encode it
-// guards cyclic Go input against a recursive schema, since a stack overflow is
-// fatal in Go. On decode it guards against wire data driving unbounded
-// recursion through a recursive schema, a linked-list "Node" whose "next" is
-// never null. 1000 sits well below Go's stack growth limit and far above any
-// legitimate Avro depth.
+// maxDepth bounds how deeply a schema or a value nests. A record, an array,
+// and a map each count one level. A union, a pointer, and a leaf count none:
+// a union's branch is never another union, so a union adds no recursion of
+// its own. On encode it guards cyclic Go input against a recursive schema,
+// since a stack overflow is fatal in Go. On decode it guards against wire
+// data driving unbounded recursion through a recursive schema, a linked-list
+// "Node" whose "next" is never null. 1000 sits well below Go's stack growth
+// limit and far above any legitimate Avro depth.
 const maxDepth = 1000
 
 var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologically deep input)")
@@ -66,12 +68,32 @@ func (s *Schema) AppendEncode(dst []byte, v any, opts ...Opt) ([]byte, error) {
 		case "null":
 			return dst, nil
 		case "union":
-			return s.ser(dst, rv, 0)
+			return s.encode(dst, rv)
 		default:
 			return nil, &SemanticError{AvroType: s.node.kind, Err: errors.New("cannot encode nil")}
 		}
 	}
-	return s.ser(dst, rv, 0)
+	return s.encode(dst, rv)
+}
+
+// encode appends the encoding of v to dst. Where the schema has an array of
+// zero-byte items, we skip what we wrote as Decode reads it, which counts the
+// zero-byte items of all the value's arrays against maxZeroByteItems, so that
+// we never write a value that Decode refuses. We count the total only once the
+// value is written, as AppendEncodeJSON does, so that a union picks its branch
+// the same way on both encoders.
+func (s *Schema) encode(dst []byte, v reflect.Value) ([]byte, error) {
+	out, err := s.ser(dst, v, 0)
+	if err != nil || s.zeroByteSkip == nil {
+		return out, err
+	}
+	sl := slabPool.Get().(*slab)
+	_, err = s.zeroByteSkip(out[len(dst):], sl)
+	sl.put()
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Encode encodes v as Avro binary. It is shorthand for AppendEncode(nil, v).
@@ -121,12 +143,9 @@ func (s *serUnion) tryUnwrapTagged(v reflect.Value) (int, reflect.Value, bool) {
 // takes v, we try every branch in order, which keeps the documented
 // whole-number-float and json.Number-into-int promotions.
 func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
-		return nil, errTooDeep
-	}
 	if idx, inner, ok := s.tryUnwrapTagged(v); ok {
 		attempt := appendVarint(dst, int32(idx))
-		if result, err := s.fns[idx](attempt, inner, depth+1); err == nil {
+		if result, err := s.fns[idx](attempt, inner, depth); err == nil {
 			return result, nil
 		} else if errors.Is(err, errTooDeep) {
 			return nil, err
@@ -145,7 +164,7 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	var lastErr error
 	for _, branches := range [...][]int{first, then} {
 		for _, idx := range branches {
-			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth+1)
+			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth)
 			if err == nil || errors.Is(err, errTooDeep) {
 				return result, err
 			}
@@ -167,7 +186,7 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 			continue
 		}
 		attempt := appendVarint(base, int32(i))
-		out, err := fn(attempt, v, depth+1)
+		out, err := fn(attempt, v, depth)
 		if err == nil {
 			return out, nil
 		}
@@ -195,9 +214,11 @@ func unionNoMatch(v reflect.Value, text string, lastErr error) error {
 	return e
 }
 
-// misfitDepth is how deep a value nests before misfit looks at it. It trades
-// the work that the levels above repeat against the cost of looking.
-const misfitDepth = 8
+// misfitDepth is how deep a value nests before misfit looks at it, in the
+// records, arrays, and maps that maxDepth counts. It trades the work that the
+// levels above repeat against the cost of looking. Where a union of records
+// contains itself, misfit looks at each union below the fifth record.
+const misfitDepth = 5
 
 // misfit returns the error that branch i would give for v, when v is a
 // map[string]any, the branch is one of several records, and a field that does
@@ -238,11 +259,11 @@ func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
 
 // unionTypeNameForValue returns the Avro primitive kind name matching v's Go
 // type directly, or "" when v should fall through to try-each. Both union
-// encoders use it, so first-pass branch selection agrees.
-// Pointer and interface chains unwrap up to maxIndirectDepth so a cyclic
-// input cannot overflow the stack.
+// encoders use it, so first-pass branch selection agrees. Pointer and interface
+// chains unwrap up to maxIndirectDepth pointers, so a cyclic input cannot loop
+// forever.
 func unionTypeNameForValue(v reflect.Value) string {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if !v.IsValid() {
 			return ""
 		}
@@ -297,11 +318,6 @@ func serNullSecondUnion(u *serUnion) serfn { return serNullUnionAt(u, 0, 2, 0) }
 // nullByte and valByte are the wire bytes for the null and value branches.
 func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 	return func(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-		// The union is a schema node, so we guard at it as every other path
-		// does; the value branch enters at depth+1 below.
-		if depth >= maxDepth {
-			return nil, errTooDeep
-		}
 		// Only a value of a nilable kind can be nil or, behind its pointers
 		// and interfaces, a tagged union map. An int, a string, or a struct
 		// is neither, so it goes to its branch with neither check.
@@ -314,7 +330,7 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 					return append(dst, nullByte), nil
 				}
 				if idx == valIdx {
-					if result, err := u.fns[valIdx](append(dst, valByte), inner, depth+1); err == nil {
+					if result, err := u.fns[valIdx](append(dst, valByte), inner, depth); err == nil {
 						return result, nil
 					} else if errors.Is(err, errTooDeep) {
 						return nil, err
@@ -322,7 +338,7 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 				}
 			}
 		}
-		return u.fns[valIdx](append(dst, valByte), v, depth+1)
+		return u.fns[valIdx](append(dst, valByte), v, depth)
 	}
 }
 
@@ -332,8 +348,8 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 // The unsafe site holds an unsafe.Pointer and tests only the outer pointer,
 // which agrees with this exactly when the inner kind is not nilable, so its
 // gate declines every isNilableKind inner to the reflect path. We cap at
-// maxIndirectDepth so a self-referential interface terminates; an over-deep
-// value reports not-nil and errors downstream.
+// maxIndirectDepth pointers so a self-referential interface terminates; an
+// over-deep value reports not-nil and errors downstream.
 func isNilValue(v reflect.Value) bool {
 	if !v.IsValid() {
 		return true
@@ -344,7 +360,7 @@ func isNilValue(v reflect.Value) bool {
 	// Map/Slice/Chan/Func nil check into the peel loop loses that bottom check
 	// at exactly the depth-cap boundary: the loop peels the last Pointer to a
 	// Map, then ends before any iteration can inspect Map.IsNil.
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
 			break
 		}
@@ -404,8 +420,8 @@ func serNull(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 	}
 	// We peel pointer and interface layers so a typed nil inside an any, or
 	// a **T with a nil inner, reads as nil; both look non-nil to IsNil on the
-	// outer value. maxIndirectDepth bounds the peel.
-	for range maxIndirectDepth {
+	// outer value. maxIndirectDepth bounds the pointers we peel.
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() != reflect.Interface && v.Kind() != reflect.Pointer {
 			break
 		}
@@ -1088,8 +1104,8 @@ func (f *serRecordField) readDefault() ([]byte, error) {
 }
 
 // fillTooDeep reports whether a value that nests nest levels, written for a
-// field of a record at depth, passes the limit. We ask before we write bytes
-// that no serializer walked: a default, or the null of an omitzero field.
+// field of a record at depth, passes the limit. We ask before we write a
+// default, whose bytes no serializer walked.
 func fillTooDeep(depth, nest int) bool {
 	return nest > 0 && depth+nest >= maxDepth
 }
@@ -1306,9 +1322,6 @@ func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) 
 				}
 				continue
 			case ozNull:
-				if fillTooDeep(depth, 1) {
-					return nil, recordFieldError(t, f.name, errTooDeep)
-				}
 				nullByte, _ := nullUnionBytes(f.meta != nil && f.meta.nullSecond)
 				dst = append(dst, nullByte)
 				continue
@@ -1462,15 +1475,14 @@ type serArray struct {
 	zeroByteItems bool
 }
 
-// arrayZeroByteEncodeCompliance holds every array encoder to the decoder's
-// maxZeroByteItems cap. Items that write no bytes write none for every value
-// of their schema, and the decoder rejects a cumulative count of them above
-// the cap, so a larger array would be a wire we cannot read back. An encoder
-// whose item schema has a minimum of 0 bytes calls it before the item loop.
+// arrayZeroByteEncodeCompliance refuses an array of n zero-byte items past
+// maxZeroByteItems, where emptyBody says that its items encode to no bytes.
+// Every array encoder whose items have a minimum of 0 bytes calls it before its
+// item loop, so a huge slice of zero-size Go values, which takes no memory, is
+// refused before we loop over it. It checks one array alone.
 func arrayZeroByteEncodeCompliance(emptyBody bool, n int) error {
 	if emptyBody && n > maxZeroByteItems {
-		return &SemanticError{AvroType: "array", Err: fmt.Errorf(
-			"array of %d zero-byte items exceeds the decoder's %d-element limit", n, maxZeroByteItems)}
+		return &SemanticError{AvroType: "array", Err: errZeroByteItems}
 	}
 	return nil
 }

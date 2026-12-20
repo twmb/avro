@@ -198,43 +198,104 @@ func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
 // We validate the value's full grammar, not merely delimit it. A
 // delimit-only skip would be a second, lax JSON parser accepting input the
 // value path (and Java, fastavro, encoding/json) rejects: 1.2.3, "\q", or
-// [1,2,]. We recurse where a delimiter could loop, so depth bounds a
-// pathologically deep skipped value.
-func (s *jsonScanner) skipValue(depth int) error {
-	s.skipWhitespace()
-	if s.pos >= len(s.data) {
-		return fmt.Errorf("avro json: unexpected EOF")
-	}
-	// An array or object at maxDepth is too deep, as on the value path, where
-	// a scalar at the limit ends the nesting. The decoder passes its own
-	// depth, so that one maxDepth bounds the nesting of a document, skipped
-	// or decoded.
-	if p := s.data[s.pos]; depth >= maxDepth && (p == '[' || p == '{') {
-		return errTooDeep
-	}
-	switch p := s.data[s.pos]; p {
-	case '"':
-		return s.skipStringStrict()
-	case 't', 'f':
-		_, err := s.consumeBool()
-		return err
-	case 'n':
-		// Unambiguously the null literal: lowercase is not a bare-token
-		// start on either path.
-		return s.consumeNull()
-	case '[':
-		return s.skipArrayStrict(depth)
-	case '{':
-		return s.skipObjectStrict(depth)
-	default:
-		// A bare NaN/Infinity token and a number share a first byte: '-'
-		// begins both -Infinity and every negative number.
-		if isBareSpecialFloatStart(s, p) {
-			_, err := parseSpecialFloat(s.consumeBareSpecialFloat())
+// [1,2,]. We loop rather than recurse, keeping one byte for each array or
+// object we are in, so a skipped value of any depth costs no stack.
+func (s *jsonScanner) skipValue() error {
+	var open []byte
+value:
+	for {
+		s.skipWhitespace()
+		if s.pos >= len(s.data) {
+			return fmt.Errorf("avro json: unexpected EOF")
+		}
+		var err error
+		switch p := s.data[s.pos]; p {
+		case '"':
+			err = s.skipStringStrict()
+		case 't', 'f':
+			_, err = s.consumeBool()
+		case 'n':
+			// Unambiguously the null literal: lowercase is not a bare-token
+			// start on either path.
+			err = s.consumeNull()
+		case '[', '{':
+			closer := byte(']')
+			if p == '{' {
+				closer = '}'
+			}
+			s.pos++
+			s.skipWhitespace()
+			if s.pos < len(s.data) && s.data[s.pos] == closer {
+				s.pos++
+				break
+			}
+			open = append(open, p)
+			if p == '{' {
+				if err := s.skipObjectKey(); err != nil {
+					return err
+				}
+			}
+			continue value
+		default:
+			// A bare NaN/Infinity token and a number share a first byte: '-'
+			// begins both -Infinity and every negative number.
+			if isBareSpecialFloatStart(s, p) {
+				_, err = parseSpecialFloat(s.consumeBareSpecialFloat())
+			} else {
+				err = s.skipNumberStrict()
+			}
+		}
+		if err != nil {
 			return err
 		}
-		return s.skipNumberStrict()
+		// A value ended. We close each array and object that ends after it,
+		// then go on to the next value of the innermost one still open.
+		for len(open) > 0 {
+			s.skipWhitespace()
+			inArray := open[len(open)-1] == '['
+			if s.pos >= len(s.data) {
+				if inArray {
+					return fmt.Errorf("avro json: unterminated array")
+				}
+				return fmt.Errorf("avro json: unterminated object")
+			}
+			switch c := s.data[s.pos]; {
+			case c == ',':
+				s.pos++
+				if !inArray {
+					if err := s.skipObjectKey(); err != nil {
+						return err
+					}
+				}
+				continue value
+			case inArray && c == ']', !inArray && c == '}':
+				s.pos++
+				open = open[:len(open)-1]
+			case inArray:
+				return fmt.Errorf("avro json: expected ',' or ']' in array at offset %d", s.pos)
+			default:
+				return fmt.Errorf("avro json: expected ',' or '}' in object at offset %d", s.pos)
+			}
+		}
+		return nil
 	}
+}
+
+// skipObjectKey skips an object's key and the colon after it.
+func (s *jsonScanner) skipObjectKey() error {
+	s.skipWhitespace()
+	if s.pos >= len(s.data) || s.data[s.pos] != '"' {
+		return fmt.Errorf("avro json: expected object key string at offset %d", s.pos)
+	}
+	if err := s.skipStringStrict(); err != nil {
+		return err
+	}
+	s.skipWhitespace()
+	if s.pos >= len(s.data) || s.data[s.pos] != ':' {
+		return fmt.Errorf("avro json: expected ':' after object key at offset %d", s.pos)
+	}
+	s.pos++
+	return nil
 }
 
 // skipStringStrict also *validates* the escapes. consumeStringRaw checks
@@ -264,72 +325,6 @@ func (s *jsonScanner) skipNumberStrict() error {
 		return fmt.Errorf("avro json: invalid JSON number %q", truncForError(string(nb)))
 	}
 	return nil
-}
-
-func (s *jsonScanner) skipArrayStrict(depth int) error {
-	s.pos++ // '['
-	s.skipWhitespace()
-	if s.pos < len(s.data) && s.data[s.pos] == ']' {
-		s.pos++
-		return nil
-	}
-	for {
-		if err := s.skipValue(depth + 1); err != nil {
-			return err
-		}
-		s.skipWhitespace()
-		if s.pos >= len(s.data) {
-			return fmt.Errorf("avro json: unterminated array")
-		}
-		switch s.data[s.pos] {
-		case ',':
-			s.pos++
-		case ']':
-			s.pos++
-			return nil
-		default:
-			return fmt.Errorf("avro json: expected ',' or ']' in array at offset %d", s.pos)
-		}
-	}
-}
-
-func (s *jsonScanner) skipObjectStrict(depth int) error {
-	s.pos++ // '{'
-	s.skipWhitespace()
-	if s.pos < len(s.data) && s.data[s.pos] == '}' {
-		s.pos++
-		return nil
-	}
-	for {
-		s.skipWhitespace()
-		if s.pos >= len(s.data) || s.data[s.pos] != '"' {
-			return fmt.Errorf("avro json: expected object key string at offset %d", s.pos)
-		}
-		if err := s.skipStringStrict(); err != nil {
-			return err
-		}
-		s.skipWhitespace()
-		if s.pos >= len(s.data) || s.data[s.pos] != ':' {
-			return fmt.Errorf("avro json: expected ':' after object key at offset %d", s.pos)
-		}
-		s.pos++
-		if err := s.skipValue(depth + 1); err != nil {
-			return err
-		}
-		s.skipWhitespace()
-		if s.pos >= len(s.data) {
-			return fmt.Errorf("avro json: unterminated object")
-		}
-		switch s.data[s.pos] {
-		case ',':
-			s.pos++
-		case '}':
-			s.pos++
-			return nil
-		default:
-			return fmt.Errorf("avro json: expected ',' or '}' in object at offset %d", s.pos)
-		}
-	}
 }
 
 // parseJSONInt32 parses raw JSON number bytes directly as int32. Fractional

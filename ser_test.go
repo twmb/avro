@@ -1870,11 +1870,13 @@ func TestMatrix_ContainerMinimumIsExact(t *testing.T) {
 			if (elem.minBytes == 0) != c.zeroMin {
 				t.Fatalf("the element's minimum is %d, and its true minimum is 0: %v", elem.minBytes, c.zeroMin)
 			}
-			// A count that exercises the rule: for a zero-minimum element the
-			// documented zero-byte cap is the only thing bounding it, so sit
-			// exactly on the cap.
+			// A count that exercises the rule: for a zero-minimum array item
+			// the documented zero-byte cap is the only thing bounding it, so
+			// sit exactly on the cap. A map writes a key for each entry, so
+			// the cap does not bound it, and a smaller count does as well.
+			_, array := c.value(0)[c.countKey].([]any)
 			n := maxZeroByteItems
-			if !c.zeroMin {
+			if !c.zeroMin || !array {
 				n = 512
 			}
 			wire, err := s.Encode(c.value(n))

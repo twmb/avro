@@ -3,6 +3,7 @@ package avro
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/big"
@@ -634,23 +635,27 @@ var (
 type appliedTypeAliases map[string][]string
 
 // tagDefaultValue reads a default= struct tag's raw text as a JSON value,
-// falling back to the text verbatim as a string. The fallback takes the
-// whole text, so "42 oops" is a string rather than the number 42 with the
-// rest dropped. Numbers come back as their literal, so a large long default
-// does not round-trip through float64.
-func tagDefaultValue(raw string) any {
+// falling back to the text verbatim as a string. The fallback takes the whole
+// text, so "42 oops" is a string rather than the number 42 with the rest
+// dropped. Text nested past maxJSONValueNesting is JSON we refuse, not a
+// string, so we return the error. Numbers come back as their literal, so a
+// large long default does not round-trip through float64.
+func tagDefaultValue(raw string) (any, error) {
 	v, n, err := decodeSchemaAny(raw)
+	if errors.Is(err, errJSONValueTooDeep) {
+		return nil, err
+	}
 	if err != nil {
-		return raw
+		return raw, nil
 	}
 	for ; n < len(raw); n++ {
 		switch raw[n] {
 		case ' ', '\t', '\n', '\r':
 		default:
-			return raw
+			return raw, nil
 		}
 	}
-	return v
+	return v, nil
 }
 
 func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases) (map[string]any, error) {
@@ -696,14 +701,17 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 		fieldDef["aliases"] = f.aliases
 	}
 	if f.dflt != nil {
-		v := tagDefaultValue(*f.dflt)
+		v, err := tagDefaultValue(*f.dflt)
+		if err != nil {
+			return nil, fmt.Errorf("default: %w", err)
+		}
 		fieldDef["default"] = v
 		// A narrow Go integer kind maps to a wider Avro type, so a default
 		// that is a valid Avro int but exceeds the Go field's range could
 		// never be filled back into the field; reject it here rather than
 		// at decode time.
 		if err := checkIntDefaultFitsGoKind(v, f.goType); err != nil {
-			return nil, fmt.Errorf("default for field %q: %w", f.name, err)
+			return nil, fmt.Errorf("default: %w", err)
 		}
 	} else if union, ok := schema.([]any); ok && len(union) > 0 && isNullBranchTree(union[0]) {
 		// Null-first unions (from *T or CustomType) default to null so
@@ -876,13 +884,6 @@ func baseTypeForLogical(logical, fallback string) string {
 func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases, typeAlias []string, depth, ptrChain int) (any, error) {
 	top := o.top
 	o.top = false
-	// A recursive non-struct Go type (type S []S) has a cyclic type graph
-	// that registers no name in seen, so the recursion would overflow the
-	// stack. We bound it at maxDepth; depth resets at each field boundary, so
-	// only an unbroken non-struct chain accrues it.
-	if depth >= maxDepth {
-		return nil, fmt.Errorf("avro: type %s nests too deeply or is recursive (exceeds depth %d); a recursive non-struct type such as `type T []T`, `*T`, or `map[string]T` has no Avro schema representation", t, maxDepth)
-	}
 	// Check custom types before anything else (including pointer unwrapping).
 	for _, ct := range customTypes {
 		if ct.GoType != nil && ct.GoType == t {
@@ -942,7 +943,7 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		if ptrChain >= maxIndirectDepth {
 			return nil, fmt.Errorf("avro: %s: pointer chain nests deeper than the codec supports (it unwraps at most %d consecutive pointer levels); flatten the indirection, register a CustomType, or define the schema explicitly", t, maxIndirectDepth)
 		}
-		inner, err := inferType(t.Elem(), logical, decimal, o, seen, customTypes, applied, typeAlias, depth+1, ptrChain+1)
+		inner, err := inferType(t.Elem(), logical, decimal, o, seen, customTypes, applied, typeAlias, depth, ptrChain+1)
 		if err != nil {
 			return nil, err
 		}
@@ -1088,7 +1089,17 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return map[string]any{"type": "array", "items": items}, nil
 	}
 
-	switch t.Kind() {
+	// A recursive non-struct Go type (type S []S) has a cyclic type graph
+	// that registers no name in seen, so the recursion would overflow the
+	// stack. We bound the arrays and maps it nests at maxDepth, the levels
+	// Parse counts; depth resets at each field boundary, so only an unbroken
+	// non-struct chain accrues it.
+	k := t.Kind()
+	if depth >= maxDepth && ((k == reflect.Slice || k == reflect.Array) && t.Elem().Kind() != reflect.Uint8 || k == reflect.Map) {
+		return nil, fmt.Errorf("avro: type %s nests too deeply or is recursive (exceeds depth %d); a recursive non-struct type such as `type T []T`, `*T`, or `map[string]T` has no Avro schema representation", t, maxDepth)
+	}
+
+	switch k {
 	case reflect.Bool:
 		return "boolean", nil
 	case reflect.Int8, reflect.Int16, reflect.Int32:
