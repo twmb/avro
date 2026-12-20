@@ -365,7 +365,7 @@ func (sl *slab) put() {
 func (s *Schema) Decode(src []byte, v any, opts ...Opt) ([]byte, error) {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return nil, errors.New("decode requires a non-nil pointer")
+		return nil, errNonPointerTarget
 	}
 	// A nil pointer that v points at, and that the decode allocates before
 	// its value fails, stays nil.
@@ -1380,9 +1380,11 @@ const maxDecimalUnscaledBytes = 32 << 10
 var maxDecimalPrecision = maxDecimalDigits(maxDecimalUnscaledBytes)
 
 // checkDecimalUnscaledLen rejects an over-long decimal unscaled value before
-// the big.Int materialization it would drive. Every decimal decode and
-// encode path on both wire formats asks it, so encode rejects exactly the
-// payloads decode rejects and a wire we produce is a wire we can read.
+// the big.Int materialization it would drive. Every decimal decode and encode
+// path on both wire formats asks it or checkDecimalUnscaledSize, so encode
+// rejects exactly the payloads decode rejects and a wire we produce is a wire
+// we can read. Encode does not check a wireBytes, which only decodeJSONResolved
+// builds.
 func checkDecimalUnscaledLen(b []byte) error {
 	return checkDecimalUnscaledSize(decimalSignificantLen(b))
 }
@@ -2688,7 +2690,11 @@ func deserFixedUUIDReflect(src []byte, v reflect.Value, sl *slab) ([]byte, error
 		copy(buf, src[:16])
 		v.SetBytes(buf)
 	default:
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: errors.New("uuid")}
+		// setBytesValue refuses v, with the error that assignBytes returns
+		// for DecodeJSON.
+		if err := setBytesValue(v, src[:16], "fixed", sl); err != nil {
+			return nil, err
+		}
 	}
 	return src[16:], nil
 }
@@ -2734,7 +2740,7 @@ func (s *deserFixed) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 		return nil, &SemanticError{GoType: t, AvroType: "fixed"}
 	}
 	if t.Len() != s.n {
-		return nil, &SemanticError{GoType: t, AvroType: "fixed"}
+		return nil, byteArrayLenError(t, "fixed", s.n)
 	}
 	copyBytesToArray(v, src[:s.n])
 	return src[s.n:], nil
@@ -2870,8 +2876,9 @@ func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *sl
 
 // setBytesValue sets v to a fresh copy of b, handling interface, []byte,
 // [N]byte, and string targets. b may alias the wire buffer, so the slice and
-// interface arms allocate owned storage. Every bytes and fixed decode path
-// shares it, so all agree on the accepted targets and the never-alias rule.
+// interface arms allocate owned storage. Every bytes decode path, and every
+// fixed decode path other than deserFixed, shares it, so all agree on the
+// accepted targets and the never-alias rule.
 func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 	switch v.Kind() {
 	case reflect.Interface:
@@ -2889,7 +2896,7 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 			return semErr(v, avroType)
 		}
 		if v.Len() != len(b) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", len(b), v.Len())}
+			return byteArrayLenError(v.Type(), avroType, len(b))
 		}
 		copyBytesToArray(v, b)
 	case reflect.String:

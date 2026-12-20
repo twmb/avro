@@ -128,6 +128,51 @@ var (
 	errNoTextMarshaler   = errors.New("encoding needs the Go type to implement TextMarshaler or TextAppender")
 )
 
+var errNonPointerTarget = errors.New("avro: decode requires a non-nil pointer")
+
+// The constructors below build the error for one failure. The binary and JSON
+// codecs both call them, so the two return the same error for the same input.
+
+// nilEncodeError is the error for an untyped nil encoded as kind, where kind
+// has no null.
+func nilEncodeError(kind string) error {
+	return &SemanticError{AvroType: kind, Err: errEncodeNil}
+}
+
+// errEncodeNil is what indirect and unwrapElemPtr return for an untyped nil: a
+// nil interface, or no value at all. Their caller knows its kind and returns
+// nilEncodeError through nilAs.
+var errEncodeNil = errors.New("cannot encode nil")
+
+func nilAs(err error, kind string) error {
+	if err == errEncodeNil {
+		return nilEncodeError(kind)
+	}
+	return err
+}
+
+func unknownSymbolError(t reflect.Type, symbol string) error {
+	return &SemanticError{GoType: t, AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(symbol))}
+}
+
+// fixedSizeError is the error for a value of Go type t, got bytes long, for a
+// fixed of size need.
+func fixedSizeError(t reflect.Type, got, need int) error {
+	return &SemanticError{GoType: t, AvroType: "fixed", Err: fmt.Errorf("size mismatch: got %d bytes, need %d", got, need)}
+}
+
+// byteArrayLenError is the error for n bytes of avroType decoded into the byte
+// array type t of another length.
+func byteArrayLenError(t reflect.Type, avroType string, n int) error {
+	return &SemanticError{GoType: t, AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", n, t.Len())}
+}
+
+// missingKeyError is the error for a map of type t, encoded as a record, that
+// has no key for field, a field with no default.
+func missingKeyError(t reflect.Type, field string) error {
+	return &SemanticError{GoType: t, AvroType: "record", Field: field, Err: errors.New("missing key")}
+}
+
 // branchErr returns the error a union keeps when a branch fails with err and
 // prev is the error kept so far: prev if prev names a text interface that the
 // Go type lacks, and err otherwise.

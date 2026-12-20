@@ -364,18 +364,20 @@ func indirect(v reflect.Value) (reflect.Value, error) {
 	for ptrs := 0; ; {
 		switch v.Kind() {
 		case reflect.Invalid:
-			// Defensive: an invalid Value (reflect.ValueOf(nil) somewhere
-			// internally) ends up here instead of panicking on a later
-			// v.Type() call. We treat it as nil.
-			return v, errIndirectNil
+			// An invalid Value is reflect.ValueOf(nil), as a container of
+			// interfaces gives for a nil element: an untyped nil.
+			return v, errEncodeNil
 		case reflect.Pointer:
 			if ptrs++; ptrs > maxIndirectDepth {
 				return v, errIndirectDeep
 			}
-			fallthrough
-		case reflect.Interface:
 			if v.IsNil() {
 				return v, errIndirectNil
+			}
+			v = v.Elem()
+		case reflect.Interface:
+			if v.IsNil() {
+				return v, errEncodeNil
 			}
 			v = v.Elem()
 		default:

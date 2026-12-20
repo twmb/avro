@@ -158,6 +158,14 @@ type wireForm struct{}
 
 func (wireForm) opt() {}
 
+// wireBytes is what DecodeJSON under wireForm decodes a decimal's bytes to in
+// an any. Encode writes a wireBytes without the decimal size check:
+// decodeJSONResolved only carries it to the resolving Decode, which checks the
+// reader's decimal.
+type wireBytes []byte
+
+var wireBytesType = reflect.TypeFor[wireBytes]()
+
 type optConfig struct {
 	tagged      bool
 	tagLogical  bool
@@ -268,7 +276,7 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return errors.New("avro: DecodeJSON requires a non-nil pointer")
+		return errNonPointerTarget
 	}
 	if s.resolveWriter != nil {
 		return s.decodeJSONResolved(src, rv, opts...)
@@ -395,23 +403,13 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 		return nil, errTooDeep
 	}
 	if !v.IsValid() {
-		if node.kind == "null" {
+		// A union without a null branch cannot represent nil, so we reject
+		// rather than emit null, as AppendEncode, Java, and fastavro do. A
+		// typed nil pointer never reaches here.
+		if node.kind == "null" || unionBranchOfKind(node, "null") != nil {
 			return append(buf, "null"...), nil
 		}
-		if node.kind == "union" {
-			for _, br := range node.branches {
-				if br.kind == "null" {
-					return append(buf, "null"...), nil
-				}
-			}
-			// A union without a null branch cannot represent nil, so we
-			// reject rather than emit null, as the binary path, Java and
-			// fastavro do. An untyped nil carries *SemanticError identity
-			// like the binary entry guard; a typed nil pointer never reaches
-			// here.
-			return nil, &SemanticError{AvroType: "union", Err: errors.New("avro json: nil value for union without a null branch")}
-		}
-		return nil, &SemanticError{AvroType: node.kind, Err: fmt.Errorf("avro json: nil value for non-nullable type %q", node.kind)}
+		return nil, nilEncodeError(node.kind)
 	}
 	// We dispatch unions before dereferencing and the custom hook, as the
 	// binary serUnion does: the branch encoders must receive the un-peeled
@@ -440,11 +438,15 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 		}
 		if v.IsNil() {
 			// A nil pointer or interface layer inside a typed value: the
-			// "null" schema takes it as JSON null, and every other kind
-			// rejects it with the plain indirection sentinel the binary
-			// encoders return.
+			// "null" schema takes it as JSON null. A nil interface is an
+			// untyped nil, which every other kind rejects as it rejects nil
+			// above. A nil pointer gets the plain indirection sentinel the
+			// binary encoders return.
 			if node.kind == "null" {
 				return append(buf, "null"...), nil
+			}
+			if v.Kind() == reflect.Interface {
+				return nil, nilEncodeError(node.kind)
 			}
 			return nil, errIndirectNil
 		}
@@ -808,10 +810,7 @@ func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom m
 		return nil, semErr(v, "fixed")
 	}
 	if len(raw) != node.size {
-		// The same failure of your value serSize rejects on binary; both
-		// wires carry *SemanticError identity, and the JSON message keeps
-		// the got/need detail in the chain.
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: fmt.Errorf("size mismatch: got %d bytes, need %d", len(raw), node.size)}
+		return nil, fixedSizeError(v.Type(), len(raw), node.size)
 	}
 	return appendAvroJSONBytes(buf, raw), nil
 }
@@ -832,7 +831,7 @@ func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, 
 		// failure regardless of wire format. Decode-side wire-content
 		// errors, a bad ordinal or an unknown wire symbol, are plain on
 		// both wires, a separate family.
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown enum symbol %q", truncForError(needle))}
+		return nil, unknownSymbolError(v.Type(), needle)
 	}
 	// We try text-out first, for uniformity and name-based matching, then
 	// a named string without a text method, then the int-ordinal arm.
@@ -846,7 +845,7 @@ func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, 
 		if i, ok := node.symbolIndex(text); ok {
 			return appendJSONString(out[:n], node.symbols[i]), nil
 		}
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown enum symbol %q", truncForError(text))}
+		return nil, unknownSymbolError(v.Type(), text)
 	}
 	if v.Kind() == reflect.String {
 		// See serEnum.ser: json.Number (Kind reflect.String) is a numeric
@@ -859,7 +858,7 @@ func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, 
 		if _, ok := node.symbolIndex(needle); ok {
 			return appendJSONString(buf, needle), nil
 		}
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown enum symbol %q", truncForError(needle))}
+		return nil, unknownSymbolError(v.Type(), needle)
 	}
 	if v.CanInt() || v.CanUint() {
 		n, err := enumOrdinalIndex(v, len(node.symbols))
@@ -1067,20 +1066,19 @@ func appendAvroJSONNativeArray(buf []byte, v reflect.Value, kind string, cfg *op
 	return buf, false
 }
 
-// appendJSONFieldDefault appends a missing record field's default: JSON null
-// for a nil defaultVal, otherwise recursive appendAvroJSON, so encoder
-// options apply to defaults too. It errors when the field has no default.
-// The recursion passes a nil custom map, bypassing CustomType.Encode as the
-// binary encodeDefaultDepth does, since defaults are already Avro-native. It
-// also marks the encode as inside a default, so a union at any depth of the
-// default picks its branch as appendJSONDefaultUnion does.
-func appendJSONFieldDefault(buf []byte, f fieldNode, cfg *optConfig, depth int) ([]byte, error) {
-	if !f.hasDefault {
-		// The callers wrap through recordFieldError, so this renders with
-		// the field path and *SemanticError identity, the same "missing
-		// key" construction the binary record loops build.
-		return nil, errors.New("missing key")
+// appendJSONFieldDefault appends the default of node's missing field i, which
+// has one: JSON null for a nil defaultVal, otherwise recursive appendAvroJSON,
+// so encoder options apply to defaults too. Where Parse recorded that Encode
+// refuses the default (defaultErr), we refuse it with the same error. The
+// recursion passes a nil custom map, bypassing CustomType.Encode as the binary
+// encodeDefaultDepth does, since defaults are already Avro-native.
+// appendJSONFieldDefault also marks the encode as inside a default, so a union
+// at any depth of the default picks its branch as appendJSONDefaultUnion does.
+func appendJSONFieldDefault(buf []byte, node *schemaNode, i int, cfg *optConfig, depth int) ([]byte, error) {
+	if err := node.serRecord.fields[i].defaultErr; err != nil {
+		return nil, err
 	}
+	f := node.fields[i]
 	if f.defaultVal == nil {
 		return append(buf, "null"...), nil
 	}
@@ -1152,7 +1150,10 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 				value, exists := m[f.name]
 				var err error
 				if !exists {
-					buf, err = appendJSONFieldDefault(buf, f, cfg, depth)
+					if !f.hasDefault {
+						return nil, missingKeyError(v.Type(), f.name)
+					}
+					buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
 					if err != nil {
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}
@@ -1187,7 +1188,10 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 			value := v.MapIndex(mapKeyAs(mapType, f.nameVal))
 			var err error
 			if !value.IsValid() {
-				buf, err = appendJSONFieldDefault(buf, f, cfg, depth)
+				if !f.hasDefault {
+					return nil, missingKeyError(v.Type(), f.name)
+				}
+				buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
 				if err != nil {
 					return nil, recordFieldError(v.Type(), f.name, err)
 				}
@@ -1219,7 +1223,7 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 			if mapping.omitzero[i] && valueIsZero(fv) {
 				switch node.serRecord.fields[i].omitzeroAction() {
 				case ozDefault:
-					buf, err = appendJSONFieldDefault(buf, f, cfg, depth)
+					buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
 					if err != nil {
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}
@@ -1299,15 +1303,14 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 		if key.Kind() == reflect.String {
 			if branch := findUnionBranch(node, key.String()); branch != nil {
 				out, err := appendUnionBranch(buf, iter.Value(), node, branch, cfg, custom, depth)
-				if err != nil {
-					if errors.Is(err, errTooDeep) {
-						return nil, err
-					}
-					// Fall through to try-each-branch loop,
-					// matching Encode's serUnion behavior.
-					goto tryAll
+				if err == nil {
+					return out, nil
 				}
-				return out, nil
+				if errors.Is(err, errTooDeep) {
+					return nil, err
+				}
+				// The branch the key names refused the value, so we go on
+				// as Encode does.
 			}
 		}
 	}
@@ -1334,11 +1337,10 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 			}
 		}
 		if only {
-			return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
+			return nil, unionNoMatch(v, lastErr)
 		}
 	}
 
-tryAll:
 	// We try each branch, mirroring serUnion.ser; v is non-nil here, since
 	// the nil-first dispatch ran. Null handling is arity-dependent so a
 	// wildcard custom encode hook fires the same number of times on both
@@ -1376,7 +1378,7 @@ tryAll:
 		lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, unionNoMatch(v, "avro json: no union branch matched", lastErr)
+	return nil, unionNoMatch(v, lastErr)
 }
 
 // unionBranchName returns the Avro JSON type name for a union branch: a

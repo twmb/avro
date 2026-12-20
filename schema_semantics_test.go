@@ -12144,7 +12144,7 @@ func TestDifferentialFastavroPromotion(t *testing.T) {
 // record-position subtest documents.
 
 // encodeIdentityBothWires runs v through Encode and EncodeJSON, and we assert
-// both reject it with the same *SemanticError verdict.
+// both reject it with the same *SemanticError verdict and the same text.
 func encodeIdentityBothWires(t *testing.T, schema string, v any, wantSemantic bool) {
 	t.Helper()
 	s := avrotest.MustParse(t, schema)
@@ -12152,6 +12152,9 @@ func encodeIdentityBothWires(t *testing.T, schema string, v any, wantSemantic bo
 	_, errJ := s.EncodeJSON(v)
 	if errB == nil || errJ == nil {
 		t.Fatalf("want both wires to reject; binary=%v json=%v", errB, errJ)
+	}
+	if errB.Error() != errJ.Error() {
+		t.Errorf("error text diverges across wires:\n  binary: %s\n  json:   %s", errB, errJ)
 	}
 	var seB, seJ *avro.SemanticError
 	asB := errors.As(errB, &seB)
@@ -12168,21 +12171,74 @@ func encodeIdentityBothWires(t *testing.T, schema string, v any, wantSemantic bo
 	}
 }
 
-// TestMatrix_UntypedNilEncodeSemanticErrorBothWires pins one family: an
-// untyped nil at top level against a non-nullable schema is an
-// encode-side user-value failure. It carries *SemanticError identity on
-// both wire formats, so Encode wraps it at the entry guard (and via the
-// union serializer), and EncodeJSON must match. A typed nil pointer is
-// a different family: both wires surface the plain indirection
-// sentinel. Nil against a null schema or a union with a null branch
-// succeeds on both wires.
+// TestMatrix_UntypedNilEncodeSemanticErrorBothWires pins one family: an untyped
+// nil, a nil interface or no value at all, against a schema that cannot be
+// null is an encode-side user-value failure. Every kind at every position
+// gives the one *SemanticError for its kind with "cannot encode nil", on both
+// wire formats. A typed nil pointer is a different family: both wires surface
+// the plain indirection sentinel. Nil against a null schema or a union with a
+// null branch succeeds on both wires.
 func TestMatrix_UntypedNilEncodeSemanticErrorBothWires(t *testing.T) {
-	t.Run("non-nullable primitive", func(t *testing.T) {
-		encodeIdentityBothWires(t, `"string"`, nil, true)
-	})
-	t.Run("union without a null branch", func(t *testing.T) {
-		encodeIdentityBothWires(t, `["int","string"]`, nil, true)
-	})
+	kinds := []struct {
+		schema   string
+		avroType string
+	}{
+		{`"boolean"`, "boolean"},
+		{`"int"`, "int"},
+		{`"long"`, "long"},
+		{`"float"`, "float"},
+		{`"double"`, "double"},
+		{`"string"`, "string"},
+		{`"bytes"`, "bytes"},
+		{`{"type":"enum","name":"E","symbols":["A"]}`, "enum"},
+		{`{"type":"fixed","name":"F","size":2}`, "fixed"},
+		{`{"type":"record","name":"R","fields":[{"name":"x","type":"int"}]}`, "record"},
+		{`{"type":"array","items":"int"}`, "array"},
+		{`{"type":"map","values":"int"}`, "map"},
+		{`["int","string"]`, "union"},
+		{`{"type":"bytes","logicalType":"decimal","precision":4,"scale":0}`, "bytes"},
+		{`{"type":"fixed","name":"F","size":4,"logicalType":"decimal","precision":4,"scale":0}`, "fixed"},
+		{`{"type":"bytes","logicalType":"big-decimal"}`, "bytes"},
+		{`{"type":"string","logicalType":"uuid"}`, "string"},
+		{`{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}`, "fixed"},
+		{`{"type":"int","logicalType":"date"}`, "int"},
+		{`{"type":"int","logicalType":"time-millis"}`, "int"},
+		{`{"type":"long","logicalType":"time-micros"}`, "long"},
+		{`{"type":"long","logicalType":"timestamp-millis"}`, "long"},
+		{`{"type":"fixed","name":"F","size":12,"logicalType":"duration"}`, "fixed"},
+	}
+	positions := []struct {
+		name   string
+		schema func(kind string) string
+		v      any
+		field  string
+	}{
+		{"top level", func(k string) string { return k }, nil, ""},
+		{"top level, behind a pointer", func(k string) string { return k }, new(any), ""},
+		{"array item", func(k string) string { return `{"type":"array","items":` + k + `}` }, []any{nil}, ""},
+		{"map value", func(k string) string { return `{"type":"map","values":` + k + `}` }, map[string]any{"k": nil}, ""},
+		{"record field of a map", func(k string) string {
+			return `{"type":"record","name":"W","fields":[{"name":"f","type":` + k + `}]}`
+		}, map[string]any{"f": nil}, "f"},
+		{"record field of a struct", func(k string) string {
+			return `{"type":"record","name":"W","fields":[{"name":"f","type":` + k + `}]}`
+		}, struct {
+			F any `avro:"f"`
+		}{}, "f"},
+	}
+	for _, k := range kinds {
+		for _, pos := range positions {
+			t.Run(pos.name+"/"+k.schema, func(t *testing.T) {
+				schema := pos.schema(k.schema)
+				encodeIdentityBothWires(t, schema, pos.v, true)
+				_, err := avrotest.MustParse(t, schema).Encode(pos.v)
+				var se *avro.SemanticError
+				if !errors.As(err, &se) || se.AvroType != k.avroType || se.Field != pos.field || !strings.HasSuffix(err.Error(), ": cannot encode nil") {
+					t.Errorf("want the nil error of %s at field %q, got %v", k.avroType, pos.field, err)
+				}
+			})
+		}
+	}
 	t.Run("control: typed nil pointer is plain on both wires", func(t *testing.T) {
 		encodeIdentityBothWires(t, `"string"`, (*string)(nil), false)
 	})
@@ -12215,6 +12271,7 @@ func TestMatrix_UntypedNilEncodeSemanticErrorBothWires(t *testing.T) {
 // adds) *SemanticError identity for a whole family fails here, rather
 // than surfacing as a per-wire errors.As difference in user code.
 func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
+	type symbol string
 	semantic := []struct {
 		name   string
 		schema string
@@ -12222,15 +12279,25 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 	}{
 		{"untyped nil, non-nullable", `"string"`, nil},
 		{"untyped nil, no-null union", `["int","string"]`, nil},
+		{"untyped nil, array element", `{"type":"array","items":"int"}`, []any{nil}},
 		{"type mismatch, string", `"string"`, 42},
 		{"type mismatch, int", `"int"`, "hello"},
 		{"type mismatch, bytes", `"bytes"`, 42},
 		{"type mismatch, boolean", `"boolean"`, "x"},
 		{"json.Number content, fractional into int", `"int"`, json.Number("1.5")},
+		{"json.Number content, exponent overflows int", `"int"`, json.Number("1e10")},
 		{"enum unknown symbol", `{"type":"enum","name":"E","symbols":["A","B"]}`, "C"},
+		{"enum unknown symbol, named string", `{"type":"enum","name":"E","symbols":["A","B"]}`, symbol("C")},
+		{"enum unknown symbol, text marshaler", `{"type":"enum","name":"E","symbols":["A","B"]}`, sfTextBoth{S: "C"}},
 		{"enum ordinal out of range", `{"type":"enum","name":"E","symbols":["A","B"]}`, 99},
 		{"fixed size mismatch", `{"type":"fixed","name":"F","size":4}`, []byte{1, 2, 3}},
+		{"fixed size mismatch, array", `{"type":"fixed","name":"F","size":4}`, [3]byte{1, 2, 3}},
+		{"fixed size mismatch, string", `{"type":"fixed","name":"F","size":4}`, "abc"},
 		{"missing defaultless field", `{"type":"record","name":"R","fields":[{"name":"f","type":"int"}]}`, map[string]any{}},
+		{"missing defaultless field, typed map", `{"type":"record","name":"R","fields":[{"name":"f","type":"int"}]}`, map[string]int32{}},
+		// Parse records that this default has no end, and both wires return
+		// that verdict rather than walk the default.
+		{"missing field whose default has no end", `{"type":"record","name":"R","fields":[{"name":"n","type":["R","null"],"default":{}}]}`, map[string]any{}},
 		{"union no branch matched", `["int","string"]`, struct{ X int }{1}},
 		// The no-match wrap must be unconditional, as serUnion's is,
 		// not inherited from the last branch error's chain. A typed
@@ -12258,7 +12325,6 @@ func TestMatrix_EncodeErrorIdentityCensus(t *testing.T) {
 	}{
 		{"typed nil pointer", `"string"`, (*string)(nil)},
 		{"typed nil pointer, array element", `{"type":"array","items":"int"}`, []*int32{nil}},
-		{"nil any, array element", `{"type":"array","items":"int"}`, []any{nil}},
 		{"typed nil pointer, map value", `{"type":"map","values":"int"}`, map[string]*int32{"k": nil}},
 		{"pointer chain past the cap", `"string"`, ptrChain(reflect.ValueOf("x"), ptrIndirectCap+1).Interface()},
 		{"pointer chain past the cap, array element", `{"type":"array","items":"int"}`, []any{ptrChain(reflect.ValueOf(int32(1)), ptrIndirectCap+1).Interface()}},

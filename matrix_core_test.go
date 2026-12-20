@@ -14728,9 +14728,11 @@ func parityMultiKey(x any) bool {
 
 // parityBareAmbiguous reports whether the bare JSON js of a value of s can
 // have more than one reading: a union in s has two branches whose JSON starts
-// alike.
+// alike, or a union with a map or record branch has an object in js whose key
+// names one of its branches, which DecodeJSON may read as that branch.
 func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 	ambiguous, quotedFloat := false, false
+	var tagKeys [][]byte
 	var walk func(n *avro.SchemaNode, depth int)
 	walk = func(n *avro.SchemaNode, depth int) {
 		if n == nil || depth > 16 {
@@ -14738,7 +14740,11 @@ func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 		}
 		if n.Type == "union" {
 			seen := map[string]bool{}
+			objects := slices.ContainsFunc(n.Branches, func(b avro.SchemaNode) bool { return b.Type == "map" || b.Type == "record" })
 			for i := range n.Branches {
+				if objects {
+					tagKeys = append(tagKeys, []byte(`{"`+n.Branches[i].Type+`":`))
+				}
 				b := &n.Branches[i]
 				c := tokenClass(b.Type)
 				ambiguous = ambiguous || seen[c]
@@ -14765,6 +14771,9 @@ func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 		walk(n.Values, depth+1)
 	}
 	walk(s.Root(), 0)
+	for _, k := range tagKeys {
+		ambiguous = ambiguous || bytes.Contains(js, k)
+	}
 	return ambiguous || quotedFloat && (bytes.Contains(js, []byte(`"NaN"`)) || bytes.Contains(js, []byte(`Infinity"`)))
 }
 

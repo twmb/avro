@@ -1767,6 +1767,7 @@ func decodeIdentityCorpus() []decodeIdentityCell {
 		{"bool-into-string", `"boolean"`, true, func() any { return new(string) }},
 		{"double-into-string", `"double"`, 1.5, func() any { return new(string) }},
 		{"bytes-into-int", `"bytes"`, []byte{1}, func() any { return new(int32) }},
+		{"int-into-non-pointer", `"int"`, int32(1), func() any { return int32(0) }},
 		{
 			"array-into-string", `{"type":"array","items":"int"}`,
 			[]any{int32(1)}, func() any { return new(string) },
@@ -1795,6 +1796,52 @@ func decodeIdentityCorpus() []decodeIdentityCell {
 			[]byte{1, 2}, func() any { return new(int32) },
 		},
 		{
+			"fixed-into-longer-array",
+			`{"type":"fixed","name":"F","size":2}`,
+			[]byte{1, 2}, func() any { return new([4]byte) },
+		},
+		{
+			"fixed-uuid-into-bool",
+			`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`,
+			[16]byte{1}, func() any { return new(bool) },
+		},
+		{
+			"fixed-uuid-into-short-array",
+			`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`,
+			[16]byte{1}, func() any { return new([4]byte) },
+		},
+		{
+			// Tagged, the JSON fails in the branch and then as a bare value.
+			"union-branch-content-into-array",
+			`["null",{"type":"bytes","logicalType":"big-decimal"}]`,
+			[]byte("abcd"), func() any { return new([16]byte) },
+		},
+		{
+			// The payload is not a big-decimal, so it fails into any as well.
+			"union-branch-payload-into-any",
+			`["null",{"type":"bytes","logicalType":"big-decimal"}]`,
+			[]byte("abcd"), func() any { return new(any) },
+		},
+		// Tagged, the JSON is the branch, though a map of the union can also
+		// start it.
+		{
+			"union-branch-payload-beside-a-map-into-any",
+			`[{"type":"map","values":"int"},{"type":"bytes","logicalType":"big-decimal"}]`,
+			[]byte("abcd"), func() any { return new(any) },
+		},
+		// Bare, the JSON can be only one branch: a double is a string only
+		// as NaN or an infinity, and an enum only as one of its symbols.
+		{
+			"union-string-not-a-double-into-int",
+			`["null","double","string"]`,
+			"abc", func() any { return new(int32) },
+		},
+		{
+			"union-string-not-a-symbol-into-int",
+			`["null","string",{"type":"enum","name":"E","symbols":["A","B"]}]`,
+			"X", func() any { return new(int32) },
+		},
+		{
 			"record-field-into-string",
 			`{"type":"record","name":"R","fields":[{"name":"f","type":"int"}]}`,
 			map[string]any{"f": int32(1)},
@@ -1820,7 +1867,7 @@ func identityOf(err error) (semantic bool, field string) {
 // value on both wires and decodes it into a target that cannot hold it. We
 // require agreement, not a particular verdict. Which identity a family carries
 // is policy (doc.go "# Errors"), but a caller who switches format must not
-// find errors.As changing its answer.
+// find errors.As changing its answer, or the error's text.
 func TestCensus_Q11_DecodeFailureIdentityAgreesAcrossWires(t *testing.T) {
 	for _, cell := range decodeIdentityCorpus() {
 		t.Run(cell.name, func(t *testing.T) {
@@ -1832,28 +1879,60 @@ func TestCensus_Q11_DecodeFailureIdentityAgreesAcrossWires(t *testing.T) {
 			if err != nil {
 				t.Fatalf("corpus value does not encode to binary: %v", err)
 			}
-			jsn, err := s.EncodeJSON(cell.value)
-			if err != nil {
-				t.Fatalf("corpus value does not encode to JSON: %v", err)
-			}
-
 			_, errB := s.Decode(bin, cell.target())
-			errJ := s.DecodeJSON(jsn, cell.target())
-			if errB == nil || errJ == nil {
-				t.Fatalf("both wires must reject this target; binary=%v json=%v", errB, errJ)
-			}
-
 			semB, fieldB := identityOf(errB)
-			semJ, fieldJ := identityOf(errJ)
-			if semB != semJ {
-				t.Errorf("identity disagrees across wires: binary errors.As(*SemanticError)=%v, json=%v\n  binary: %v\n  json:   %v\n  A caller who only changed wire format finds errors.As changing its answer.",
-					semB, semJ, errB, errJ)
-			}
-			if semB && semJ && fieldB != fieldJ {
-				t.Errorf("SemanticError.Field disagrees across wires: binary=%q json=%q\n  binary: %v\n  json:   %v",
-					fieldB, fieldJ, errB, errJ)
+			// The JSON is bare, and then tagged, which DecodeJSON reads as a
+			// tagged branch first.
+			for _, opts := range [][]Opt{nil, {TaggedUnions()}} {
+				jsn, err := s.EncodeJSON(cell.value, opts...)
+				if err != nil {
+					t.Fatalf("corpus value does not encode to JSON: %v", err)
+				}
+				errJ := s.DecodeJSON(jsn, cell.target())
+				if errB == nil || errJ == nil {
+					t.Fatalf("both wires must reject this target; binary=%v json=%v", errB, errJ)
+				}
+				if errB.Error() != errJ.Error() {
+					t.Errorf("error text disagrees across wires:\n  binary: %s\n  json:   %s", errB, errJ)
+				}
+				semJ, fieldJ := identityOf(errJ)
+				if semB != semJ {
+					t.Errorf("identity disagrees across wires: binary errors.As(*SemanticError)=%v, json=%v\n  binary: %v\n  json:   %v\n  A caller who only changed wire format finds errors.As changing its answer.",
+						semB, semJ, errB, errJ)
+				}
+				if semB && semJ && fieldB != fieldJ {
+					t.Errorf("SemanticError.Field disagrees across wires: binary=%q json=%q\n  binary: %v\n  json:   %v",
+						fieldB, fieldJ, errB, errJ)
+				}
 			}
 		})
+	}
+	// JSON that does not say which branch a union value is gets an error that
+	// names the union: a bare value that two branches can start, or a bare
+	// value that no branch can be and that two branches tried. A bare value
+	// that no branch can be and that one branch tried gets that branch's
+	// error. A one-key object that names a branch is the branch's tagged form,
+	// and gets the branch's error.
+	type stringField struct {
+		F string `avro:"f"`
+	}
+	for _, c := range []struct {
+		schema, json, want string
+		into               any
+	}{
+		{`["null","int","long"]`, `5`, "avro json: no union branch matched at offset 0: cannot use string with Avro type long", new(string)},
+		{`["null","double","string"]`, `"NaN"`, "avro json: no union branch matched at offset 0: cannot use []int with Avro type string", new([]int)},
+		{`["null","string",{"type":"enum","name":"E","symbols":["A","B"]}]`, `"A"`, "avro json: no union branch matched at offset 0: cannot use []int with Avro type enum", new([]int)},
+		{`["null","double",{"type":"enum","name":"E","symbols":["A","B"]}]`, `"abc"`, `avro json: no union branch matched at offset 0: unknown enum symbol "abc"`, new(any)},
+		{`["null","double"]`, `"abc"`, `avro json: unknown float value "abc"`, new(any)},
+		{`["null","int",{"type":"map","values":"string"}]`, `{"int":[1]}`, "avro json: expected number at offset 7", new(string)},
+		{`{"type":"record","name":"R","fields":[{"name":"f","type":["null","int",{"type":"map","values":"string"}]}]}`, `{"f":{"int":[1]}}`,
+			"avro: field f: expected number at offset 12", new(stringField)},
+	} {
+		err := MustParse(c.schema).DecodeJSON([]byte(c.json), c.into)
+		if err == nil || err.Error() != c.want {
+			t.Errorf("%s into a %T from %s: got %v, want %q", c.schema, c.into, c.json, err, c.want)
+		}
 	}
 }
 
