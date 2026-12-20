@@ -1001,14 +1001,6 @@ func (s *deserRecord) fieldSkips() []skipfn {
 	s.skipOnce.Do(func() {
 		s.skips = make([]skipfn, len(s.fields))
 		for i := range s.skips {
-			// No fresh walk when mbw is nil: a per-record walk would multiply
-			// the per-walk allowance by a record count the schema picks. Every
-			// record built by a parse carries the parse's walk, so nil here is
-			// a wiring bug, and refusing is the only sound answer.
-			if s.mbw == nil || s.node == nil || i >= len(s.node.fields) || s.node.fields[i].node == nil {
-				s.skips[i] = skipUnbuildable
-				continue
-			}
 			s.skips[i] = buildSkip(s.node.fields[i].node, s.mbw)
 		}
 	})
@@ -1933,9 +1925,6 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 			return nil, err
 		}
 		totalItems += count
-		if count > math.MaxInt {
-			return nil, fmt.Errorf("array block count %d exceeds platform max int", count)
-		}
 		n := int(count)
 		start := len(anys)
 		if !iface {
@@ -2835,9 +2824,9 @@ func rejectJSONNumberStringTarget(v reflect.Value, content, avroType string) err
 
 // setStringTarget is the combined "guard + SetString" applied at every
 // string-like-wire setter. Single entry point for the
-// rejectJSONNumberStringTarget + SetString pair across all 12 setter
-// sites, so a future setter can't accidentally call SetString without
-// the guard. v.Kind() must be reflect.String.
+// rejectJSONNumberStringTarget + SetString pair across every setter site,
+// so a future setter can't accidentally call SetString without the guard.
+// v.Kind() must be reflect.String.
 func setStringTarget(v reflect.Value, s, avroType string) error {
 	if err := rejectJSONNumberStringTarget(v, s, avroType); err != nil {
 		return err
@@ -3122,10 +3111,7 @@ func deserDate(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	// targets are excluded so they get the raw days-since-epoch as a JSON
 	// number literal via setIntValue's json.Number arm.
 	if wrote, err := formatToStringKindTarget(v, dateToTime(val).Format(time.DateOnly), "int"); wrote {
-		if err != nil {
-			return nil, err
-		}
-		return src, nil
+		return src, err
 	}
 	return src, setIntValue(v, val)
 }

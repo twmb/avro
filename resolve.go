@@ -115,12 +115,7 @@ func (rr *resolvedRecord) wireSkips() []skipfn {
 	rr.skipOnce.Do(func() {
 		rr.skips = make([]skipfn, len(rr.wireOps))
 		for i, op := range rr.wireOps {
-			// No fresh walk when mbw is nil; see deserRecord.fieldSkips.
-			switch {
-			case op.readerIdx < 0:
-			case op.wnode == nil || rr.mbw == nil:
-				rr.skips[i] = skipUnbuildable
-			default:
+			if op.readerIdx >= 0 {
 				rr.skips[i] = buildSkip(op.wnode, rr.mbw)
 			}
 		}

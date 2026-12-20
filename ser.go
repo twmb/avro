@@ -608,15 +608,12 @@ func truncBytesForError(b []byte) string {
 }
 
 // truncValueForError returns a %v rendering of v bounded by truncForError.
-// For string, []byte, and json.Number we truncate without first allocating
-// the unbounded rendering; other types go through fmt.Sprintf and then
-// truncate.
+// For string and json.Number we truncate without first allocating the
+// unbounded rendering; other types go through fmt.Sprintf and then truncate.
 func truncValueForError(v any) string {
 	switch tv := v.(type) {
 	case string:
 		return truncForError(tv)
-	case []byte:
-		return truncBytesForError(tv)
 	case json.Number:
 		return truncForError(string(tv))
 	}
@@ -2160,11 +2157,8 @@ func serTimeMillis(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		return appendVarint(dst, ms), nil
 	}
 	if v.Type() == timeType {
-		ms, err := durationToTimeMillis(timeOfDay(timeOf(v)))
-		if err != nil {
-			return nil, &SemanticError{GoType: timeType, AvroType: "time-millis", Err: err}
-		}
-		return appendVarint(dst, ms), nil
+		// Time-of-day ms (< 86.4M) never overflows int32.
+		return appendVarint(dst, int32(timeOfDay(timeOf(v)).Milliseconds())), nil
 	}
 	return serInt(dst, v, depth)
 }
@@ -2434,9 +2428,6 @@ const decimalStackWords = 8
 // and for every value that does not fit the scale or the precision, so the
 // big.Int path words each error.
 func appendDecimalWords(buf []byte, r *big.Rat, scale, precision int) ([]byte, bool) {
-	if scale < 0 || precision <= 0 {
-		return nil, false
-	}
 	pow, ok := cachedPow10(scale)
 	if !ok {
 		return nil, false
@@ -2758,9 +2749,6 @@ func ratToUnscaled(r *big.Rat, scale int) (*big.Int, error) {
 // decimals stored in this type", and Java's Conversions.DecimalConversion,
 // fastavro, and hamba/avro all enforce it on encode.
 func checkDecimalPrecision(unscaled *big.Int, precision int) error {
-	if precision <= 0 {
-		return nil
-	}
 	// A value fits precision digits when its magnitude is below 10^precision.
 	// Counting digits formats the whole value, so we do that only for a
 	// precision past the cache and to word the error.

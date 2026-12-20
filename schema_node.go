@@ -1620,7 +1620,8 @@ func applyJSONFixupKind(v any) any {
 			name, err := mapKeyName(it.Key())
 			if err != nil {
 				// valueWalkLimit runs first and refuses every key it
-				// cannot name, so this arm never observes an error.
+				// cannot name, so an error here comes from a MarshalText
+				// that failed on this later call. We keep the map as it is.
 				return v
 			}
 			out[validUTF8(name)] = applyJSONFixup(it.Value().Interface())
@@ -3553,11 +3554,12 @@ func nodeIsStampedRef(n *SchemaNode) bool {
 
 // nodeRefTargetAgrees reports whether n's stamped refTarget is still the type
 // n's exported Type names. The stamp survives a struct copy, which is how
-// you extract a sub-node, so if you then edit Type the stamp is stale and we
-// ignore it; the node then behaves like a hand-built reference. We ask the
-// resolver against a one-entry table rather than restate which spellings it
-// binds, at the stamp's own scope rather than the walk's, since an extracted
-// node is re-rooted at the null namespace.
+// you extract a sub-node, so if you then edit Type, or edit the definition so
+// that it has no fullname, the stamp is stale and we ignore it; the node then
+// behaves like a hand-built reference. We ask the resolver against a one-entry
+// table rather than restate which spellings it binds, at the stamp's own scope
+// rather than the walk's, since an extracted node is re-rooted at the null
+// namespace.
 func nodeRefTargetAgrees(n *SchemaNode) bool {
 	t := n.refTarget
 	if t == nil {

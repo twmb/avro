@@ -1268,9 +1268,6 @@ func appendUnionBranch(buf []byte, v reflect.Value, union, branch *schemaNode, c
 }
 
 func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
-	if depth >= maxDepth {
-		return nil, errTooDeep
-	}
 	if cfg.inDefault > 0 {
 		return appendJSONDefaultUnion(buf, v, node, cfg, depth)
 	}

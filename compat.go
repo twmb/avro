@@ -429,10 +429,7 @@ var branchMatchTiers = []branchMatchTier{
 var promotionTargetKinds = func() map[string][]string {
 	m := make(map[string][]string, len(promotions))
 	for key := range promotions {
-		writerKind, readerKind, ok := strings.Cut(key, ">")
-		if !ok {
-			continue
-		}
+		writerKind, readerKind, _ := strings.Cut(key, ">")
 		m[writerKind] = append(m[writerKind], readerKind)
 	}
 	return m
@@ -484,9 +481,6 @@ func (lk readerBranchLookup) match(w *schemaNode) *schemaNode {
 	// since nothing promotes into record, enum or fixed.
 	best := -1
 	for _, readerKind := range promotionTargetKinds[w.kind] {
-		if readerKind == w.kind {
-			continue
-		}
 		if i, ok := lk.firstByKind[readerKind]; ok && (best < 0 || i < best) {
 			best = i
 		}

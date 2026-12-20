@@ -352,7 +352,7 @@ func TestBuildUnionErrors(t *testing.T) {
 		// won't parse the inner union as a separate union element in the same way.
 		// But we can test via unionTypeName.
 		s := &aschema{union: []aschema{{primitive: "null"}}}
-		_, _, err := s.unionTypeName()
+		_, err := s.unionTypeName()
 		if err == nil {
 			t.Fatal("expected error for union containing union")
 		}
@@ -406,24 +406,24 @@ func TestFinalizeUnknownRef(t *testing.T) {
 }
 
 func TestUnionTypeName(t *testing.T) {
-	// Array type in union returns ("array", "", nil).
+	// Array type in union returns ("array", nil).
 	s := &aschema{object: &aobject{Type: "array"}}
-	typ, name, err := s.unionTypeName()
+	typ, err := s.unionTypeName()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if typ != "array" || name != "" {
-		t.Errorf("got (%s, %s)", typ, name)
+	if typ != "array" {
+		t.Errorf("got %s", typ)
 	}
 
-	// Map type in union returns ("map", "", nil).
+	// Map type in union returns ("map", nil).
 	s = &aschema{object: &aobject{Type: "map"}}
-	typ, name, err = s.unionTypeName()
+	typ, err = s.unionTypeName()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if typ != "map" || name != "" {
-		t.Errorf("got (%s, %s)", typ, name)
+	if typ != "map" {
+		t.Errorf("got %s", typ)
 	}
 }
 
@@ -1197,7 +1197,7 @@ func TestSchemaNodeRoundTrip(t *testing.T) {
 	}
 	// Root() narrows defaults to the schema's wire width: int to int32,
 	// long to int64, float to float32, double to float64. See
-	// coerceMetadataDefault in schema_node.go and SchemaField.Default
+	// metadataDefault in schema_node.go and SchemaField.Default
 	// docstring for the type table.
 	if got.Fields[1].Name != "age" || got.Fields[1].Default != int32(18) {
 		t.Errorf("field 1: got %+v", got.Fields[1])
@@ -11751,10 +11751,6 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "distinct nodes x registered custom types",
 		binds:         "the visited map[*schemaNode]bool memo (mark on entry, return on hit)",
 		reachingPaths: "one: visited created per findCustomTypeMatchInSubtree call at build"},
-	{fn: "buildCustomWiring", file: "schema.go", class: schemaDAG,
-		factors:       "distinct nodes",
-		binds:         "the visited memo (mark on entry, return on hit)",
-		reachingPaths: "one: visited created per applyCustomTypes pass at build"},
 
 	// ---- goTypeDAG: bound is compile-time fixedness + per-type sync.Map ----
 	{fn: "walkPromotedFields", file: "reflect.go", class: goTypeDAG,

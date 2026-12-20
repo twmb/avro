@@ -3991,7 +3991,7 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 	})
 
 	// Cyclic Go value at encode. Bound: errTooDeep via the encoder's depth
-	// parameter (ser.go). Extreme: TestEncodeCyclicInput.
+	// parameter (ser.go).
 	cyc := map[string]any{"value": int32(1)}
 	cyc["next"] = cyc
 	wantRejectIs(t, "Encode/cyclic-value", errTooDeep, func() error {
@@ -4003,7 +4003,7 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 		return err
 	})
 	// Struct fast-path encode bypasses serRecord.ser; the bound lives on
-	// serRecordFastPtr itself (unsafe.go). Extreme: TestEncodeCyclicInput/struct.
+	// serRecordFastPtr itself (unsafe.go).
 	type cyclicStructNode struct {
 		Value int32             `avro:"value"`
 		Next  *cyclicStructNode `avro:"next"`

@@ -205,7 +205,7 @@ func (c *SchemaCache) Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	// so each captured definition has its own transitive references spliced in)
 	// for future cross-parse references.
 	if tree, terr := unmarshalAnyPreservePrecision(selfContained); terr == nil {
-		collectTreeDefs(tree, "", func(fn string, def any) {
+		collectTreeDefs(tree, "", func(fn string, def map[string]any) {
 			if _, ok := c.defs[fn]; !ok {
 				// Store with the namespace made explicit so the definition
 				// resolves to the same fullname wherever it is later spliced,
@@ -278,7 +278,7 @@ func nodeFullnameTree(obj map[string]any, enclosingNS string) string {
 // would misfile nested defs, and a later reference would splice a stale def
 // over its own. The "" fullname is collected but inert, since no reference
 // can spell it.
-func collectTreeDefs(node any, ns string, visit func(fullname string, def any)) {
+func collectTreeDefs(node any, ns string, visit func(fullname string, def map[string]any)) {
 	switch v := node.(type) {
 	case []any:
 		for _, b := range v {
@@ -634,12 +634,8 @@ func rewriteFlatFieldToRef(fo map[string]any, ref string) {
 // with def, since a full copy per definition would grow with the square of
 // how deep definitions nest, and a splice copies the definition before it
 // writes.
-func defWithExplicitNamespace(def any, fullname string) any {
-	obj, ok := def.(map[string]any)
-	if !ok {
-		return def
-	}
-	obj = maps.Clone(obj)
+func defWithExplicitNamespace(def map[string]any, fullname string) any {
+	obj := maps.Clone(def)
 	obj["name"] = unqualified(fullname)
 	obj["namespace"] = namespaceOf(fullname)
 	return obj

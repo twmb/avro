@@ -3421,8 +3421,8 @@ func TestMatrix_SchemaNodePropsNonFiniteFloatRoundTrip(t *testing.T) {
 // TestMatrix_SchemaFieldDefaultNonFiniteFloatRoundTrip pins the
 // other half of the non-finite float asymmetry: for SchemaField.Default
 // of a float / double schema, NaN and ±Inf both round-trip back to
-// their typed Go form. NaN closure relies on coerceMetadataDefault
-// reaching defaultAsFloat's string arm, which re-parses "NaN" via
+// their typed Go form. NaN closure relies on resolveDefault parsing a
+// string default of a float or double, which re-parses "NaN" via
 // strconv.ParseFloat; ±Inf closure rides the same path for the
 // float-narrowing case.
 //
@@ -5272,8 +5272,8 @@ func TestRegression_DecimalJSONExpDoS(t *testing.T) {
 // succeeds for every bytes/fixed default except fixed+uuid, where the
 // encoder's UUID arm hard-fails parseUUID on the 16-codepoint wire-form
 // string. The auto-fill path works because defaultVal is pre-converted;
-// only the metadata-API surface skipped it. coerceMetadataDefault now
-// applies the same conversion.
+// only the metadata-API surface skipped it. metadataDefault now reads the
+// converted value.
 //
 // Pinned: non-UUID fixed, UUID-fixed, bytes, decimal-bytes,
 // decimal-fixed, duration and string+uuid defaults all round-trip, and
@@ -5347,7 +5347,7 @@ func TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip(t *testing.T) {
 			gotDefault := root.Fields[0].Default
 			gotBytes, ok := gotDefault.([]byte)
 			if !ok {
-				t.Fatalf("Root().Fields[0].Default: got %T(%v), want []byte — coerceMetadataDefault must materialize bytes/fixed defaults as []byte so metadata-derived defaults round-trip through the encoder uniformly",
+				t.Fatalf("Root().Fields[0].Default: got %T(%v), want []byte — metadataDefault must materialize bytes/fixed defaults as []byte so metadata-derived defaults round-trip through the encoder uniformly",
 					gotDefault, gotDefault)
 			}
 			if !bytes.Equal(gotBytes, tc.wantBytes) {
@@ -5416,10 +5416,8 @@ func TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip(t *testing.T) {
 // defaults nested inside an "error"-typed record surface as []byte
 // uniformly with "record". Avro treats error types as the record kind
 // with an isError flag, and the schema builder normalizes node.kind for
-// both, so the wire form is already identical. The metadata API instead
-// uses SchemaNode.Type, which preserves the as-written "error". So
-// coerceMetadataDefault and branchAcceptsDefault each need their
-// `case "record"` arm to include it.
+// both, so the wire form is already identical. metadataDefault reads the
+// same node.kind, while SchemaNode.Type preserves the as-written "error".
 //
 // Drift sentinel: SchemaField.Default's docstring states bytes and fixed
 // defaults decode as []byte, and that must hold across record/error
@@ -5446,10 +5444,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 		want     []byte
 	}{
 		// (a) Field's type is an "error" record, outer default is a
-		//     record-shaped map with a bytes leaf. coerceMetadataDefault
-		//     is called with t.Type=="error", val=map; the `case
-		//     "record"` arm must include "error" or val returns
-		//     unchanged and the inner "b" stays as string.
+		//     record-shaped map with a bytes leaf.
 		{
 			name: "error_inner_record_with_bytes_default_outer",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5460,10 +5455,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 			leafPath: []any{"b"},
 			want:     []byte("abc"),
 		},
-		// (b) Union [error, null] with a record-shaped default. The
-		//     union dispatch calls branchAcceptsDefault for each
-		//     branch; the `case "record"` arm must accept "error" or
-		//     no branch matches and val returns unchanged.
+		// (b) Union [error, null] with a record-shaped default.
 		{
 			name: "union_error_null_record_default",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5474,10 +5466,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 			leafPath: []any{"b"},
 			want:     []byte("abc"),
 		},
-		// (c) Array of error type with record-shaped items. The array
-		//     arm recurses into items via coerceMetadataDefault(item,
-		//     t.Items, table); item's t.Type=="error" must hit the
-		//     record arm or coercion silently no-ops.
+		// (c) Array of error type with record-shaped items.
 		{
 			name: "array_of_error_with_bytes_default",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5539,7 +5528,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 
 			leafBytes, ok := cur.([]byte)
 			if !ok {
-				t.Fatalf("leaf: got %T(%v), want []byte — coerceMetadataDefault must materialize bytes/fixed defaults as []byte even when the parent type is \"error\"; SchemaField.Default's docstring promises \"Bytes and fixed defaults decode as []byte (the wire form)\" and that contract must hold uniformly for record/error types since Avro treats them as the same record kind",
+				t.Fatalf("leaf: got %T(%v), want []byte — metadataDefault must materialize bytes/fixed defaults as []byte even when the parent type is \"error\"; SchemaField.Default's docstring promises \"Bytes and fixed defaults decode as []byte (the wire form)\" and that contract must hold uniformly for record/error types since Avro treats them as the same record kind",
 					cur, cur)
 			}
 			if !bytes.Equal(leafBytes, tc.want) {
@@ -6722,10 +6711,9 @@ func TestRegression_UnionStringDefaultBinaryJSONParity(t *testing.T) {
 
 // TestMatrix_UnionDefaultMetadataMatchesWireBranch pins that for a union
 // default, the metadata path and the wire auto-fill select the *same* branch.
-// branchAcceptsDefault delegates to the wire-side defaultAsInt32 / defaultAsInt64
-// / defaultAsFloat so both surfaces apply the same predicates. Then
-// coerceMetadataDefault converts to float64 when the chosen branch is
-// float/double, so Default's Go type matches the wire form.
+// resolveDefault chooses the branch once, and metadataDefault follows that
+// choice. metadataDefault then converts to the Go type of the chosen branch,
+// so Default's Go type matches the wire form.
 //
 // In each subtest we pin the chosen branch on both surfaces, the wire bytes'
 // branch index, and the Default's Go type. The unions cross float/double/int/
@@ -6822,10 +6810,9 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch(t *testing.T) {
 			"fixed_first_mismatched_size_picks_string",
 			// Sibling: fixed:8 default "abcd" (4 chars), so the fixed
 			// branch rejects via the size check and the string branch
-			// matches. branchAcceptsDefault's bytes/fixed arm must
-			// enforce the size check; a structural-only matcher
-			// (accepting any string) would let metadata pick fixed
-			// while wire picks string.
+			// matches. The metadata must follow that choice; a
+			// structural-only matcher (accepting any string) would
+			// let metadata pick fixed while wire picks string.
 			`{"type":"record","name":"r","fields":[{"name":"f","type":[{"type":"fixed","name":"F8","size":8},"string"],"default":"abcd"}]}`,
 			kindString, 0x02,
 		},
@@ -6882,29 +6869,13 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch(t *testing.T) {
 	}
 }
 
-// This pins the DRY contract: branchAcceptsDefault must delegate to the
-// wire-side defaultAsInt32 / defaultAsInt64 / defaultAsFloat so the metadata and
-// wire branch matchers cannot drift. TestRegression_UnionFloatStringDefaultCoerce
-// covers the wire side using resolveDefault as the selector; this covers the
-// metadata side. One set of per-value predicates drives both surfaces,
-// so adding a numeric Avro type or tightening a precision check at the
-// wire arm propagates automatically.
-func TestRegression_UnionDefaultMetadataMatchesWireBranch_BranchAcceptsDelegatesToWireHelpers(t *testing.T) {
-	// Direct probe: defaultAsInt32, defaultAsInt64, defaultAsFloat
-	// must accept int64 and int32 inputs (the metadata-normalized
-	// form of integer-literal JSON defaults). Without int32/int64
-	// acceptance, the metadata-API matcher would need its own type
-	// switch, allowing drift between the two matchers.
-	avroParse := avro.Parse
-	_ = avroParse
-	// Inputs are exercised indirectly via Schema parse with the
-	// equivalent JSON literal (the wire arm) and via the SchemaNode
-	// re-parse (the metadata arm); both must agree.
+// This pins that Default has the Go type of the branch resolveDefault chose
+// for an integer default.
+func TestRegression_UnionDefaultMetadataMatchesWireBranch_IntegerDefault(t *testing.T) {
 	cases := []struct {
 		name   string
 		schema string
-		// branchType is the chosen branch's natural Go type:
-		// "float64" / "int64" / "string".
+		// branchType is the Go type of Default for the chosen branch.
 		branchType string
 	}{
 		{"int_input_to_float_first_union", `["float","long"]`, "float32"},
@@ -7153,12 +7124,12 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch_StructuralArms(t *testing.
 }
 
 // TestRegression_UnionDefaultMetadataMatchesWireBranch_EnumArm locks the
-// enum arm between branchAcceptsDefault (metadata) and resolveDefault
-// (wire). The wire side rejects an enum default not in node.symbols, so
-// the metadata side must reject the same string. Lumping enum with string
-// would accept any. Union [enum:{A,B}, bytes] default "Z": the wire side
-// wins at the bytes branch, so the metadata side must too, observable as
-// Default["u"] surfacing []byte.
+// enum arm of resolveDefault, whose choice the metadata follows. The wire
+// side rejects an enum default not in node.symbols, so the metadata side
+// must reject the same string. Lumping enum with string would accept any.
+// Union [enum:{A,B}, bytes] default "Z": the wire side wins at the bytes
+// branch, so the metadata side must too, observable as Default["u"]
+// surfacing []byte.
 //
 // The membership check is stricter than the references: Java accepts any
 // textual enum default (Schema.java:1755-1759; containment is enforced
@@ -7429,7 +7400,7 @@ func TestMatrix_UnionContainerNestedFloatDefaultSelectionMatchesWire(t *testing.
 // what makes the overflow reachable at all.
 //
 // We assert three surfaces across the three container shapes whose
-// arms call coerceMetadataDefault: the binary auto-fill value,
+// arms call metadataDefault: the binary auto-fill value,
 // Root().Default, and the Root().Schema() rebuild re-encoding
 // byte-identically. That last one is the severe case, since a corrupted
 // default silently changes the schema's wire.
@@ -16181,7 +16152,7 @@ func TestMatrix_DefaultSchemaWidthFaithful(t *testing.T) {
 
 	// Nested record default: schema-width-faithful narrowing must
 	// propagate into nested field defaults (the record-arm of
-	// coerceMetadataDefault recurses).
+	// metadataDefault recurses).
 	t.Run("nested record default narrows per inner-field schema", func(t *testing.T) {
 		s := avrotest.MustParse(t, `{
 			"type":"record","name":"Outer","fields":[{

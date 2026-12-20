@@ -67,19 +67,15 @@ func (s *jsonScanner) consumeNull() error {
 }
 
 // consumeBareSpecialFloat consumes an optional '-' plus an alphabetic run. We
-// hand the content to parseSpecialFloat verbatim, so casing leniency
-// (NaN/nan/NAN, Infinity/inf/Inf, and so on) is identical here and on the
-// quoted-string path in decodeFloat and decodeDouble.
-func (s *jsonScanner) consumeBareSpecialFloat() (string, error) {
+// hand the content to parseSpecialFloat verbatim, so the spellings we take
+// (NaN, and Infinity, INF, and Inf with or without a '-') are the same here
+// and on the quoted-string path in decodeFloat and decodeDouble.
+func (s *jsonScanner) consumeBareSpecialFloat() string {
 	s.skipWhitespace()
-	if s.pos >= len(s.data) {
-		return "", fmt.Errorf("avro json: expected bare NaN/Infinity at offset %d", s.pos)
-	}
 	start := s.pos
-	if s.data[s.pos] == '-' {
+	if s.pos < len(s.data) && s.data[s.pos] == '-' {
 		s.pos++
 	}
-	tokenStart := s.pos
 	for s.pos < len(s.data) {
 		c := s.data[s.pos]
 		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
@@ -88,11 +84,7 @@ func (s *jsonScanner) consumeBareSpecialFloat() (string, error) {
 		}
 		break
 	}
-	if s.pos == tokenStart {
-		s.pos = start
-		return "", fmt.Errorf("avro json: expected bare NaN/Infinity at offset %d", start)
-	}
-	return string(s.data[start:s.pos]), nil
+	return string(s.data[start:s.pos])
 }
 
 func (s *jsonScanner) consumeBool() (bool, error) {
@@ -198,9 +190,9 @@ func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
 
 // skipValue skips an entire JSON value, such as the value of an unknown record
 // field. We accept the same bare special-float tokens decodeJSONFloat does
-// (NaN, Infinity, -Infinity and their case variants), since fastavro before
-// 1.14.0 wrote them bare and Java writes the quoted form the string arm
-// already skips. Both paths share isBareSpecialFloatStart and
+// (NaN, Infinity, -Infinity, and the INF and Inf spellings), since fastavro
+// before 1.14.0 wrote them bare and Java writes the quoted form the string
+// arm already skips. Both paths share isBareSpecialFloatStart and
 // parseSpecialFloat, so they cannot drift.
 //
 // We validate the value's full grammar, not merely delimit it. A
@@ -238,11 +230,7 @@ func (s *jsonScanner) skipValue(depth int) error {
 		// A bare NaN/Infinity token and a number share a first byte: '-'
 		// begins both -Infinity and every negative number.
 		if isBareSpecialFloatStart(s, p) {
-			t, err := s.consumeBareSpecialFloat()
-			if err != nil {
-				return err
-			}
-			_, err = parseSpecialFloat(t)
+			_, err := parseSpecialFloat(s.consumeBareSpecialFloat())
 			return err
 		}
 		return s.skipNumberStrict()

@@ -421,9 +421,7 @@ func collectCanonDefs(s aschema, defs map[string]*aobject) {
 			}
 		}
 		for i := range o.Fields {
-			if o.Fields[i].Type != nil {
-				collectCanonDefs(*o.Fields[i].Type, defs)
-			}
+			collectCanonDefs(*o.Fields[i].Type, defs)
 		}
 		if o.Items != nil {
 			collectCanonDefs(*o.Items, defs)
@@ -461,14 +459,12 @@ func rewriteCanonFirstOcc(s aschema, defs map[string]*aobject, seen map[string]s
 			seen[o.Name] = struct{}{}
 		}
 		return aschema{object: rewriteCanonObj(o, defs, seen)}
-	case s.union != nil:
-		out := make([]aschema, len(s.union))
-		for i := range s.union {
-			out[i] = rewriteCanonFirstOcc(s.union[i], defs, seen)
-		}
-		return aschema{union: out}
 	}
-	return s
+	out := make([]aschema, len(s.union))
+	for i := range s.union {
+		out[i] = rewriteCanonFirstOcc(s.union[i], defs, seen)
+	}
+	return aschema{union: out}
 }
 
 // rewriteCanonObj shallow-copies o, preserving every scalar/canonical
@@ -482,10 +478,8 @@ func rewriteCanonObj(o *aobject, defs map[string]*aobject, seen map[string]struc
 		no.Fields = make([]afield, len(o.Fields))
 		for i, f := range o.Fields {
 			nf := f
-			if f.Type != nil {
-				t := rewriteCanonFirstOcc(*f.Type, defs, seen)
-				nf.Type = &t
-			}
+			t := rewriteCanonFirstOcc(*f.Type, defs, seen)
+			nf.Type = &t
 			no.Fields[i] = nf
 		}
 	}
@@ -505,12 +499,6 @@ func rewriteCanonObj(o *aobject, defs map[string]*aobject, seen map[string]struc
 // is deterministic and matches Java's reference output byte-for-byte,
 // so [Schema.Fingerprint] values are interoperable across implementations.
 func (s *Schema) Canonical() []byte {
-	// Single-pass writer emitting raw UTF-8 strings per the PCF [STRINGS]
-	// rule (see canonicalBytes). O(n) over the schema, vs the former
-	// nested-MarshalJSON path that re-copied each subtree at every level
-	// (O(n^2)). It also never produces the HTML / U+2028 / U+2029 escapes
-	// the former path had to un-escape with bytes.ReplaceAll, which
-	// corrupted any name containing a literal backslash.
 	return canonicalBytes(canonicalFirstOccurrence(s.c))
 }
 
@@ -766,9 +754,6 @@ const maxParseErrorLen = 1024
 // tail (the innermost cause, e.g. "recursion limit exceeded", which the
 // wrap chain puts last) with the repeated middle elided.
 func boundErrorLen(err error) error {
-	if err == nil {
-		return nil
-	}
 	msg := err.Error()
 	if len(msg) <= maxParseErrorLen {
 		return err
@@ -782,9 +767,6 @@ func boundErrorLen(err error) error {
 // produce a MiB-sized Parse error. It must run before the caller wraps with
 // fmt.Errorf, which caches the formatted message.
 func boundJSONErrorEcho(err error) error {
-	if err == nil {
-		return nil
-	}
 	var ute *json.UnmarshalTypeError
 	if errors.As(err, &ute) && len(ute.Value) > 80 {
 		ute.Value = truncForError(ute.Value)
@@ -1416,9 +1398,6 @@ func (b *builder) tryAssignNamedRef(name, parentName string) (bool, error) {
 	// b.overlayDone makes repeated references walk the subtree once per
 	// parse.
 	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cached[resolved] != nil {
-		if b.overlayDone == nil {
-			b.overlayDone = make(map[*schemaNode]bool)
-		}
 		b.overlayInheritedCustom(nt.node, nt.custom, b.overlayDone)
 	}
 	b.canon = aschema{primitive: resolved}
@@ -1576,20 +1555,17 @@ func (b *builder) finalize() error {
 	return nil
 }
 
-func (s *aschema) unionTypeName() (string, string, error) {
+func (s *aschema) unionTypeName() (string, error) {
 	if s.primitive != "" {
-		return s.primitive, "", nil
+		return s.primitive, nil
 	}
 	// Non-nil (even when empty) means the JSON was an array: a nested
 	// union, which a union may not immediately contain (Java: "Nested
 	// union" fires for any union-typed member, zero branches included).
 	if s.union != nil {
-		return "union", "", errors.New("unions cannot immediately contain other unions")
+		return "union", errors.New("unions cannot immediately contain other unions")
 	}
-	if isNamedKind(s.object.Type) {
-		return s.object.Type, s.object.Name, nil
-	}
-	return s.object.Type, "", nil
+	return s.object.Type, nil
 }
 
 type unknownPrimitiveError struct{ p string }
@@ -2076,9 +2052,6 @@ func (b *builder) buildPrimitive(parentName string, s *aschema) error {
 // The cached node's handlers were baked at the original Parse, so reusing
 // them would silently drop your CustomType on the cached fields.
 func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *namedType) error {
-	if nt == nil || nt.node == nil {
-		return nil
-	}
 	// Only types inherited across Parses are in question. definedSet is the
 	// authoritative "defined this parse" test: it holds every definition this
 	// parse registered, a re-registered cached name included, and it is
@@ -2279,7 +2252,7 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 		branchMetas[i] = u.meta
 		branchNodes[i] = u.node
 
-		typ, name, err := us.unionTypeName()
+		typ, err := us.unionTypeName()
 		if err != nil {
 			return err
 		}
@@ -2306,13 +2279,11 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 		deser.fns = append(deser.fns, unionBranchDeser(u.node, u.deser))
 
 		// Branch names for TaggedUnions wrapping.
-		// u.node may be nil for forward-referenced types; use the
+		// u.node is nil for a forward-referenced type; use the
 		// type name from the schema entry as fallback.
 		var bn, ln string
 		if u.node != nil {
 			bn, ln = unionBranchNames(u.node)
-		} else if name != "" {
-			bn, ln = name, name
 		} else {
 			bn, ln = typ, typ
 		}
@@ -2416,9 +2387,6 @@ func (t *unionTags) branchByName(name string) (int, bool) {
 // value of it decodes to in an any. It is nil for a logical type whose value is
 // a plain string.
 func logicalGoType(n *schemaNode) reflect.Type {
-	if n == nil {
-		return nil
-	}
 	switch n.logical {
 	case "date", "timestamp-millis", "timestamp-micros", "timestamp-nanos",
 		"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos":
@@ -3560,12 +3528,10 @@ func (o *aobject) validateLogical() error {
 			return fmt.Errorf("decimal scale %d exceeds precision %d", scale, *o.Precision)
 		}
 		// DoS bound: precision/scale drive 10^scale allocations in
-		// bytesToRat / ratToUnscaled at every decode/encode.
+		// bytesToRat / ratToUnscaled at every decode/encode. The scale is at
+		// most the precision, so the precision bound covers both.
 		if *o.Precision > decimalScaleLimit {
 			return fmt.Errorf("decimal precision %d exceeds %d limit", *o.Precision, decimalScaleLimit)
-		}
-		if scale > decimalScaleLimit {
-			return fmt.Errorf("decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
 		}
 		if o.Type == "fixed" && o.Size != nil {
 			maxDigits := maxDecimalDigits(int(*o.Size))
@@ -3774,42 +3740,24 @@ func normalizeJSONNumber(n json.Number) any {
 }
 
 // numericDefault extracts a typed integer default, the shared body of
-// defaultAsInt32 and defaultAsInt64. We accept whole numbers written in
-// fractional or exponent form ("1.0", "4e1"), which Java and fastavro
-// reject, matching what the runtime encoders already accept. The precision
-// guard rejects the literals where the metadata path, which goes through
-// float64, would round to a different integer than the exact wire fill, so a
-// schema never carries a default whose metadata and wire values disagree.
-func numericDefault[T int32 | int64](val any, parse func(string) (T, error), fromFloat func(float64) (T, error), fromInt64 func(int64) (T, error)) (T, error) {
-	switch v := val.(type) {
-	case json.Number:
+// defaultAsInt32 and defaultAsInt64. An integer default is the json.Number
+// the schema wrote. We accept whole numbers written in fractional or exponent
+// form ("1.0", "4e1"), which Java and fastavro reject, matching what the
+// runtime encoders already accept.
+func numericDefault[T int32 | int64](val any, parse func(string) (T, error)) (T, error) {
+	if v, ok := val.(json.Number); ok {
 		return parse(string(v))
-	case float64:
-		return fromFloat(v)
-	case int64:
-		return fromInt64(v)
-	case int32:
-		return fromInt64(int64(v))
 	}
 	var z T
 	return z, fmt.Errorf("expected number, got %T", val)
 }
 
-func int64FitsInt32(n int64) (int32, error) {
-	if n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("integer %d overflows int32", n)
-	}
-	return int32(n), nil
-}
-
-func int64Identity(n int64) (int64, error) { return n, nil }
-
 func defaultAsInt32(val any) (int32, error) {
-	return numericDefault(val, parseInt32Lenient, floatFitsInt32, int64FitsInt32)
+	return numericDefault(val, parseInt32Lenient)
 }
 
 func defaultAsInt64(val any) (int64, error) {
-	return numericDefault(val, parseInt64Lenient, floatFitsInt64, int64Identity)
+	return numericDefault(val, parseInt64Lenient)
 }
 
 // floatMantissaLimit returns the largest integer magnitude exactly
@@ -3866,24 +3814,17 @@ func parseFloatAcceptOverflow(s string, bitSize int) (float64, error) {
 const maxParseFloatLen = 1024
 
 // defaultAsFloat extracts a numeric default for a float or double field, of
-// bitSize 32 or 64. It accepts json.Number, float64, int64 and int32 but not a
-// string: the spec requires a JSON number, and Java's text-to-double carveout
-// for outer float/double fields is applied upstream in resolveDefault.
-// Integers past the mantissa IEEE-round, as in Java and fastavro.
+// bitSize 32 or 64. It accepts a json.Number, and the float64 that
+// resolveDefault makes of a string default. It refuses a string, since the
+// spec requires a JSON number; resolveDefault applies Java's text-to-double
+// carveout for outer float/double fields. Integers past the mantissa
+// IEEE-round, as in Java and fastavro.
 func defaultAsFloat(val any, bitSize int) (float64, error) {
 	switch v := val.(type) {
 	case json.Number:
 		return parseJSONNumberAsFloat(v.String(), bitSize)
 	case float64:
 		return v, nil
-	case int64:
-		return float64(v), nil
-	case int32:
-		return float64(v), nil
-	case float32:
-		// A float32 arrives only from the metadata side, where
-		// coerceMetadataDefault narrows a "float" schema; widening is exact.
-		return float64(v), nil
 	}
 	return 0, fmt.Errorf("expected number, got %T", val)
 }

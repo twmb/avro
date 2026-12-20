@@ -612,9 +612,6 @@ var errStrayShapeCached = errors.New("avro: stray shape (cached invalid)")
 // an already-walked subtree short-circuits at aobjectFromMap. The
 // non-recursive keys carry no compounding cost and take the plain check.
 func strayBodyShapeOKMemo(memo strayShapeMemo, key string, v any) bool {
-	if memo == nil {
-		return strayBodyShapeOK(key, v)
-	}
 	switch key {
 	case "items", "values":
 		var s aschema

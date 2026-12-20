@@ -2151,9 +2151,9 @@ func TestMatrix_TypeAliasAliasOwnership(t *testing.T) {
 //
 // The forbidden outcome is the highest-yield SchemaFor bug shape,
 // build-accepts/encode-rejects: the schema "lies" about the Go type and the
-// failure lands far from the SchemaFor call. Every historical SchemaFor bug is
-// an instance: json.Number inferred as "string", a pointer chain deeper than
-// we unwrap inferred as ["null",T].
+// failure lands far from the SchemaFor call. Two past SchemaFor bugs are
+// instances: json.Number inferred as "string", a pointer chain deeper than we
+// unwrap inferred as ["null",T].
 //
 // A leaf with one text direction is the exception: it builds as the string
 // that a leaf with both directions is, its direction works on both wires, and

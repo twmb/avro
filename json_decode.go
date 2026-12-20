@@ -88,10 +88,9 @@ func jsonDecodeAppliesLogical(node *schemaNode) bool {
 		_, raw := decodeLogicalInt(0, node, nil).(int32)
 		return !raw
 	case "long":
-		v, err := decodeLogicalLong(0, node, nil)
-		if err != nil { // only a transforming arm (time-micros) can error
-			return true
-		}
+		// decodeLogicalLong errors only past time.Duration's range, and 0 is
+		// in range. On an error v is nil, so raw is false.
+		v, _ := decodeLogicalLong(0, node, nil)
 		_, raw := v.(int64)
 		return !raw
 	case "bytes":
@@ -556,11 +555,7 @@ func (ctx *jsonDecoder) decodeJSONFloat(bitSize int, typ string) (float64, error
 		}
 		return math.NaN(), nil
 	case isBareSpecialFloatStart(&ctx.scanner, p):
-		tok, err := ctx.scanner.consumeBareSpecialFloat()
-		if err != nil {
-			return 0, err
-		}
-		return parseSpecialFloat(tok)
+		return parseSpecialFloat(ctx.scanner.consumeBareSpecialFloat())
 	default:
 		nb, err := ctx.scanner.consumeNumberBytes()
 		if err != nil {

@@ -6,7 +6,6 @@
 package avrotest
 
 import (
-	"encoding/json"
 	"io"
 	"testing"
 
@@ -123,12 +122,5 @@ func MustClose(t testing.TB, c io.Closer) {
 	t.Helper()
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-}
-
-func MustUnmarshal(t testing.TB, data []byte, v any) {
-	t.Helper()
-	if err := json.Unmarshal(data, v); err != nil {
-		t.Fatalf("json.Unmarshal: %v", err)
 	}
 }

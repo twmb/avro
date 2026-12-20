@@ -170,9 +170,6 @@ func computeFieldOffset(t reflect.Type, index []int) (uintptr, reflect.Type, boo
 }
 
 func serRecordFast(dst []byte, fast *fastRecordSer, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
-		return nil, errTooDeep
-	}
 	base := v.Addr().UnsafePointer()
 	var err error
 	for i := range fast.fields {
@@ -333,9 +330,6 @@ func tryCompileFieldSer(f *serRecordField, goType reflect.Type) userfn {
 		}
 		nullByte, valByte := nullUnionBytes(f.meta.nullSecond)
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		innerGoType := goType.Elem()
 		// A non-nil *T wrapping a nil pointer, slice, map, or interface is
 		// nil-equivalent per isNilValue, so the reflect path encodes the
@@ -507,9 +501,6 @@ func tryCompileFieldDeser(f *deserRecordField, goType reflect.Type, skipUnknown 
 			valIdx = 0
 		}
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		innerGoType := goType.Elem()
 		// A multi-level pointer target (**T) declines to reflect: the
 		// unsafe path consumes the outer pointer and then indirectAllocs
@@ -543,9 +534,6 @@ func tryCompileFieldDeser(f *deserRecordField, goType reflect.Type, skipUnknown 
 			return nil
 		}
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		elemGoType := goType.Elem()
 		switch inner.avroType {
 		case "record":
@@ -832,11 +820,7 @@ func usTimeMillis(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
 // usTimeMillisTime is usTimeMillis for a time.Time: we take the time-of-day
 // fields and encode those, mirroring serTimeMillis's timeType arm.
 func usTimeMillisTime(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-	ms, err := durationToTimeMillis(timeOfDay(*(*time.Time)(p)))
-	if err != nil {
-		return nil, &SemanticError{GoType: timeType, AvroType: "time-millis", Err: err}
-	}
-	return appendVarint(dst, ms), nil
+	return appendVarint(dst, int32(timeOfDay(*(*time.Time)(p)).Milliseconds())), nil
 }
 
 func usTimeMicros(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {

@@ -347,8 +347,6 @@ func indirect(v reflect.Value) (reflect.Value, error) {
 	// value would decode but fail to encode. Only a still-indirect value is
 	// too deep.
 	switch v.Kind() {
-	case reflect.Invalid:
-		return v, errIndirectNil
 	case reflect.Pointer, reflect.Interface:
 		return v, errIndirectDeep
 	default:

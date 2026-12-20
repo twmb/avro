@@ -8714,8 +8714,8 @@ func TestGenerative_UnionDefaultBranchOrderIndependent(t *testing.T) {
 						if !reflect.DeepEqual(got, firstDecoded) {
 							t.Fatalf("order %v: decoded default %#v differs from first ordering %#v", order, got, firstDecoded)
 						}
-						// Metadata-side sibling: branchAcceptsDefault is a pure
-						// predicate (no in-place coercion), so Root().Default must
+						// Metadata-side sibling: metadataDefault follows the
+						// branch the wire chose, so Root().Default must
 						// likewise be order-independent.
 						if !reflect.DeepEqual(s.Root().Fields[0].Default, firstMeta) {
 							t.Fatalf("order %v: metadata Default %#v differs from first ordering %#v",

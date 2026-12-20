@@ -172,8 +172,7 @@ func (e *ShortBufferError) Error() string {
 // CompatibilityError describes an incompatibility between a reader and writer
 // schema, as returned by [CheckCompatibility] and [Resolve].
 type CompatibilityError struct {
-	// Path is the dotted path to the incompatible element, e.g.
-	// "User.address.zip".
+	// Path is the dotted path to the incompatible element, e.g. "address.zip".
 	Path string
 	// ReaderType is the Avro type in the reader schema.
 	ReaderType string
