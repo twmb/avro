@@ -130,10 +130,15 @@ func TestMetadata(t *testing.T) {
 
 	var buf bytes.Buffer
 	w := mustNewWriter(t, &buf, s, WithMetadata(map[string][]byte{
-		"my.key":  []byte("my.value"),
+		"my.key":  []byte("first"),
 		"another": []byte("data"),
-	}))
+	}), WithMetadata(map[string][]byte{"my.key": []byte("my.value")}))
 	mustClose(t, w)
+	// A later call's value for a key replaces an earlier one, and the header
+	// has the key once.
+	if n := bytes.Count(buf.Bytes(), []byte("my.key")); n != 1 {
+		t.Fatalf("the header has my.key %d times, want once", n)
+	}
 
 	r := mustNewReader(t, &buf)
 	meta := r.Metadata()
@@ -2213,22 +2218,25 @@ func TestWithMaxBlockBytes(t *testing.T) {
 	}
 }
 
-func TestDecodeMapOversizedCount(t *testing.T) {
-	var data []byte
-	data = binary.AppendVarint(data, 1<<20+1) // count exceeds limit
-	_, err := decodeMap(bufio.NewReader(bytes.NewReader(data)), &checkedReader{})
-	if err == nil || !strings.Contains(err.Error(), "exceeds safety limit") {
-		t.Fatalf("expected safety limit error, got %v", err)
-	}
-}
-
-func TestDecodeMapOversizedKeyLen(t *testing.T) {
-	var data []byte
-	data = binary.AppendVarint(data, 1)       // 1 entry
-	data = binary.AppendVarint(data, 1<<20+1) // key length too large
-	_, err := decodeMap(bufio.NewReader(bytes.NewReader(data)), &checkedReader{})
-	if err == nil || !strings.Contains(err.Error(), "key length") {
-		t.Fatalf("expected key length error, got %v", err)
+func TestDecodeMapLengthOutOfRange(t *testing.T) {
+	// A count, a key length, or a value length past the bytes that follow
+	// fails when the bytes run out, without an allocation of that size, and a
+	// negative length fails immediately.
+	for _, c := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{"count past the bytes", binary.AppendVarint(nil, 1<<40), "EOF"},
+		{"key length past the bytes", binary.AppendVarint([]byte{2}, 1<<40), "EOF"},
+		{"value length past the bytes", binary.AppendVarint([]byte{2, 2, 'k'}, 1<<40), "EOF"},
+		{"key length negative", binary.AppendVarint([]byte{2}, -1), "key length"},
+		{"value length negative", binary.AppendVarint([]byte{2, 2, 'k'}, -1), "value length"},
+	} {
+		_, err := decodeMap(bufio.NewReader(bytes.NewReader(c.data)), &checkedReader{})
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s: expected %s error, got %v", c.name, c.want, err)
+		}
 	}
 }
 
@@ -2636,16 +2644,13 @@ func TestRegression_OCFBlockEnvelopeInvariant(t *testing.T) {
 	}
 }
 
-// TestRegression_OCFBlockCountCap locks the DoS-resistance cap on the OCF block
-// count, previously uncapped. For zero-byte record schemas every record encodes
-// to 0 wire bytes. Without the cap an attacker could claim ~10^9 records in a
-// 5-byte varint, forcing the user's decode loop to iterate that many times from
-// a tiny input. We bound count by len(decompressed block) + maxOCFZeroByteSlack,
-// the slack matching deser.go's maxZeroByteItems philosophy. Legitimate
-// zero-byte schemas split into multiple blocks. Java's DataFileStream and
-// fastavro's _iter_avro_records leave this uncapped; the cap is our own
-// defense-in-depth extension, matching our existing array and map caps.
-func TestRegression_OCFBlockCountCap(t *testing.T) {
+// A record takes at least the least bytes its schema encodes to, so we refuse
+// a block that claims more records than its bytes can hold before its first
+// record. A record of a schema that encodes to no bytes takes none of a block,
+// so we refuse such a block past 1<<20 records, the cap Decode puts on
+// zero-byte array items. Java and fastavro write more than 4,096 such records
+// in one block, and we read them.
+func TestRegression_OCFBlockCount(t *testing.T) {
 	zigzag := func(n int64) []byte {
 		u := uint64(n<<1) ^ uint64(n>>63)
 		var buf []byte
@@ -2667,86 +2672,58 @@ func TestRegression_OCFBlockCountCap(t *testing.T) {
 		return hdr, hdr[len(hdr)-16:]
 	}
 
-	t.Run("zero-byte schema, count > slack", func(t *testing.T) {
-		hdr, sync := headerAndSync(t, `{"type":"record","name":"E","fields":[]}`)
-		var mb []byte
-		mb = append(mb, hdr...)
-		mb = append(mb, zigzag(1_000_000_000)...) // count = 10^9
-		mb = append(mb, zigzag(0)...)             // size = 0 (empty block payload)
-		mb = append(mb, sync...)
+	const empty = `{"type":"record","name":"E","fields":[]}`
+	for _, c := range []struct {
+		name   string
+		schema string
+		count  int64
+		block  []byte
+		refuse bool
+	}{
+		{"zero-byte schema, count past the block's length", empty, 100_000, nil, false},
+		{"zero-byte schema, count at the cap", empty, 1 << 20, nil, false},
+		{"zero-byte schema, count past the cap", empty, 1<<20 + 1, nil, true},
+		{"one-byte schema, count the block holds", `"long"`, 3, []byte{0, 0, 0}, false},
+		{"one-byte schema, count past the block", `"long"`, 4, []byte{0, 0, 0}, true},
+		{"one-byte schema, huge count over an empty block", `"long"`, 1_000_000_000, nil, true},
+		{"eight-byte schema, count the block holds", `"double"`, 2, make([]byte, 16), false},
+		{"eight-byte schema, count past the block", `"double"`, 3, make([]byte, 16), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hdr, sync := headerAndSync(t, c.schema)
+			var mb []byte
+			mb = append(mb, hdr...)
+			mb = append(mb, zigzag(c.count)...)
+			mb = append(mb, zigzag(int64(len(c.block)))...)
+			mb = append(mb, c.block...)
+			mb = append(mb, sync...)
 
-		rd := mustNewReader(t, bytes.NewReader(mb))
-		defer rd.Close()
-
-		var v map[string]any
-		err := rd.Decode(&v)
-		if err == nil || err == io.EOF {
-			t.Fatalf("expected error rejecting huge block count, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "zero-byte slack") {
-			t.Fatalf("expected error containing %q, got: %v", "zero-byte slack", err)
-		}
-	})
-
-	t.Run("zero-byte schema, count at slack boundary", func(t *testing.T) {
-		// count == maxOCFZeroByteSlack (4096) must be accepted. We iterate
-		// 4096 times without complaint. That pins the cap at the documented
-		// slack, not a tighter bound.
-		const slack = 4 << 10
-		hdr, sync := headerAndSync(t, `{"type":"record","name":"E","fields":[]}`)
-		var mb []byte
-		mb = append(mb, hdr...)
-		mb = append(mb, zigzag(slack)...)
-		mb = append(mb, zigzag(0)...)
-		mb = append(mb, sync...)
-
-		rd := mustNewReader(t, bytes.NewReader(mb))
-		defer rd.Close()
-
-		iter := 0
-		for {
-			var v map[string]any
-			err := rd.Decode(&v)
-			if err == io.EOF {
-				break
+			rd := mustNewReader(t, bytes.NewReader(mb))
+			defer rd.Close()
+			var n int64
+			for {
+				var v any
+				err := rd.Decode(&v)
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					if !c.refuse || n != 0 || !strings.Contains(err.Error(), "block claims") {
+						t.Fatalf("record %d: %v", n, err)
+					}
+					// The reader does not skip the refused block.
+					if again := rd.Decode(&v); again == nil || again.Error() != err.Error() {
+						t.Fatalf("Decode after the refusal = %v, want %v", again, err)
+					}
+					return
+				}
+				n++
 			}
-			if err != nil {
-				t.Fatalf("unexpected error at iter %d: %v", iter, err)
+			if c.refuse || n != c.count {
+				t.Errorf("read %d records, want %d and refuse %v", n, c.count, c.refuse)
 			}
-			iter++
-			if iter > slack+10 {
-				t.Fatalf("reader iterated past slack boundary (%d > %d)", iter, slack)
-			}
-		}
-		if iter != slack {
-			t.Errorf("expected %d iterations (at slack), got %d", slack, iter)
-		}
-	})
-
-	t.Run("non-zero-byte schema, count exceeds block size", func(t *testing.T) {
-		// Schema with minItemBytes >= 1 per record. The attacker claims
-		// 10^9 records, but the block size is small: empty here, after the
-		// initial valid record block. The cap rejects, since
-		// count > len(block) + slack with len(block) ~ 0.
-		hdr, sync := headerAndSync(t, `"long"`)
-		var mb []byte
-		mb = append(mb, hdr...)
-		mb = append(mb, zigzag(1_000_000_000)...)
-		mb = append(mb, zigzag(0)...)
-		mb = append(mb, sync...)
-
-		rd := mustNewReader(t, bytes.NewReader(mb))
-		defer rd.Close()
-
-		var v int64
-		err := rd.Decode(&v)
-		if err == nil || err == io.EOF {
-			t.Fatalf("expected error rejecting huge count for empty block, got %v", err)
-		}
-		if !strings.Contains(err.Error(), "zero-byte slack") {
-			t.Fatalf("expected error containing %q, got: %v", "zero-byte slack", err)
-		}
-	})
+		})
+	}
 
 	t.Run("legitimate non-zero-byte schema unaffected", func(t *testing.T) {
 		// We write a legitimate OCF with 5000 long records. Count runs well
@@ -3650,16 +3627,16 @@ func TestMatrix_CodecDecompressReturnShapes(t *testing.T) {
 			t.Errorf("padding surfaced as %v, want the trailing-bytes reject", err)
 		}
 	})
-	t.Run("error-surfaces-then-reader-advances", func(t *testing.T) {
+	t.Run("error-surfaces-and-stays", func(t *testing.T) {
 		r := mustNewReader(t, bytes.NewReader(file), WithCodec(&contractCodec{decMode: "error"}))
 		var v map[string]any
 		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "dec boom") {
 			t.Fatalf("Decompress error not surfaced with identity: %v", err)
 		}
-		// The failed block's bytes were consumed; the reader moves on
-		// (a single-block file ends cleanly).
-		if err := r.Decode(&v); err != io.EOF {
-			t.Fatalf("post-error Decode = %v, want io.EOF", err)
+		// The reader does not skip the block's records: every later Decode
+		// returns the same error.
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "dec boom") {
+			t.Fatalf("post-error Decode = %v, want the Decompress error again", err)
 		}
 	})
 }
@@ -6372,8 +6349,7 @@ func (boundedRawCodec) DecompressBounded(src []byte, max int64) ([]byte, error) 
 // Columns:
 //   C1 header nesting/size   : deeply-nested avro.schema; metadata entry count.
 //   C2 block count / size    : declared block size vs maxBlockBytes; block
-//                              count vs len(block)+maxOCFZeroByteSlack;
-//                              zero-byte run.
+//                              count vs what the block can hold.
 //   C4 decompression amplif. : a small compressed block inflating past
 //                              WithMaxDecompressedBlockBytes.
 //   C5 error-message echo    : unknown codec name; over-cap metadata key.
@@ -6497,9 +6473,8 @@ func TestDoSBattery_OCF_C4_Decompression(t *testing.T) {
 func TestDoSBattery_OCF_C2_BlockCountSize(t *testing.T) {
 	// A zero-field record makes every datum consume zero bytes; a hostile block
 	// count then drives a near-infinite decode loop over an empty payload.
-	// Bound: count > len(block)+maxOCFZeroByteSlack (readBlock) + the
-	// consecutive zero-run cap in Decode. Extreme: TestRegression_OCFBlockCountCap,
-	// TestReaderZeroRunCapIndependentOfBlockLength.
+	// Bound: readBlock refuses a count past what the block can hold, 1<<20
+	// for records of no bytes. Extreme: TestRegression_OCFBlockCount.
 	zeroByteCount := ocfWith(`{"type":"record","name":"E","fields":[]}`, "null", 1_000_000_000, nil)
 	wantReject(t, "NewReader+Decode/zero-byte-record-huge-count", func() error {
 		r, err := NewReader(bytes.NewReader(zeroByteCount))
@@ -6792,20 +6767,6 @@ func TestDoSBattery_OCF_C5_ErrorEcho(t *testing.T) {
 		return err
 	})
 
-	// Write side: a caller-supplied WithMetadata key over the cap is echoed into
-	// the NewWriter error; the same truncForError bounds it. A WithMetadata key
-	// is wire-equivalent user input, so the write direction needs the bound too.
-	// Extreme: TestRegression_OCFMetadataKeyErrorBounded.
-	s := avro.MustParse(`"long"`)
-	hugeKey := strings.Repeat("k", 2<<20) // > ocfMetadataSafetyLimit (1 MiB)
-	wantBoundedErr(t, "NewWriter/over-cap-metadata-key", func() error {
-		var buf bytes.Buffer
-		w, err := NewWriter(&buf, s, WithMetadata(map[string][]byte{hugeKey: {1}}))
-		if w != nil {
-			w.Close()
-		}
-		return err
-	})
 }
 
 // ---------- foreign_framing_test.go ----------
@@ -8741,9 +8702,9 @@ func wideSchema(t *testing.T, minBytes int) (s *avro.Schema, js string, nFields 
 // self-describing avro.schema value now has a dedicated larger bound; the
 // schema parser's own guards bound its parse cost independently.
 func TestRegression_OCFLargeSchemaSelfReadable(t *testing.T) {
-	s, js, _ := wideSchema(t, ocfMetadataSafetyLimit+(64<<10)) // > 1 MiB
-	if len(js) <= ocfMetadataSafetyLimit {
-		t.Fatalf("test setup: schema JSON %d not over the cap %d", len(js), ocfMetadataSafetyLimit)
+	s, js, _ := wideSchema(t, 1<<20+(64<<10)) // > 1 MiB
+	if len(js) <= 1<<20 {
+		t.Fatalf("test setup: schema JSON %d not over 1 MiB", len(js))
 	}
 
 	var buf bytes.Buffer
@@ -8762,50 +8723,28 @@ func TestRegression_OCFLargeSchemaSelfReadable(t *testing.T) {
 	}
 }
 
-// TestRegression_OCFLargeUserMetadataProducerCompliance pins producer-side
-// compliance for user metadata against the reader's per-entry cap. Arbitrary
-// user metadata (WithMetadata) is opaque, unbounded-by-anything-else data, so
-// the 1 MiB reader cap is a reasonable DoS limit. The writer enforced no
-// matching bound, so a >1 MiB WithMetadata value produced a file the reader
-// rejected. The writer now refuses to write metadata the reader cannot read,
-// with a clear error, rather than emitting a self-incompatible file.
-func TestRegression_OCFLargeUserMetadataProducerCompliance(t *testing.T) {
+// User metadata has no length cap: Java writes and reads a value of any
+// length, and we read only the bytes that arrive.
+func TestRegression_OCFLargeUserMetadataRoundTrips(t *testing.T) {
 	s := avro.MustParse(`"long"`)
-
-	// At the cap: writes and reads back.
-	atCap := bytes.Repeat([]byte{'x'}, ocfMetadataSafetyLimit)
-	var ok bytes.Buffer
-	w, err := NewWriter(&ok, s, WithMetadata(map[string][]byte{"m": atCap}))
+	big := bytes.Repeat([]byte{'x'}, 2<<20)
+	var buf bytes.Buffer
+	w, err := NewWriter(&buf, s, WithMetadata(map[string][]byte{"m": big}))
 	if err != nil {
-		t.Fatalf("NewWriter at cap: %v", err)
+		t.Fatalf("NewWriter: %v", err)
 	}
 	if err := w.Encode(int64(1)); err != nil {
 		t.Fatalf("Encode: %v", err)
 	}
 	if err := w.Close(); err != nil {
-		t.Fatalf("Close at cap: %v", err)
+		t.Fatalf("Close: %v", err)
 	}
-	if _, err := NewReader(bytes.NewReader(ok.Bytes())); err != nil {
-		t.Fatalf("SELF-INCOMPATIBILITY: %d-byte user metadata at the cap unreadable: %v", len(atCap), err)
+	r, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
 	}
-
-	// Over the cap: the writer must refuse (producer compliance), surfacing a
-	// clear error rather than a file the reader rejects.
-	over := bytes.Repeat([]byte{'x'}, ocfMetadataSafetyLimit+100)
-	var bad bytes.Buffer
-	w2, err := NewWriter(&bad, s, WithMetadata(map[string][]byte{"m": over}))
-	werr := err
-	if werr == nil {
-		werr = w2.Encode(int64(1))
-		if werr == nil {
-			werr = w2.Close()
-		}
-	}
-	if werr == nil {
-		t.Fatal("writer produced a file with >1 MiB user metadata the reader rejects; want a write-time error")
-	}
-	if !strings.Contains(werr.Error(), "metadata") {
-		t.Fatalf("over-cap write rejected, but not with a metadata reason: %v", werr)
+	if got := r.Metadata()["m"]; !bytes.Equal(got, big) {
+		t.Fatalf("read back %d bytes of metadata, want %d", len(got), len(big))
 	}
 }
 
@@ -8994,70 +8933,6 @@ func (r *failOnceReader) Read(p []byte) (int, error) {
 }
 
 // ---------- zero_byte_block_test.go ----------
-
-// The per-block consecutive-zero-byte-record cap (Reader.Decode's zeroRun
-// counter) is a second, independent DoS guard from readBlock's
-// count <= len(block)+slack check. They must be tested independently. A block
-// whose decompressed bytes are large, here padded with ignored trailing
-// garbage, passes the count-vs-length check. Only the zeroRun counter then
-// stops a hostile count from driving the decode loop billions of times against
-// a zero-byte schema ("null"). A mutant that inverts the counter (zeroRun++ ->
-// --) or shifts its boundary survives every round-trip and every
-// count-vs-length test, so this drives the counter directly by hand-framing
-// such a block.
-func TestReaderZeroRunCapIndependentOfBlockLength(t *testing.T) {
-	sync := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
-
-	build := func(count int64, payloadLen int) []byte {
-		var buf bytes.Buffer
-		// header: magic + metadata map (schema only) + sync
-		buf.WriteString("Obj\x01")
-		meta := encodeMap(nil, []kv{{"avro.schema", []byte(`"null"`)}})
-		buf.Write(meta)
-		buf.Write(sync[:])
-		// one data block: count, size, payload (garbage the null decode
-		// ignores, since it consumes 0 bytes per datum regardless), sync
-		block := binary.AppendVarint(nil, count)
-		block = binary.AppendVarint(block, int64(payloadLen))
-		block = append(block, bytes.Repeat([]byte{0xAB}, payloadLen)...)
-		block = append(block, sync[:]...)
-		buf.Write(block)
-		return buf.Bytes()
-	}
-
-	// A hostile count far above the slack, with a payload long enough to
-	// clear the count-vs-length check (count <= len(block)+slack), so the
-	// *only* thing that can stop the decode loop is the zeroRun counter.
-	hostile := int64(maxOCFZeroByteSlack) + 100000
-	data := build(hostile, int(hostile)) // len(block) >= count: length check passes
-
-	r := mustNewReader(t, bytes.NewReader(data))
-	defer r.Close()
-
-	var consumed int
-	for {
-		var v any
-		err := r.Decode(&v)
-		if err == nil {
-			consumed++
-			if consumed > maxOCFZeroByteSlack+10 {
-				t.Fatalf("zeroRun cap did not fire: decoded %d zero-byte records (cap %d)", consumed, maxOCFZeroByteSlack)
-			}
-			continue
-		}
-		// Expected: the zeroRun cap rejects past maxOCFZeroByteSlack
-		// consecutive zero-byte datums.
-		if !strings.Contains(err.Error(), "zero-byte records") {
-			t.Fatalf("expected zero-byte-record cap error, got: %v", err)
-		}
-		break
-	}
-	// The cap must fire at the slack boundary, not before and not (per the
-	// guard above) unboundedly after.
-	if consumed != maxOCFZeroByteSlack {
-		t.Fatalf("zeroRun cap fired after %d records, want exactly %d", consumed, maxOCFZeroByteSlack)
-	}
-}
 
 // writeInts encodes int32(0) through int32(n-1) into w.
 func writeInts(t testing.TB, w *Writer, n int) {
@@ -9335,9 +9210,9 @@ func TestGenerative_OCFWriterOptions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewWriter: %v", err)
 			}
-			// The writer seals a block of zero-byte datums at the reader's
-			// zero-byte bound when no count cap seals it first. A long
-			// program flushes and resets rarely, so its blocks get there.
+			// The writer seals a block of zero-byte datums at 4,096 datums
+			// when no count cap seals it first. A long program flushes and
+			// resets rarely, so its blocks get there.
 			nops := rng.Intn(300)
 			zeroByte := sc.name == "null" || sc.name == "emptyrec" || sc.name == "fixed0"
 			if zeroByte && (blockCount <= 0 || blockCount == 5000) {

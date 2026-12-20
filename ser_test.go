@@ -2189,6 +2189,11 @@ var magnitudeSites = []magnitudeSite{
 			"non-positive branch mean what it says, since only a genuinely zero-byte element can reach it now",
 	},
 	{
+		where: "deser.go::maxBlockRecords", count: 1, verdict: magSaturated,
+		reason: "divides a block's length by the root's minBytes only inside `if m > 0`; the saturated producer " +
+			"makes the divisor a true minimum of at least 1, and a schema of zero-byte records takes the other branch",
+	},
+	{
 		where: "schema.go::maxDecimalDigits", count: 3, verdict: magSaturated,
 		reason: "`8*size - 1` and the float scale that follows. Asks the shared accessor rather than clamping to a " +
 			"ceiling of its own; magnitudeWidestMultiplier is this site's factor and is what the ceiling is chosen against",

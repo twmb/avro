@@ -12570,12 +12570,6 @@ func capRows() []capRow {
 				"or decoder has one to comply with",
 		},
 		{
-			konst:         "maxOCFZeroByteSlack",
-			applicability: capWireValue,
-			reason: "bounds consecutive zero-byte datums per OCF block; the WRITER enforces the same bound through its flush discipline, " +
-				"so a default filling a zero-byte field reaches it through the ordinary encode path the OCF wire column already drives",
-		},
-		{
 			konst:         "decimalScaleLimit",
 			applicability: capWireValue,
 			reason: "bounds decimal scale/precision at BOTH parse and decode, and a default's scale is the schema's declared scale — " +
@@ -12606,16 +12600,10 @@ func capRows() []capRow {
 				"default is Avro-native data and names no Go type",
 		},
 		{
-			konst:         "ocfMetadataSafetyLimit",
-			applicability: capWireValue,
-			reason: "bounds OCF user-metadata size, and the writer carries the matching producer check. No default-carrier face: " +
-				"container metadata is not schema-default data",
-		},
-		{
 			konst:         "ocfSchemaSafetyLimit",
 			applicability: capWireValue,
-			reason: "bounds the OCF header's avro.schema size, writer-checked. No default-carrier face, for the same reason as the " +
-				"metadata limit",
+			reason: "bounds the OCF header's avro.schema size, writer-checked. No default-carrier face: container metadata is " +
+				"not schema-default data",
 		},
 		{
 			konst:         "maxSchemaJSONNodes",
@@ -12962,8 +12950,9 @@ func scanCapConsts(src string) []string {
 // DoS caps, each with the reason. An entry here is a classification too: it
 // says someone looked.
 var capNotABound = map[string]string{
-	"maxVarintLen":  "an encoding width, not a bound on accepted input",
-	"maxVarlongLen": "an encoding width, not a bound on accepted input",
+	"maxVarintLen":        "an encoding width, not a bound on accepted input",
+	"maxOCFZeroByteSlack": "the OCF writer's flush threshold for records that take no bytes, not a bound on accepted input",
+	"maxVarlongLen":       "an encoding width, not a bound on accepted input",
 	// Saturating a magnitude refuses nothing: a schema declaring a fixed
 	// larger than this still parses, encodes and decodes exactly as before.
 	// The ceiling only keeps arithmetic on that magnitude inside the integer

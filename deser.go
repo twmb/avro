@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+
+	"github.com/twmb/avro/internal/blockcount"
 )
 
 type deserfn func(src []byte, v reflect.Value, sl *slab) ([]byte, error)
@@ -1313,10 +1315,21 @@ type deserArray struct {
 // together. Without it a 10-byte input claiming 10 billion nulls would
 // allocate a 160 GiB []any, and an array of such arrays claims many items for
 // every two bytes. Encode, EncodeJSON, Decode, and DecodeJSON each count the
-// items of a value against it, so none writes a value another refuses.
+// items of a value against it, so none writes a value another refuses. An OCF
+// reader caps a block of records that encode to no bytes at the same count.
 const maxZeroByteItems = 1 << 20
 
 var errZeroByteItems = fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItems)
+
+func init() { blockcount.Max = maxBlockRecords }
+
+// maxBlockRecords is blockcount.Max.
+func maxBlockRecords(s any, n int) int64 {
+	if m := s.(*Schema).node.minBytes; m > 0 {
+		return int64(n / m)
+	}
+	return maxZeroByteItems
+}
 
 // checkArrayBlockBounds validates a block's count against the
 // buffer-relative cap for non-zero-minimum items and the zero-byte item cap.
