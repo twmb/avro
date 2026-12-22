@@ -56,14 +56,14 @@ type CustomType struct {
 	// take the value. A type that no package declares, such as string or
 	// []byte, does not pick one.
 	//
-	// [SchemaFor] uses GoType to match struct fields: when a field's Go
-	// type equals GoType, we emit AvroType + LogicalType (or Schema)
-	// instead of the default type mapping. Because the custom type
-	// supplies the whole field schema, a logical-type tag on a matched
-	// field has no effect and is rejected: set LogicalType (or Schema)
-	// here instead. If nil, the custom type does not affect schema
-	// generation, but we still use it in the returned [*Schema] for
-	// encode/decode.
+	// [SchemaFor] uses GoType to match T and the type of each field, item,
+	// map value, and pointer target in T: where one equals GoType, we emit
+	// AvroType + LogicalType (or Schema) instead of the default type
+	// mapping. Because the custom type supplies the whole field schema, a
+	// logical-type tag on a matched field has no effect and is rejected: set
+	// LogicalType (or Schema) here instead. If nil, the custom type does not
+	// affect schema generation, but we still use it in the returned
+	// [*Schema] for encode/decode.
 	//
 	// A union with this custom type on a branch knows from GoType which
 	// values in an any your Decode returned, so the next value of the union
@@ -119,6 +119,10 @@ type CustomType struct {
 	// particular, do not mutate schema.Props or schema.Symbols, whose
 	// slices and maps alias the parser's internal state: concurrent writes
 	// from multiple goroutines decoding the same [*Schema] will race.
+	//
+	// For a named type, the schema argument's Name is the type's short name
+	// and its Namespace is the type's namespace, as [Schema.Root] reports
+	// them.
 	Encode func(v any, schema *SchemaNode) (any, error)
 
 	// Decode converts a raw Avro-native value to your Go value. We call
@@ -180,8 +184,9 @@ func (ct CustomType) matches(kind, logical string) bool {
 // G is your custom Go type (e.g. Money). A is the Avro-native Go type: int32
 // for int, int64 for long, float32 for float, float64 for double, string for
 // string, []byte for bytes, bool for boolean. A may also be a named type over
-// one of the listed types (e.g. type Cents int64); we infer the Avro type from
-// A's kind and convert the decoded value to A.
+// one of the listed types (e.g. type Cents int64), or a slice of a named byte
+// type; we infer the Avro type from A's kind and convert the decoded value to
+// A.
 //
 // We infer GoType and AvroType from the type parameters. If A is not a
 // supported Avro-native type, [Parse] or [SchemaFor] returns an error.
@@ -218,13 +223,21 @@ func NewCustomType[G, A any](
 				// Avro kind (int32 for int, []byte for bytes, and so on). When A
 				// is a *named* type over that kind (type UnixMillis int64), the
 				// value's dynamic type is the base kind, not A, so a bare v.(A)
-				// panics. inferAvroType keys on A's reflect.Kind, so the canonical
-				// value is always convertible to A; convert rather than assert.
+				// panics. inferAvroType keys on A's reflect.Kind, so we convert
+				// the canonical value to A rather than assert. A []byte does
+				// not convert to a slice of a named byte type, so we set the
+				// bytes.
 				rv := reflect.ValueOf(v)
-				if !rv.IsValid() || !rv.Type().ConvertibleTo(aType) {
+				switch b, isBytes := v.([]byte); {
+				case isBytes && aType.Kind() == reflect.Slice && aType.Elem().Kind() == reflect.Uint8:
+					out := reflect.New(aType).Elem()
+					out.SetBytes(b)
+					a = out.Interface().(A)
+				case !rv.IsValid() || !rv.Type().ConvertibleTo(aType):
 					return nil, fmt.Errorf("avro: custom decode: cannot convert %T to %s", v, aType)
+				default:
+					a = rv.Convert(aType).Interface().(A)
 				}
-				a = rv.Convert(aType).Interface().(A)
 			}
 			return decode(a, sn)
 		}

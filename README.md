@@ -187,8 +187,8 @@ errors, because the missing fields would go out as zero values.
 
 ## Schema Inference
 
-`SchemaFor` infers an Avro schema from a Go struct type, using the same struct
-tags as encoding/decoding:
+`SchemaFor` infers an Avro schema from a Go type, most often a struct, using
+the same struct tags as encoding/decoding:
 
 ```go
 type User struct {
@@ -211,7 +211,7 @@ schema := avro.MustSchemaFor[User](avro.WithNamespace("com.example"))
   "fields": [
     {"name": "name", "type": "string"},
     {"name": "age", "type": "int", "default": 18},
-    {"name": "email", "type": ["null", "string"]},
+    {"name": "email", "type": ["null", "string"], "default": null},
     {"name": "created_at", "type": {"type": "long", "logicalType": "timestamp-millis"}}
   ]
 }
@@ -221,6 +221,10 @@ Go types map to Avro types automatically: `*T` becomes a `["null", T]` union
 with `"default": null` (backward-compatible by default), `[N]byte` becomes a
 fixed type named after the Go type (or `fixed_N` for unnamed arrays),
 `time.Time` becomes `timestamp-millis`, and so on (see [Type Mapping](#type-mapping)).
+`SchemaFor` of any of these types alone returns the schema that a field of the
+type has: `SchemaFor[time.Time]` returns a `timestamp-millis`, and
+`SchemaFor[[]User]` returns an array of `User`'s record. A pointer is the
+exception: `SchemaFor[*User]` returns the record, with no union.
 
 Additional tag options for schema inference:
 
@@ -231,7 +235,7 @@ Additional tag options for schema inference:
 | `type-alias=` | `avro:",type-alias=old"` | Alias for the field's named type (record, enum, or fixed; repeatable, or `type-alias=[a,b]`) |
 | `timestamp-micros` | `avro:",timestamp-micros"` | Override logical type |
 | `decimal(p,s)` | `avro:",decimal(10,2)"` | Decimal logical type (requires `*big.Rat` or `big.Rat`) |
-| `uuid` | `avro:",uuid"` | UUID logical type (requires Go string, `[16]byte`, or a text marshaler type) |
+| `uuid` | `avro:",uuid"` | UUID logical type (requires Go string, `[16]byte`, or a type with a text method) |
 | `date` | `avro:",date"` | Date logical type (requires `time.Time`, `time.Duration`, or an int8/16/32/uint8/uint16) |
 
 `alias` and `type-alias` serve different purposes in schema evolution. `alias`
@@ -256,8 +260,10 @@ type ManifestFile struct {
 
 Options:
 
-- `WithNamespace(ns)` sets the Avro namespace for the record.
-- `WithName(name)` overrides the record name (defaults to the Go struct name).
+- `WithNamespace(ns)` sets the Avro namespace of the records that `SchemaFor`
+  infers, and of a fixed with no record around it.
+- `WithName(name)` overrides the record name (defaults to the Go struct name),
+  and is ignored for a `T` that `SchemaFor` makes no record of.
 
 ## Schema Introspection
 

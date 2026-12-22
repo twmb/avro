@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"iter"
 	"maps"
 	"math"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"unicode"
+	"unsafe"
 )
 
 // Schema is a compiled Avro schema. Create one with [Parse] or [MustParse],
@@ -29,9 +31,10 @@ type Schema struct {
 	node *schemaNode // full metadata tree (aliases, defaults, etc.) for schema introspection and evolution
 	full string      // original schema JSON, returned by String()
 
-	// danglingText reports that full names a type it does not define, which a
-	// SchemaCache keeps when no text can name the type. ocf refuses to write
-	// a header with such text, since no reader could parse it.
+	// danglingText reports that full names a type it does not define. A
+	// SchemaCache keeps such text where the text it rebuilds fails to parse or
+	// binds a reference to another type. ocf refuses to write a header with
+	// such text, since no reader could parse it.
 	danglingText bool
 
 	// parsed reports that Parse made this schema, so full alone describes what
@@ -86,6 +89,11 @@ type Schema struct {
 	// passes a nil slab, so scalar decodes stay allocation-free even when GC
 	// has drained the pool. false is the safe default.
 	slabFree bool
+
+	// zeroByteSkip skips a value of the schema, and is nil unless the schema
+	// has an array of zero-byte items. AppendEncode runs it over what it
+	// wrote, to count those items as Decode counts them.
+	zeroByteSkip skipfn
 }
 
 // customWiring bundles the per-node custom-type artifacts. We allocate one
@@ -132,8 +140,8 @@ type customWiring struct {
 // aliases, defaults, enum defaults, and links to compiled ser/deser.
 type schemaNode struct {
 	kind        string        // "null","boolean","int","long","float","double","bytes","string","record","enum","array","map","fixed","union"
-	name        string        // fully-qualified name (named types only)
-	aliases     []string      // named type aliases (fully qualified)
+	name        nameKey       // named types only: the namespace and the short name
+	aliases     []nameKey     // named type aliases (fully qualified)
 	bareAliases []string      // aliases declared without a dot, as written (short-name match tier; see bareAliasShorts)
 	logical     string        // logical type
 	fields      []fieldNode   // record fields
@@ -159,6 +167,18 @@ type schemaNode struct {
 	// EncodeJSON, as Encode does, refuses a huge slice of zero-size Go values.
 	zeroByteItems bool
 
+	// minBytes is the least number of bytes a value of this node encodes to. A
+	// decoder bounds the count of an array's or a map's block by the minBytes
+	// of its items or values. An array whose items have a minBytes of 0 counts
+	// them against maxZeroByteItems instead. hasMinBytes is set once minBytes
+	// is: setMinBytes sets both on the nodes of the parse that runs it, and
+	// only reads them on a node that an earlier parse built, which a
+	// SchemaCache shares. noMinBytes marks a node with no finite value, whose
+	// minBytes is the stand-in 1.
+	minBytes    int
+	hasMinBytes bool
+	noMinBytes  bool
+
 	// tags is a union's name-to-branch lookup and symbolIdx is an enum's
 	// symbol-to-ordinal lookup. Both live here, beside fieldIdx, rather than on
 	// the serializer, because a per-value question has to be answerable from
@@ -173,6 +193,23 @@ type schemaNode struct {
 	// reports, the one [Schema.Root] reports here, as written; logical is
 	// what we encode, decode, and match CustomTypes with.
 	rootLogical string
+
+	// full keeps the fullname once fullname builds it. A node with a nil full
+	// keeps none.
+	full *atomic.Pointer[string]
+}
+
+// fullname returns n's fullname, building it on first use.
+func (n *schemaNode) fullname() string {
+	if n.full == nil {
+		return n.name.fullname()
+	}
+	if p := n.full.Load(); p != nil {
+		return *p
+	}
+	s := n.name.fullname()
+	n.full.Store(&s)
+	return s
 }
 
 // jsonDecodeFn is the per-node JSON dispatch shape we use when custom
@@ -258,18 +295,21 @@ func MustParse(schema string, opts ...SchemaOpt) *Schema {
 // may self-reference. We fully validate: unknown types, duplicate names,
 // invalid defaults, and so on all return errors.
 //
-// We limit what a small schema can cost. A decimal's precision and scale are
-// limited to 16,384, and a schema's defaults, which can fill in each other, to
-// 16 MiB once encoded.
+// We limit what a small schema can cost. A decimal's scale is limited to 16,384
+// and its precision to 78,912, and the encoded size of a schema's defaults,
+// which can fill in each other, to 16 MiB plus 32 bytes for each value and
+// object key in them and the bytes of each string and key. A default that
+// fills in nothing always encodes within that size. Checking the defaults
+// takes one step for each schema that a value in them is tried against, such
+// as each branch of a union, and the steps have the same bound.
 //
 // To parse schemas that reference named types from other schemas, use
 // [SchemaCache].
 func Parse(schema string, opts ...SchemaOpt) (*Schema, error) {
 	b := &builder{
-		named:      make(map[string]*namedType),
+		named:      new(nameTable[*namedType]),
 		sites:      make(map[*schemaNode][]*schemaNode),
 		definedSet: make(map[*namedType]bool),
-		minBytes:   newMinBytesWalk(),
 	}
 	applySchemaOpts(b, opts)
 	s, err := parse(schema, b)
@@ -310,16 +350,16 @@ func applySchemaOpts(b *builder, opts []SchemaOpt) {
 	// correct (see customMatchInSubtree).
 	if len(b.customTypes) > 0 {
 		b.custom = make(map[*schemaNode]*customWiring)
-		b.customMatch = make(map[*schemaNode]string)
+		b.customMatch = make(map[*schemaNode]customMatchAt)
 		b.overlayDone = make(map[*schemaNode]bool)
 	}
 }
 
 func parse(schema string, b *builder) (*Schema, error) {
 	// We bound nesting depth with a single linear scan before building. The
-	// build's maxDepth guard fires per schema node, but the JSON bracket
-	// nesting can run deeper than the node depth (and json.Decode has its
-	// own ~10000 limit). This O(input) pre-scan rejects pathologically deep
+	// build's maxDepth guard fires per record, array, and map, but the JSON
+	// bracket nesting can run deeper than that (and json.Decode has its own
+	// ~10000 limit). This O(input) pre-scan rejects pathologically deep
 	// input up front. (Parse itself is O(n) via parseSchemaTree: a single
 	// generic decode, no per-node subtree re-scan.)
 	if err := checkSchemaNestingDepth(schema); err != nil {
@@ -335,6 +375,9 @@ func parse(schema string, b *builder) (*Schema, error) {
 	if err := b.finalize(); err != nil {
 		return nil, boundErrorLen(err)
 	}
+	// Encoders and decoders on any goroutine read only ids after this. Only
+	// `number`, at parse, uses `seen` and `spaces`, so we drop them.
+	b.unionNames.seen, b.unionNames.spaces = nil, nil
 	s := &Schema{
 		ser:         b.ser,
 		deser:       b.deser,
@@ -345,16 +388,61 @@ func parse(schema string, b *builder) (*Schema, error) {
 		customBaked: len(b.custom) > 0 || b.sawInheritedCustom,
 	}
 	s.slabFree = slabFreeKinds[b.node.kind] && !s.customBaked
+	// An array of zero-byte items is one this parse built, or one in a type of
+	// an earlier parse that a SchemaCache shares, so we walk only where there
+	// can be one.
+	if (b.zeroByteArrays || b.cached != nil) && hasZeroByteArray(b.node, make(map[any]bool)) {
+		b.skippers.walk = true
+		s.zeroByteSkip = buildSkip(b.node, &recordSkippers{walk: true})
+	}
 	return s, nil
 }
 
+// hasZeroByteArray reports whether n reaches an array whose items encode to no
+// bytes. seen has the nodes we have looked at, so that we stop at a recursive
+// schema. seen keys a record by its fields, which every copy that a custom type
+// makes of the record shares, and any other node by itself.
+func hasZeroByteArray(n *schemaNode, seen map[any]bool) bool {
+	if n == nil || n.kind == "record" && len(n.fields) == 0 {
+		return false
+	}
+	var key any = n
+	if n.kind == "record" {
+		key = &n.fields[0]
+	}
+	if seen[key] {
+		return false
+	}
+	seen[key] = true
+	switch n.kind {
+	case "array":
+		return n.zeroByteItems || hasZeroByteArray(n.items, seen)
+	case "map":
+		return hasZeroByteArray(n.values, seen)
+	case "record":
+		for i := range n.fields {
+			if hasZeroByteArray(n.fields[i].node, seen) {
+				return true
+			}
+		}
+	case "union":
+		for _, b := range n.branches {
+			if hasZeroByteArray(b, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // maxSchemaJSONDepth bounds the raw JSON bracket nesting of a schema string,
-// a coarse early reject rather than the semantic depth limit. One schema
-// level carries at most three JSON brackets (a record object, its fields
-// array, a field object), so a build-acceptable schema reaches a bracket
-// depth of at most 3*maxDepth and the pre-scan never rejects a schema the
-// builder would accept.
-const maxSchemaJSONDepth = maxDepth * 4
+// which we check before we decode the text. A level of maxDepth takes at most
+// four brackets: a union, a record in it, the record's fields, and a field.
+// Below the deepest record, a field's union, an enum in it, and the enum's
+// symbols take three more. So the pre-scan never refuses a schema whose types
+// the builder accepts. A property or a default value nests within the same
+// bound, so one on a deep node has fewer brackets left.
+const maxSchemaJSONDepth = 4*maxDepth + 3
 
 // checkSchemaNestingDepth is one linear pass counting '{'/'[' nesting against
 // maxSchemaJSONDepth, skipping brackets inside JSON strings (backslash escapes
@@ -392,38 +480,19 @@ func checkSchemaNestingDepth(schema string) error {
 	return nil
 }
 
-// canonicalFirstOccurrence rewrites the parse-time canon tree so each named
-// type's full definition is emitted at its first occurrence in field-walk
-// order and referenced by bare fullname afterward, Apache Avro's
-// SchemaNormalization rule. The parse-time tree puts the body at the textual
-// definition site; the two differ only on a forward reference, where the
-// untransformed tree would produce a fingerprint that differs from Java's.
-// The parse writes each reference as the fullname that the reference bound,
-// so we look up the reference as written.
-func canonicalFirstOccurrence(s aschema) aschema {
-	defs := map[string]*aobject{}
-	collectCanonDefs(s, defs)
-	if len(defs) == 0 {
-		return s // no named types: nothing can be relocated
-	}
-	return rewriteCanonFirstOcc(s, defs, map[string]struct{}{})
-}
-
 // collectCanonDefs records every named-type definition (the aobject whose body
-// is present) keyed by fullname.
-func collectCanonDefs(s aschema, defs map[string]*aobject) {
+// is present) keyed by name.
+func collectCanonDefs(s aschema, defs map[nameKey]*aobject) {
 	switch {
 	case s.object != nil:
 		o := s.object
-		if isNamedKind(o.Type) && o.Name != "" {
-			if _, dup := defs[o.Name]; !dup {
-				defs[o.Name] = o
+		if isNamedKind(o.Type) && o.key != (nameKey{}) {
+			if _, dup := defs[o.key]; !dup {
+				defs[o.key] = o
 			}
 		}
 		for i := range o.Fields {
-			if o.Fields[i].Type != nil {
-				collectCanonDefs(*o.Fields[i].Type, defs)
-			}
+			collectCanonDefs(*o.Fields[i].Type, defs)
 		}
 		if o.Items != nil {
 			collectCanonDefs(*o.Items, defs)
@@ -438,80 +507,12 @@ func collectCanonDefs(s aschema, defs map[string]*aobject) {
 	}
 }
 
-func rewriteCanonFirstOcc(s aschema, defs map[string]*aobject, seen map[string]struct{}) aschema {
-	switch {
-	case s.primitive != "":
-		// A name outside defs is a real primitive, or a type defined outside
-		// this schema (a SchemaCache cross-reference): we emit it as is.
-		def := defs[s.primitive]
-		if _, prim := serPrimitive[s.primitive]; prim || def == nil {
-			return s
-		}
-		if _, ok := seen[def.Name]; ok {
-			return aschema{primitive: def.Name} // already emitted: bare fullname
-		}
-		seen[def.Name] = struct{}{}
-		return aschema{object: rewriteCanonObj(def, defs, seen)}
-	case s.object != nil:
-		o := s.object
-		if isNamedKind(o.Type) && o.Name != "" {
-			if _, ok := seen[o.Name]; ok {
-				return aschema{primitive: o.Name} // already emitted at an earlier occurrence
-			}
-			seen[o.Name] = struct{}{}
-		}
-		return aschema{object: rewriteCanonObj(o, defs, seen)}
-	case s.union != nil:
-		out := make([]aschema, len(s.union))
-		for i := range s.union {
-			out[i] = rewriteCanonFirstOcc(s.union[i], defs, seen)
-		}
-		return aschema{union: out}
-	}
-	return s
-}
-
-// rewriteCanonObj shallow-copies o, preserving every scalar/canonical
-// attribute, and rebuilds only its recursive schema children (Fields[].Type /
-// Items / Values) through rewriteCanonFirstOcc. Per-object PCF emission is
-// unchanged; only the full-vs-reference placement of nested named types moves
-// to first occurrence.
-func rewriteCanonObj(o *aobject, defs map[string]*aobject, seen map[string]struct{}) *aobject {
-	no := *o
-	if len(o.Fields) > 0 {
-		no.Fields = make([]afield, len(o.Fields))
-		for i, f := range o.Fields {
-			nf := f
-			if f.Type != nil {
-				t := rewriteCanonFirstOcc(*f.Type, defs, seen)
-				nf.Type = &t
-			}
-			no.Fields[i] = nf
-		}
-	}
-	if o.Items != nil {
-		t := rewriteCanonFirstOcc(*o.Items, defs, seen)
-		no.Items = &t
-	}
-	if o.Values != nil {
-		t := rewriteCanonFirstOcc(*o.Values, defs, seen)
-		no.Values = &t
-	}
-	return &no
-}
-
 // Canonical returns the Parsing Canonical Form of the schema, stripping
 // doc, aliases, defaults, and other non-essential attributes. The result
 // is deterministic and matches Java's reference output byte-for-byte,
 // so [Schema.Fingerprint] values are interoperable across implementations.
 func (s *Schema) Canonical() []byte {
-	// Single-pass writer emitting raw UTF-8 strings per the PCF [STRINGS]
-	// rule (see canonicalBytes). O(n) over the schema, vs the former
-	// nested-MarshalJSON path that re-copied each subtree at every level
-	// (O(n^2)). It also never produces the HTML / U+2028 / U+2029 escapes
-	// the former path had to un-escape with bytes.ReplaceAll, which
-	// corrupted any name containing a literal backslash.
-	return canonicalBytes(canonicalFirstOccurrence(s.c))
+	return canonicalBytes(s.c)
 }
 
 // Fingerprint hashes the schema's canonical form with h and returns the
@@ -537,7 +538,9 @@ func (s *Schema) Fingerprint(h hash.Hash) []byte {
 	// state you read back. Taking Sum64 off the hash you passed is a
 	// supported way to get the CRC-64-AVRO value as a number.
 	h.Reset()
-	h.Write(s.Canonical())
+	for p := range canonChunks(s.c) {
+		h.Write(p)
+	}
 	return h.Sum(nil)
 }
 
@@ -549,6 +552,7 @@ func (s *Schema) String() string {
 
 type aschema struct {
 	primitive string
+	ns        string // a canonical reference's namespace; primitive is its short name
 	object    *aobject
 	union     []aschema
 }
@@ -559,7 +563,7 @@ type aschema struct {
 // logical type, and deciding otherwise would make [{"type":"null","x":1},T]
 // a two-non-null-branch union no other reader agrees with.
 func (s *aschema) isNullBranch() bool {
-	if s.primitive == "null" {
+	if s.primitive == "null" && s.ns == "" {
 		return true
 	}
 	return s.object != nil && s.object.Type == "null"
@@ -762,19 +766,16 @@ func clonePtrInt(p *int) *int {
 const maxParseErrorLen = 1024
 
 // boundErrorLen returns err unchanged if its message fits maxParseErrorLen,
-// otherwise a flattened error keeping the head (outer context) and the
-// tail (the innermost cause, e.g. "recursion limit exceeded", which the
-// wrap chain puts last) with the repeated middle elided.
+// otherwise an error that unwraps to err and whose message keeps the head
+// (outer context) and the tail (the innermost cause, e.g. "recursion limit
+// exceeded", which the wrap chain puts last) with the repeated middle elided.
 func boundErrorLen(err error) error {
-	if err == nil {
-		return nil
-	}
 	msg := err.Error()
 	if len(msg) <= maxParseErrorLen {
 		return err
 	}
 	half := maxParseErrorLen / 2
-	return errors.New(msg[:half] + " ...[truncated]... " + msg[len(msg)-half:])
+	return &boundedError{msg[:half] + " ...[truncated]... " + msg[len(msg)-half:], err}
 }
 
 // boundJSONErrorEcho truncates user-controlled input echoed verbatim by
@@ -782,9 +783,6 @@ func boundErrorLen(err error) error {
 // produce a MiB-sized Parse error. It must run before the caller wraps with
 // fmt.Errorf, which caches the formatted message.
 func boundJSONErrorEcho(err error) error {
-	if err == nil {
-		return nil
-	}
 	var ute *json.UnmarshalTypeError
 	if errors.As(err, &ute) && len(ute.Value) > 80 {
 		ute.Value = truncForError(ute.Value)
@@ -799,6 +797,10 @@ func boundJSONErrorEcho(err error) error {
 type aobject struct {
 	Name string `json:"name,omitempty"`
 	Type string `json:"type"`
+
+	// key is a named definition's name, by which the canonical form finds
+	// and writes the definition; bindDefinitionName sets it.
+	key nameKey
 
 	// A complex type can be one of many options. In canonical form, the
 	// json fields are ordered "type", "name", and then one of the fields
@@ -899,12 +901,12 @@ func validName(s string) bool {
 // forward reference. One fixup record per union keeps the paired
 // structures updated together.
 type unionMissing struct {
-	ser        *serUnion
-	deser      *deserUnion
-	branches   []*schemaNode  // union node's branch slice; fwd-ref branch nodes are patched in finalize
-	missing    map[int]string // branch index to type name
-	parentName string         // enclosing scope, for the finalize namespace-qualified retry
-	canon      []aschema      // the union's canonical branches; a forward branch holds its name as written until finalize binds it
+	ser      *serUnion
+	deser    *deserUnion
+	branches []*schemaNode  // union node's branch slice; fwd-ref branch nodes are patched in finalize
+	missing  map[int]string // branch index to type name
+	parentNS string         // enclosing scope, for the finalize namespace-qualified retry
+	canon    []aschema      // the union's canonical branches; a forward branch has its name as written until finalize binds it
 	// props are the extra keys of a wrapped forward-referenced branch, by
 	// branch index, which only that branch's custom types get.
 	props map[int]map[string]any
@@ -925,20 +927,20 @@ type fieldMeta struct {
 	// every other kind and for a null union whose value branch is not a plain
 	// primitive. See deserNullUnionIface.
 	iface deserIfaceFn
-	// minBytes is the minimum wire bytes required to encode one value
-	// of this type. Set on the items' fieldMeta when an array is built;
-	// used by the unsafe array deser to bound block counts, and by the
-	// unsafe array ser to refuse too many zero-byte items. 0 means items
-	// can be zero-byte (array<null>, array<EmptyRecord>).
+	// minBytes is the minimum wire bytes required to encode one value of this
+	// type. Set on an array's items' fieldMeta in finalize; used by the unsafe
+	// array deser to bound block counts, and by the unsafe array ser to refuse
+	// too many zero-byte items. 0 means items are zero-byte (array<null>,
+	// array<EmptyRecord>).
 	minBytes int
 }
 
 // metaFixup patches a fieldMeta's serRecord/deserRecord when the inner
 // type of a null-union was a forward reference.
 type metaFixup struct {
-	meta       *fieldMeta
-	name       string
-	parentName string
+	meta     *fieldMeta
+	name     string
+	parentNS string
 }
 
 // recordFieldFixup patches a record field's ser/deser function, avroType,
@@ -950,37 +952,36 @@ type recordFieldFixup struct {
 	// Carrying them again would be three names for one record, which a fixup
 	// could then be built holding a node from one record and tables from
 	// another.
-	nd         *schemaNode
-	idx        int
-	name       string
-	parentName string   // enclosing record fullname, for the namespace-qualified retry
-	canon      *aschema // the field's canonical type, the name as written until finalize binds it
+	nd       *schemaNode
+	idx      int
+	name     string
+	parentNS string   // enclosing record's namespace, for the namespace-qualified retry
+	canon    *aschema // the field's canonical type, the name as written until finalize binds it
 	// props are the extra keys of a wrapped reference, which only this
 	// field's custom types get.
 	props map[string]any
 }
 
-// minFixup sets an array's item minimum once every type is built, where the
-// item has a forward reference inside it, so its minimum was unknown.
+// minFixup sets the parts of an array or a map that read its element's
+// minimum, once finalize has every node's. set reports whether the container
+// is an array whose items encode to no bytes.
 type minFixup struct {
-	node *schemaNode // the item
-	set  func(int)
+	elem **schemaNode // address of arrayNode.items / mapNode.values
+	set  func(elem *schemaNode) bool
 }
 
 // containerFixup patches an array or map container whose element type
 // (items / values) was a forward reference. Used by both case "array"
 // and case "map" in buildComplex so the two contexts share one fixup
-// path; the only per-container variation is the min-bytes computation,
-// which a closure carries.
+// path.
 type containerFixup struct {
-	serItem     *serfn       // address of serArray.serItem / serMap.serItem
-	deserItem   *deserfn     // address of deserArray.deserItem / deserMap.deserItem
-	setMinBytes func(int)    // setter for minItemBytes (array) or 1+min (map)
-	nodeChild   **schemaNode // address of arrayNode.items / mapNode.values
-	canon       *aschema     // the canonical items or values, the name as written until finalize binds it
-	name        string       // referenced named-type name
-	parentName  string       // enclosing scope, for the namespace-qualified retry
-	ctxLabel    string       // "array" or "map" for error messages
+	serItem   *serfn       // address of serArray.serItem / serMap.serItem
+	deserItem *deserfn     // address of deserArray.deserItem / deserMap.deserItem
+	nodeChild **schemaNode // address of arrayNode.items / mapNode.values
+	canon     *aschema     // the canonical items or values, the name as written until finalize binds it
+	name      string       // referenced named-type name
+	parentNS  string       // enclosing scope, for the namespace-qualified retry
+	ctxLabel  string       // "array" or "map" for error messages
 	// props are the extra keys of a wrapped reference, which only this
 	// element's custom types get.
 	props map[string]any
@@ -1029,17 +1030,22 @@ type namedType struct {
 	// wiring of the type's nodes from it, so EncodeJSON and Resolve apply
 	// the custom types that the type's compiled encoder and decoder have.
 	custom map[*schemaNode]*customWiring
+	// seq is the order in which a SchemaCache registered the name, from 1.
+	// A parse of a string the cache parsed before compares it to
+	// builder.hideFrom.
+	seq int
 }
 
 type builder struct {
 	ser   serfn
 	deser deserfn
 
-	named map[string]*namedType
-	// sites has, for a record whose fields are being built, the copies that
-	// siteNodeWith made of it for references inside its own fields.
-	// buildRecord copies the record into them again once its fields are done.
-	// Shared across nest, like named.
+	named *nameTable[*namedType]
+	// sites has, for each named node, the copies that siteNodeWith made of it
+	// for custom-typed references to it. Once a record's fields are built,
+	// buildRecord copies the record into the copies made so far, and
+	// setMinBytes gives each copy the minimum of the node it copies. Shared
+	// across nest(), like named.
 	sites        map[*schemaNode][]*schemaNode
 	definedNamed []*namedType // named types defined by this parse (vs inherited); stamped custom-affected at finalize
 	// definedSet is the membership form of this-parse definitions. Unlike
@@ -1053,8 +1059,12 @@ type builder struct {
 	mfixups         []metaFixup
 	fieldFixups     []recordFieldFixup
 	containerFixups []containerFixup
-	minFixups       []minFixup // arrays whose item minimum waits for a forward reference
+	minFixups       []minFixup // every array and map, which read their element's minimum
 	defaultFixups   []defaultFixup
+
+	// zeroByteArrays is set in finalize where this parse built an array whose
+	// items encode to no bytes.
+	zeroByteArrays bool
 
 	meta        fieldMeta
 	canon       aschema
@@ -1069,38 +1079,30 @@ type builder struct {
 	// Schema.customBaked.
 	sawInheritedCustom bool
 	// customMatch memoizes custom-match subtree verdicts per node for this
-	// parse: "" is proven match-free, non-"" names a matched-type location,
-	// and key presence marks a computed verdict. Allocated only when
-	// CustomTypes are registered and shared across nest(); every write is
-	// nil-guarded for white-box test builders.
-	customMatch map[*schemaNode]string
+	// parse: a zero customMatchAt is proven match-free, another names the
+	// node that matches, and key presence marks a computed verdict. Allocated
+	// only when CustomTypes are registered and shared across nest(); every
+	// write is nil-guarded for white-box test builders.
+	customMatch map[*schemaNode]customMatchAt
 	// overlayDone marks inherited subtrees overlayInheritedCustom has
 	// completed, so N references to one cached type overlay its nodes once
 	// per parse. Sharing is sound because the walk is idempotent: customTypes
 	// is fixed after applySchemaOpts and existing entries are kept.
 	overlayDone map[*schemaNode]bool
 	// cached has the types that earlier parses left in a SchemaCache. It is the
-	// cache's own map, which we only read: named has what this parse defines.
-	cached map[string]*namedType
-	// allowReRegister permits re-defining an inherited (cached) type
-	// instead of erroring "duplicate named type". Set by SchemaCache.Parse only
-	// for parses that skip dedup and re-parse to get fresh CustomType wiring
-	// (custom parses, and re-parses of a previously-custom-parsed schema).
-	allowReRegister bool
-	depth           int // current build recursion depth, bounded by maxDepth
-	// minBytes is the one min-bytes walk shared across every container built
-	// in this parse. A backward reference to a cyclic type pays a full walk
-	// at build, and a schema can point any number of containers at it, so a
-	// fresh walk per container would multiply the bound by the container
-	// count. It stays separate from finalize's walk, whose memo must not see
-	// provisional results computed before forward references are wired.
-	minBytes *minBytesWalk
-	// skipWalk is the parse's walk for [SkipUnknown]'s per-field skippers,
-	// which compile at decode time. Separate from minBytes for the same reason
-	// minBytes is separate from finalize's: a walk drained by one phase must
-	// not charge another. Shared across the parse's records, since the schema
-	// picks how many there are.
-	skipWalk *minBytesWalk
+	// cache's own table, whose names the parse does not change: named has what
+	// this parse defines.
+	cached *nameTable[*namedType]
+	// hideFrom is the SchemaCache's hideFrom of this schema string, or 0 where
+	// no SchemaCache has parsed the string.
+	hideFrom int
+	depth    int // current build recursion depth, bounded by maxDepth
+	// skippers has the record skippers that [SkipUnknown]'s per-field
+	// skippers compile at decode time, shared across the parse's records.
+	skippers *recordSkippers
+	// unionNames numbers the names in the parse's union tag tables. Every union
+	// of the parse shares it, and so do the copies nest() makes.
+	unionNames *unionNames
 }
 
 func (b *builder) validNameErr(s string) error {
@@ -1130,19 +1132,19 @@ func (b *builder) validFullnameErr(s string) error {
 
 func (b *builder) nest() *builder {
 	return &builder{
-		named:           b.named,
-		sites:           b.sites,
-		checkName:       b.checkName,
-		customTypes:     b.customTypes,
-		custom:          b.custom,
-		customMatch:     b.customMatch,
-		overlayDone:     b.overlayDone,
-		cached:          b.cached,
-		definedSet:      b.definedSet,
-		allowReRegister: b.allowReRegister,
-		depth:           b.depth,
-		minBytes:        b.minBytes,
-		skipWalk:        b.skipWalk,
+		named:       b.named,
+		sites:       b.sites,
+		checkName:   b.checkName,
+		customTypes: b.customTypes,
+		custom:      b.custom,
+		customMatch: b.customMatch,
+		overlayDone: b.overlayDone,
+		cached:      b.cached,
+		definedSet:  b.definedSet,
+		hideFrom:    b.hideFrom,
+		depth:       b.depth,
+		skippers:    b.skippers,
+		unionNames:  b.unionNames,
 	}
 }
 
@@ -1267,8 +1269,8 @@ var primFast = map[string]primFastInfo{
 // taken here would predate the wiring it reports. For a type whose own node
 // matches the CustomType (fixed, enum) that is permanent, since no later
 // per-arm re-stamp sees it.
-func (b *builder) registerNamed(name string, nt *namedType) {
-	b.named[name] = nt
+func (b *builder) registerNamed(name nameKey, nt *namedType) {
+	b.named.set(name, nt)
 	b.definedNamed = append(b.definedNamed, nt)
 	// Mirror the append into the reference-shared membership set so the
 	// cached-ref guard can recognize a this-parse definition from inside a
@@ -1292,108 +1294,313 @@ func leadingDotName(name string) (string, bool) {
 	return name, false
 }
 
-// resolveScope applies the namespace rule to one named-type definition and
-// returns the fullname it registers under and the namespace its children
-// resolve in. A dotted name carries its own namespace and ignores the
-// attribute; its single leading dot spells the null-namespace escape, so
-// ".x" is the fullname "x" and "." the empty name (Java's Name constructor
-// rule). An undotted name takes the attribute when written, the explicit ""
-// form included, else the enclosing namespace. The wire builder, the
-// metadata walker, and the cache splice all derive a definition's fullname
-// here, and scopedRefKeys below derives a reference's keys, so a definition
-// and the references to it cannot bind differently.
-func resolveScope(name, nsAttr string, hasNSAttr bool, enclosing string) (fullname, ns string) {
+// scopeKey applies the namespace rule to one named-type definition and
+// returns the name it registers under, whose namespace its children resolve
+// in. A dotted name carries its own namespace and ignores the attribute; its
+// single leading dot spells the null-namespace escape, so ".x" is the
+// fullname "x" and "." the empty name (Java's Name constructor rule). An
+// undotted name takes the attribute when written, the explicit "" form
+// included, else the enclosing namespace. The wire builder, the metadata
+// walker, and the cache splice all derive a definition's name here, and
+// refKeys below derives a reference's names, so a definition and the
+// references to it cannot bind differently.
+func scopeKey(name, nsAttr string, hasNSAttr bool, enclosing string) nameKey {
 	if strings.Contains(name, ".") {
 		if short, ok := leadingDotName(name); ok {
-			return short, ""
+			return nameKey{"", short}
 		}
-		return name, namespaceOf(name)
+		return splitName(name)
 	}
-	ns = enclosing
 	if hasNSAttr {
-		ns = nsAttr
+		return nameKey{nsAttr, name}
 	}
-	if ns == "" {
-		return name, ""
-	}
-	return ns + "." + name, ns
+	return nameKey{enclosing, name}
 }
 
-// scopedRefKeys writes the lookup keys for a name reference into dst in
-// binding-precedence order and returns the filled prefix. A dotted reference
-// is an exact fullname lookup. A bare reference tries the
-// enclosing-namespace-qualified key first, then the bare key, the order Java
-// and fastavro use; the reverse would bind a null-namespace type over the
-// in-scope one whenever the two share a short name. Every resolver derives
-// its key order here.
-func scopedRefKeys(dst *[2]string, ref, ns string) []string {
-	if strings.Contains(ref, ".") {
-		if short, ok := leadingDotName(ref); ok && short != "" {
-			// ".x" is the null-namespace escape: an exact lookup of the
-			// fullname "x", never qualified into the enclosing namespace. A
-			// bare "." stays as written and can only miss, since nothing
-			// registers ".".
-			dst[0] = short
-			return dst[:1]
-		}
-		dst[0] = ref
+// nameKey is a fullname split at its last dot, into a namespace and a short
+// name: "a.b.C" is {"a.b", "C"}, and a fullname with no dot is in the null
+// namespace.
+type nameKey struct{ ns, short string }
+
+// splitName returns the nameKey of fullname. We look for the dot from the
+// end, so the cost is the short name's.
+func splitName(fullname string) nameKey {
+	if i := strings.LastIndexByte(fullname, '.'); i >= 0 {
+		return nameKey{fullname[:i], fullname[i+1:]}
+	}
+	return nameKey{"", fullname}
+}
+
+// is reports whether s spells k's fullname, without building it.
+func (k nameKey) is(s string) bool {
+	if k.ns == "" {
+		return s == k.short
+	}
+	n := len(k.ns)
+	return len(s) == n+1+len(k.short) && s[n] == '.' && s[:n] == k.ns && s[n+1:] == k.short
+}
+
+func (k nameKey) fullname() string {
+	if k.ns == "" {
+		return k.short
+	}
+	return k.ns + "." + k.short
+}
+
+// refKeys writes the names that the reference ref, written in namespace ns,
+// can bind into dst, in binding-precedence order, and returns the filled
+// prefix. A dotted reference names one fullname, and ".x" names the
+// null-namespace fullname "x". A bare reference names the type in ns first,
+// then the type in the null namespace, the order Java and fastavro use; the
+// reverse would bind a null-namespace type over the in-scope one whenever the
+// two share a short name. Every resolver derives its key order here.
+func refKeys(dst *[2]nameKey, ref, ns string) []nameKey {
+	// An object with no "type" has the empty name for a reference. The empty
+	// name refers to nothing, even where WithLaxNames lets a type have that
+	// name, and "." names nothing either.
+	if ref == "" || ref == "." {
+		return dst[:0]
+	}
+	if strings.LastIndexByte(ref, '.') >= 0 {
+		dst[0] = splitName(ref)
 		return dst[:1]
 	}
 	if ns != "" {
-		dst[0], dst[1] = ns+"."+ref, ref
+		dst[0], dst[1] = nameKey{ns, ref}, nameKey{"", ref}
 		return dst[:2]
 	}
-	dst[0] = ref
+	dst[0] = nameKey{"", ref}
 	return dst[:1]
 }
 
-// lookupScoped resolves a name reference against table in scopedRefKeys
-// order and returns the key that hit. Every table keyed by fullname (the
-// builder's named types, the metadata name table) resolves through it.
-func lookupScoped[V any](table map[string]V, ref, ns string) (string, V, bool) {
-	var keys [2]string
-	for _, k := range scopedRefKeys(&keys, ref, ns) {
-		if v, ok := table[k]; ok {
+// nameTable maps fullnames to values. It keeps a map of short names for each
+// namespace, so that a reference, which is a short name in a namespace, finds
+// its type without building the fullname.
+//
+// A walk passes one string as the namespace of every reference in a scope, so
+// we remember the names in each namespace by the address and length of the
+// string we were given, which hash in constant time. We hash the text of a
+// namespace once per string, and a lookup then costs its short name.
+type nameTable[V any] struct {
+	spaces map[string]*nameSpace[V]
+	seen   map[nsAddr]*nameSpace[V]
+	// fixed marks a SchemaCache's table, which a parse reads and which must
+	// not grow with what the parse looks up. A lookup there remembers a
+	// namespace the table lacks as missing, so adding a namespace forgets
+	// what lookups remember. In any other table, a lookup adds the namespace
+	// it lacks, empty.
+	fixed bool
+}
+
+// nameSpace is the names that a nameTable has in one namespace. A table has
+// one nameSpace for each namespace, so its address identifies the namespace
+// whatever string spells it.
+type nameSpace[V any] struct{ names map[string]V }
+
+// nsAddr is a string's address and length, which identify its text.
+type nsAddr struct {
+	p *byte
+	n int
+}
+
+// space returns the names that t has in namespace ns. It returns nil for a nil
+// table, and for a fixed table that lacks ns.
+func (t *nameTable[V]) space(ns string) *nameSpace[V] {
+	if t == nil {
+		return nil
+	}
+	// A namespace no longer than an nsAddr hashes as fast as its nsAddr, so we
+	// remember only the longer ones in seen.
+	a := nsAddr{unsafe.StringData(ns), len(ns)}
+	long := len(ns) > int(unsafe.Sizeof(a))
+	if long {
+		if s, ok := t.seen[a]; ok {
+			return s
+		}
+	}
+	s := t.spaces[ns]
+	if s == nil && !t.fixed {
+		s = t.add(ns)
+	}
+	if !long {
+		return s
+	}
+	if t.seen == nil {
+		t.seen = make(map[nsAddr]*nameSpace[V])
+	}
+	t.seen[a] = s
+	return s
+}
+
+func (t *nameTable[V]) add(ns string) *nameSpace[V] {
+	s := &nameSpace[V]{names: make(map[string]V)}
+	if t.spaces == nil {
+		t.spaces = make(map[string]*nameSpace[V])
+	}
+	t.spaces[ns] = s
+	if t.fixed {
+		t.seen = nil
+	}
+	return s
+}
+
+func (t *nameTable[V]) getOK(k nameKey) (V, bool) {
+	if s := t.space(k.ns); s != nil {
+		v, ok := s.names[k.short]
+		return v, ok
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *nameTable[V]) get(k nameKey) V {
+	v, _ := t.getOK(k)
+	return v
+}
+
+// has reports whether t has the fullname s. splitName reads ".x" as "x", but
+// no fullname is spelled with a leading dot, so t has no ".x".
+func (t *nameTable[V]) has(s string) bool {
+	if strings.LastIndexByte(s, '.') == 0 {
+		return false
+	}
+	_, ok := t.getOK(splitName(s))
+	return ok
+}
+
+// lookup returns the value of the name that the reference ref, written in
+// namespace ns, binds in t, or the zero value.
+func (t *nameTable[V]) lookup(ref, ns string) V {
+	_, v, _ := t.lookupKey(ref, ns)
+	return v
+}
+
+// lookupKey returns the name that the reference ref, written in namespace ns,
+// binds in t, and its value, and whether ref binds any.
+func (t *nameTable[V]) lookupKey(ref, ns string) (nameKey, V, bool) {
+	var keys [2]nameKey
+	for _, k := range refKeys(&keys, ref, ns) {
+		if v, ok := t.getOK(k); ok {
 			return k, v, true
 		}
 	}
 	var zero V
-	return "", zero, false
+	return nameKey{}, zero, false
 }
 
-// resolveNamedRef looks up a named-type reference against parentName's
-// namespace, returning ("", nil) when unresolved. Both the build-time
-// backward references and finalize's forward-reference fixups use it, so a
-// forward reference into a namespaced scope resolves the same as the
-// byte-identical backward-ordered schema.
-func (b *builder) resolveNamedRef(name, parentName string) (string, *namedType) {
-	var keys [2]string
-	for _, k := range scopedRefKeys(&keys, name, namespaceOf(parentName)) {
-		if nt := b.lookup(k); nt != nil {
-			return k, nt
+// same reports whether a and b are one name. t has one space for every string
+// of a namespace, so we compare namespaces without reading them. t must not be
+// fixed: a fixed table has no space for a namespace it lacks.
+func (t *nameTable[V]) same(a, b nameKey) bool {
+	return a.short == b.short && t.space(a.ns) == t.space(b.ns)
+}
+
+func (t *nameTable[V]) set(k nameKey, v V) {
+	s := t.space(k.ns)
+	if s == nil {
+		s = t.add(k.ns)
+	}
+	s.names[k.short] = v
+}
+
+func (t *nameTable[V]) all() iter.Seq2[nameKey, V] {
+	return func(yield func(nameKey, V) bool) {
+		if t == nil {
+			return
+		}
+		for ns, s := range t.spaces {
+			for short, v := range s.names {
+				if !yield(nameKey{ns, short}, v) {
+					return
+				}
+			}
 		}
 	}
-	return "", nil
 }
 
-// lookup returns the named type with this fullname, which this parse or an
-// earlier parse of the SchemaCache defined, or nil.
-func (b *builder) lookup(fullname string) *namedType {
-	if nt := b.named[fullname]; nt != nil {
+func (t *nameTable[V]) empty() bool {
+	for range t.all() {
+		return false
+	}
+	return true
+}
+
+func (t *nameTable[V]) clone() *nameTable[V] {
+	c := new(nameTable[V])
+	for k, v := range t.all() {
+		c.set(k, v)
+	}
+	return c
+}
+
+// shadowed reports whether t has a type in the null namespace and a type of
+// the same short name in another namespace. Only then can a short name bind
+// a different type depending on where a parse reads it.
+func (t *nameTable[V]) shadowed() bool {
+	null := t.spaces[""]
+	if null == nil {
+		return false
+	}
+	for ns, s := range t.spaces {
+		if ns == "" {
+			continue
+		}
+		for short := range s.names {
+			if _, ok := null.names[short]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// resolveNamedRef looks up a named-type reference in the namespace parentNS,
+// returning (nameKey{}, nil) when unresolved. Both the build-time backward
+// references and finalize's forward-reference fixups use it, so a forward
+// reference into a namespaced scope resolves the same as the byte-identical
+// backward-ordered schema.
+func (b *builder) resolveNamedRef(name, parentNS string) (nameKey, *namedType) {
+	var keys [2]nameKey
+	for _, k := range refKeys(&keys, name, parentNS) {
+		if nt := b.lookup(k); nt != nil {
+			// Every reference to the type shares the node's name.
+			return nt.node.name, nt
+		}
+	}
+	return nameKey{}, nil
+}
+
+// lookup returns the named type under k, which this parse or an earlier
+// parse of the SchemaCache defined, or nil.
+func (b *builder) lookup(k nameKey) *namedType {
+	if nt := b.named.get(k); nt != nil {
 		return nt
 	}
-	return b.cached[fullname]
+	return b.inherited(k)
+}
+
+// inherited returns the type under k that an earlier parse of the SchemaCache
+// defined, or nil. Where the cache parsed this schema string before, we inherit
+// only the types the cache had before that first parse, so this parse defines
+// its own types again, and a reference binds as it did there, even where a
+// later string defined a type that the reference would bind first.
+func (b *builder) inherited(k nameKey) *namedType {
+	nt := b.cached.get(k)
+	if nt != nil && b.hideFrom > 0 && nt.seq >= b.hideFrom {
+		return nil
+	}
+	return nt
 }
 
 // tryAssignNamedRef resolves a named-type reference, possibly with
-// namespace qualification against parentName. Returns true on hit, with
+// namespace qualification against parentNS. Returns true on hit, with
 // b.ser / b.deser / b.meta / b.node populated and b.canon set to the
 // resolved name. Shared by buildPrimitive's bare-string named-ref path and
 // buildComplex's wrapped-form {"type":"Name"} path so the
 // rejectCachedRefIfCustomTypeWouldMatch gate and the namespace-qualified
 // retry agree.
-func (b *builder) tryAssignNamedRef(name, parentName string) (bool, error) {
-	resolved, nt := b.resolveNamedRef(name, parentName)
+func (b *builder) tryAssignNamedRef(name, parentNS string) (bool, error) {
+	resolved, nt := b.resolveNamedRef(name, parentNS)
 	if nt == nil {
 		return false, nil
 	}
@@ -1409,13 +1616,10 @@ func (b *builder) tryAssignNamedRef(name, parentName string) (bool, error) {
 	// resolve-time custom re-application sees the inherited nodes.
 	// b.overlayDone makes repeated references walk the subtree once per
 	// parse.
-	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.cached[resolved] != nil {
-		if b.overlayDone == nil {
-			b.overlayDone = make(map[*schemaNode]bool)
-		}
+	if len(b.customTypes) > 0 && !b.definedSet[nt] && b.inherited(resolved) != nil {
 		b.overlayInheritedCustom(nt.node, nt.custom, b.overlayDone)
 	}
-	b.canon = aschema{primitive: resolved}
+	b.canon = aschema{primitive: resolved.short, ns: resolved.ns}
 	b.ser = nt.node.ser
 	b.deser = nt.node.deser
 	if nt.node.serRecord != nil {
@@ -1430,11 +1634,11 @@ func (b *builder) finalize() error {
 		// In index order, so we report the first undefined branch.
 		for _, idx := range slices.Sorted(maps.Keys(m.missing)) {
 			name := m.missing[idx]
-			resolved, nt := b.resolveNamedRef(name, m.parentName)
+			resolved, nt := b.resolveNamedRef(name, m.parentNS)
 			if nt == nil {
 				return fmt.Errorf("unknown type %q", truncForError(name))
 			}
-			m.canon[idx] = aschema{primitive: resolved}
+			m.canon[idx] = aschema{primitive: resolved.short, ns: resolved.ns}
 			w := b.refWiring(nt.node, m.props[idx])
 			m.ser.fns[idx] = customWrappedSer(w, nt.node.ser)
 			m.deser.fns[idx] = customWrappedDeser(w, nt.node.deser)
@@ -1459,7 +1663,7 @@ func (b *builder) finalize() error {
 		}
 	}
 	for _, m := range b.mfixups {
-		_, nt := b.resolveNamedRef(m.name, m.parentName)
+		_, nt := b.resolveNamedRef(m.name, m.parentNS)
 		if nt == nil {
 			return fmt.Errorf("unknown type %q", truncForError(m.name))
 		}
@@ -1474,11 +1678,11 @@ func (b *builder) finalize() error {
 	// and container child node is wired: encodeDefaultDepth recurses into a
 	// field's child nodes, and a not-yet-wired child would nil-panic.
 	for _, m := range b.fieldFixups {
-		resolved, nt := b.resolveNamedRef(m.name, m.parentName)
+		resolved, nt := b.resolveNamedRef(m.name, m.parentNS)
 		if nt == nil {
 			return fmt.Errorf("unknown type %q", truncForError(m.name))
 		}
-		*m.canon = aschema{primitive: resolved}
+		*m.canon = aschema{primitive: resolved.short, ns: resolved.ns}
 		w := b.refWiring(nt.node, m.props)
 		m.nd.serRecord.fields[m.idx].fn = customWrappedSer(w, nt.node.ser)
 		m.nd.deserRecord.fields[m.idx].fn = customWrappedDeser(w, nt.node.deser)
@@ -1496,30 +1700,35 @@ func (b *builder) finalize() error {
 		m.nd.fields[m.idx].node = b.siteNodeWith(nt.node, w)
 	}
 	// Phase 1b: wire every forward-referenced array/map container child.
-	// One walk is shared across the loop: a schema can point any number of
-	// containers at one forward-referenced subtree, and a fresh walk per
-	// fixup would recompute it that many times. The graph is fully wired
-	// by this phase, so the shared memo is exact.
-	mbw := newMinBytesWalk()
 	for _, m := range b.containerFixups {
-		resolved, nt := b.resolveNamedRef(m.name, m.parentName)
+		resolved, nt := b.resolveNamedRef(m.name, m.parentNS)
 		if nt == nil {
 			return fmt.Errorf("%s references unknown named type %q", m.ctxLabel, truncForError(m.name))
 		}
-		*m.canon = aschema{primitive: resolved}
+		*m.canon = aschema{primitive: resolved.short, ns: resolved.ns}
 		w := b.refWiring(nt.node, m.props)
 		*m.serItem = customWrappedSer(w, nt.node.ser)
 		*m.deserItem = customWrappedDeser(w, nt.node.deser)
-		m.setMinBytes(mbw.minBytesOf(nt.node))
 		*m.nodeChild = b.siteNodeWith(nt.node, w)
 	}
+	// With every reference wired, each node gets its minimum, and then each
+	// array and map reads its element's.
+	roots := make([]*schemaNode, 1, 1+len(b.minFixups))
+	roots[0] = b.node
 	for _, m := range b.minFixups {
-		m.set(mbw.minBytesOf(m.node))
+		roots = append(roots, *m.elem)
+	}
+	setMinBytes(roots, b.sites)
+	for _, m := range b.minFixups {
+		if m.set(*m.elem) {
+			b.zeroByteArrays = true
+		}
 	}
 	// Phase 2: field defaults, in two passes. encodeDefaultDepth fills an
 	// absent nested record field from its resolved f.defaultVal, so we resolve
 	// every field's default before encoding any default's bytes.
-	var r defaultResolver
+	budget := maxDefaultWork + defaultsSize(b.defaultFixups)
+	r := defaultResolver{limit: budget}
 	for _, m := range b.defaultFixups {
 		f := &m.nd.fields[m.idx]
 		val, err := r.resolveDefault(m.val, f.node)
@@ -1528,7 +1737,7 @@ func (b *builder) finalize() error {
 		}
 		f.defaultVal = val
 	}
-	room := maxDefaultWork
+	room := budget
 	for _, m := range b.defaultFixups {
 		f, srf := &m.nd.fields[m.idx], &m.nd.serRecord.fields[m.idx]
 		defaultBytes, nest, deferred, err := encodeDefaultCharged(f.defaultVal, f.node, &room)
@@ -1561,7 +1770,7 @@ func (b *builder) finalize() error {
 	// because registration happens early to support self-references.
 	if len(b.customTypes) > 0 {
 		for _, nt := range b.definedNamed {
-			if b.customMatchInSubtree(nt.node) != "" {
+			if b.customMatchInSubtree(nt.node).n != nil {
 				nt.hadCustomType = true
 			}
 			nt.custom = b.custom
@@ -1570,21 +1779,20 @@ func (b *builder) finalize() error {
 	return nil
 }
 
-func (s *aschema) unionTypeName() (string, string, error) {
+func (s *aschema) unionTypeName() (string, error) {
 	if s.primitive != "" {
-		return s.primitive, "", nil
+		return s.primitive, nil
 	}
 	// Non-nil (even when empty) means the JSON was an array: a nested
 	// union, which a union may not immediately contain (Java: "Nested
 	// union" fires for any union-typed member, zero branches included).
 	if s.union != nil {
-		return "union", "", errors.New("unions cannot immediately contain other unions")
+		return "union", errNestedUnion
 	}
-	if isNamedKind(s.object.Type) {
-		return s.object.Type, s.object.Name, nil
-	}
-	return s.object.Type, "", nil
+	return s.object.Type, nil
 }
+
+var errNestedUnion = errors.New("unions cannot immediately contain other unions")
 
 type unknownPrimitiveError struct{ p string }
 
@@ -1592,7 +1800,7 @@ func (e *unknownPrimitiveError) Error() string {
 	return fmt.Sprintf("unknown primitive %q", truncForError(e.p))
 }
 
-func (b *builder) build(parentName string, s *aschema) error {
+func (b *builder) build(parentNS string, s *aschema) error {
 	// We discriminate union-ness by non-nil, not length. `[]` parses to a
 	// non-nil zero-branch union, which is legal: Java's UnionSchema
 	// constructor, fastavro, and avro-rs all accept it. No value can ever
@@ -1600,31 +1808,34 @@ func (b *builder) build(parentName string, s *aschema) error {
 	if s == nil || s.primitive == "" && s.object == nil && s.union == nil {
 		return errors.New("schema is not a primitive, complex, nor union")
 	}
-	if b.depth >= maxDepth {
-		return fmt.Errorf("schema nests deeper than the supported limit (%d)", maxDepth)
+	if o := s.object; o != nil && (kindNests(o.Type) || o.Type == "error") {
+		if b.depth >= maxDepth {
+			return fmt.Errorf("schema nests deeper than the supported limit (%d)", maxDepth)
+		}
+		b.depth++
+		defer func() { b.depth-- }()
 	}
-	// Seed the shared per-parse min-bytes walk at the root's first build, before
-	// any nest() copies the pointer, so every container built below shares it.
-	// Parse and SchemaCache.Parse seed it in their constructors; this covers a
-	// builder constructed directly (white-box tests) so the build-path container
-	// sites never dereference a nil walk. See b.minBytes.
-	if b.minBytes == nil {
-		b.minBytes = newMinBytesWalk()
+	// We seed what nest() shares at the root's first build, before any nest()
+	// copies it. Parse and SchemaCache.Parse make sites in their constructors;
+	// this covers a builder constructed directly (white-box tests).
+	if b.sites == nil {
+		b.sites = make(map[*schemaNode][]*schemaNode)
 	}
-	if b.skipWalk == nil {
-		b.skipWalk = newMinBytesWalk()
+	if b.skippers == nil {
+		b.skippers = new(recordSkippers)
 	}
-	b.depth++
-	defer func() { b.depth-- }()
+	if b.unionNames == nil {
+		b.unionNames = new(unionNames)
+	}
 
 	var err error
 	switch {
 	case s.primitive != "":
-		err = b.buildPrimitive(parentName, s)
+		err = b.buildPrimitive(parentNS, s)
 	case s.union != nil:
-		err = b.buildUnion(parentName, s)
+		err = b.buildUnion(parentNS, s)
 	default:
-		err = b.buildComplex(parentName, s)
+		err = b.buildComplex(parentNS, s)
 	}
 	if err != nil {
 		return err
@@ -1635,7 +1846,7 @@ func (b *builder) build(parentName string, s *aschema) error {
 	// to this reference's custom types.
 	var props map[string]any
 	if b.node != nil && s.object != nil && len(s.object.extra) > 0 {
-		if s.object.Name == "" && isNamedKind(b.node.kind) {
+		if s.object.key == (nameKey{}) && isNamedKind(b.node.kind) {
 			props = s.object.extra
 		} else {
 			b.node.props = s.object.extra
@@ -1657,7 +1868,8 @@ func buildCustomSN(node *schemaNode) *SchemaNode {
 	sn := &SchemaNode{
 		Type:        node.kind,
 		LogicalType: node.rootLogical,
-		Name:        node.name,
+		Name:        node.name.short,
+		Namespace:   node.name.ns,
 		Size:        node.size,
 		Precision:   node.precision,
 		Scale:       node.scale,
@@ -1715,7 +1927,7 @@ func unionBranchDeser(branch *schemaNode, deser deserfn) deserfn {
 // intoAny reports whether a decode into v ends at an any, through any pointers,
 // rather than at a Go type of its own or an interface with methods.
 func intoAny(v reflect.Value) bool {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Interface:
 			p := v.Elem()
@@ -1726,8 +1938,10 @@ func intoAny(v reflect.Value) bool {
 		case reflect.Pointer:
 			if v.IsNil() {
 				t := v.Type().Elem()
-				for t.Kind() == reflect.Pointer {
-					t = t.Elem()
+				for ; t.Kind() == reflect.Pointer; t = t.Elem() {
+					if ptrs++; ptrs > maxIndirectDepth {
+						return false
+					}
 				}
 				return t.Kind() == reflect.Interface && t.NumMethod() == 0
 			}
@@ -1857,10 +2071,10 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 		// wildcard keeps the logical transform on both paths. See
 		// buildCustomWiring for the suppression contract.
 		fn = wrapDecodeJSONWithCustomDecoders(nil, w.sn, w.suppressLogical)
-	case node.name == "" || w == b.custom[node]:
+	case node.name == (nameKey{}) || w == b.custom[node]:
 		return node
 	}
-	if node.name == "" {
+	if node.name == (nameKey{}) {
 		node.decodeJSON = fn
 		return node
 	}
@@ -1869,11 +2083,8 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 	b.custom[&site] = w
 	// A record that is still being built has only the fields declared so
 	// far. buildRecord copies the record into the copy again when the fields
-	// are done, and until then minBytes answers for both alike.
-	if b.minBytes.path[node] {
-		b.minBytes.path[&site] = true
-		b.sites[node] = append(b.sites[node], &site)
-	}
+	// are done.
+	b.sites[node] = append(b.sites[node], &site)
 	return &site
 }
 
@@ -1939,13 +2150,13 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 			if !v.IsValid() {
 				return v, nil
 			}
-			// Dereference pointers and interface wrappers so GoType
-			// matching compares against the concrete type. Check GoType
-			// at each level so pointer-valued GoTypes (e.g. *url.URL)
-			// match before the pointer is stripped. Capped at
-			// maxIndirectDepth so a self-referential interface
-			// (var p any; p = &p) can't spin forever here.
-			for range maxIndirectDepth {
+			// Dereference pointers and interface wrappers so GoType matching
+			// compares against the concrete type. Check GoType at each level so
+			// pointer-valued GoTypes (e.g. *url.URL) match before the pointer
+			// is stripped. Capped at maxIndirectDepth pointers so a
+			// self-referential interface (var p any; p = &p) can't spin forever
+			// here.
+			for ptrs := 0; followsIndirect(v, &ptrs); {
 				if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
 					break
 				}
@@ -2042,7 +2253,7 @@ func (b *builder) overlayInheritedCustom(node *schemaNode, def map[*schemaNode]*
 	}
 }
 
-func (b *builder) buildPrimitive(parentName string, s *aschema) error {
+func (b *builder) buildPrimitive(parentNS string, s *aschema) error {
 	b.canon = aschema{primitive: s.primitive}
 	b.meta = fieldMeta{avroType: s.primitive}
 	fn, exists := serPrimitive[s.primitive]
@@ -2059,7 +2270,7 @@ func (b *builder) buildPrimitive(parentName string, s *aschema) error {
 	// A named type reference (record, enum, fixed). The hit rewrites the
 	// canon to the resolved name, which only the namespace-qualified retry
 	// changes.
-	if found, err := b.tryAssignNamedRef(s.primitive, parentName); err != nil || found {
+	if found, err := b.tryAssignNamedRef(s.primitive, parentNS); err != nil || found {
 		return err
 	}
 	return &unknownPrimitiveError{s.primitive}
@@ -2069,10 +2280,7 @@ func (b *builder) buildPrimitive(parentName string, s *aschema) error {
 // CustomType that would match a node inside a cached named type's subtree.
 // The cached node's handlers were baked at the original Parse, so reusing
 // them would silently drop your CustomType on the cached fields.
-func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *namedType) error {
-	if nt == nil || nt.node == nil {
-		return nil
-	}
+func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(ref nameKey, nt *namedType) error {
 	// Only types inherited across Parses are in question. definedSet is the
 	// authoritative "defined this parse" test: it holds every definition this
 	// parse registered, a re-registered cached name included, and it is
@@ -2082,25 +2290,26 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *name
 	if b.definedSet[nt] {
 		return nil
 	}
-	if b.cached[refName] == nil {
+	if b.inherited(ref) == nil {
 		return nil
 	}
 	// A cached named type and the Parse referencing it must agree on whether
 	// a matching CustomType is registered, since the CustomType's effect is
 	// baked onto the shared cached node with no per-Schema overlay. We reject
 	// both directions with the same remediation.
-	currentMatches := ""
+	var currentMatches customMatchAt
 	if len(b.customTypes) > 0 {
 		currentMatches = b.customMatchInSubtree(nt.node)
 	}
 	switch {
-	case currentMatches != "" && !nt.hadCustomType:
+	case currentMatches.n != nil && !nt.hadCustomType:
 		// Forward: this Parse registers a CustomType matching the cached
 		// subtree, but the cached node was built without it: reusing it would
 		// silently drop this Parse's custom (you get raw/unwrapped values on
 		// the cached fields). Re-parse the inner type with the CustomType.
-		return fmt.Errorf("avro: cached type %q contains %q which would match a CustomType on this Parse; re-parse %q with the CustomType first", truncForError(refName), truncForError(currentMatches), truncForError(refName))
-	case nt.hadCustomType && currentMatches == "":
+		refName := truncForError(nt.node.fullname())
+		return fmt.Errorf("avro: cached type %q contains %q which would match a CustomType on this Parse; re-parse %q with the CustomType first", refName, truncForError(currentMatches.location()), refName)
+	case nt.hadCustomType && currentMatches.n == nil:
 		// Reverse: the cached node was built with a CustomType (its raw
 		// ser/deser, and the JSON decoders of the references inside it,
 		// convert values), but this Parse registers no matching
@@ -2108,7 +2317,8 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *name
 		// no error, to a Schema that never opted in, giving suppressed/raw
 		// values on both wire formats. Register the same CustomType in this
 		// Parse, or parse the inner type without one.
-		return fmt.Errorf("avro: cached type %q was parsed with a CustomType affecting its subtree, but this Parse registers no matching CustomType; reusing it would apply that conversion here: register the CustomType in this Parse, or parse %q without one", truncForError(refName), truncForError(refName))
+		refName := truncForError(nt.node.fullname())
+		return fmt.Errorf("avro: cached type %q was parsed with a CustomType affecting its subtree, but this Parse registers no matching CustomType; reusing it would apply that conversion here: register the CustomType in this Parse, or parse %q without one", refName, refName)
 	}
 	return nil
 }
@@ -2123,18 +2333,37 @@ func (b *builder) rejectCachedRefIfCustomTypeWouldMatch(refName string, nt *name
 // mid-walk is not written, since a completed child can still reach a match
 // through a back-edge to a node higher on the stack. A match writes its
 // location for the nodes it unwinds through.
-func (b *builder) customMatchInSubtree(node *schemaNode) string {
+func (b *builder) customMatchInSubtree(node *schemaNode) customMatchAt {
 	if m, ok := b.customMatch[node]; ok {
 		return m
 	}
 	visited := make(map[*schemaNode]bool)
 	m := b.findCustomTypeMatchInSubtree(node, visited)
-	if b.customMatch != nil && m == "" {
+	if b.customMatch != nil && m.n == nil {
 		for n := range visited {
-			b.customMatch[n] = ""
+			b.customMatch[n] = customMatchAt{}
 		}
 	}
 	return m
+}
+
+// customMatchAt is the node where a CustomType matches, and the logical type
+// it matched by, if any.
+type customMatchAt struct {
+	n       *schemaNode
+	logical string
+}
+
+// location names where m matched in an error: the type's fullname, else its
+// kind and the logical type it matched by.
+func (m customMatchAt) location() string {
+	switch {
+	case m.n.name != (nameKey{}):
+		return m.n.fullname()
+	case m.logical != "":
+		return m.n.kind + "." + m.logical
+	}
+	return m.n.kind
 }
 
 // findCustomTypeMatchInSubtree is the per-node recursion step: consult the
@@ -2143,29 +2372,28 @@ func (b *builder) customMatchInSubtree(node *schemaNode) string {
 // reaches the match, so the write is exact; see customMatchInSubtree for the
 // full memo contract. White-box test builders may lack the memo map: reads
 // of a nil map miss and writes are guarded, degrading to the unshared walk.
-func (b *builder) findCustomTypeMatchInSubtree(node *schemaNode, visited map[*schemaNode]bool) string {
+func (b *builder) findCustomTypeMatchInSubtree(node *schemaNode, visited map[*schemaNode]bool) customMatchAt {
 	if node == nil {
-		return ""
+		return customMatchAt{}
 	}
 	if m, ok := b.customMatch[node]; ok {
 		return m
 	}
 	m := b.findCustomTypeMatchInSubtreeWalk(node, visited)
-	if m != "" && b.customMatch != nil {
+	if m.n != nil && b.customMatch != nil {
 		b.customMatch[node] = m
 	}
 	return m
 }
 
 // findCustomTypeMatchInSubtreeWalk walks node and its descendants,
-// returning a short location string for the first node whose
-// (kind, logical) would match any of b.customTypes. Returns "" if
-// no descendant matches. The visited set handles recursive types,
+// returning the first node whose (kind, logical) would match any of
+// b.customTypes, or a zero customMatchAt if no descendant matches. The visited set handles recursive types,
 // named-type recursion included; node.fields, node.items, node.values,
 // node.branches cover every container shape (record, array, map, union).
-func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map[*schemaNode]bool) string {
+func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map[*schemaNode]bool) customMatchAt {
 	if node == nil || visited[node] {
-		return ""
+		return customMatchAt{}
 	}
 	visited[node] = true
 	// A parse clears a logical type it does not know, which a CustomType
@@ -2183,38 +2411,29 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 			if ct.Decode == nil && ct.Encode == nil {
 				continue
 			}
-			if node.name != "" {
-				return node.name
-			}
-			return node.kind
+			return customMatchAt{n: node}
 		}
 		if ct.matches(node.kind, effLogical) {
-			if node.name != "" {
-				return node.name
-			}
-			if effLogical != "" {
-				return node.kind + "." + effLogical
-			}
-			return node.kind
+			return customMatchAt{n: node, logical: effLogical}
 		}
 	}
 	for _, f := range node.fields {
-		if m := b.findCustomTypeMatchInSubtree(f.node, visited); m != "" {
+		if m := b.findCustomTypeMatchInSubtree(f.node, visited); m.n != nil {
 			return m
 		}
 	}
-	if m := b.findCustomTypeMatchInSubtree(node.items, visited); m != "" {
+	if m := b.findCustomTypeMatchInSubtree(node.items, visited); m.n != nil {
 		return m
 	}
-	if m := b.findCustomTypeMatchInSubtree(node.values, visited); m != "" {
+	if m := b.findCustomTypeMatchInSubtree(node.values, visited); m.n != nil {
 		return m
 	}
 	for _, br := range node.branches {
-		if m := b.findCustomTypeMatchInSubtree(br, visited); m != "" {
+		if m := b.findCustomTypeMatchInSubtree(br, visited); m.n != nil {
 			return m
 		}
 	}
-	return ""
+	return customMatchAt{}
 }
 
 // Unions may not contain multiple schemas with the same type, except for
@@ -2223,25 +2442,25 @@ func (b *builder) findCustomTypeMatchInSubtreeWalk(node *schemaNode, visited map
 //
 // If we see types we do not understand, it is possible they are referencing
 // things that are not yet declared. We fixup at the very end.
-func (b *builder) buildUnion(parentName string, s *aschema) error {
+func (b *builder) buildUnion(parentNS string, s *aschema) error {
 	var (
 		// One table for the whole union, handed to the serializer and to the
 		// node below so both wires ask the same allocation. finalizeUnionNames
 		// refills it in place, so neither holder can go stale.
-		tags        = new(unionTags)
+		tags        = &unionTags{names: b.unionNames}
 		ser         = &serUnion{tags: tags}
 		deser       = new(deserUnion)
 		missing     = make(map[int]string)
 		props       map[int]map[string]any // a wrapped forward branch's extra keys
-		sawTypes    = make(map[string]bool)
+		sawTypes    = make(map[int]bool)   // by the number of the name
 		branchMetas = make([]fieldMeta, len(s.union))
 		branchNodes = make([]*schemaNode, len(s.union))
 		// Per-branch tag spellings, collected across the loop and turned
 		// into the four tag tables in one place afterward: the collision
 		// rule needs every branch's exact name, so it cannot be applied
 		// branch-by-branch inside the loop.
-		unionStd = make([]string, 0, len(s.union))
-		unionLog = make([]string, 0, len(s.union))
+		unionStd = make([]tagName, 0, len(s.union))
+		unionLog = make([]tagName, 0, len(s.union))
 	)
 	// A zero-branch union appends nothing below; the canon tree still
 	// needs a non-nil union so the canonical writer emits `[]` (union-ness
@@ -2251,12 +2470,17 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	}
 
 	for i, us := range s.union {
+		// A union counts no depth, so we refuse a nested union before we
+		// build it, rather than recurse into it.
+		if us.union != nil {
+			return errNestedUnion
+		}
 		u := b.nest()
 		// The name captureFwdRef hands back comes from either the
 		// bare-string form (where us.primitive is set) or the wrapped form
 		// {"type":"FwdName"} (where us.object.Type is set).
 		branchProps := refProps(&us) // before the build, which can rewrite us
-		isFwdRef, fwdName, err := captureFwdRef(u.build(parentName, &us), "union")
+		isFwdRef, fwdName, err := captureFwdRef(u.build(parentNS, &us), "union")
 		if err != nil {
 			return err
 		}
@@ -2273,7 +2497,7 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 		branchMetas[i] = u.meta
 		branchNodes[i] = u.node
 
-		typ, name, err := us.unionTypeName()
+		typ, err := us.unionTypeName()
 		if err != nil {
 			return err
 		}
@@ -2285,14 +2509,15 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 		// duplicates and false-reject valid unions. finalizeUnionNames
 		// re-checks over the resolved names.
 		if missing[i] == "" {
-			key := typ
-			if u.node != nil && u.node.name != "" {
-				key = u.node.name
+			key := tagName{s: typ}
+			if u.node != nil && u.node.name != (nameKey{}) {
+				key = tagName{node: u.node}
 			}
-			if sawTypes[key] {
-				return fmt.Errorf("duplicate union type %q", truncForError(key))
+			k := b.unionNames.number(key.key())
+			if sawTypes[k] {
+				return fmt.Errorf("duplicate union type %q", truncForError(key.text()))
 			}
-			sawTypes[key] = true
+			sawTypes[k] = true
 		}
 
 		b.canon.union = append(b.canon.union, u.canon)
@@ -2300,15 +2525,13 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 		deser.fns = append(deser.fns, unionBranchDeser(u.node, u.deser))
 
 		// Branch names for TaggedUnions wrapping.
-		// u.node may be nil for forward-referenced types; use the
+		// u.node is nil for a forward-referenced type; use the
 		// type name from the schema entry as fallback.
-		var bn, ln string
+		var bn, ln tagName
 		if u.node != nil {
 			bn, ln = unionBranchNames(u.node)
-		} else if name != "" {
-			bn, ln = name, name
 		} else {
-			bn, ln = typ, typ
+			bn, ln = tagName{s: typ}, tagName{s: typ}
 		}
 		unionStd = append(unionStd, bn)
 		unionLog = append(unionLog, ln)
@@ -2340,12 +2563,12 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	case len(s.union) == 2 && s.union[0].isNullBranch():
 		b.ser = serNullUnion(ser)
 		b.deser = deserNullUnion(deser)
-		b.meta = b.buildNullUnionMeta(parentName, missing, branchMetas, 1, false)
+		b.meta = b.buildNullUnionMeta(parentNS, missing, branchMetas, 1, false)
 		b.meta.iface = deserNullUnionIface(&b.meta, b.deser)
 	case len(s.union) == 2 && s.union[1].isNullBranch():
 		b.ser = serNullSecondUnion(ser)
 		b.deser = deserNullSecondUnion(deser)
-		b.meta = b.buildNullUnionMeta(parentName, missing, branchMetas, 0, true)
+		b.meta = b.buildNullUnionMeta(parentNS, missing, branchMetas, 0, true)
 		b.meta.iface = deserNullUnionIface(&b.meta, b.deser)
 	default:
 		b.ser = ser.ser
@@ -2354,13 +2577,13 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 	}
 	if len(missing) > 0 {
 		b.missing = append(b.missing, unionMissing{
-			ser:        ser,
-			deser:      deser,
-			branches:   branchNodes,
-			missing:    missing,
-			parentName: parentName,
-			props:      props,
-			canon:      b.canon.union,
+			ser:      ser,
+			deser:    deser,
+			branches: branchNodes,
+			missing:  missing,
+			parentNS: parentNS,
+			props:    props,
+			canon:    b.canon.union,
 		})
 	}
 	b.node = &schemaNode{
@@ -2381,9 +2604,10 @@ func (b *builder) buildUnion(parentName string, s *aschema) error {
 // every holder must see that rebuild. The methods tolerate a nil receiver
 // for hand-assembled nodes.
 type unionTags struct {
-	byName map[string]int   // the tag you write, to branch index
+	names  *unionNames      // the parse's, which numbers the tags in byName
+	byName map[int]int      // the number of the tag you write, to branch index
 	byKind map[string][]int // primitive branch kind to its one branch; first wins
-	emit   []string         // the tag each branch emits under TagLogicalTypes
+	emit   []tagName        // the tag each branch emits under TagLogicalTypes
 	shape  unionShape       // what each branch decodes to in an any
 
 	// records has the branches that are records, where there are several and
@@ -2402,17 +2626,84 @@ func (t *unionTags) branchByName(name string) (int, bool) {
 	if t == nil {
 		return 0, false
 	}
-	i, ok := t.byName[name]
+	n, ok := t.names.lookup(name)
+	if !ok {
+		return 0, false
+	}
+	i, ok := t.byName[n]
 	return i, ok
+}
+
+// unionNames numbers the names in the union tag tables of one parse, so that a
+// table keys a name by its number and adding a name to a table reads none of
+// the name. Every union with a branch of a named type gets the type's
+// namespace and short name as the same two strings, so during the parse we
+// number a name by the addresses of its strings, and read the text of each
+// string once. After the parse, a lookup of a tag reads only ids, and no
+// lookup writes ids, so every goroutine can share them.
+type unionNames struct {
+	ids map[string]map[string]int // the number of each name, by namespace and short name
+	n   int                       // the number the next name gets
+
+	// The names of each namespace string we read, and the number of each name
+	// we read; both are nil after the parse.
+	spaces map[nsAddr]map[string]int
+	seen   map[[2]nsAddr]int
+
+	read int // the bytes of names we read, for tests
+}
+
+// number returns the number of name, and gives name the next number where it
+// has none. Only a parse calls it.
+func (u *unionNames) number(name nameKey) int {
+	a := [2]nsAddr{{unsafe.StringData(name.ns), len(name.ns)}, {unsafe.StringData(name.short), len(name.short)}}
+	if n, ok := u.seen[a]; ok {
+		return n
+	}
+	names, ok := u.spaces[a[0]]
+	if !ok {
+		u.read += len(name.ns)
+		if names = u.ids[name.ns]; names == nil {
+			if u.ids == nil {
+				u.ids = make(map[string]map[string]int)
+			}
+			names = make(map[string]int)
+			u.ids[name.ns] = names
+		}
+		if u.spaces == nil {
+			u.spaces = make(map[nsAddr]map[string]int)
+		}
+		u.spaces[a[0]] = names
+	}
+	u.read += len(name.short)
+	n, ok := names[name.short]
+	if !ok {
+		n = u.n
+		u.n++
+		names[name.short] = n
+	}
+	if u.seen == nil {
+		u.seen = make(map[[2]nsAddr]int)
+	}
+	u.seen[a] = n
+	return n
+}
+
+// lookup returns the number of name, where a parse numbered it. splitName
+// reads ".x" as "x", but no tag is spelled with a leading dot.
+func (u *unionNames) lookup(name string) (int, bool) {
+	if u == nil || strings.LastIndexByte(name, '.') == 0 {
+		return 0, false
+	}
+	k := splitName(name)
+	n, ok := u.ids[k.ns][k.short]
+	return n, ok
 }
 
 // logicalGoType returns the Go type that is for n's logical type alone: what a
 // value of it decodes to in an any. It is nil for a logical type whose value is
 // a plain string.
 func logicalGoType(n *schemaNode) reflect.Type {
-	if n == nil {
-		return nil
-	}
 	switch n.logical {
 	case "date", "timestamp-millis", "timestamp-micros", "timestamp-nanos",
 		"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos":
@@ -2440,7 +2731,7 @@ func customGoTypes(n *schemaNode, w *customWiring) (types []reflect.Type) {
 	}
 	for _, ts := range [...][]reflect.Type{w.goTypes, w.encodeTypes} {
 		for _, t := range ts {
-			for t.Kind() == reflect.Pointer {
+			for i := 0; i < maxIndirectDepth && t.Kind() == reflect.Pointer; i++ {
 				t = t.Elem()
 			}
 			if t.PkgPath() != "" && !slices.Contains(types, t) {
@@ -2464,7 +2755,7 @@ func (t *unionTags) prefer(v reflect.Value) (first, then []int, only bool) {
 	}
 	if t.byGo != nil {
 		p := v
-		for range maxIndirectDepth {
+		for ptrs := 0; followsIndirect(p, &ptrs); {
 			if k := p.Kind(); k != reflect.Pointer && k != reflect.Interface {
 				break
 			}
@@ -2499,7 +2790,7 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // through. An exact branch name outranks a logical qualifier, so a branch
 // never emits a tag the decoder would hand to a different branch. It also
 // builds the union's shape, with the custom types of this parse's overlay.
-func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []string) {
+func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []tagName) {
 	tags.shape = newUnionShape(branches, custom)
 	tags.byGo, tags.byCarrier = nil, nil
 	isNull := func(n *schemaNode) bool { return n != nil && n.kind == "null" }
@@ -2594,35 +2885,39 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 	// is an unbound forward reference; its exact name registers from
 	// standard and finalizeUnionNames rebuilds later.
 	if tags.byName == nil {
-		tags.byName = make(map[string]int, len(standard))
+		tags.byName = make(map[int]int, len(standard))
 	} else {
 		clear(tags.byName)
 	}
 	// One scratch set for the whole walk. A union can carry any number of
 	// branches, so "does another branch claim this name" must answer in
 	// constant time per branch; the count map is allocated on first use.
-	claims := make([]string, len(branches))
+	claims := make([]int, len(branches))
 	claimed := make([]bool, len(branches))
-	var claimCount map[string]int
+	var claimCount map[int]int
 	for _, tier := range unionTagTiers {
 		for i, b := range branches {
+			var claim nameKey
 			switch {
 			case b != nil:
-				claims[i], claimed[i] = tierClaim(tier, b)
+				claim, claimed[i] = tierClaim(tier, b)
 			case i == 0 || tier.name == unionTagTiers[0].name:
 				// A forward reference has no node yet; its as-written name is
 				// the exact-name tier's claim until finalizeUnionNames rebuilds.
-				claims[i], claimed[i] = "", false
+				claimed[i] = false
 				if tier.name == unionTagTiers[0].name && i < len(standard) {
-					claims[i], claimed[i] = standard[i], true
+					claim, claimed[i] = standard[i].key(), true
 				}
 			default:
-				claims[i], claimed[i] = "", false
+				claimed[i] = false
+			}
+			if claimed[i] {
+				claims[i] = tags.names.number(claim)
 			}
 		}
 		if tier.guarded {
 			if claimCount == nil {
-				claimCount = make(map[string]int, len(branches))
+				claimCount = make(map[int]int, len(branches))
 			} else {
 				clear(claimCount)
 			}
@@ -2656,19 +2951,20 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 // short-name forward reference and an inline definition of the same type now
 // collide, and the tag tables rebuild on the resolved full name.
 func finalizeUnionNames(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring) error {
-	saw := make(map[string]bool, len(branches))
+	saw := make(map[int]bool, len(branches)) // by the number of the name
 	for _, n := range branches {
-		key := n.kind
-		if n.name != "" {
-			key = n.name
+		key := tagName{s: n.kind}
+		if n.name != (nameKey{}) {
+			key = tagName{node: n}
 		}
-		if saw[key] {
-			return fmt.Errorf("duplicate union type %q", truncForError(key))
+		k := tags.names.number(key.key())
+		if saw[k] {
+			return fmt.Errorf("duplicate union type %q", truncForError(key.text()))
 		}
-		saw[key] = true
+		saw[k] = true
 	}
 	std := unionStandardNames(branches)
-	log := make([]string, len(branches))
+	log := make([]tagName, len(branches))
 	for i, n := range branches {
 		_, log[i] = unionBranchNames(n)
 	}
@@ -2681,10 +2977,10 @@ func finalizeUnionNames(tags *unionTags, deser *deserUnion, branches []*schemaNo
 // ["null", T]; 0 for ["T", "null"]). When that branch is a forward
 // reference, the inner meta is queued for finalize-time fixup;
 // otherwise the inner meta is copied from branchMetas.
-func (b *builder) buildNullUnionMeta(parentName string, missing map[int]string, branchMetas []fieldMeta, nonNullIdx int, nullSecond bool) fieldMeta {
+func (b *builder) buildNullUnionMeta(parentNS string, missing map[int]string, branchMetas []fieldMeta, nonNullIdx int, nullSecond bool) fieldMeta {
 	if name, isMissing := missing[nonNullIdx]; isMissing {
 		inner := &fieldMeta{}
-		b.mfixups = append(b.mfixups, metaFixup{meta: inner, name: name, parentName: parentName})
+		b.mfixups = append(b.mfixups, metaFixup{meta: inner, name: name, parentNS: parentNS})
 		return fieldMeta{avroType: "nullunion", nullSecond: nullSecond, inner: inner}
 	}
 	inner := new(fieldMeta)
@@ -2692,7 +2988,7 @@ func (b *builder) buildNullUnionMeta(parentName string, missing map[int]string, 
 	return fieldMeta{avroType: "nullunion", nullSecond: nullSecond, inner: inner}
 }
 
-func (b *builder) buildComplex(parentName string, s *aschema) error {
+func (b *builder) buildComplex(parentNS string, s *aschema) error {
 	// If this object is a primitive in the shape of a complex, we convert
 	// this to a primitive.
 	o := s.object
@@ -2729,7 +3025,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	if !isComplexKind(o.Type) && o.Name == "" &&
 		len(o.Fields) == 0 && len(o.Symbols) == 0 &&
 		o.Items == nil && o.Values == nil && o.Size == nil {
-		if found, err := b.tryAssignNamedRef(o.Type, parentName); err != nil || found {
+		if found, err := b.tryAssignNamedRef(o.Type, parentNS); err != nil || found {
 			return err
 		}
 		// Not a declared named type: treat it as a forward reference. The
@@ -2774,7 +3070,7 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	// nothing (the metadata walkers key naming on the kind too), and stays
 	// out of the canonical form. The metadata tree carries it as written.
 	if isNamedKind(o.Type) {
-		if err := b.bindDefinitionName(o, parentName, canonObj); err != nil {
+		if err := b.bindDefinitionName(o, parentNS, canonObj); err != nil {
 			return err
 		}
 	}
@@ -2785,9 +3081,9 @@ func (b *builder) buildComplex(parentName string, s *aschema) error {
 	case "enum":
 		return b.buildEnum(o)
 	case "array":
-		return b.buildArray(parentName, o)
+		return b.buildArray(parentNS, o)
 	case "map":
-		return b.buildMap(parentName, o)
+		return b.buildMap(parentNS, o)
 	case "fixed":
 		return b.buildFixed(o)
 	}
@@ -2890,9 +3186,9 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 
 // bindDefinitionName resolves a named definition's fullname against the
 // enclosing scope, validates the name and the namespace attribute, and
-// refuses a primitive name or a duplicate. The resolved fullname replaces
-// o.Name and sets canonObj.Name, and the namespace attribute is consumed.
-func (b *builder) bindDefinitionName(o *aobject, parentName string, canonObj *aobject) error {
+// refuses a primitive name or a duplicate. The resolved name sets o.key and
+// canonObj.key, and the namespace attribute is consumed.
+func (b *builder) bindDefinitionName(o *aobject, parentNS string, canonObj *aobject) error {
 	if err := b.validFullnameErr(o.Name); err != nil {
 		return fmt.Errorf("invalid %s name %q: %w", truncForError(o.Type), truncForError(o.Name), err)
 	}
@@ -2916,25 +3212,22 @@ func (b *builder) bindDefinitionName(o *aobject, parentName string, canonObj *ao
 	if o.Namespace != nil {
 		ns, hasNS = *o.Namespace, true
 	}
-	// The children build under o.Name, so their enclosing namespace is
-	// namespaceOf(o.Name), the ns resolveScope returns.
-	o.Name, _ = resolveScope(o.Name, ns, hasNS, namespaceOf(parentName))
-	// Per the Avro spec (Names): a primitive type name has no
-	// namespace and may not name a record/enum/fixed. o.Name is now
-	// the resolved fullname; serPrimitive's keys are exactly the 8
-	// bare primitive names, so this matches only a null-namespace
-	// bare primitive name (a namespaced "a.int" has fullname "a.int",
-	// not a key). Matches Java's NamedSchema "may not be named after
-	// primitives".
-	if _, isPrim := serPrimitive[o.Name]; isPrim {
-		return fmt.Errorf("%s may not be named after the primitive type %q", truncForError(o.Type), truncForError(o.Name))
+	// The children build under o.key, so their enclosing namespace is
+	// o.key.ns.
+	o.key = scopeKey(o.Name, ns, hasNS, parentNS)
+	// Per the Avro spec (Names): a primitive type name has no namespace and may
+	// not name a record/enum/fixed, so we refuse a primitive short name only in
+	// the null namespace (a namespaced "a.int" has fullname "a.int"). Matches
+	// Java's NamedSchema "may not be named after primitives".
+	if _, isPrim := serPrimitive[o.key.short]; isPrim && o.key.ns == "" {
+		return fmt.Errorf("%s may not be named after the primitive type %q", truncForError(o.Type), truncForError(o.key.short))
 	}
-	o.Namespace = nil      // canonical form omits namespace
-	canonObj.Name = o.Name // use fully-qualified name
-	// A custom (re-)parse can register an inherited name again, so that it gets
-	// fresh CustomType wiring.
-	if b.named[o.Name] != nil || b.cached[o.Name] != nil && !b.allowReRegister {
-		return fmt.Errorf("duplicate named type %q", truncForError(o.Name))
+	o.Namespace = nil    // canonical form omits namespace
+	canonObj.key = o.key // the canonical form writes the fullname
+	// A re-parse of a string registers the names it defined before again, so
+	// that they get this parse's CustomType wiring.
+	if b.named.get(o.key) != nil || b.inherited(o.key) != nil {
+		return fmt.Errorf("duplicate named type %q", truncForError(o.key.fullname()))
 	}
 	return nil
 }
@@ -2942,9 +3235,9 @@ func (b *builder) bindDefinitionName(o *aobject, parentName string, canonObj *ao
 // buildChild builds a child schema in a nested builder, reporting a forward
 // reference by name rather than as an error, and hands the nested builder
 // back with its canon set to the as-written name on a forward reference.
-func (b *builder) buildChild(parentName string, s *aschema, ctxLabel string) (child *builder, isFwdRef bool, fwdName string, err error) {
+func (b *builder) buildChild(parentNS string, s *aschema, ctxLabel string) (child *builder, isFwdRef bool, fwdName string, err error) {
 	child = b.nest()
-	isFwdRef, fwdName, err = captureFwdRef(child.build(parentName, s), ctxLabel)
+	isFwdRef, fwdName, err = captureFwdRef(child.build(parentNS, s), ctxLabel)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -2982,10 +3275,11 @@ func (b *builder) buildRecord(o *aobject) error {
 
 	nd := &schemaNode{
 		kind:        "record",
-		name:        o.Name,
+		name:        o.key,
+		full:        new(atomic.Pointer[string]),
 		logical:     o.Logical,
 		rootLogical: o.rootLogical,
-		aliases:     qualifyAliases(o.Aliases, o.Name),
+		aliases:     qualifyAliases(o.Aliases, o.key.ns),
 		bareAliases: bareAliasShorts(o.Aliases),
 		ser:         b.ser,
 		deser:       b.deser,
@@ -2998,19 +3292,12 @@ func (b *builder) buildRecord(o *aobject) error {
 	if len(o.extra) > 0 {
 		nd.props = o.extra
 	}
-	// The node and the parse's skip walk back dr.fieldSkips, which
-	// compiles lazily at decode time, after every field fixup has landed.
+	// dr.fieldSkips compiles from the node and the parse's skippers at decode
+	// time, after finalize has run every field fixup.
 	dr.node = nd
-	dr.mbw = b.skipWalk
-	b.registerNamed(o.Name, &namedType{node: nd})
+	dr.skippers = b.skippers
+	b.registerNamed(o.key, &namedType{node: nd})
 	b.node = nd
-
-	// An array inside this record can ask for the record's minimum while the
-	// record has only some of its fields. The record costs at least that
-	// array's one byte, which is what minBytes answers for a node on its path,
-	// and minBytes remembers no answer that comes from there.
-	b.minBytes.path[nd] = true
-	defer delete(b.minBytes.path, nd)
 
 	names := make([]string, 0, len(o.Fields))
 	seenFields := make(map[string]bool, len(o.Fields))
@@ -3035,7 +3322,7 @@ func (b *builder) buildRecord(o *aobject) error {
 			return fmt.Errorf("invalid field order %q for field %q", truncForError(of.Order), truncForError(of.Name))
 		}
 		fieldProps := refProps(of.Type) // before the build, which can rewrite of.Type
-		bf, isFwdRef, fwdRefName, err := b.buildChild(o.Name, of.Type, "record field")
+		bf, isFwdRef, fwdRefName, err := b.buildChild(o.key.ns, of.Type, "record field")
 		if err != nil {
 			return err
 		}
@@ -3071,12 +3358,12 @@ func (b *builder) buildRecord(o *aobject) error {
 		}
 		if isFwdRef {
 			fix := recordFieldFixup{
-				nd:         nd,
-				idx:        fieldIdx,
-				name:       fwdRefName,
-				parentName: o.Name, // fields build under the record's fullname
-				canon:      of.Type,
-				props:      fieldProps,
+				nd:       nd,
+				idx:      fieldIdx,
+				name:     fwdRefName,
+				parentNS: o.key.ns, // fields build in the record's namespace
+				canon:    of.Type,
+				props:    fieldProps,
 			}
 			b.fieldFixups = append(b.fieldFixups, fix)
 		}
@@ -3092,7 +3379,6 @@ func (b *builder) buildRecord(o *aobject) error {
 			// default as the null encoding.
 			fn.hasDefault = true
 			sr.fields[fieldIdx].defaultBytes = []byte{0} // varint 0 = null branch
-			sr.fields[fieldIdx].defaultNest = 1          // the union
 			sr.fields[fieldIdx].hasDefault = true
 		}
 		dr.fields = append(dr.fields, drf)
@@ -3125,9 +3411,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		fn := site.decodeJSON
 		*site = *nd
 		site.decodeJSON = fn
-		delete(b.minBytes.path, site)
 	}
-	delete(b.sites, nd)
 	return nil
 }
 
@@ -3158,10 +3442,11 @@ func (b *builder) buildEnum(o *aobject) error {
 
 	nd := &schemaNode{
 		kind:        "enum",
-		name:        o.Name,
+		name:        o.key,
+		full:        new(atomic.Pointer[string]),
 		logical:     o.Logical,
 		rootLogical: o.rootLogical,
-		aliases:     qualifyAliases(o.Aliases, o.Name),
+		aliases:     qualifyAliases(o.Aliases, o.key.ns),
 		bareAliases: bareAliasShorts(o.Aliases),
 		symbols:     o.Symbols,
 		symbolIdx:   symbolIdx,
@@ -3185,29 +3470,23 @@ func (b *builder) buildEnum(o *aobject) error {
 		nd.enumDef = defStr
 		nd.hasEnumDef = true
 	}
-	b.registerNamed(o.Name, &namedType{node: nd})
+	b.registerNamed(o.key, &namedType{node: nd})
 	b.node = nd
 	return nil
 }
 
-func (b *builder) buildArray(parentName string, o *aobject) error {
+func (b *builder) buildArray(parentNS string, o *aobject) error {
 	if o.Items == nil {
 		return errors.New("array is missing items schema")
 	}
 	itemProps := refProps(o.Items) // before the build, which can rewrite o.Items
-	af, isFwdRef, fwdRefName, err := b.buildChild(parentName, o.Items, "array")
+	af, isFwdRef, fwdRefName, err := b.buildChild(parentNS, o.Items, "array")
 	if err != nil {
 		return err
 	}
 	// In place, since b.canon has the same Items, and a copy, so that the
 	// schema does not keep af.
 	*o.Items = af.canon
-	// One computation feeds every slot that needs the item minimum. The
-	// array readers, safe and unsafe, bound block counts with it, and the
-	// array writers, safe and unsafe, ask whether it is 0. Computing it
-	// separately is how the two readers came to hold different answers.
-	// The forward-ref fixup below patches every slot.
-	itemMin := b.minBytes.minBytesOf(af.node)
 	sa := &serArray{serItem: af.ser}
 	da := &deserArray{deserItem: af.deser, items: af.node}
 	// The same gate as the unsafe []*record field (tryCompileFieldDeser): a
@@ -3224,7 +3503,7 @@ func (b *builder) buildArray(parentName string, o *aobject) error {
 	// time.
 	if isFwdRef || af.meta.hasCustomType || af.meta.logical != "" {
 		b.ser = sa.ser
-	} else if info, ok := primFast[af.canon.primitive]; ok {
+	} else if info, ok := primFast[af.canon.primitive]; ok && af.canon.ns == "" {
 		b.ser = info.serArrayFn(sa)
 		da.fastLoop = info.deserArrayLoop
 		da.fastElemKind = info.elemKind
@@ -3254,53 +3533,47 @@ func (b *builder) buildArray(parentName string, o *aobject) error {
 		deser:       b.deser,
 	}
 	b.node = arrayNode
-	// Every slot: da backs the safe array decode, sa the safe array encode,
-	// inner.minBytes the unsafe paths, and arrayNode EncodeJSON.
-	setMin := func(n int) {
+	// The fixup below sets the item minimum wherever an array reads it. The
+	// array readers, safe and unsafe, bound block counts with it, and the array
+	// writers ask whether it is 0: da is the safe decoder, sa the safe encoder,
+	// inner has the unsafe paths' minimum, and EncodeJSON reads arrayNode.
+	b.minFixups = append(b.minFixups, minFixup{&arrayNode.items, func(items *schemaNode) bool {
+		n := items.minBytes
 		da.minItemBytes, inner.minBytes = n, n
 		sa.zeroByteItems, arrayNode.zeroByteItems = n == 0, n == 0
-	}
-	setMin(itemMin)
-	if itemMin == minBytesUnknown && !isFwdRef {
-		// The item reaches a forward reference, so finalize asks again.
-		b.minFixups = append(b.minFixups, minFixup{af.node, setMin})
-	}
+		return n == 0
+	}})
 	if isFwdRef {
 		// finalize() wires the fwd-ref's resolved node. We capture
 		// pointers to every wire-side slot that depends on the
 		// resolved type so the fixup can patch them once
-		// b.named[fwdRefName] becomes available.
+		// b.named has fwdRefName.
 		b.containerFixups = append(b.containerFixups, containerFixup{
-			serItem:     &sa.serItem,
-			deserItem:   &da.deserItem,
-			setMinBytes: setMin,
-			nodeChild:   &arrayNode.items,
-			canon:       o.Items,
-			name:        fwdRefName,
-			parentName:  parentName,
-			props:       itemProps,
-			ctxLabel:    "array",
+			serItem:   &sa.serItem,
+			deserItem: &da.deserItem,
+			nodeChild: &arrayNode.items,
+			canon:     o.Items,
+			name:      fwdRefName,
+			parentNS:  parentNS,
+			props:     itemProps,
+			ctxLabel:  "array",
 		})
 	}
 	return nil
 }
 
-func (b *builder) buildMap(parentName string, o *aobject) error {
+func (b *builder) buildMap(parentNS string, o *aobject) error {
 	if o.Values == nil {
 		return errors.New("map is missing values schema")
 	}
 	valueProps := refProps(o.Values) // before the build, which can rewrite o.Values
-	mf, isFwdRef, fwdRefName, err := b.buildChild(parentName, o.Values, "map")
+	mf, isFwdRef, fwdRefName, err := b.buildChild(parentNS, o.Values, "map")
 	if err != nil {
 		return err
 	}
 	*o.Values = mf.canon // in place and a copy, as in buildArray
 	sm := &serMap{serItem: mf.ser}
-	// minEntryBytes = 1 (empty-key length varint) + values' minimum
-	// wire bytes. Matches deserArray.minItemBytes in spirit; bounds
-	// block-count against remaining-buffer to prevent memory
-	// amplification on hostile input.
-	dm := &deserMap{deserItem: mf.deser, minEntryBytes: mapEntryMinBytes(b.minBytes.minBytesOf(mf.node))}
+	dm := &deserMap{deserItem: mf.deser}
 	// The same gate as the unsafe []*record field (tryCompileFieldDeser): a
 	// forward reference is not wired yet, and a custom type wraps deserItem.
 	if !isFwdRef && !mf.meta.hasCustomType && mf.meta.deserRecord != nil {
@@ -3312,7 +3585,7 @@ func (b *builder) buildMap(parentName string, o *aobject) error {
 	// inner ser/deser).
 	if isFwdRef || mf.meta.hasCustomType || mf.meta.logical != "" {
 		b.ser = sm.ser
-	} else if info, ok := primFast[mf.canon.primitive]; ok {
+	} else if info, ok := primFast[mf.canon.primitive]; ok && mf.canon.ns == "" {
 		b.ser = info.serMapFn(sm)
 		dm.fastBlock = info.deserMapBlock
 		dm.fastElemKind = info.elemKind
@@ -3336,17 +3609,23 @@ func (b *builder) buildMap(parentName string, o *aobject) error {
 		deser:       b.deser,
 	}
 	b.node = mapNode
+	// minEntryBytes = 1 (empty-key length varint) + values' minimum wire bytes.
+	// Matches deserArray.minItemBytes in spirit; bounds block-count against
+	// remaining-buffer to prevent memory amplification on hostile input.
+	b.minFixups = append(b.minFixups, minFixup{&mapNode.values, func(values *schemaNode) bool {
+		dm.minEntryBytes = 1 + values.minBytes
+		return false
+	}})
 	if isFwdRef {
 		b.containerFixups = append(b.containerFixups, containerFixup{
-			serItem:     &sm.serItem,
-			deserItem:   &dm.deserItem,
-			setMinBytes: func(n int) { dm.minEntryBytes = mapEntryMinBytes(n) },
-			nodeChild:   &mapNode.values,
-			canon:       o.Values,
-			name:        fwdRefName,
-			parentName:  parentName,
-			ctxLabel:    "map",
-			props:       valueProps,
+			serItem:   &sm.serItem,
+			deserItem: &dm.deserItem,
+			nodeChild: &mapNode.values,
+			canon:     o.Values,
+			name:      fwdRefName,
+			parentNS:  parentNS,
+			ctxLabel:  "map",
+			props:     valueProps,
 		})
 	}
 	return nil
@@ -3425,9 +3704,10 @@ func (b *builder) buildFixed(o *aobject) error {
 	b.meta = fieldMeta{avroType: "fixed", logical: o.Logical}
 	nd := &schemaNode{
 		kind:        "fixed",
-		name:        o.Name,
+		name:        o.key,
+		full:        new(atomic.Pointer[string]),
 		rootLogical: o.rootLogical,
-		aliases:     qualifyAliases(o.Aliases, o.Name),
+		aliases:     qualifyAliases(o.Aliases, o.key.ns),
 		bareAliases: bareAliasShorts(o.Aliases),
 		logical:     o.Logical,
 		size:        size,
@@ -3441,7 +3721,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		}
 	}
 	b.node = nd
-	b.registerNamed(o.Name, &namedType{node: nd})
+	b.registerNamed(o.key, &namedType{node: nd})
 	return nil
 }
 
@@ -3460,15 +3740,11 @@ func bareAliasShorts(aliases []string) []string {
 	return shorts
 }
 
-func qualifyAliases(aliases []string, fullname string) []string {
+func qualifyAliases(aliases []string, ns string) []nameKey {
 	if len(aliases) == 0 {
 		return nil
 	}
-	ns := ""
-	if dot := strings.LastIndexByte(fullname, '.'); dot >= 0 {
-		ns = fullname[:dot+1]
-	}
-	out := make([]string, len(aliases))
+	out := make([]nameKey, len(aliases))
 	for i, a := range aliases {
 		switch {
 		case strings.ContainsRune(a, '.'):
@@ -3478,10 +3754,9 @@ func qualifyAliases(aliases []string, fullname string) []string {
 			// constructor nulls the space only when it is empty, so ".a.b"
 			// keeps its space; stripping any leading dot here made alias
 			// ".a.b" match writer "a.b", which neither Java nor fastavro does.
-			short, _ := leadingDotName(a)
-			out[i] = short
+			out[i] = scopeKey(a, "", false, "")
 		default:
-			out[i] = ns + a
+			out[i] = nameKey{ns, a}
 		}
 	}
 	return out
@@ -3553,13 +3828,14 @@ func (o *aobject) validateLogical() error {
 		if scale > *o.Precision {
 			return fmt.Errorf("decimal scale %d exceeds precision %d", scale, *o.Precision)
 		}
-		// DoS bound: precision/scale drive 10^scale allocations in
-		// bytesToRat / ratToUnscaled at every decode/encode.
-		if *o.Precision > decimalScaleLimit {
-			return fmt.Errorf("decimal precision %d exceeds %d limit", *o.Precision, decimalScaleLimit)
-		}
+		// The scale drives 10^scale allocations in bytesToRat and ratToUnscaled
+		// at every decode and encode, so we bound it. The precision may name
+		// every digit of the longest unscaled value that Decode reads.
 		if scale > decimalScaleLimit {
 			return fmt.Errorf("decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
+		}
+		if *o.Precision > maxDecimalPrecision {
+			return fmt.Errorf("decimal precision %d exceeds %d limit", *o.Precision, maxDecimalPrecision)
 		}
 		if o.Type == "fixed" && o.Size != nil {
 			maxDigits := maxDecimalDigits(int(*o.Size))
@@ -3601,7 +3877,7 @@ func maxDecimalDigits(size int) int {
 	// Saturate before the bit multiply: a fixed size can exceed 2^60 on a
 	// 64-bit build, where 8*size-1 wraps negative and falsely rejects a valid
 	// precision. The verdict is unchanged, since validateLogical already
-	// rejects a precision above decimalScaleLimit.
+	// rejects a precision above maxDecimalPrecision.
 	size = saturateSchemaMagnitude(size)
 	bits := magnitudeWidestMultiplier*size - 1 // sign bit excluded
 	// log10(2^bits - 1) ~ bits * log10(2)
@@ -3768,42 +4044,24 @@ func normalizeJSONNumber(n json.Number) any {
 }
 
 // numericDefault extracts a typed integer default, the shared body of
-// defaultAsInt32 and defaultAsInt64. We accept whole numbers written in
-// fractional or exponent form ("1.0", "4e1"), which Java and fastavro
-// reject, matching what the runtime encoders already accept. The precision
-// guard rejects the literals where the metadata path, which goes through
-// float64, would round to a different integer than the exact wire fill, so a
-// schema never carries a default whose metadata and wire values disagree.
-func numericDefault[T int32 | int64](val any, parse func(string) (T, error), fromFloat func(float64) (T, error), fromInt64 func(int64) (T, error)) (T, error) {
-	switch v := val.(type) {
-	case json.Number:
+// defaultAsInt32 and defaultAsInt64. An integer default is the json.Number
+// the schema wrote. We accept whole numbers written in fractional or exponent
+// form ("1.0", "4e1"), which Java and fastavro reject, matching what the
+// runtime encoders already accept.
+func numericDefault[T int32 | int64](val any, parse func(string) (T, error)) (T, error) {
+	if v, ok := val.(json.Number); ok {
 		return parse(string(v))
-	case float64:
-		return fromFloat(v)
-	case int64:
-		return fromInt64(v)
-	case int32:
-		return fromInt64(int64(v))
 	}
 	var z T
 	return z, fmt.Errorf("expected number, got %T", val)
 }
 
-func int64FitsInt32(n int64) (int32, error) {
-	if n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("integer %d overflows int32", n)
-	}
-	return int32(n), nil
-}
-
-func int64Identity(n int64) (int64, error) { return n, nil }
-
 func defaultAsInt32(val any) (int32, error) {
-	return numericDefault(val, parseInt32Lenient, floatFitsInt32, int64FitsInt32)
+	return numericDefault(val, parseInt32Lenient)
 }
 
 func defaultAsInt64(val any) (int64, error) {
-	return numericDefault(val, parseInt64Lenient, floatFitsInt64, int64Identity)
+	return numericDefault(val, parseInt64Lenient)
 }
 
 // floatMantissaLimit returns the largest integer magnitude exactly
@@ -3860,24 +4118,17 @@ func parseFloatAcceptOverflow(s string, bitSize int) (float64, error) {
 const maxParseFloatLen = 1024
 
 // defaultAsFloat extracts a numeric default for a float or double field, of
-// bitSize 32 or 64. It accepts json.Number, float64, int64 and int32 but not a
-// string: the spec requires a JSON number, and Java's text-to-double carveout
-// for outer float/double fields is applied upstream in resolveDefault.
-// Integers past the mantissa IEEE-round, as in Java and fastavro.
+// bitSize 32 or 64. It accepts a json.Number, and the float64 that
+// resolveDefault makes of a string default. It refuses a string, since the
+// spec requires a JSON number; resolveDefault applies Java's text-to-double
+// carveout for outer float/double fields. Integers past the mantissa
+// IEEE-round, as in Java and fastavro.
 func defaultAsFloat(val any, bitSize int) (float64, error) {
 	switch v := val.(type) {
 	case json.Number:
 		return parseJSONNumberAsFloat(v.String(), bitSize)
 	case float64:
 		return v, nil
-	case int64:
-		return float64(v), nil
-	case int32:
-		return float64(v), nil
-	case float32:
-		// A float32 arrives only from the metadata side, where
-		// coerceMetadataDefault narrows a "float" schema; widening is exact.
-		return float64(v), nil
 	}
 	return 0, fmt.Errorf("expected number, got %T", val)
 }
@@ -3955,7 +4206,7 @@ func pickedBranch(val any, union *schemaNode) (int, any, error) {
 // else, so the wire, the JSON, and Root all have the same branch.
 func (r *defaultResolver) resolveDefault(val any, node *schemaNode) (any, error) {
 	val, err := r.resolve(val, node, false)
-	if r.steps > maxDefaultWork {
+	if r.steps > r.limit {
 		return nil, errDefaultSteps // whatever a union made of it
 	}
 	return val, err
@@ -3972,6 +4223,7 @@ type defaultResolver struct {
 	unions int
 	done   map[defaultSite]resolvedDefault
 	steps  int
+	limit  int // the most steps; see maxDefaultWork
 }
 
 type defaultSite struct {
@@ -3999,7 +4251,7 @@ func (r *defaultResolver) errorf(format string, args ...any) error {
 // resolve resolves val at node. inUnion reports whether node is a branch of a
 // union, where a string is never a number.
 func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any, error) {
-	if r.steps++; r.steps > maxDefaultWork {
+	if r.steps++; r.steps > r.limit {
 		return nil, errDefaultSteps
 	}
 	switch node.kind {

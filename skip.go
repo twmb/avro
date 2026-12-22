@@ -1,14 +1,13 @@
 package avro
 
 import (
-	"errors"
 	"fmt"
 	"sync"
 )
 
 // skipfn advances past an encoded Avro value without storing it. We thread the
-// slab through purely to share the recursion-depth bound with deserfn
-// (sl.depth); skips otherwise don't need it.
+// slab through to share the recursion-depth bound (sl.depth) and the count of
+// zero-byte items (sl.zeroByteItems) with deserfn.
 type skipfn func(src []byte, sl *slab) ([]byte, error)
 
 func skipNull(src []byte, _ *slab) ([]byte, error) {
@@ -59,26 +58,40 @@ func skipFixed(size int) skipfn {
 }
 
 type skipRecordFields struct {
-	once   sync.Once
-	fields []skipfn
-	node   *schemaNode
-	mbw    *minBytesWalk
+	once     sync.Once
+	fields   []skipfn
+	node     *schemaNode
+	skippers *recordSkippers
 }
 
-// skipRecord returns the skipper of the record w, of which mbw keeps one: a
-// record that refers to itself would otherwise compile another, and keep it,
-// for each distinct path through the data we skip.
-func skipRecord(w *schemaNode, mbw *minBytesWalk) skipfn {
-	mbw.mu.Lock()
-	defer mbw.mu.Unlock()
-	if skip := mbw.skips[w]; skip != nil {
+// recordSkippers has the skipper of each record that one parse or one
+// resolution compiles, so a record that refers to itself reuses its one skipper
+// rather than compiling and keeping a new skipper for each distinct path
+// through the data we skip.
+type recordSkippers struct {
+	// mu guards skips. A record compiles its fields at decode time, inside
+	// its sync.Once, so two records can compile at the same time.
+	mu    sync.Mutex
+	skips map[*schemaNode]skipfn
+	// walk is set where the schema has an array of zero-byte items. Decode
+	// counts those items, so with walk set, the skip reads every block item by
+	// item and never jumps a block by its byte size.
+	walk bool
+}
+
+// skipRecord returns the skipper of the record w that rs keeps, and makes one
+// where rs has none.
+func skipRecord(w *schemaNode, rs *recordSkippers) skipfn {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if skip := rs.skips[w]; skip != nil {
 		return skip
 	}
-	s := &skipRecordFields{node: w, mbw: mbw}
-	if mbw.skips == nil {
-		mbw.skips = make(map[*schemaNode]skipfn)
+	s := &skipRecordFields{node: w, skippers: rs}
+	if rs.skips == nil {
+		rs.skips = make(map[*schemaNode]skipfn)
 	}
-	mbw.skips[w] = s.skip
+	rs.skips[w] = s.skip
 	return s.skip
 }
 
@@ -89,14 +102,9 @@ func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
 	sl.depth++
 	defer func() { sl.depth-- }()
 	s.once.Do(func() {
-		// We use the operation's walk, threaded down from Resolve, not a
-		// fresh one: the schema chooses how many records a dropped
-		// subtree references, and a per-record walk would multiply the
-		// per-walk allowance by that count. This runs at decode time on
-		// a shared walk, so minBytesOf locks; see minBytesWalk.mu.
 		s.fields = make([]skipfn, len(s.node.fields))
 		for i := range s.node.fields {
-			s.fields[i] = buildSkip(s.node.fields[i].node, s.mbw)
+			s.fields[i] = buildSkip(s.node.fields[i].node, s.skippers)
 		}
 	})
 	var err error
@@ -114,11 +122,13 @@ func (s *skipRecordFields) skip(src []byte, sl *slab) ([]byte, error) {
 // blockType labels readBlockHeader errors ("array" or "map"). The value-path
 // block walkers pass the same labels, so both paths report identical text for
 // identical corruption; readBlockHeader's formats append their own "block".
-// Negative-count byte-size framing fast-skips the whole block via byteSize.
-// Otherwise totalGuard (when non-nil) gates the per-block count, and inner
-// runs for each item or entry.
+// blockGuard checks the count of each block, a block with a byte size
+// (negative-count framing) included, so that the skip refuses every count that
+// the value path refuses. We skip a block with a byte size whole, unless walk
+// is set, and run inner for each item or entry of any other block.
 func skipBlocks(src []byte, sl *slab, blockType string,
-	totalGuard func(count, total int64, srcLen int, sl *slab) error,
+	blockGuard func(count int64, srcLen int, sl *slab) error,
+	walk bool,
 	inner func(src []byte, sl *slab) ([]byte, error),
 ) ([]byte, error) {
 	if sl.depth >= maxDepth {
@@ -126,7 +136,6 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 	}
 	sl.depth++
 	defer func() { sl.depth-- }()
-	var total int64
 	for {
 		count, byteSize, rest, end, err := readBlockHeader(src, blockType, true)
 		if err != nil {
@@ -136,16 +145,13 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 		if end {
 			return src, nil
 		}
-		if byteSize > 0 {
+		if err := blockGuard(count, len(src), sl); err != nil {
+			return nil, err
+		}
+		if byteSize > 0 && !walk {
 			// Negative-count framing: skip the whole block by byte-size.
 			src = src[byteSize:]
 			continue
-		}
-		if totalGuard != nil {
-			if err := totalGuard(count, total, len(src), sl); err != nil {
-				return nil, err
-			}
-			total += count
 		}
 		for range int(count) {
 			if src, err = inner(src, sl); err != nil {
@@ -155,23 +161,23 @@ func skipBlocks(src []byte, sl *slab, blockType string,
 	}
 }
 
-func skipArray(w *schemaNode, mbw *minBytesWalk) skipfn {
-	itemSkip := buildSkip(w.items, mbw)
-	minItemBytes := mbw.minBytesOf(w.items)
+func skipArray(w *schemaNode, rs *recordSkippers) skipfn {
+	itemSkip := buildSkip(w.items, rs)
+	minItemBytes := w.items.minBytes
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "array",
-			func(count, total int64, srcLen int, sl *slab) error {
-				return checkArrayBlockBounds(count, total, srcLen, minItemBytes, sl)
+			func(count int64, srcLen int, sl *slab) error {
+				return checkArrayBlockBounds(count, srcLen, minItemBytes, sl)
 			},
-			itemSkip)
+			rs.walk, itemSkip)
 	}
 }
 
-func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
-	valueSkip := buildSkip(w.values, mbw)
+func skipMap(w *schemaNode, rs *recordSkippers) skipfn {
+	valueSkip := buildSkip(w.values, rs)
 	// minEntryBytes = 1 (key length varint, >=1 byte for an empty key) plus
 	// the value's minimum wire bytes, identical to deserMap.minEntryBytes.
-	minEntryBytes := mapEntryMinBytes(mbw.minBytesOf(w.values))
+	minEntryBytes := 1 + w.values.minBytes
 	return func(src []byte, sl *slab) ([]byte, error) {
 		return skipBlocks(src, sl, "map",
 			// Bound the block count against the remaining buffer, as deserMap
@@ -179,9 +185,10 @@ func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
 			// truncates a count above 2^31 on a 32-bit build and mis-frames
 			// what follows. minEntryBytes is at least 1, so a legitimate
 			// block is never rejected.
-			func(count, _ int64, srcLen int, _ *slab) error {
+			func(count int64, srcLen int, _ *slab) error {
 				return checkMapBlockBounds(count, srcLen, minEntryBytes)
 			},
+			rs.walk,
 			func(src []byte, sl *slab) ([]byte, error) {
 				src, err := skipBytes(src, sl) // the entry key
 				if err != nil {
@@ -192,17 +199,12 @@ func skipMap(w *schemaNode, mbw *minBytesWalk) skipfn {
 	}
 }
 
-func skipUnion(w *schemaNode, mbw *minBytesWalk) skipfn {
+func skipUnion(w *schemaNode, rs *recordSkippers) skipfn {
 	branchSkips := make([]skipfn, len(w.branches))
 	for i, br := range w.branches {
-		branchSkips[i] = buildSkip(br, mbw)
+		branchSkips[i] = buildSkip(br, rs)
 	}
 	return func(src []byte, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
 		idx, src, err := readVarint(src)
 		if err != nil {
 			return nil, err
@@ -228,27 +230,24 @@ var primitiveSkips = map[string]skipfn{
 	"string": skipBytes,
 }
 
-// buildSkip compiles a skipper for writer node w. mbw is the one min-bytes
-// walk of the operation that reached here, and every arm passes it down,
-// including the record arm, whose compile is deferred to decode time. The
-// schema picks how many containers, branches and records there are, so a
-// per-unit allowance would be the per-walk bound times a number the schema
-// author chooses.
-func buildSkip(w *schemaNode, mbw *minBytesWalk) skipfn {
+// buildSkip compiles a skipper for writer node w. rs has the record skippers
+// of the operation that reached here, and every arm passes it down, including
+// the record arm, whose compile is deferred to decode time.
+func buildSkip(w *schemaNode, rs *recordSkippers) skipfn {
 	if f, ok := primitiveSkips[w.kind]; ok {
 		return f
 	}
 	switch w.kind {
 	case "record":
-		return skipRecord(w, mbw)
+		return skipRecord(w, rs)
 	case "enum":
 		return skipInt // an enum is its symbol index, encoded as an int
 	case "array":
-		return skipArray(w, mbw)
+		return skipArray(w, rs)
 	case "map":
-		return skipMap(w, mbw)
+		return skipMap(w, rs)
 	case "union":
-		return skipUnion(w, mbw)
+		return skipUnion(w, rs)
 	case "fixed":
 		return skipFixed(w.size)
 	default:
@@ -256,11 +255,4 @@ func buildSkip(w *schemaNode, mbw *minBytesWalk) skipfn {
 			return nil, fmt.Errorf("cannot skip unknown type %q", w.kind)
 		}
 	}
-}
-
-// skipUnbuildable stands in where a field's skipper could not be compiled
-// because the node behind it is missing. Reaching it is a wiring bug, not bad
-// input, so it errors rather than dereferencing nil.
-func skipUnbuildable(_ []byte, _ *slab) ([]byte, error) {
-	return nil, errors.New("avro: internal: record field has no skipper")
 }

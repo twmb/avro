@@ -2,6 +2,7 @@ package avro_test
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -49,18 +50,16 @@ import (
 //	realResolve(s): resolved binDec(w1) ≈ a1
 // ---------------------------------------------------------------------------
 
-// matEqual: Avro-semantic equality over decoded any-trees, extended for the
-// logical-type canonical Go types and NaN.
+// matEqual is reflect.DeepEqual over decoded any-trees, except that a
+// *big.Rat compares by value and any NaN equals any NaN. JSON writes every
+// NaN as "NaN", so it cannot carry a NaN's payload.
 func matEqual(a, b any) bool {
 	switch av := a.(type) {
 	case nil:
 		return b == nil
-	case []byte:
-		bv, ok := b.([]byte)
-		return ok && bytes.Equal(av, bv)
 	case []any:
 		bv, ok := b.([]any)
-		if !ok || len(av) != len(bv) {
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
 			return false
 		}
 		for i := range av {
@@ -71,7 +70,7 @@ func matEqual(a, b any) bool {
 		return true
 	case map[string]any:
 		bv, ok := b.(map[string]any)
-		if !ok || len(av) != len(bv) {
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
 			return false
 		}
 		for k, v := range av {
@@ -83,25 +82,16 @@ func matEqual(a, b any) bool {
 		return true
 	case float64:
 		bv, ok := b.(float64)
-		if !ok {
-			return false
-		}
-		return av == bv || (math.IsNaN(av) && math.IsNaN(bv))
+		return ok && (math.Float64bits(av) == math.Float64bits(bv) || math.IsNaN(av) && math.IsNaN(bv))
 	case float32:
 		bv, ok := b.(float32)
-		if !ok {
-			return false
-		}
-		return av == bv || (av != av && bv != bv)
-	case time.Time:
-		bv, ok := b.(time.Time)
-		return ok && av.Equal(bv)
+		return ok && (math.Float32bits(av) == math.Float32bits(bv) || av != av && bv != bv)
 	case *big.Rat:
 		bv, ok := b.(*big.Rat)
 		return ok && av.Cmp(bv) == 0
 	case avro.ArrayRecord:
 		bv, ok := b.(avro.ArrayRecord)
-		if !ok || len(av) != len(bv) {
+		if !ok || len(av) != len(bv) || (av == nil) != (bv == nil) {
 			return false
 		}
 		for i := range av {
@@ -384,12 +374,12 @@ func runCore(t *testing.T, schemaJSON string, vin any, opts ...avro.Opt) {
 	}
 	// Encoding must leave vin as it was. The steps below compare a1 with
 	// what they decode, so they catch an encode that changes a1.
-	vinSnap := paritySnap(reflect.ValueOf(vin), 0)
+	vinSnap := paritySnap(reflect.ValueOf(vin))
 	w1, err := s.AppendEncode(nil, vin, opts...)
 	if err != nil {
 		t.Fatalf("binEnc(vin): %v\nschema: %s\nvin: %#v", err, schemaJSON, vin)
 	}
-	if after := paritySnap(reflect.ValueOf(vin), 0); after != vinSnap {
+	if after := paritySnap(reflect.ValueOf(vin)); after != vinSnap {
 		t.Fatalf("encoding changed vin:\nbefore: %s\nafter:  %s\nschema: %s", vinSnap, after, schemaJSON)
 	}
 	var a1 any
@@ -1340,11 +1330,10 @@ type gtyped struct {
 }
 
 type gtval struct {
-	boundary  string
-	typed     any    // assignable to goType
-	generic   any    // generic-path equivalent (map[string]any/[]any/scalar)
-	oracle    []byte // bare top-context wire bytes (nil => no independent oracle)
-	jsonLossy bool   // NaN payload: binary bit-exact, JSON value-equal only
+	boundary string
+	typed    any    // assignable to goType
+	generic  any    // generic-path equivalent (map[string]any/[]any/scalar)
+	oracle   []byte // bare top-context wire bytes (nil => no independent oracle)
 }
 
 func gtypedTypes() []gtyped {
@@ -1384,14 +1373,14 @@ func gtypedTypes() []gtyped {
 			{boundary: "nzero", typed: float32(math.Copysign(0, -1)), generic: float32(math.Copysign(0, -1)), oracle: leF32(float32(math.Copysign(0, -1)))},
 			{boundary: "inf", typed: float32(math.Inf(1)), generic: float32(math.Inf(1)), oracle: leF32(float32(math.Inf(1)))},
 			{boundary: "qnan", typed: float32(math.NaN()), generic: float32(math.NaN()), oracle: leF32(float32(math.NaN()))},
-			{boundary: "snan", typed: sNaN32, generic: sNaN32, oracle: leF32(sNaN32), jsonLossy: true},
+			{boundary: "snan", typed: sNaN32, generic: sNaN32, oracle: leF32(sNaN32)},
 			{boundary: "max", typed: float32(math.MaxFloat32), generic: float32(math.MaxFloat32), oracle: leF32(math.MaxFloat32)},
 		}},
 		{"double", `"double"`, reflect.TypeOf(float64(0)), []gtval{
 			{boundary: "normal", typed: 6.25, generic: 6.25, oracle: leF64(6.25)},
 			{boundary: "nzero", typed: math.Copysign(0, -1), generic: math.Copysign(0, -1), oracle: leF64(math.Copysign(0, -1))},
 			{boundary: "inf", typed: math.Inf(-1), generic: math.Inf(-1), oracle: leF64(math.Inf(-1))},
-			{boundary: "snan", typed: sNaN64, generic: sNaN64, oracle: leF64(sNaN64), jsonLossy: true},
+			{boundary: "snan", typed: sNaN64, generic: sNaN64, oracle: leF64(sNaN64)},
 			{boundary: "max", typed: math.MaxFloat64, generic: math.MaxFloat64, oracle: leF64(math.MaxFloat64)},
 		}},
 		{"string", `"string"`, reflect.TypeOf(""), []gtval{
@@ -1450,8 +1439,7 @@ func gEncEq(t *testing.T, s *avro.Schema, v any, want []byte, what string) []byt
 // gTypedCell drives one typed scalar value through the bare, struct (unsafe),
 // []T, map[string]T, and *T positions. It asserts byte-identity across the
 // safe, unsafe, generic, and container paths, plus the independent oracle and
-// the JSON twin parity. The jsonLossy (NaN payload) split drops only the
-// JSON->wire re-encode step, never the binary bit-exactness.
+// the JSON twin parity.
 func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	t.Helper()
 
@@ -1464,7 +1452,7 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	}
 	var inputs []input
 	keep := func(what string, v any) {
-		inputs = append(inputs, input{what, v, paritySnap(reflect.ValueOf(v), 0)})
+		inputs = append(inputs, input{what, v, paritySnap(reflect.ValueOf(v))})
 	}
 	keep("typed value", tv.typed)
 	keep("generic value", tv.generic)
@@ -1548,9 +1536,9 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 		}
 	}
 
-	// ---- JSON twins: typed-JSON == generic-JSON byte-identical, true even for
-	// NaN, since both emit "NaN"; for non-lossy also assert JSON->binary lands
-	// on the original wire. ----
+	// ---- JSON twins: typed-JSON == generic-JSON byte-identical, true even
+	// for NaN, since both emit "NaN", and DecodeJSON gives the value Decode
+	// gives. ----
 	jTyped, err := sRec.AppendEncodeJSON(nil, pStruct.Interface())
 	if err != nil {
 		t.Fatalf("struct typed encodeJSON: %v", err)
@@ -1563,14 +1551,11 @@ func gTypedCell(t *testing.T, gd gtyped, tv gtval) {
 	if err := sRec.DecodeJSON(jTyped, jBack.Interface()); err != nil {
 		t.Fatalf("struct typed decodeJSON: %v", err)
 	}
-	if !tv.jsonLossy {
-		wj, err := sRec.AppendEncode(nil, jBack.Interface())
-		if err != nil || !bytes.Equal(wj, wAddr) {
-			t.Fatalf("typed JSON round-trip wire differs: err=%v\n w=%x\n j=%x", err, wAddr, wj)
-		}
+	if j, b := paritySnap(jBack), paritySnap(backStruct); j != b {
+		t.Fatalf("typed DecodeJSON differs from Decode:\n json=%s\n  bin=%s", j, b)
 	}
 	for _, in := range inputs {
-		if after := paritySnap(reflect.ValueOf(in.v), 0); after != in.snap {
+		if after := paritySnap(reflect.ValueOf(in.v)); after != in.snap {
 			t.Fatalf("encoding changed the %s:\nbefore: %s\nafter:  %s", in.what, in.snap, after)
 		}
 	}
@@ -2483,32 +2468,33 @@ func TestMatrix_GenerativeJSONNumberBoundary(t *testing.T) {
 // Pointer-indirection depth x container context.
 //
 // The codec peels a pointer/interface chain on both the encode input and the
-// decode target, capped at maxIndirectDepth. A chain bottoming at a non-pointer
-// base within the cap is accepted, one level deeper rejected. That single cap
-// must hold at every context and across every path: binary encode, JSON encode,
-// natural and resolved decode of both wires. Otherwise a wire one path
-// emits is one another path refuses. The bug shape is a context-local peel that
-// drifts by re-indirecting an already-peeled value: a union target indirected
-// at two stages, or a container element unwrapped one level inline then handed
-// to a full-budget indirect. Such a drift is invisible to
+// decode target, capped at maxIndirectDepth pointers. A chain bottoming at a
+// non-pointer base within the cap is accepted, one pointer more rejected. That
+// single cap must hold at every context and across every path: binary encode,
+// JSON encode, natural and resolved decode of both wires. Otherwise a wire one
+// path emits is one another path refuses. The bug shape is a context-local peel
+// that drifts by re-indirecting an already-peeled value: a union target
+// indirected at two stages, or a container element unwrapped one level inline
+// then handed to a full-budget indirect. Such a drift is invisible to
 // round-trip-from-typed-input, where the input never nests past the cap, and to
 // value/wire sweeps, where depth carries no wire bytes. Only crossing depth
 // with context exposes it.
 //
-// We cross depth {0, 1, at-cap, past-cap} x context {top, record field,
-// 2-branch null union, 3+-branch union, array, map} x base primitive x
-// {binary, JSON} encode x {binary, JSON} wire x {natural, resolved}
-// decode. That asserts (a) all six paths agree on accept/reject against the
-// explicit cap, so a "reject everything" regression is caught too, (b) an
-// accepted value round-trips to the identical base on every path, and (c)
-// pointer wrapping is wire-invariant.
+// We cross depth {0, 1, at-cap, past-cap} x context {top, record field, any
+// record field, any field of a null union, 2-branch null union, 3+-branch
+// union, array, map} x base primitive x {binary, JSON} encode x {binary, JSON}
+// wire x {natural, resolved} decode. That asserts (a) all six paths agree on
+// accept/reject against the explicit cap, so a "reject everything" regression
+// is caught too, (b) an accepted value round-trips to the identical base on
+// every path, and (c) pointer wrapping is wire-invariant.
 // ===========================================================================
 
 // ptrIndirectCap mirrors the package-internal maxIndirectDepth (reflect.go):
-// the deepest pointer/interface chain the codec peels. A chain bottoming at a
-// non-pointer base within this many levels round-trips on every path; one level
-// deeper is rejected on every path. If the internal cap changes, the past-cap
-// entry in the depth list below changes with it.
+// the most pointers the codec peels, where an interface in the chain counts
+// none. A chain bottoming at a non-pointer base within this many pointers
+// round-trips on every path; one pointer more is rejected on every path. If
+// the internal cap changes, the past-cap entry in the depth list below changes
+// with it.
 const ptrIndirectCap = 5
 
 // ptrTypeOf wraps base in depth pointer levels (depth 0 => base unchanged).
@@ -2612,6 +2598,9 @@ type ptrCtx struct {
 	input  func(b ptrBase, depth int) reflect.Value // context-shaped encode input
 	target func(b ptrBase, depth int) reflect.Value // a *context-shaped fresh decode target
 	check  func(t *testing.T, b ptrBase, target reflect.Value)
+	// naturalOnly is set where the target has a value the decode follows,
+	// which realResolved does not pass on, so only the natural decodes run.
+	naturalOnly bool
 }
 
 // ptrFieldStruct is a one-field record struct whose field is a depth-deep
@@ -2620,6 +2609,40 @@ func ptrFieldStruct(b ptrBase, depth int) reflect.Type {
 	return reflect.StructOf([]reflect.StructField{
 		{Name: "F", Type: ptrTypeOf(b.sample.Type(), depth), Tag: `avro:"f"`},
 	})
+}
+
+// anyField is the context of a record field of type any that has the chain,
+// where an interface counts no level of the cap. The field's type is what
+// typ returns, and its wire is prefix and then the base's. The target's any
+// has a chain to a zero base, which the decode follows; at depth 0 it has the
+// zero base, which the decode replaces with a value of its own Go type, so we
+// compare what the target encodes to.
+func anyField(label string, typ func(b ptrBase) string, prefix []byte) ptrCtx {
+	type rec struct {
+		F any `avro:"f"`
+	}
+	schema := func(b ptrBase) string {
+		return fmt.Sprintf(`{"type":"record","name":"PtrRec","fields":[{"name":"f","type":%s}]}`, typ(b))
+	}
+	wire := func(b ptrBase) []byte { return append(slices.Clip(prefix), b.wire...) }
+	return ptrCtx{
+		label:  label,
+		schema: schema,
+		wire:   wire,
+		input: func(b ptrBase, depth int) reflect.Value {
+			return reflect.ValueOf(rec{ptrChain(b.sample, depth).Interface()})
+		},
+		target: func(b ptrBase, depth int) reflect.Value {
+			return reflect.ValueOf(&rec{ptrChain(reflect.New(b.sample.Type()).Elem(), depth).Interface()})
+		},
+		check: func(t *testing.T, b ptrBase, target reflect.Value) {
+			t.Helper()
+			if got, err := avro.MustParse(schema(b)).Encode(target.Interface()); err != nil || !bytes.Equal(got, wire(b)) {
+				t.Fatalf("%s round-trip encodes to %x, %v; want %x", label, got, err, wire(b))
+			}
+		},
+		naturalOnly: true,
+	}
 }
 
 func ptrCtxs() []ptrCtx {
@@ -2672,6 +2695,8 @@ func ptrCtxs() []ptrCtx {
 				}
 			},
 		},
+		anyField("any-field", func(b ptrBase) string { return b.avro }, nil),
+		anyField("any-field-union-null2", func(b ptrBase) string { return fmt.Sprintf(`["null",%s]`, b.avro) }, []byte{0x02}),
 		{
 			label:  "array",
 			schema: func(b ptrBase) string { return fmt.Sprintf(`{"type":"array","items":%s}`, b.avro) },
@@ -2809,6 +2834,9 @@ func TestMatrix_GenerativePointerIndirection(t *testing.T) {
 							{"json/resolved", func(target any) error { return res.DecodeJSON(cjson, target) }},
 						}
 						for _, dp := range decPaths {
+							if pc.naturalOnly && strings.HasSuffix(dp.name, "/resolved") {
+								continue
+							}
 							target := pc.target(b, depth)
 							err := dp.dec(target.Interface())
 							if (err == nil) != accept {
@@ -2947,6 +2975,32 @@ func ptrFieldCtxs() []ptrFieldCtx {
 			setField:     setSlice,
 			genericField: genSlice,
 			checkField:   checkSlice,
+		},
+		{
+			// A nil between two values takes the null branch in the unsafe
+			// array path, which must go on to the element after it.
+			label:       "field-array-nullunion-nil-between",
+			minDepth:    1,
+			fieldSchema: func(b string) string { return fmt.Sprintf(`{"type":"array","items":["null",%s]}`, b) },
+			fieldType:   sliceType,
+			setField: func(field reflect.Value, baseSample reflect.Value, depth int) {
+				sl := reflect.MakeSlice(field.Type(), 3, 3)
+				sl.Index(0).Set(ptrChain(baseSample, depth))
+				sl.Index(2).Set(ptrChain(baseSample, depth))
+				field.Set(sl)
+			},
+			genericField: func(g any) any { return []any{g, nil, g} },
+			checkField: func(t *testing.T, field reflect.Value, baseSample reflect.Value) {
+				t.Helper()
+				if field.Len() != 3 || !field.Index(1).IsNil() {
+					t.Fatalf("array field round-trip: len %d, want 3 with nil at [1]", field.Len())
+				}
+				for _, i := range []int{0, 2} {
+					if got := derefAll(field.Index(i)); !ptrValEq(got, baseSample) {
+						t.Fatalf("array field[%d] round-trip mismatch: got %v, want %v", i, safeIface(got), safeIface(baseSample))
+					}
+				}
+			},
 		},
 		{
 			label:        "field-nullunion",
@@ -4937,7 +4991,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		name           string
 		deps           []string
 		root           string
-		twin           string // "" -> inexpressible corner: binding-safe assertion only
+		twin           string
 		value          any
 		canonNoReparse bool // canonical is PCF-lossy (null-ns nested in a namespaced scope)
 	}
@@ -5053,21 +5107,16 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 	}
 
-	// Shadow corner, inexpressible: a null-namespace D is carried
-	// (self-contained) by two namespaced records F and G, while an
-	// enclosing-namespace x.D shadows its short name. The splice inlines x.D,
-	// then F (with null-ns D), then G (with null-ns D again). The duplicate
-	// null-ns D inside G's subtree then has no reference spelling: a bare "D"
-	// would re-bind to x.D at that position (scopedRefKeys binds
-	// enclosing-first), and Avro has no absolute-null reference. dupDefRef
-	// therefore declines, so no re-parseable inline twin exists. We skip the
-	// four-form check for that provable reason and assert the binding-safe check
-	// instead (matches TestMatrix_SchemaCacheShortNameShadowNoMisbind, generated
-	// here).
+	// Shadow corner: a null-namespace D is carried (self-contained) by two
+	// namespaced records F and G, while an enclosing-namespace x.D shadows its
+	// short name. The splice inlines x.D, then F (with null-ns D), then G
+	// (with null-ns D again). The duplicate null-ns D inside G's subtree is
+	// written ".D": a bare "D" would re-bind to x.D at that position
+	// (refKeys binds enclosing-first).
 	{
 		D, xF, xG, xD, A := "D", "x.F", "x.G", "x.D", "x.A"
 		cases = append(cases, fwd{
-			name: "shadow_inexpressible_corner",
+			name: "shadow_corner",
 			deps: []string{
 				mpJSON(mpFwdObj(D, "record", 1)),      // null-ns D (1 field)
 				mpJSON(mpRecObj(xF, mpField("d", D))), // x.F.d -> bare "D" (null-ns, x.D not yet defined)
@@ -5075,7 +5124,10 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 				mpJSON(mpFwdObj(xD, "record", 2)),     // shadowing x.D (2 fields)
 			},
 			root: mpJSON(mpRecObj(A, mpField("p", xD), mpField("f", xF), mpField("g", xG))),
-			twin: "",
+			twin: mpJSON(mpRecObj(A, mpField("p", mpFwdObj(xD, "record", 2)),
+				mpField("f", mpRecObj(xF, mpField("d", mpFwdObj(D, "record", 1)))),
+				mpField("g", mpRecObj(xG, mpField("d", "."+D))))),
+			canonNoReparse: true,
 			value: map[string]any{
 				"p": mpFwdVal("record", 2),
 				"f": map[string]any{"d": mpFwdVal("record", 1)},
@@ -5090,7 +5142,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 	// can define a.T, or splice a.T from a later cache parse, before or after
 	// the reference. The splice writes T's definition there, or keeps the
 	// bare "T" where it still binds T. Where a.T is already defined and T is
-	// too, no spelling binds T, and the metadata keeps the dangling original.
+	// too, the bare "T" binds a.T, so the splice writes ".T".
 	// The fixed T and the record a.T differ on the wire.
 	for _, spelling := range spellings {
 		T, aT, aS := "T", "a.T", "a.S"
@@ -5165,47 +5217,43 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 				canonNoReparse: true,
 			},
 			// The last schema is a.T itself, defined before the splice, so
-			// no reference spelling inside a.S binds the T that x defines.
+			// inside a.S only ".T" binds the T that x defines.
 			fwd{
-				name:  "cached_nullref_shadowed_inexpressible/" + spelling,
-				deps:  []string{mpJSON(mpRecObj(aS, mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", ref)))},
-				root:  mpJSON(mpRecObj(aT, mpField("s", aS))),
-				value: map[string]any{"s": map[string]any{"x": mpFwdVal("fixed", 1), "y": mpFwdVal("fixed", 1)}},
+				name: "cached_nullref_shadowed/" + spelling,
+				deps: []string{mpJSON(mpRecObj(aS, mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", ref)))},
+				root: mpJSON(mpRecObj(aT, mpField("s", aS))),
+				twin: mpJSON(mpRecObj(aT, mpField("s", mpRecObj(aS,
+					mpField("x", mpFwdObj(T, "fixed", 1)), mpField("y", "."+T))))),
+				value:          map[string]any{"s": map[string]any{"x": mpFwdVal("fixed", 1), "y": mpFwdVal("fixed", 1)}},
+				canonNoReparse: true,
 			},
 		)
+	}
+
+	// The first reference to a cached type splices its definition. A later
+	// wrapped reference that carries a custom property stays a reference, and
+	// keeps the property.
+	for _, k := range kinds {
+		P, R := "x.P", "x.R"
+		wrapped := map[string]any{"type": P, "io.ref": "v"}
+		cases = append(cases, fwd{
+			name:  "repeat_wrapped_prop/" + k,
+			deps:  []string{mpJSON(mpFwdObj(P, k, 1))},
+			root:  mpJSON(mpRecObj(R, mpField("f0", P), mpField("f1", wrapped))),
+			twin:  mpJSON(mpRecObj(R, mpField("f0", mpFwdObj(P, k, 1)), mpField("f1", wrapped))),
+			value: map[string]any{"f0": mpFwdVal(k, 1), "f1": mpFwdVal(k, 1)},
+		})
 	}
 
 	for _, fc := range cases {
 		t.Run("forward/"+fc.name, func(t *testing.T) {
 			cells++
 			s := mpRunCache(t, fc.deps, fc.root)
-			if fc.twin != "" {
-				inline, err := avro.Parse(fc.twin)
-				if err != nil {
-					t.Fatalf("twin parse %q: %v", fc.twin, err)
-				}
-				mpAssertSelfContained(t, s, inline, fc.value, fc.root, fc.twin, !fc.canonNoReparse)
-				return
-			}
-			// Inexpressible corner: assert binding-safety. The node-tree wire
-			// codec must work. If String() happens to re-parse, it must describe
-			// the same schema (identical wire), never the shadowed type.
-			wire, err := s.Encode(fc.value)
+			inline, err := avro.Parse(fc.twin)
 			if err != nil {
-				t.Fatalf("wire encode (node tree must work): %v", err)
+				t.Fatalf("twin parse %q: %v", fc.twin, err)
 			}
-			var dec any
-			if _, err := s.Decode(wire, &dec); err != nil {
-				t.Fatalf("wire decode: %v", err)
-			}
-			if reparsed, err := avro.Parse(s.String()); err == nil {
-				w2, err := reparsed.Encode(fc.value)
-				if err != nil {
-					t.Errorf("String() re-parses but rejects a wire-valid value (mis-bound shadow ref): %v", err)
-				} else if !bytes.Equal(w2, wire) {
-					t.Errorf("String() re-parses but yields different wire (mis-bound shadow ref)")
-				}
-			}
+			mpAssertSelfContained(t, s, inline, fc.value, fc.root, fc.twin, !fc.canonNoReparse)
 		})
 	}
 
@@ -5251,11 +5299,10 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 	}
 
-	// A schema whose text cannot name a type it references keeps the text as
-	// given, which needs the cache to parse. Resolve still resolves it with a
-	// CustomType on the writer, and ocf refuses to write a header with it,
-	// since no reader could parse that header.
-	t.Run("dangling_text_consumers", func(t *testing.T) {
+	// A null-namespace T referenced beside a.T, which a cached a.T defines:
+	// the splice spells the reference ".T", so the text stands alone, and
+	// DecodeJSON on a resolved schema gives what Decode gives.
+	t.Run("null_namespace_namesake", func(t *testing.T) {
 		ct := avro.CustomType{AvroType: "int", Decode: func(v any, _ *avro.SchemaNode) (any, error) { return v, nil }}
 		var c avro.SchemaCache
 		for _, s := range []string{
@@ -5270,8 +5317,13 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := avro.Parse(w.String()); err == nil {
-			t.Fatalf("the writer's text parses on its own, so this case checks nothing: %s", w.String())
+		alone := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}}]}`)
+		re, err := avro.Parse(w.String())
+		if err != nil {
+			t.Fatalf("the writer's text does not parse on its own: %v\n%s", err, w.String())
+		}
+		if !bytes.Equal(w.Canonical(), alone.Canonical()) || !bytes.Equal(re.Canonical(), alone.Canonical()) {
+			t.Errorf("canonical forms: cache %s, its text %s, want %s", w.Canonical(), re.Canonical(), alone.Canonical())
 		}
 		r, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}},{"name":"extra","type":"int","default":0}]}`, ct)
 		if err != nil {
@@ -5286,18 +5338,17 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got map[string]any
+		var got, gotJ map[string]any
 		if _, err := res.Decode(wire, &got); err != nil || got["extra"] != int32(0) {
 			t.Errorf("resolved decode: %v, err %v", got, err)
 		}
-		if _, err := ocf.NewWriter(new(bytes.Buffer), w); err == nil {
-			t.Error("ocf.NewWriter wrote a header whose text does not parse on its own")
+		if err := res.DecodeJSON([]byte(`{"p":"\u0001","q":{"g":"\u0002","n":3}}`), &gotJ); err != nil || !reflect.DeepEqual(gotJ, got) {
+			t.Errorf("resolved DecodeJSON: %v, err %v; want %v, as Decode gives", gotJ, err, got)
 		}
-		// A text that defines the types in place describes the schema.
 		var file bytes.Buffer
-		fw, err := ocf.NewWriter(&file, w, ocf.WithSchema(`{"type":"record","name":"R","fields":[{"name":"p","type":{"type":"fixed","name":"T","size":1}},{"name":"q","type":{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"},{"name":"n","type":"int"}]}}]}`))
+		fw, err := ocf.NewWriter(&file, w)
 		if err != nil {
-			t.Fatalf("ocf.NewWriter with a text that describes the schema: %v", err)
+			t.Fatalf("ocf.NewWriter: %v", err)
 		}
 		if err := fw.Encode(in); err != nil {
 			t.Fatal(err)
@@ -5316,8 +5367,8 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 		}
 		if res, err := avro.Resolve(r, w); err != nil {
 			t.Errorf("Resolve onto the cache schema: %v", err)
-		} else if _, err := ocf.NewWriter(new(bytes.Buffer), res); err == nil {
-			t.Error("ocf.NewWriter wrote a header from a resolved schema whose text does not parse on its own")
+		} else if _, err := ocf.NewWriter(new(bytes.Buffer), res); err != nil {
+			t.Errorf("ocf.NewWriter of a schema resolved onto the cache schema: %v", err)
 		}
 	})
 
@@ -5349,14 +5400,13 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 // For each case, Parse(String()) decodes the codec's wire to the same values
 // and encodes them to the same wire, Root().Schema() has the parse's
 // canonical form, and an OCF file written with the schema reads back the same
-// values. A String() that does not parse is the last schema as given, whose
-// references to cached types dangle.
+// values. String() always parses.
 //
 // Each seed replays: the case's subtest name is its seed.
 func TestGenerative_SchemaCacheSequences(t *testing.T) {
 	t.Parallel()
 	const cases = 3000
-	var checked, valued, rebuilt, kept int
+	var checked, valued, rebuilt, customs int
 	for seed := range uint64(cases) {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			r := rand.New(rand.NewPCG(seed, 0xcace))
@@ -5364,21 +5414,50 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			if !ok {
 				return
 			}
-			var c avro.SchemaCache
-			for _, dep := range seq {
-				if _, err := c.Parse(dep); err != nil {
+			// We parse each string again right after its first parse, so the
+			// cache has the same other types: under WithLaxNames into c, and
+			// under cacheGenCT into cc. Every parse into cc registers
+			// cacheGenCT. The later parse must give what the first gave.
+			var c, cc avro.SchemaCache
+			var s, lax, ct, ctAgain *avro.Schema
+			var again []string
+			firsts, cts := make([]*avro.Schema, len(seq)), make([]*avro.Schema, len(seq))
+			for i, text := range append(slices.Clone(seq), top) {
+				var err, laxErr, ctErr, ctAgainErr error
+				if s, err = c.Parse(text); err != nil {
 					return // a definition split out of its scope can dangle
 				}
+				lax, laxErr = c.Parse(text, avro.WithLaxNames(nil))
+				again = cacheGenAgain(again, "WithLaxNames", text, s, nil, lax, laxErr)
+				ct, ctErr = cc.Parse(text, cacheGenCT)
+				ctAgain, ctAgainErr = cc.Parse(text, cacheGenCT)
+				again = cacheGenAgain(again, "a CustomType", text, ct, ctErr, ctAgain, ctAgainErr)
+				if i < len(seq) {
+					firsts[i], cts[i] = s, ct
+				}
 			}
-			s, err := c.Parse(top)
-			if err != nil {
-				return
+			// We parse each string again after the strings that follow it,
+			// which can define a type that a short name in the string would
+			// bind. The later parse must still give what the first gave.
+			for i, text := range seq {
+				late, err := c.Parse(text, avro.WithLaxNames(nil))
+				again = cacheGenAgain(again, "WithLaxNames after the later strings", text, firsts[i], nil, late, err)
+				if cts[i] != nil {
+					late, err = cc.Parse(text, cacheGenCT)
+					again = cacheGenAgain(again, "a CustomType after the later strings", text, cts[i], nil, late, err)
+				}
 			}
 			checked++
+			if ct != nil {
+				customs++
+			}
 			fail := func(format string, args ...any) {
 				t.Helper()
 				t.Errorf("cache parses:\n  %s\nlast: %s\nString(): %s\n"+format,
 					append([]any{strings.Join(seq, "\n  "), top, s.String()}, args...)...)
+			}
+			for _, d := range again {
+				fail("%s", d)
 			}
 
 			var vals []any
@@ -5398,13 +5477,29 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			if len(vals) > 0 {
 				valued++
 			}
+			for i, v := range vals {
+				if lax != nil {
+					var back any
+					if _, err := lax.Decode(wires[i], &back); err != nil || !matEqual(back, v) {
+						fail("the WithLaxNames parse decodes %x as %v (err %v), want %v", wires[i], back, err, v)
+					} else if enc, err := lax.Encode(back); err != nil || !bytes.Equal(enc, wires[i]) {
+						fail("the WithLaxNames parse encodes %v as %x (err %v), want %x", back, enc, err, wires[i])
+					}
+				}
+				if ct != nil && ctAgain != nil {
+					var first, back any
+					_, ferr := ct.Decode(wires[i], &first)
+					if _, err := ctAgain.Decode(wires[i], &back); err != nil || ferr != nil || !matEqual(back, first) || !matEqual(first, cacheGenConverted(v)) {
+						fail("the CustomType parses decode %x as %v (err %v) and %v (err %v), want %v", wires[i], first, ferr, back, err, cacheGenConverted(v))
+					} else if enc, err := ctAgain.Encode(back); err != nil || !bytes.Equal(enc, wires[i]) {
+						fail("the later CustomType parse encodes %v as %x (err %v), want %x", back, enc, err, wires[i])
+					}
+				}
+			}
 
 			re, reErr := avro.Parse(s.String())
 			if reErr != nil {
-				kept++
-				if got, want := mpNormJSON(t, s.String()), mpNormJSON(t, top); got != want {
-					fail("String() does not parse (%v) and is not the schema as given", reErr)
-				}
+				fail("String() does not parse: %v", reErr)
 			} else {
 				if mpNormJSON(t, s.String()) != mpNormJSON(t, top) {
 					rebuilt++
@@ -5425,15 +5520,11 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 				}
 			}
 
-			// An OCF file carries String() in its header. A header that does
-			// not parse fails the writer or the reader, which is all the
-			// dangling original can give.
+			// An OCF file carries String() in its header.
 			var buf bytes.Buffer
 			w, err := ocf.NewWriter(&buf, s)
-			if (err == nil) != (reErr == nil) {
-				fail("ocf.NewWriter err %v, where Parse(String()) err %v", err, reErr)
-			}
 			if err != nil {
+				fail("ocf.NewWriter: %v", err)
 				return
 			}
 			for _, v := range vals {
@@ -5462,13 +5553,61 @@ func TestGenerative_SchemaCacheSequences(t *testing.T) {
 			}
 		})
 	}
-	// The value checks need a wire that decodes, the checks after
-	// Parse(String()) a rebuilt text, and the dangling original a reference
-	// that no spelling binds to its type.
-	t.Logf("%d of %d cases parse: %d decode a wire, %d rebuilt, %d kept the original", checked, cases, valued, rebuilt, kept)
-	if checked < cases/3 || valued < checked*3/4 || rebuilt < cases/4 || kept < cases/300 {
+	// The value checks need a wire that decodes, and the checks after
+	// Parse(String()) need a rebuilt text.
+	t.Logf("%d of %d cases parse: %d decode a wire, %d rebuilt, %d parse with a CustomType", checked, cases, valued, rebuilt, customs)
+	if checked < cases/3 || valued < checked*3/4 || rebuilt < cases/4 || customs < checked*3/4 {
 		t.Errorf("too few cases reach the checks")
 	}
+}
+
+// cacheGenCT prefixes each enum symbol it decodes with "ct:", so a decoded
+// value shows that the CustomType ran at each enum.
+var cacheGenCT = avro.CustomType{
+	AvroType: "enum",
+	Decode:   func(v any, _ *avro.SchemaNode) (any, error) { return "ct:" + v.(string), nil },
+	Encode: func(v any, _ *avro.SchemaNode) (any, error) {
+		s, _ := v.(string)
+		return strings.TrimPrefix(s, "ct:"), nil
+	},
+}
+
+// cacheGenConverted returns v, a value decoded without cacheGenCT, as a parse
+// with cacheGenCT decodes it. Every string in v is an enum symbol.
+func cacheGenConverted(v any) any {
+	switch t := v.(type) {
+	case string:
+		return "ct:" + t
+	case []any:
+		out := make([]any, len(t))
+		for i := range t {
+			out[i] = cacheGenConverted(t[i])
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, x := range t {
+			out[k] = cacheGenConverted(x)
+		}
+		return out
+	}
+	return v
+}
+
+// cacheGenAgain appends to diffs how `again` differs from `first`. `first` is
+// the result of the first parse of text into a cache, and `again` is the result
+// of parsing text into that cache again, under the options that `under` names.
+func cacheGenAgain(diffs []string, under, text string, first *avro.Schema, firstErr error, again *avro.Schema, againErr error) []string {
+	switch {
+	case (firstErr == nil) != (againErr == nil):
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: error %v, first error %v", text, under, againErr, firstErr))
+	case firstErr != nil:
+	case !bytes.Equal(again.Canonical(), first.Canonical()):
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: canonical form %s, first %s", text, under, again.Canonical(), first.Canonical()))
+	case again.String() != first.String():
+		return append(diffs, fmt.Sprintf("parsing %s again under %s: String() %s, first %s", text, under, again.String(), first.String()))
+	}
+	return diffs
 }
 
 // cacheGen builds one random schema for TestGenerative_SchemaCacheSequences.
@@ -6911,6 +7050,7 @@ func TestMatrix_ReflectUnsafePathParity(t *testing.T) {
 		{"ptr-int/nullable", `["null","int"]`, func() *int32 { x := int32(9); return &x }()},
 		{"nil-ptr/nullable", `["null","int"]`, (*int32)(nil)},
 		{"slice-null-union", `{"type":"array","items":["null","int"]}`, []*int32{nil, func() *int32 { x := int32(5); return &x }()}},
+		{"slice-null-union/empty", `{"type":"array","items":["null","int"]}`, []*int32{}},
 	}
 
 	// Most rows round-trip value-faithfully, so the decoded field must equal the
@@ -7414,7 +7554,8 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 	//
 	// cap-straddle is the case those six cannot express. The zero-byte element cap
 	// is the only arm the running total participates in. It only shows when
-	// the two blocks are individually under the cap and jointly over it.
+	// the two blocks are individually under the cap, 1<<20 items, and jointly
+	// over it.
 	type boundCase struct {
 		name        string
 		lead, count int64
@@ -7425,7 +7566,7 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 			boundCase{fmt.Sprintf("first-block/count=%d", c), 0, c},
 			boundCase{fmt.Sprintf("second-block/count=%d", c), 1, c})
 	}
-	cases = append(cases, boundCase{"cap-straddle", 2000, 2500})
+	cases = append(cases, boundCase{"cap-straddle", 1 << 19, 1<<19 + 1})
 
 	for _, e := range elems {
 		{
@@ -7537,6 +7678,8 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"finer-than-scale", "1.234", 10, 2, 0, false},
 		{"rounds-up", "1.255", 10, 2, 0, false},
 		{"float64-noise", "0.30000000000000004", 18, 2, 0, false},
+		// The fraction ends in more zeros than the scale limit.
+		{"fraction-zeros", "1.234" + strings.Repeat("0", 20000), 10, 2, 0, false},
 		{"negative-exponent", "-1e-3", 10, 0, 0, false},
 		{"wider-than-fixed", "1000", 2, 0, 1, false},
 		// The decoders take an unscaled value of 32768 bytes, and no more.
@@ -7610,8 +7753,11 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 							f, _ := r.Float64()
 							_, isF64 := dst.(*float64)
 							_, isF32 := dst.(*float32)
-							if err != nil && (isF64 && math.IsInf(f, 0) || isF32 && math.IsInf(float64(float32(f)), 0)) {
-								return // no float holds it
+							if isF64 && math.IsInf(f, 0) || isF32 && math.IsInf(float64(float32(f)), 0) {
+								if err == nil {
+									t.Fatalf("DecodeJSON of %.60s into a float that cannot hold it gave %v", mag.lit, reflect.ValueOf(dst).Elem())
+								}
+								return
 							}
 							if err != nil {
 								t.Fatalf("DecodeJSON refuses %.60s: %v", mag.lit, err)
@@ -7666,7 +7812,7 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 						jsonDst := tgt.make()
 						jsonErr := s.DecodeJSON(form.body, jsonDst)
 
-						if (binErr == nil) != (jsonErr == nil) {
+						if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
 							t.Fatalf("VERDICT DIVERGENCE:\n binary=%v\n json  =%v", binErr, jsonErr)
 						}
 						if binErr != nil {
@@ -8527,6 +8673,27 @@ func TestMatrix_LaxNames(t *testing.T) {
 			}
 		})
 	}
+	// A leading dot puts a name in the null namespace, beside a namespace
+	// attribute too, so the record's children are in the null namespace, and
+	// ".x" and "x" are one fullname. A nil fn refuses the empty namespace
+	// before the dot, so these take a fn that accepts every name.
+	t.Run("leading-dot", func(t *testing.T) {
+		lax := avro.WithLaxNames(func(string) error { return nil })
+		s, err := avro.Parse(`{"type":"record","name":".x","namespace":"foo","fields":[{"name":"f","type":{"type":"fixed","name":"Y","size":1}},{"name":"g","type":"Y"}]}`, lax)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ns := s.Root().Fields[0].Type.Namespace; ns != "" {
+			t.Errorf("the fixed inside .x has namespace %q, want none", ns)
+		}
+		n := &avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
+			{Name: "f", Type: avro.SchemaNode{Type: "fixed", Name: ".x", Size: 1}},
+			{Name: "g", Type: avro.SchemaNode{Type: "fixed", Name: "x", Size: 1}},
+		}}
+		if _, err := n.Schema(lax); err != nil {
+			t.Errorf("two copies of x, one written .x: %v", err)
+		}
+	})
 }
 
 // javaAcceptsName is Java's UTF_VALIDATOR, written as Java runs it: over the
@@ -10192,7 +10359,7 @@ func frameVariants(items [][]byte) map[string][]byte {
 }
 
 // manyBlocks is the block count the framing matrix drives its cost check at.
-// It stays under the 4096 cap on zero-byte items.
+// It stays under the cap of 1<<20 zero-byte items.
 const manyBlocks = 4000
 
 // allocatedBy returns the bytes fn allocates.
@@ -10415,6 +10582,33 @@ func TestMatrix_ForeignFramingThroughSkip(t *testing.T) {
 			t.Fatalf("skip %s corrupted following field: %#v", name, got)
 		}
 	}
+	// A writer from a SchemaCache walks its tree to decide whether it has an
+	// array of zero-byte items. Without one, the skip jumps a byte-size block
+	// by its size, so the one byte in each block below need not be a whole int.
+	for _, c := range []struct {
+		name, w, r string
+		wire       []byte
+	}{
+		{"empty record",
+			`{"type":"record","name":"S","fields":[{"name":"a","type":{"type":"array","items":"int"}},{"name":"e","type":{"type":"record","name":"E","fields":[]}},{"name":"b","type":"int"}]}`,
+			`{"type":"record","name":"S","fields":[{"name":"e","type":{"type":"record","name":"E","fields":[]}},{"name":"b","type":"int"}]}`,
+			[]byte{0x01, 0x02, 0xff, 0x00, 0x04}},
+		{"named type used twice",
+			`{"type":"record","name":"S","fields":[{"name":"a","type":{"type":"array","items":"int"}},{"name":"e","type":{"type":"fixed","name":"E","size":1}},{"name":"f","type":"E"},{"name":"b","type":"int"}]}`,
+			`{"type":"record","name":"S","fields":[{"name":"e","type":{"type":"fixed","name":"E","size":1}},{"name":"f","type":"E"},{"name":"b","type":"int"}]}`,
+			[]byte{0x01, 0x02, 0xff, 0x00, 0x07, 0x07, 0x04}},
+	} {
+		var cache avro.SchemaCache
+		cw, err := cache.Parse(c.w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cres := avrotest.MustResolve(t, cw, avro.MustParse(c.r))
+		var got map[string]any
+		if _, err := cres.Decode(c.wire, &got); err != nil || got["b"] != int32(2) {
+			t.Errorf("%s: got %v, %v; want b 2", c.name, got, err)
+		}
+	}
 }
 
 // Multi-block array wires into fixed-size Go array targets: the
@@ -10464,6 +10658,20 @@ func TestMatrix_MultiBlockIntoFixedArray(t *testing.T) {
 		w := wire(block(item(7)))
 		if _, err := s.Decode(w, &out); err == nil {
 			t.Fatal("1 item into [2]int32 must error")
+		}
+	})
+	// The zero-byte items of a leave room under the cap for the one item of
+	// b's second block that fits, and that block claims two.
+	t.Run("second-block-overclaims-at-the-zero-byte-cap", func(t *testing.T) {
+		r := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"array","items":"null"}},{"name":"b","type":{"type":"array","items":"null"}}]}`)
+		w := append(putZigzag(nil, 1<<20-2), 0)
+		w = append(putZigzag(putZigzag(w, 1), 2), 0)
+		var out struct {
+			A []struct{}  `avro:"a"`
+			B [2]struct{} `avro:"b"`
+		}
+		if _, err := r.Decode(w, &out); err == nil || !strings.Contains(err.Error(), "got more") {
+			t.Fatalf("3 null items across blocks into [2]struct{}: %v, want got more", err)
 		}
 	})
 	t.Run("json-parity", func(t *testing.T) {
@@ -10846,6 +11054,9 @@ func TestMatrix_HostileSizeRejects(t *testing.T) {
 			if n := len(jerr.Error()); n > maxErrLen {
 				t.Errorf("JSON reject error echoes hostile input: %d bytes", n)
 			}
+			if err.Error() != jerr.Error() {
+				t.Errorf("binary error %v, JSON error %v", err, jerr)
+			}
 		})
 	}
 }
@@ -10888,7 +11099,7 @@ func TestMatrix_HostileSizeDecodeMessages(t *testing.T) {
 // equal the value-path verdict. The fragment's static type matches the known
 // field's schema, so a difference can only come from JSON-grammar strictness,
 // the skip path being schema-less. We drive the corpus both as a leaf field and
-// nested inside a skipped container, reaching the recursive skip validators.
+// nested inside a skipped container, reaching the skip's validation there.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_JSONStrictnessParityKnownVsSkip(t *testing.T) {
@@ -10955,7 +11166,7 @@ func TestMatrix_JSONStrictnessParityKnownVsSkip(t *testing.T) {
 }
 
 // TestMatrix_JSONStrictnessParityNested drives the same corpus nested inside a
-// skipped container, exercising skipArrayStrict/skipObjectStrict recursion. The
+// skipped container, exercising the skip of a nested array and object. The
 // malformed fragment sits one level down in an unknown field.
 func TestMatrix_JSONStrictnessParityNested(t *testing.T) {
 	skip := avro.MustParse(
@@ -10971,8 +11182,7 @@ func TestMatrix_JSONStrictnessParityNested(t *testing.T) {
 	for _, c := range frags {
 		t.Run(c.frag, func(t *testing.T) {
 			// The malformed fragment is the value of an unknown field's
-			// nested array and object. The recursive skip validators must
-			// reach it there.
+			// nested array and object. The skip must validate it there.
 			for _, wrap := range []string{
 				`{"keep":1,"x":[%s]}`,     // inside skipped array
 				`{"keep":1,"x":{"y":%s}}`, // inside skipped object
@@ -11131,6 +11341,9 @@ func TestMatrix_JSONNumberPolicy(t *testing.T) {
 				if err := s.DecodeJSON(jwire, jtgt.Interface()); err != nil {
 					t.Fatalf("JSON decode into json.Number target rejected for numeric schema: %v", err)
 				}
+				if b, j := paritySnap(tgt), paritySnap(jtgt); b != j {
+					t.Fatalf("binary decode gives %s, JSON %s", b, j)
+				}
 
 				// Resolved-decode path: a json.Number target must decode the
 				// same through resolve.go's resolved deser, not just the
@@ -11147,11 +11360,12 @@ func TestMatrix_JSONNumberPolicy(t *testing.T) {
 				// touches. A numerically-valid value coerces identically with
 				// or without the validation.
 				for _, bad := range []string{"notanumber", "", "1.2.3"} {
-					if _, err := s.AppendEncode(nil, pos.encodeVal(json.Number(bad))); err == nil {
+					_, err := s.AppendEncode(nil, pos.encodeVal(json.Number(bad)))
+					if err == nil {
 						t.Errorf("binary encode of malformed json.Number(%q) ACCEPTED for numeric schema (must reject)", bad)
 					}
-					if _, err := s.AppendEncodeJSON(nil, pos.encodeVal(json.Number(bad))); err == nil {
-						t.Errorf("JSON encode of malformed json.Number(%q) ACCEPTED for numeric schema (must reject)", bad)
+					if _, jerr := s.AppendEncodeJSON(nil, pos.encodeVal(json.Number(bad))); fmt.Sprint(jerr) != fmt.Sprint(err) {
+						t.Errorf("JSON encode of malformed json.Number(%q): %v, binary: %v", bad, jerr, err)
 					}
 				}
 
@@ -11764,15 +11978,18 @@ func TestMatrix_DecimalStringMagnitudeBoundary(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`)
 	cases := []struct {
 		in           string
-		magnitudeErr bool // true: the ±16384 gate fires; false: it must NOT
+		magnitudeErr bool   // true: the +/-16384 gate fires; false: it must NOT
+		name         string // the subtest's name where in is too long for one
 	}{
-		{"1.5e16386", true},   // netExp 16385: one past the limit
-		{"1.5e16385", false},  // netExp 16384: at the limit, gate passes
-		{"1.5e-16384", true},  // netExp -16385: one past, negative side
-		{"1.5e-16383", false}, // netExp -16384: at the limit, negative side
+		{"1.5e16386", true, ""},   // netExp 16385: one past the limit
+		{"1.5e16385", false, ""},  // netExp 16384: at the limit, gate passes
+		{"1.5e-16384", true, ""},  // netExp -16385: one past, negative side
+		{"1.5e-16383", false, ""}, // netExp -16384: at the limit, negative side
+		// Zeros that end the fraction do not count toward the magnitude.
+		{"1234567." + strings.Repeat("0", 20000), false, "1234567.0..."},
 	}
 	for _, c := range cases {
-		t.Run(c.in, func(t *testing.T) {
+		t.Run(cmp.Or(c.name, c.in), func(t *testing.T) {
 			// Encode-side caller (string/json.Number -> decimal coercion).
 			_, err := s.AppendEncode(nil, json.Number(c.in))
 			if err == nil {
@@ -12145,6 +12362,13 @@ func TestMatrix_SchemaCacheCrossRef(t *testing.T) {
 			`{"type":"array","items":"CN"}`,
 			`{"type":"array","items":{"type":"record","name":"CN","fields":[{"name":"v","type":"int"},{"name":"next","type":["null","CN"],"default":null}]}}`,
 			[]any{map[string]any{"v": int32(1), "next": map[string]any{"v": int32(2), "next": nil}}}},
+		// The cache records two types in a namespace longer than 16 bytes,
+		// which it had no type in before.
+		{"long namespace",
+			`{"type":"record","name":"R","namespace":"com.example.longer.ns","fields":[{"name":"f","type":{"type":"fixed","name":"F","size":1}}]}`,
+			`{"type":"record","name":"U","fields":[{"name":"r","type":"com.example.longer.ns.R"},{"name":"f","type":"com.example.longer.ns.F"}]}`,
+			`{"type":"record","name":"U","fields":[{"name":"r","type":{"type":"record","name":"R","namespace":"com.example.longer.ns","fields":[{"name":"f","type":{"type":"fixed","name":"F","size":1}}]}},{"name":"f","type":"com.example.longer.ns.F"}]}`,
+			map[string]any{"r": map[string]any{"f": []byte{1}}, "f": []byte{2}}},
 	}
 	for _, d := range defs {
 		t.Run(d.label, func(t *testing.T) {
@@ -12709,9 +12933,8 @@ func typedCore(t *testing.T, schemaJSON string, typedVal any, newTarget func() a
 	if err := s.DecodeJSON(jVal, pj); err != nil {
 		t.Fatalf("typed DecodeJSON: %v", err)
 	}
-	wFromJSON, err := s.AppendEncode(nil, pj)
-	if err != nil || !bytes.Equal(wFromJSON, wVal) {
-		t.Fatalf("typed JSON round-trip lands on different wire: err=%v\n w=%x\n j=%x", err, wVal, wFromJSON)
+	if j, b := paritySnap(reflect.ValueOf(pj)), paritySnap(reflect.ValueOf(pv)); j != b {
+		t.Fatalf("typed DecodeJSON differs from Decode:\n json=%s\n  bin=%s", j, b)
 	}
 }
 
@@ -12857,7 +13080,7 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 					vin := pos.wrap(bad)
 					_, binErr := s.AppendEncode(nil, vin)
 					_, jsonErr := s.AppendEncodeJSON(nil, vin)
-					if (binErr == nil) != (jsonErr == nil) {
+					if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
 						t.Errorf("bad[%d] %#v: encode rejection diverges: binary=%v json=%v",
 							i, bad, binErr, jsonErr)
 					}
@@ -12920,9 +13143,12 @@ func TestMatrix_DecodeTargetRejectionParity(t *testing.T) {
 				_, binErr := s.Decode(wire, target)
 				jsonTargets := mkTargets() // fresh, undamaged by the binary pass
 				jsonErr := s.DecodeJSON(j, jsonTargets[name])
-				if (binErr == nil) != (jsonErr == nil) {
+				if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
 					t.Errorf("target %s: decode rejection diverges: binary=%v json=%v", name, binErr, jsonErr)
 					continue
+				}
+				if b, j := paritySnap(reflect.ValueOf(target)), paritySnap(reflect.ValueOf(jsonTargets[name])); b != j {
+					t.Errorf("target %s: Decode leaves %s, DecodeJSON %s", name, b, j)
 				}
 				if want := c.accepts[name]; (binErr == nil) != want {
 					t.Errorf("target %s: accept=%v want=%v (binErr=%v)", name, binErr == nil, want, binErr)
@@ -13657,6 +13883,9 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 						var res, errs [4]string
 						var reused, firstFailed, ran, sem [4]bool
 						for w := range 4 {
+							// A bare form with two readings does not name
+							// the branch Decode reads, as DecodeJSON's doc
+							// says.
 							if w == 2 && (in.bare == nil || first != nil && first.bare == nil) {
 								continue
 							}
@@ -13693,7 +13922,7 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 								sem[w] = errors.As(err, &se)
 							}
 							got := get()
-							res[w] = paritySnap(reflect.ValueOf(got), 0)
+							res[w] = paritySnap(reflect.ValueOf(got))
 							id := parityID(parityInside(before))
 							reused[w] = id != 0 && id == parityID(parityInside(got))
 						}
@@ -13710,6 +13939,8 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 								// failing decode reaches first.
 							case sem[0] != sem[w]:
 								fail("%s | %s: Decode error %q is a SemanticError: %v, %s error %q: %v", cell, label, errs[0], sem[0], d, errs[w], sem[w])
+							case errs[0] != errs[w]:
+								fail("%s | %s: Decode error %q, %s error %q", cell, label, errs[0], d, errs[w])
 							case res[0] != res[w]:
 								fail("%s | %s: Decode left %s, %s left %s (errors %q, %q)", cell, label, res[0], d, res[w], errs[0], errs[w])
 							case errs[0] == "" && reused[0] != reused[w]:
@@ -13735,11 +13966,13 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 								if ptr == nil {
 									break
 								}
+								// compare checks that this decode fails on
+								// both decoders or on neither.
 								if err, pn := decode(w, in, ptr); err != nil || pn != nil {
 									continue
 								}
 								mid := get()
-								before := paritySnap(reflect.ValueOf(mid), 0)
+								before := paritySnap(reflect.ValueOf(mid))
 								err, pn := decode(w, bad, ptr)
 								switch {
 								case pn != nil && (!bad.panics || pn != errParityMoney):
@@ -13752,7 +13985,7 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 									continue
 								}
 								got := get()
-								if after := paritySnap(reflect.ValueOf(got), 0); after != before || parityID(got) != parityID(mid) || parityID(parityInside(got)) != parityID(parityInside(mid)) {
+								if after := paritySnap(reflect.ValueOf(got)); after != before || parityID(got) != parityID(mid) || parityID(parityInside(got)) != parityID(parityInside(mid)) {
 									fail("%s | value %d then a failure: decoder %d changed the target from %s to %s (error %v)", cell, i, w, before, after, err)
 								}
 							}
@@ -13777,11 +14010,14 @@ func TestMatrix_UsedTargetParity(t *testing.T) {
 								fail("%s | value %d then the value cut short: decoder %d panicked: %v", cell, i, w, pn)
 								continue
 							case err == nil:
+								// The cut is a value of its own on one wire
+								// and not the other: a null has no byte to
+								// cut, and the JSON 12 cut short is 1.
 								continue
 							}
 							got := get()
-							if parityID(got) != parityID(mid) || parityID(mid) == 0 && paritySnap(reflect.ValueOf(got), 0) != paritySnap(reflect.ValueOf(mid), 0) {
-								fail("%s | value %d then the value cut short: decoder %d replaced %s with %s (error %v)", cell, i, w, paritySnap(reflect.ValueOf(mid), 0), paritySnap(reflect.ValueOf(got), 0), err)
+							if parityID(got) != parityID(mid) || parityID(mid) == 0 && paritySnap(reflect.ValueOf(got)) != paritySnap(reflect.ValueOf(mid)) {
+								fail("%s | value %d then the value cut short: decoder %d replaced %s with %s (error %v)", cell, i, w, paritySnap(reflect.ValueOf(mid)), paritySnap(reflect.ValueOf(got)), err)
 							}
 						}
 					}
@@ -14105,11 +14341,9 @@ func parityOlds() []struct {
 }
 
 // paritySnap prints v with every pointer followed and map keys sorted, so that
-// two targets compare by value.
-func paritySnap(v reflect.Value, depth int) string {
-	if depth > 8 {
-		return "<deep>"
-	}
+// two targets compare by value. It prints every NaN as NaN: JSON writes every
+// NaN as "NaN", so it cannot carry a NaN's payload.
+func paritySnap(v reflect.Value) string {
 	if !v.IsValid() {
 		return "nil"
 	}
@@ -14120,7 +14354,7 @@ func paritySnap(v reflect.Value, depth int) string {
 				return "&rat(" + x.String() + ")"
 			}
 		case time.Time:
-			return "time(" + x.UTC().Format(time.RFC3339Nano) + ")"
+			return "time(" + x.Format(time.RFC3339Nano) + " " + x.Location().String() + ")"
 		}
 	}
 	t := strings.ReplaceAll(v.Type().String(), "interface {}", "any")
@@ -14129,19 +14363,19 @@ func paritySnap(v reflect.Value, depth int) string {
 		if v.IsNil() {
 			return "nil"
 		}
-		return paritySnap(v.Elem(), depth+1)
+		return paritySnap(v.Elem())
 	case reflect.Pointer:
 		if v.IsNil() {
 			return t + "(nil)"
 		}
-		return "&" + paritySnap(v.Elem(), depth+1)
+		return "&" + paritySnap(v.Elem())
 	case reflect.Map:
 		if v.IsNil() {
 			return t + "(nil)"
 		}
 		var kv []string
 		for it := v.MapRange(); it.Next(); {
-			kv = append(kv, fmt.Sprint(it.Key())+":"+paritySnap(it.Value(), depth+1))
+			kv = append(kv, fmt.Sprint(it.Key())+":"+paritySnap(it.Value()))
 		}
 		slices.Sort(kv)
 		return t + "{" + strings.Join(kv, ", ") + "}"
@@ -14151,13 +14385,13 @@ func paritySnap(v reflect.Value, depth int) string {
 		}
 		parts := make([]string, v.Len())
 		for i := range parts {
-			parts[i] = paritySnap(v.Index(i), depth+1)
+			parts[i] = paritySnap(v.Index(i))
 		}
 		return t + "[" + strings.Join(parts, ", ") + "]"
 	case reflect.Struct:
 		parts := make([]string, v.NumField())
 		for i := range parts {
-			parts[i] = paritySnap(v.Field(i), depth+1)
+			parts[i] = paritySnap(v.Field(i))
 		}
 		return t + "{" + strings.Join(parts, ", ") + "}"
 	}
@@ -14221,19 +14455,20 @@ func parityInside(x any) any {
 	return x
 }
 
-// TestMatrix_RoundTripParity encodes many Go values into each parity schema,
-// at several positions and as several Go types, with Encode and EncodeJSON,
-// and decodes them back. The encoders must agree: both fail or neither does,
-// neither panics, and the two outputs decode to the same value. A value that
-// decodes must make the trip again unchanged on both wires, and its bytes do
-// not change on the trip after that: raw bytes you encode need not be the
-// form a decoded value encodes to, and that form must hold. Decoding into a
-// new value of the encoded Go type works or fails the same on both decoders,
-// gives the same value as decoding into an any, and makes the trip too. The
-// bare JSON form decodes to the same value as the tagged form wherever it has
-// one reading. TestParity_RoundTripMatrix checks hand-picked cells against
-// expected values; this test crosses the schemas, Go inputs, and positions and
-// checks the paths against each other.
+// TestMatrix_RoundTripParity encodes many Go values into each parity schema, at
+// several positions and as several Go types, with Encode and EncodeJSON, and
+// decodes them back, under each set of options. A set gives each option to the
+// encoders or decoders that it changes. The encoders must agree: both fail with
+// the same error or neither does, neither panics, and the two outputs decode to
+// the same value. A value that decodes must make the trip again unchanged on
+// both wires, and its bytes do not change on the trip after that: raw bytes you
+// encode need not be the form a decoded value encodes to, and that form must
+// hold. Decoding into a new value of the encoded Go type works or fails the
+// same on both decoders, gives the same value as decoding into an any, and
+// makes the trip too. The bare JSON form decodes to the same value as the
+// tagged form wherever it has one reading. TestParity_RoundTripMatrix checks
+// hand-picked cells against expected values; this test crosses the schemas, Go
+// inputs, and positions and checks the paths against each other.
 func TestMatrix_RoundTripParity(t *testing.T) {
 	t.Parallel()
 	ct := parityCustom()
@@ -14270,17 +14505,22 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 	fail := func(format string, args ...any) { failures = append(failures, fmt.Sprintf(format, args...)) }
 	try := func(f func() error) error { return parityTry(fail, f) }
 	isPanic := func(err error) bool { return err != nil && strings.HasPrefix(err.Error(), "panic: ") }
-	snap := func(x any) string { return paritySnap(reflect.ValueOf(x), 0) }
+	snap := func(x any) string { return paritySnap(reflect.ValueOf(x)) }
 	cases := parityCases()
 	for _, option := range []struct {
 		name string
-		opts []avro.Opt
+		opts []avro.Opt // the decoders' options
+		enc  []avro.Opt // EncodeJSON's options
 	}{
-		{"plain", nil},
-		{"tagged", []avro.Opt{avro.TaggedUnions()}},
-		{"tagged+logical", []avro.Opt{avro.TaggedUnions(), avro.TagLogicalTypes()}},
+		{"plain", nil, nil},
+		{"tagged", []avro.Opt{avro.TaggedUnions()}, nil},
+		{"tagged+logical", []avro.Opt{avro.TaggedUnions(), avro.TagLogicalTypes()}, []avro.Opt{avro.TagLogicalTypes()}},
+		{"skip+alias+linkedin", []avro.Opt{avro.SkipUnknown(), avro.AliasInput()}, []avro.Opt{avro.LinkedinFloats()}},
+		{"tagged+logical+skip+alias+linkedin", []avro.Opt{avro.TaggedUnions(), avro.TagLogicalTypes(), avro.SkipUnknown(), avro.AliasInput()},
+			[]avro.Opt{avro.TagLogicalTypes(), avro.LinkedinFloats()}},
 	} {
 		opts := option.opts
+		tagged := append([]avro.Opt{avro.TaggedUnions()}, option.enc...)
 		for _, pos := range positions {
 			for _, sc := range cases {
 				s := avro.MustParse(pos.schema(sc.text), ct)
@@ -14313,13 +14553,13 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 						(rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array) && rv.Type().Elem().Kind() == reflect.Uint8
 					var bin, js, bare []byte
 					be := try(func() (err error) { bin, err = s.AppendEncode(nil, w); return err })
-					je := try(func() (err error) { js, err = s.AppendEncodeJSON(nil, w, avro.TaggedUnions()); return err })
-					re := try(func() (err error) { bare, err = s.AppendEncodeJSON(nil, w); return err })
+					je := try(func() (err error) { js, err = s.AppendEncodeJSON(nil, w, tagged...); return err })
+					re := try(func() (err error) { bare, err = s.AppendEncodeJSON(nil, w, option.enc...); return err })
 					switch {
 					case isPanic(be) || isPanic(je) || isPanic(re):
 						fail("%s: Encode %v, EncodeJSON %v, bare EncodeJSON %v", cell, be, je, re)
 						continue
-					case (be == nil) != (je == nil) || (be == nil) != (re == nil):
+					case fmt.Sprint(be) != fmt.Sprint(je) || fmt.Sprint(be) != fmt.Sprint(re):
 						fail("%s: Encode error %v, EncodeJSON error %v, bare EncodeJSON error %v", cell, be, je, re)
 						continue
 					case be != nil:
@@ -14348,7 +14588,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 						}
 					}
 					switch {
-					case (de == nil) != (dje == nil) || isPanic(de) || isPanic(dje):
+					case fmt.Sprint(de) != fmt.Sprint(dje) || isPanic(de) || isPanic(dje):
 						fail("%s: Decode of the encoded value %v, DecodeJSON %v", cell, de, dje)
 					case de == nil && snap(db) != snap(dj):
 						fail("%s: the encoders wrote different values: binary %s, JSON %s", cell, snap(db), snap(dj))
@@ -14360,7 +14600,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 						var bin2, js2, bin3 []byte
 						var db2, dj2 any
 						be2 := try(func() (err error) { bin2, err = s.AppendEncode(nil, db); return err })
-						je2 := try(func() (err error) { js2, err = s.AppendEncodeJSON(nil, db, avro.TaggedUnions()); return err })
+						je2 := try(func() (err error) { js2, err = s.AppendEncodeJSON(nil, db, tagged...); return err })
 						if be2 == nil {
 							be2 = try(func() error { _, err := s.Decode(bin2, &db2, opts...); return err })
 						}
@@ -14391,7 +14631,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 					tbe := try(func() error { _, err := s.Decode(bin, pb.Interface(), opts...); return err })
 					tje := try(func() error { return s.DecodeJSON(js, pj.Interface(), opts...) })
 					switch {
-					case (tbe == nil) != (tje == nil) || isPanic(tbe) || isPanic(tje):
+					case fmt.Sprint(tbe) != fmt.Sprint(tje) || isPanic(tbe) || isPanic(tje):
 						fail("%s: Decode into a %T: %v, DecodeJSON: %v", cell, w, tbe, tje)
 					case tbe != nil && de != nil && !opaque:
 						fail("%s: the encoded value decodes into neither an any (%v) nor a %T (%v)", cell, de, w, tbe)
@@ -14562,6 +14802,9 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 						if pr.resolved != "" && old.name != "nil" {
 							continue
 						}
+						// binary has what each resolved binary decode gave,
+						// which the same JSON decode must give too.
+						binary := map[string][2]string{}
 						for _, json := range []bool{false, true} {
 							cell := fmt.Sprintf("%s | %s | %s | %s | old %s | json=%v", option.name, pr.name, pos.name, sc.name, old.name, json)
 							// run decodes ins[first] if first >= 0, and then
@@ -14584,7 +14827,7 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 								}
 								got := get()
 								id := parityID(parityInside(before))
-								return errText, paritySnap(reflect.ValueOf(got), 0), id != 0 && id == parityID(parityInside(got)), true
+								return errText, paritySnap(reflect.ValueOf(got)), id != 0 && id == parityID(parityInside(got)), true
 							}
 							for i := range fromWriter {
 								for first := -1; first < len(fromWriter); first++ {
@@ -14596,6 +14839,11 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 									label := fmt.Sprintf("value %d", i)
 									if first >= 0 {
 										label = fmt.Sprintf("value %d then %d", first, i)
+									}
+									if !json {
+										binary[label] = [2]string{re, rs}
+									} else if b := binary[label]; b != [2]string{re, rs} {
+										fail("%s | %s: the resolved binary decode gave %q and left %s, the resolved JSON decode %q and %s", cell, label, b[0], b[1], re, rs)
 									}
 									switch {
 									case strings.HasPrefix(re, "panic: ") || strings.HasPrefix(pe, "panic: "):
@@ -14621,11 +14869,11 @@ func TestMatrix_ResolvedTargetParity(t *testing.T) {
 									continue
 								}
 								mid := get()
-								before := paritySnap(reflect.ValueOf(mid), 0)
+								before := paritySnap(reflect.ValueOf(mid))
 								bad := wire{bin: pos.binPre, js: []byte(pos.jsWrap(`!`))}
 								if err := decode(res, json, bad, ptr); err != nil {
 									got := get()
-									if after := paritySnap(reflect.ValueOf(got), 0); strings.HasPrefix(err.Error(), "panic: ") || after != before || parityID(got) != parityID(mid) {
+									if after := paritySnap(reflect.ValueOf(got)); strings.HasPrefix(err.Error(), "panic: ") || after != before || parityID(got) != parityID(mid) {
 										fail("%s | value %d then a failure: the resolved decode changed %s to %s (error %v)", cell, i, before, after, err)
 									}
 								}
@@ -14679,9 +14927,11 @@ func parityMultiKey(x any) bool {
 
 // parityBareAmbiguous reports whether the bare JSON js of a value of s can
 // have more than one reading: a union in s has two branches whose JSON starts
-// alike.
+// alike, or a union with a map or record branch has an object in js whose key
+// names one of its branches, which DecodeJSON may read as that branch.
 func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 	ambiguous, quotedFloat := false, false
+	var tagKeys [][]byte
 	var walk func(n *avro.SchemaNode, depth int)
 	walk = func(n *avro.SchemaNode, depth int) {
 		if n == nil || depth > 16 {
@@ -14689,7 +14939,11 @@ func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 		}
 		if n.Type == "union" {
 			seen := map[string]bool{}
+			objects := slices.ContainsFunc(n.Branches, func(b avro.SchemaNode) bool { return b.Type == "map" || b.Type == "record" })
 			for i := range n.Branches {
+				if objects {
+					tagKeys = append(tagKeys, []byte(`{"`+n.Branches[i].Type+`":`))
+				}
 				b := &n.Branches[i]
 				c := tokenClass(b.Type)
 				ambiguous = ambiguous || seen[c]
@@ -14716,6 +14970,9 @@ func parityBareAmbiguous(s *avro.Schema, js []byte) bool {
 		walk(n.Values, depth+1)
 	}
 	walk(s.Root(), 0)
+	for _, k := range tagKeys {
+		ambiguous = ambiguous || bytes.Contains(js, k)
+	}
 	return ambiguous || quotedFloat && (bytes.Contains(js, []byte(`"NaN"`)) || bytes.Contains(js, []byte(`Infinity"`)))
 }
 
@@ -15386,6 +15643,8 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				[]any{[]byte("b"), "x"}, nil, "x", "", 0},
 			{"union: a number at a map of no branch", `["string","long"]`, func() any { return map[string]int{"old": 1} },
 				[]any{int64(7)}, nil, nil, "cannot use map[string]int with Avro type long", 0},
+			{"union: a number at a slice of no branch", `["string","long"]`, func() any { return []int64{1} },
+				[]any{int64(7)}, nil, nil, "cannot use []int64 with Avro type long", 0},
 			{"union: a number replaces a map of your type", `["long",` + mapL + `]`, func() any { return map[string]int64{"old": 1} },
 				[]any{int64(7)}, nil, int64(7), "", 0},
 			{"union: a number replaces a slice of your type", `["long",` + arrL + `]`, func() any { return []int64{1} },
@@ -15441,6 +15700,9 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 			{"TaggedUnions: a one-key map whose key names no branch is not an envelope", `["null",` + mapL + `]`,
 				func() any { return map[string]any{"k": int64(1)} },
 				[]any{map[string]any{"x": int64(2)}}, []avro.Opt{avro.TaggedUnions()}, map[string]any{"map": map[string]any{"k": int64(1), "x": int64(2)}}, "", 0},
+			{"TaggedUnions: a one-key map whose key has the shape of a branch's fullname is not an envelope", `["null",{"type":"record","name":"A","namespace":"q","fields":[{"name":"a","type":"long"}]}]`,
+				func() any { return map[string]any{"q.B": int64(1)} },
+				[]any{a(2)}, []avro.Opt{avro.TaggedUnions()}, map[string]any{"q.A": map[string]any{"q.B": int64(1), "a": int64(2)}}, "", 0},
 		} {
 			s := avro.MustParse(c.schema)
 			// inside returns the map, slice, or pointer the any has, from
@@ -15916,17 +16178,17 @@ func TestRegression_ArrayNullUnionPointerElementReuseAcrossDecodePaths(t *testin
 // Generative self-readability net (the scale axis).
 //
 // The combinatorial matrix sweeps shape at small scale. Every DoS cap lives at
-// large scale (maxZeroByteItems=4096, ocfMetadataSafetyLimit=1 MiB,
-// decimalScaleLimit=16384, errTooDeep=1000), so a small-value generator
-// structurally never reaches one. That blind spot is where reader-side caps
-// with no producer-side compliance hide: an encoder that emits wire its own
-// decoder rejects.
+// large scale (maxZeroByteItems=1<<20, decimalScaleLimit=16384,
+// errTooDeep=1000), so a small-value generator structurally never reaches one.
+// That blind spot is where reader-side caps with no producer-side compliance
+// hide: an encoder that emits wire its own decoder rejects.
 //
 // The invariant is calibration-free and the exact inverse of that bug. For
 // every value, if Encode succeeds then Decode of that wire must also succeed,
-// on both wires. A clean encode-time rejection is always fine. The only
-// forbidden outcome is a wire the producer emits and the consumer refuses. We
-// drive each generator's degenerate shape across its cap boundary.
+// on both wires. A clean encode-time rejection is fine when both encoders
+// return it. The forbidden outcomes are a wire the producer emits and the
+// consumer refuses, and encoders that disagree. We drive each generator's
+// degenerate shape across its cap boundary.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_SelfReadableAtScale(t *testing.T) {
@@ -15950,10 +16212,11 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	}
 	var gens []gen
 
-	// Zero-byte-item arrays across the maxZeroByteItems boundary.
+	// Zero-byte-item arrays across the maxZeroByteItems boundary, and past
+	// the 4096 items in one array that once had a cap of its own.
 	for _, item := range []string{"null", "emptyrecord", "size0fixed"} {
 		itemSchema, itemVal := zeroByteItem(item)
-		for _, n := range []int{4095, 4096, 4097, 10000} {
+		for _, n := range []int{4097, 1 << 20, 1<<20 + 1} {
 			gens = append(gens, gen{
 				label:  fmt.Sprintf("array<%s>×%d", item, n),
 				schema: fmt.Sprintf(`{"type":"array","items":%s}`, itemSchema),
@@ -16026,16 +16289,32 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 		})
 	}
 
+	// check returns the encode error, which the callers that run both wires
+	// compare.
 	check := func(t *testing.T, label string, v any,
-		enc func([]byte, any) ([]byte, error), dec func([]byte, any) error, wire string) {
+		enc func([]byte, any) ([]byte, error), dec func([]byte, any) error, wire string) error {
 		data, encErr := enc(nil, v)
 		if encErr != nil {
-			return // encode-time rejection is always acceptable
+			return encErr
 		}
 		var sink any
 		if decErr := dec(data, &sink); decErr != nil {
 			t.Errorf("SELF-INCOMPATIBLE [%s wire]: %s — Encode produced %d bytes the decoder REJECTS: %v",
 				wire, label, len(data), decErr)
+		}
+		return nil
+	}
+	// bothWires checks v on the binary and JSON wires, which must reject it
+	// alike.
+	bothWires := func(t *testing.T, label string, s *avro.Schema, v any) {
+		binErr := check(t, label, v,
+			func(b []byte, v any) ([]byte, error) { return s.AppendEncode(b, v) },
+			func(b []byte, tgt any) error { _, e := s.Decode(b, tgt); return e }, "binary")
+		jsonErr := check(t, label, v,
+			func(b []byte, v any) ([]byte, error) { return s.AppendEncodeJSON(b, v) },
+			func(b []byte, tgt any) error { return s.DecodeJSON(b, tgt) }, "json")
+		if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
+			t.Errorf("%s: Encode error %v, EncodeJSON error %v", label, binErr, jsonErr)
 		}
 	}
 
@@ -16045,12 +16324,7 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 			if err != nil {
 				return // schema itself rejected at parse, fine
 			}
-			check(t, g.label, g.value(),
-				func(b []byte, v any) ([]byte, error) { return s.AppendEncode(b, v) },
-				func(b []byte, tgt any) error { _, e := s.Decode(b, tgt); return e }, "binary")
-			check(t, g.label, g.value(),
-				func(b []byte, v any) ([]byte, error) { return s.AppendEncodeJSON(b, v) },
-				func(b []byte, tgt any) error { return s.DecodeJSON(b, tgt) }, "json")
+			bothWires(t, g.label, s, g.value())
 		})
 	}
 
@@ -16147,12 +16421,7 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 			if err != nil {
 				return // schema itself rejected at parse, fine
 			}
-			check(t, g.label, g.value,
-				func(b []byte, v any) ([]byte, error) { return s.AppendEncode(b, v) },
-				func(b []byte, tgt any) error { _, e := s.Decode(b, tgt); return e }, "binary")
-			check(t, g.label, g.value,
-				func(b []byte, v any) ([]byte, error) { return s.AppendEncodeJSON(b, v) },
-				func(b []byte, tgt any) error { return s.DecodeJSON(b, tgt) }, "json")
+			bothWires(t, g.label, s, g.value)
 			check(t, g.label, g.value,
 				func(b []byte, v any) ([]byte, error) { return s.AppendSingleObject(b, v) },
 				func(b []byte, tgt any) error { _, e := s.DecodeSingleObject(b, tgt); return e }, "single-object")
@@ -16193,12 +16462,7 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 					t.Fatalf("a schema whose default cannot be WRITTEN must still PARSE: %v", err)
 				}
 				absent := map[string]any{"keep": int32(7)}
-				check(t, label, absent,
-					func(b []byte, v any) ([]byte, error) { return s.AppendEncode(b, v) },
-					func(b []byte, tgt any) error { _, e := s.Decode(b, tgt); return e }, "binary")
-				check(t, label, absent,
-					func(b []byte, v any) ([]byte, error) { return s.AppendEncodeJSON(b, v) },
-					func(b []byte, tgt any) error { return s.DecodeJSON(b, tgt) }, "json")
+				bothWires(t, label, s, absent)
 				check(t, label, absent,
 					func(b []byte, v any) ([]byte, error) { return s.AppendSingleObject(b, v) },
 					func(b []byte, tgt any) error { _, e := s.DecodeSingleObject(b, tgt); return e }, "single-object")
@@ -16223,7 +16487,7 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	// typed struct fields. Each wrapper holds the same zero-byte array element
 	// type as a typed slice field, swept across the cap.
 	for _, uc := range unsafeArrayCases() {
-		for _, n := range []int{4096, 4097, 10000} {
+		for _, n := range []int{4097, 1 << 20, 1<<20 + 1} {
 			t.Run(fmt.Sprintf("unsafe-field/%s×%d", uc.label, n), func(t *testing.T) {
 				s := avro.MustParse(uc.schema)
 				ptr := uc.value(n) // &struct{ A []ElemT }{...}, addressable -> unsafe path
@@ -16913,9 +17177,8 @@ func TestMatrix_TypedStructFields(t *testing.T) {
 				if err := s.DecodeJSON(jTyped, jBack.Interface()); err != nil {
 					t.Fatalf("typed decodeJSON: %v", err)
 				}
-				wj, err := s.AppendEncode(nil, jBack.Interface())
-				if err != nil || !bytes.Equal(wj, wPtr) {
-					t.Fatalf("typed JSON round-trip wire differs: err=%v\n w=%x\n j=%x", err, wPtr, wj)
+				if j, b := paritySnap(jBack), paritySnap(back); j != b {
+					t.Fatalf("typed DecodeJSON differs from Decode:\n json=%s\n  bin=%s", j, b)
 				}
 			})
 		}
@@ -17058,9 +17321,8 @@ func runTypedCell(t *testing.T, fr typedFrag, pos typedPosition) {
 	if err := s.DecodeJSON(jTyped, jBack.Interface()); err != nil {
 		t.Fatalf("typed decodeJSON: %v", err)
 	}
-	wj, err := s.AppendEncode(nil, jBack.Interface())
-	if err != nil || !bytes.Equal(wj, wPtr) {
-		t.Fatalf("typed JSON round-trip wire: err=%v\n w=%x\n j=%x", err, wPtr, wj)
+	if j, b := paritySnap(jBack), paritySnap(back); j != b {
+		t.Fatalf("typed DecodeJSON differs from Decode:\n json=%s\n  bin=%s", j, b)
 	}
 }
 
@@ -17100,9 +17362,8 @@ func TestMatrix_TypedContainersPerFragment(t *testing.T) {
 			if err := arrSchema.DecodeJSON(jTyped, jBackP.Interface()); err != nil {
 				t.Fatalf("typed slice decodeJSON: %v", err)
 			}
-			wj, err := arrSchema.AppendEncode(nil, jBackP.Interface())
-			if err != nil || !bytes.Equal(wj, wTyped) {
-				t.Fatalf("typed slice JSON round-trip: err=%v", err)
+			if j, b := paritySnap(jBackP), paritySnap(backP); j != b {
+				t.Fatalf("typed slice DecodeJSON differs from Decode:\n json=%s\n  bin=%s", j, b)
 			}
 
 			// ---- map[string]T ----
@@ -17393,11 +17654,11 @@ func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.V
 	t.Helper()
 	fail := func(format string, args ...any) {
 		t.Helper()
-		t.Fatalf("%s\ntype %s\nschema %s\nvalue %s", fmt.Sprintf(format, args...), sh.typ, sh.text, paritySnap(p, 0))
+		t.Fatalf("%s\ntype %s\nschema %s\nvalue %s", fmt.Sprintf(format, args...), sh.typ, sh.text, paritySnap(p))
 	}
 	// Encode(&v), Encode(v), and the map twin agree on both wires, and none
 	// changes v.
-	before := paritySnap(p, 0)
+	before := paritySnap(p)
 	var wire, js []byte
 	for _, w := range []struct {
 		name string
@@ -17419,7 +17680,7 @@ func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.V
 		}
 		*w.out = addr
 	}
-	if after := paritySnap(p, 0); after != before {
+	if after := paritySnap(p); after != before {
 		fail("encoding changed the input to %s", after)
 	}
 
@@ -17433,7 +17694,7 @@ func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.V
 	if !bytes.Equal(src, wire) {
 		fail("Decode wrote into its input")
 	}
-	want := paritySnap(fresh, 0)
+	want := paritySnap(fresh)
 	if back, err := s.AppendEncode(nil, fresh.Interface()); err != nil || !bytes.Equal(back, wire) {
 		fail("the decoded %s encodes to %x, %v; want %x", want, back, err, wire)
 	}
@@ -17453,7 +17714,7 @@ func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.V
 			if err := dec.fn(got.Interface()); err != nil {
 				fail("%s: %v", dec.name, err)
 			}
-			if snap := paritySnap(got, 0); snap != want {
+			if snap := paritySnap(got); snap != want {
 				fail("%s gives %s\nfrom a new target, Decode gives %s", dec.name, snap, want)
 			}
 		}
@@ -17484,7 +17745,7 @@ func sgCheck(t *testing.T, r *rand.Rand, s *avro.Schema, sh sgShape, p reflect.V
 			fail("%s with SkipUnknown into %s: %v", dec.name, part, err)
 		}
 		for j, i := range from {
-			if g, w := paritySnap(got.Elem().Field(j), 0), paritySnap(fresh.Elem().Field(i), 0); g != w {
+			if g, w := paritySnap(got.Elem().Field(j)), paritySnap(fresh.Elem().Field(i)); g != w {
 				fail("%s with SkipUnknown into %s gives field %s = %s, want %s", dec.name, part, sfs[j].Name, g, w)
 			}
 		}

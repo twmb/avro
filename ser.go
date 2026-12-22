@@ -20,12 +20,14 @@ import (
 
 type serfn func([]byte, reflect.Value, int) ([]byte, error)
 
-// maxDepth bounds recursion in the encoder and the decoder. On encode it
-// guards cyclic Go input against a recursive schema, since a stack overflow is
-// fatal in Go. On decode it guards against wire data driving unbounded
-// recursion through a recursive schema, a linked-list "Node" whose "next" is
-// never null. 1000 sits well below Go's stack growth limit and far above any
-// legitimate Avro depth.
+// maxDepth bounds how deeply a schema or a value nests. A record, an array,
+// and a map each count one level. A union, a pointer, and a leaf count none:
+// a union's branch is never another union, so a union adds no recursion of
+// its own. On encode it guards cyclic Go input against a recursive schema,
+// since a stack overflow is fatal in Go. On decode it guards against wire
+// data driving unbounded recursion through a recursive schema, a linked-list
+// "Node" whose "next" is never null. 1000 sits well below Go's stack growth
+// limit and far above any legitimate Avro depth.
 const maxDepth = 1000
 
 var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologically deep input)")
@@ -61,17 +63,38 @@ var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologi
 func (s *Schema) AppendEncode(dst []byte, v any, opts ...Opt) ([]byte, error) {
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() {
-		// nil is valid for null schemas and unions (null branch).
+		// nil is valid for null schemas and unions with a null branch.
 		switch s.node.kind {
 		case "null":
 			return dst, nil
 		case "union":
-			return s.ser(dst, rv, 0)
-		default:
-			return nil, &SemanticError{AvroType: s.node.kind, Err: errors.New("cannot encode nil")}
+			if _, ok := s.node.tags.branchByKind("null"); ok {
+				return s.encode(dst, rv)
+			}
 		}
+		return nil, nilEncodeError(s.node.kind)
 	}
-	return s.ser(dst, rv, 0)
+	return s.encode(dst, rv)
+}
+
+// encode appends the encoding of v to dst. Where the schema has an array of
+// zero-byte items, we skip what we wrote as Decode reads it, which counts the
+// zero-byte items of all the value's arrays against maxZeroByteItems, so that
+// we never write a value that Decode refuses. We count the total only once the
+// value is written, as AppendEncodeJSON does, so that a union picks its branch
+// the same way on both encoders.
+func (s *Schema) encode(dst []byte, v reflect.Value) ([]byte, error) {
+	out, err := s.ser(dst, v, 0)
+	if err != nil || s.zeroByteSkip == nil {
+		return out, err
+	}
+	sl := slabPool.Get().(*slab)
+	_, err = s.zeroByteSkip(out[len(dst):], sl)
+	sl.put()
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Encode encodes v as Avro binary. It is shorthand for AppendEncode(nil, v).
@@ -121,12 +144,9 @@ func (s *serUnion) tryUnwrapTagged(v reflect.Value) (int, reflect.Value, bool) {
 // takes v, we try every branch in order, which keeps the documented
 // whole-number-float and json.Number-into-int promotions.
 func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
-		return nil, errTooDeep
-	}
 	if idx, inner, ok := s.tryUnwrapTagged(v); ok {
 		attempt := appendVarint(dst, int32(idx))
-		if result, err := s.fns[idx](attempt, inner, depth+1); err == nil {
+		if result, err := s.fns[idx](attempt, inner, depth); err == nil {
 			return result, nil
 		} else if errors.Is(err, errTooDeep) {
 			return nil, err
@@ -145,26 +165,29 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	var lastErr error
 	for _, branches := range [...][]int{first, then} {
 		for _, idx := range branches {
-			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth+1)
+			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth)
 			if err == nil || errors.Is(err, errTooDeep) {
 				return result, err
 			}
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 		}
 	}
 	if only {
-		return nil, unionNoMatch(v, "no matching branch", lastErr)
+		return nil, unionNoMatch(v, lastErr)
 	}
 
-	// Try every branch, keeping the last concrete error so you see why the
-	// closest match failed instead of a bare "no matching branch".
+	// Try every branch, keeping an error as branchErr does, so you see why a
+	// branch refused v instead of a bare "no matching branch". The loop tries
+	// the preferred branches again, so we keep only its errors, as
+	// appendAvroJSONUnion does.
+	lastErr = nil
 	for i, fn := range s.fns {
 		if err := s.tags.misfit(i, v, depth); err != nil {
-			lastErr = err
+			lastErr = branchErr(lastErr, err)
 			continue
 		}
 		attempt := appendVarint(base, int32(i))
-		out, err := fn(attempt, v, depth+1)
+		out, err := fn(attempt, v, depth)
 		if err == nil {
 			return out, nil
 		}
@@ -172,14 +195,19 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		if errors.Is(err, errTooDeep) {
 			return nil, err
 		}
-		lastErr = err
+		lastErr = branchErr(lastErr, err)
 	}
-	return nil, unionNoMatch(v, "no matching branch", lastErr)
+	return nil, unionNoMatch(v, lastErr)
 }
 
-// unionNoMatch is the error, text, for v in a union that no branch takes, where
-// lastErr is the last branch's own or nil.
-func unionNoMatch(v reflect.Value, text string, lastErr error) error {
+// unionNoMatch is the error for v in a union that no branch takes, where
+// lastErr is the error that branchErr kept from the branches, or nil. An
+// untyped nil gets the error that Encode returns for nil at the top level.
+func unionNoMatch(v reflect.Value, lastErr error) error {
+	if untypedNil(v) {
+		return nilEncodeError("union")
+	}
+	const text = "no matching branch"
 	e := &SemanticError{AvroType: "union"}
 	if v.IsValid() {
 		e.GoType = v.Type()
@@ -192,9 +220,11 @@ func unionNoMatch(v reflect.Value, text string, lastErr error) error {
 	return e
 }
 
-// misfitDepth is how deep a value nests before misfit looks at it. It trades
-// the work that the levels above repeat against the cost of looking.
-const misfitDepth = 8
+// misfitDepth is how deep a value nests before misfit looks at it, in the
+// records, arrays, and maps that maxDepth counts. It trades the work that the
+// levels above repeat against the cost of looking. Where a union of records
+// contains itself, misfit looks at each union below the fifth record.
+const misfitDepth = 5
 
 // misfit returns the error that branch i would give for v, when v is a
 // map[string]any, the branch is one of several records, and a field that does
@@ -216,7 +246,7 @@ func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
 		value, ok := m[f.name]
 		if !ok {
 			if !f.hasDefault {
-				return &SemanticError{GoType: v.Type(), AvroType: "record", Field: f.name, Err: errors.New("missing key")}
+				return missingKeyError(v.Type(), f.name)
 			}
 			continue
 		}
@@ -235,11 +265,11 @@ func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
 
 // unionTypeNameForValue returns the Avro primitive kind name matching v's Go
 // type directly, or "" when v should fall through to try-each. Both union
-// encoders use it, so first-pass branch selection agrees.
-// Pointer and interface chains unwrap up to maxIndirectDepth so a cyclic
-// input cannot overflow the stack.
+// encoders use it, so first-pass branch selection agrees. Pointer and interface
+// chains unwrap up to maxIndirectDepth pointers, so a cyclic input cannot loop
+// forever.
 func unionTypeNameForValue(v reflect.Value) string {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if !v.IsValid() {
 			return ""
 		}
@@ -294,11 +324,6 @@ func serNullSecondUnion(u *serUnion) serfn { return serNullUnionAt(u, 0, 2, 0) }
 // nullByte and valByte are the wire bytes for the null and value branches.
 func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 	return func(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-		// The union is a schema node, so we guard at it as every other path
-		// does; the value branch enters at depth+1 below.
-		if depth >= maxDepth {
-			return nil, errTooDeep
-		}
 		// Only a value of a nilable kind can be nil or, behind its pointers
 		// and interfaces, a tagged union map. An int, a string, or a struct
 		// is neither, so it goes to its branch with neither check.
@@ -311,7 +336,7 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 					return append(dst, nullByte), nil
 				}
 				if idx == valIdx {
-					if result, err := u.fns[valIdx](append(dst, valByte), inner, depth+1); err == nil {
+					if result, err := u.fns[valIdx](append(dst, valByte), inner, depth); err == nil {
 						return result, nil
 					} else if errors.Is(err, errTooDeep) {
 						return nil, err
@@ -319,8 +344,26 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 				}
 			}
 		}
-		return u.fns[valIdx](append(dst, valByte), v, depth+1)
+		return u.fns[valIdx](append(dst, valByte), v, depth)
 	}
+}
+
+// untypedNil reports whether v is an untyped nil: no value, or a nil interface
+// behind at most maxIndirectDepth pointers. A nil pointer is a typed nil.
+func untypedNil(v reflect.Value) bool {
+	for ptrs := 0; followsIndirect(v, &ptrs); v = v.Elem() {
+		switch v.Kind() {
+		case reflect.Invalid:
+			return true
+		case reflect.Pointer, reflect.Interface:
+			if v.IsNil() {
+				return v.Kind() == reflect.Interface
+			}
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // isNilValue reports whether v is nil-equivalent for the 2-branch [null,T]
@@ -329,8 +372,8 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 // The unsafe site holds an unsafe.Pointer and tests only the outer pointer,
 // which agrees with this exactly when the inner kind is not nilable, so its
 // gate declines every isNilableKind inner to the reflect path. We cap at
-// maxIndirectDepth so a self-referential interface terminates; an over-deep
-// value reports not-nil and errors downstream.
+// maxIndirectDepth pointers so a self-referential interface terminates; an
+// over-deep value reports not-nil and errors downstream.
 func isNilValue(v reflect.Value) bool {
 	if !v.IsValid() {
 		return true
@@ -341,7 +384,7 @@ func isNilValue(v reflect.Value) bool {
 	// Map/Slice/Chan/Func nil check into the peel loop loses that bottom check
 	// at exactly the depth-cap boundary: the loop peels the last Pointer to a
 	// Map, then ends before any iteration can inspect Map.IsNil.
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
 			break
 		}
@@ -389,20 +432,14 @@ var serPrimitive = map[string]serfn{
 // first with an error. We save that error to avoid the alloc.
 var errNonNil = errors.New("cannot encode non-nil value as null")
 
-// errAppendTextShrunk reports an encoding.TextAppender that broke its append
-// contract by returning a slice shorter than its input. We save it as a var so
-// a union try-each hitting the same violating value on several branches does
-// not allocate the message per attempt.
-var errAppendTextShrunk = errors.New("AppendText returned a slice shorter than its input")
-
 func serNull(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 	if !v.IsValid() {
 		return dst, nil
 	}
 	// We peel pointer and interface layers so a typed nil inside an any, or
 	// a **T with a nil inner, reads as nil; both look non-nil to IsNil on the
-	// outer value. maxIndirectDepth bounds the peel.
-	for range maxIndirectDepth {
+	// outer value. maxIndirectDepth bounds the pointers we peel.
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() != reflect.Interface && v.Kind() != reflect.Pointer {
 			break
 		}
@@ -433,17 +470,17 @@ func appendAvroBool(dst []byte, v reflect.Value) ([]byte, error) {
 // serPrim wraps a primitive serializer: indirect, then dispatch to appendFn.
 // It wires the six primitives (serBoolean/Int/Long/Float/Double/String) to
 // their appendAvro* helpers, keeping the indirect+nil-check shape in one place.
-func serPrim(appendFn func([]byte, reflect.Value) ([]byte, error)) serfn {
+func serPrim(kind string, appendFn func([]byte, reflect.Value) ([]byte, error)) serfn {
 	return func(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 		v, err := indirect(v)
 		if err != nil {
-			return nil, err
+			return nil, nilAs(err, kind)
 		}
 		return appendFn(dst, v)
 	}
 }
 
-var serBoolean = serPrim(appendAvroBool)
+var serBoolean = serPrim("boolean", appendAvroBool)
 
 // jsonNumberType is compared by type, never by Kind. json.Number's Kind is
 // reflect.String, but its contract is a number literal, so we treat it as a
@@ -605,15 +642,12 @@ func truncBytesForError(b []byte) string {
 }
 
 // truncValueForError returns a %v rendering of v bounded by truncForError.
-// For string, []byte, and json.Number we truncate without first allocating
-// the unbounded rendering; other types go through fmt.Sprintf and then
-// truncate.
+// For string and json.Number we truncate without first allocating the
+// unbounded rendering; other types go through fmt.Sprintf and then truncate.
 func truncValueForError(v any) string {
 	switch tv := v.(type) {
 	case string:
 		return truncForError(tv)
-	case []byte:
-		return truncBytesForError(tv)
 	case json.Number:
 		return truncForError(string(tv))
 	}
@@ -628,9 +662,7 @@ func truncValueForError(v any) string {
 // and fastavro are arbitrary-precision here too.
 func parseInt64Lenient(s string) (int64, error) {
 	// Length cap at the entry. It bounds every downstream walk (isJSONNumber,
-	// strconv.ParseInt, boundedRatFromString) in O(1) before any per-byte work,
-	// and it bounds any error message that echoes the input. A real int64 input
-	// (decimal max 20 chars, exponent form max ~24) fits easily.
+	// strconv.ParseInt, boundedRatFromString) before any per-byte work.
 	if len(s) > maxInt64LenientLen {
 		return 0, fmt.Errorf("integer literal exceeds %d-byte length cap", maxInt64LenientLen)
 	}
@@ -638,7 +670,7 @@ func parseInt64Lenient(s string) (int64, error) {
 	// and a leading zero, so we validate first; Java and fastavro reject
 	// both at JSON parse.
 	if !isJSONNumber(s) {
-		return 0, fmt.Errorf("invalid JSON number %q", s)
+		return 0, fmt.Errorf("invalid JSON number %q", truncForError(s))
 	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err == nil {
@@ -651,7 +683,7 @@ func parseInt64Lenient(s string) (int64, error) {
 	// through to the arbitrary-precision path for a precise IsInt+IsInt64
 	// check and an accurate error message.
 	if errors.Is(err, strconv.ErrRange) && !strings.ContainsAny(s, ".eE") {
-		return 0, fmt.Errorf("integer literal overflows int64: %q", s)
+		return 0, fmt.Errorf("integer literal overflows int64: %q", truncForError(s))
 	}
 	if err := int64ExponentErr(s); err != nil {
 		return 0, err
@@ -661,25 +693,22 @@ func parseInt64Lenient(s string) (int64, error) {
 		return 0, perr
 	}
 	if !ok {
-		return 0, fmt.Errorf("invalid number %s", s)
+		return 0, fmt.Errorf("invalid number %s", truncForError(s))
 	}
 	if !r.IsInt() {
-		return 0, fmt.Errorf("value %s is not a whole number", s)
+		return 0, fmt.Errorf("value %s is not a whole number", truncForError(s))
 	}
 	bi := r.Num()
 	if !bi.IsInt64() {
-		return 0, fmt.Errorf("value %s overflows int64", s)
+		return 0, fmt.Errorf("value %s overflows int64", truncForError(s))
 	}
 	return bi.Int64(), nil
 }
 
-// maxInt64LenientLen caps the input length parseInt64Lenient accepts. It fires
-// at that function's entry, so every downstream walk (isJSONNumber,
-// strconv.ParseInt for pure-integer overflow, boundedRatFromString for the
-// slow-path exponent/fractional) bounds in O(1) rather than O(n). It also
-// bounds error messages that echo the input. The longest real int64 in exponent
-// form ("-9.223372036854775808e18", 24 chars) plus padding fits in 64.
-const maxInt64LenientLen = 64
+// maxInt64LenientLen caps the input length parseInt64Lenient accepts, as
+// maxParseFloatLen caps a float's. A whole number may be written with
+// zeros after its decimal point.
+const maxInt64LenientLen = maxParseFloatLen
 
 // parseInt32Lenient is parseInt64Lenient narrowed to int32, sharing the
 // arbitrary-precision parse so "1.0000000000000001" is rejected as non-whole
@@ -690,7 +719,7 @@ func parseInt32Lenient(s string) (int32, error) {
 		return 0, err
 	}
 	if n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("value %s overflows int32", s)
+		return 0, fmt.Errorf("value %s overflows int32", truncForError(s))
 	}
 	return int32(n), nil
 }
@@ -735,14 +764,12 @@ func appendAvroInt(dst []byte, v reflect.Value) ([]byte, error) {
 		}
 		return appendVarint(dst, n), nil
 	}
-	if n, ok, err := jsonNumberToInt64(v); ok {
+	if v.Type() == jsonNumberType {
+		n, err := parseInt32Lenient(string(v.Interface().(json.Number)))
 		if err != nil {
 			return nil, semErrW(v, "int", err)
 		}
-		if n < math.MinInt32 || n > math.MaxInt32 {
-			return nil, &SemanticError{GoType: v.Type(), AvroType: "int", Err: fmt.Errorf("value %d overflows int32", n)}
-		}
-		return appendVarint(dst, int32(n)), nil
+		return appendVarint(dst, n), nil
 	}
 	return nil, semErr(v, "int")
 }
@@ -776,10 +803,10 @@ func appendAvroLong(dst []byte, v reflect.Value) ([]byte, error) {
 }
 
 var (
-	serInt    = serPrim(appendAvroInt)
-	serLong   = serPrim(appendAvroLong)
-	serFloat  = serPrim(appendAvroFloat32)
-	serDouble = serPrim(appendAvroFloat64)
+	serInt    = serPrim("int", appendAvroInt)
+	serLong   = serPrim("long", appendAvroLong)
+	serFloat  = serPrim("float", appendAvroFloat32)
+	serDouble = serPrim("double", appendAvroFloat64)
 )
 
 // finiteFloat32Overflows reports whether f is a finite float64 whose float32(f)
@@ -886,7 +913,7 @@ func rejectJSONNumberRawTarget(v reflect.Value, avroType string) error {
 func serBytes(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "bytes")
 	}
 	// We take a plain string for json.Unmarshal pipelines, where a JSON string
 	// may stand for an Avro bytes field, but reject json.Number. It is a
@@ -905,7 +932,7 @@ func serBytes(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	return doSerBytes(dst, v, depth), nil
 }
 
-var serString = serPrim(appendAvroString)
+var serString = serPrim("string", appendAvroString)
 
 // appendAvroString appends v as an Avro string. This resolution order is the
 // contract for every Avro-string-typed encode site:
@@ -921,7 +948,7 @@ var serString = serPrim(appendAvroString)
 //
 // The text interfaces come before the string kind, so your string-kind type
 // implementing TextMarshaler encodes its marshaled form, as in
-// encoding/json. avroStringValue keeps the same precedence for JSON.
+// encoding/json. appendAvroStringJSON keeps the same precedence for JSON.
 func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 	// One Type() read serves both discriminators: we reject json.Number, and
 	// we send the builtin (unnamed) string, the common case and one that can
@@ -936,24 +963,16 @@ func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 	}
 	if a, m := textOutFor(v); a != nil {
 		// We prefer AppendText for the alloc-free inline write: reserve a
-		// single-byte length placeholder, let AppendText write straight into
-		// dst, then backfill the real header, shifting the text iff the
-		// header grew past 1 byte.
+		// single-byte length placeholder, let appendText write the text after
+		// it, then backfill the real header, shifting the text iff the header
+		// grew past 1 byte.
 		mark := len(dst)
 		dst = appendVarlong(dst, 0)
 		hdrLen := len(dst) - mark
 		var err error
-		dst, err = a.AppendText(dst)
+		dst, err = appendText(dst, a)
 		if err != nil {
 			return nil, &SemanticError{GoType: v.Type(), AvroType: "string", Err: err}
-		}
-		// An AppendText that returns a slice shorter than its input, a fresh
-		// slice instead of an append, would drive the backfill below out of
-		// bounds; we name the violation instead. A fresh return at or above
-		// the input length cannot be detected without a memcmp and replaces
-		// earlier output.
-		if len(dst) < mark+hdrLen {
-			return nil, &SemanticError{GoType: v.Type(), AvroType: "string", Err: errAppendTextShrunk}
 		}
 		textLen := len(dst) - mark - hdrLen
 		var buf [10]byte
@@ -982,33 +1001,40 @@ func appendAvroString(dst []byte, v reflect.Value) ([]byte, error) {
 		b := v.Bytes()
 		return doSerString(dst, unsafe.String(unsafe.SliceData(b), len(b))), nil
 	}
-	return nil, semErr(v, "string")
+	return nil, semErrText(v, "string", false)
 }
 
-// avroStringValue resolves v to its Avro-string text as a Go string, with
-// appendAvroString's precedence. The JSON encoder always materializes the
-// string to escape it, so the alloc-free TextAppender trick does not fit.
-func avroStringValue(v reflect.Value) (string, error) {
+// appendAvroStringJSON appends v as a JSON string, with appendAvroString's
+// precedence.
+func appendAvroStringJSON(buf []byte, v reflect.Value) ([]byte, error) {
 	// One Type() read for both discriminators (see appendAvroString).
 	t := v.Type()
 	if t == jsonNumberType {
-		return "", semErr(v, "string")
+		return nil, semErr(v, "string")
 	}
 	if t == stringType {
-		return v.String(), nil
+		return appendJSONString(buf, v.String()), nil
 	}
-	if text, ok, err := textValue(v, "string"); err != nil {
-		return "", err
+	n := len(buf)
+	buf, ok, err := appendTextValue(buf, v, "string")
+	if err != nil {
+		return nil, err
 	} else if ok {
-		return text, nil
+		// The raw text is at buf[n:]. Escaping can grow it, so we append the
+		// quoted form after the raw text and then move it down over the raw
+		// text.
+		raw := buf[n:]
+		buf = appendJSONString(buf, unsafe.String(unsafe.SliceData(raw), len(raw)))
+		return buf[:n+copy(buf[n:], buf[n+len(raw):])], nil
 	}
 	if v.Kind() == reflect.String {
-		return v.String(), nil
+		return appendJSONString(buf, v.String()), nil
 	}
 	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
-		return string(v.Bytes()), nil
+		b := v.Bytes()
+		return appendJSONString(buf, unsafe.String(unsafe.SliceData(b), len(b))), nil
 	}
-	return "", semErr(v, "string")
+	return nil, semErrText(v, "string", false)
 }
 
 ////////////////////
@@ -1093,8 +1119,8 @@ func (f *serRecordField) readDefault() ([]byte, error) {
 }
 
 // fillTooDeep reports whether a value that nests nest levels, written for a
-// field of a record at depth, passes the limit. We ask before we write bytes
-// that no serializer walked: a default, or the null of an omitzero field.
+// field of a record at depth, passes the limit. We ask before we write a
+// default, whose bytes no serializer walked.
 func fillTooDeep(depth, nest int) bool {
 	return nest > 0 && depth+nest >= maxDepth
 }
@@ -1198,7 +1224,7 @@ func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) 
 	}
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "record")
 	}
 	k := v.Kind()
 	t := v.Type()
@@ -1238,7 +1264,7 @@ func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) 
 				value, exists := m[f.name]
 				if !exists {
 					if !f.hasDefault {
-						return nil, &SemanticError{GoType: t, AvroType: "record", Field: f.name, Err: errors.New("missing key")}
+						return nil, missingKeyError(t, f.name)
 					}
 					if dst, err = f.appendDefault(dst, depth); err != nil {
 						return nil, recordFieldError(t, f.name, err)
@@ -1268,7 +1294,7 @@ func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) 
 			value := v.MapIndex(mapKeyAs(t, f.nameVal))
 			if !value.IsValid() {
 				if !f.hasDefault {
-					return nil, &SemanticError{GoType: t, AvroType: "record", Field: f.name, Err: errors.New("missing key")}
+					return nil, missingKeyError(t, f.name)
 				}
 				if dst, err = f.appendDefault(dst, depth); err != nil {
 					return nil, recordFieldError(t, f.name, err)
@@ -1311,9 +1337,6 @@ func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) 
 				}
 				continue
 			case ozNull:
-				if fillTooDeep(depth, 1) {
-					return nil, recordFieldError(t, f.name, errTooDeep)
-				}
 				nullByte, _ := nullUnionBytes(f.meta != nil && f.meta.nullSecond)
 				dst = append(dst, nullByte)
 				continue
@@ -1409,31 +1432,33 @@ func enumOrdinalIndex(v reflect.Value, nSymbols int) (int, error) {
 func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "enum")
 	}
 	// Builtin string fast path: an unnamed string can carry no text-out
-	// method, so it *is* the symbol and we skip the textValue probe. This is
-	// a shortcut for the provably text-less builtin only. Named string types
-	// fall through to textValue below, so a named string with MarshalText
-	// still uses it.
+	// method, so it *is* the symbol and we skip the appendTextValue probe.
+	// This is a shortcut for the provably text-less builtin only. Named
+	// string types fall through to appendTextValue below, so a named string
+	// with MarshalText still uses it.
 	if v.Type() == stringType {
 		needle := v.String()
 		if i, ok := s.indexOfSymbol(needle); ok {
 			return appendVarint(dst, int32(i)), nil
 		}
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(needle))}
+		return nil, unknownSymbolError(v.Type(), needle)
 	}
 	// Text-out methods first: a carrier's MarshalText or AppendText, if it has
 	// one, names its symbol, which survives a Go int whose value does not
 	// match the Avro symbol order (Java's getEnumOrdinal(datum.toString())).
 	// Named string types without a text method, and plain ints, fall through.
-	if needle, ok, err := textValue(v, "enum"); err != nil {
+	n := len(dst)
+	if out, ok, err := appendTextValue(dst, v, "enum"); err != nil {
 		return nil, err
 	} else if ok {
+		needle := unsafe.String(unsafe.SliceData(out[n:]), len(out)-n)
 		if i, idxOk := s.indexOfSymbol(needle); idxOk {
-			return appendVarint(dst, int32(i)), nil
+			return appendVarint(out[:n], int32(i)), nil
 		}
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(needle))}
+		return nil, unknownSymbolError(v.Type(), needle)
 	}
 	if v.Kind() == reflect.String {
 		// The jsonNumberType exclusion, at the enum gate. Without it we look
@@ -1447,7 +1472,7 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 		if i, ok := s.indexOfSymbol(needle); ok {
 			return appendVarint(dst, int32(i)), nil
 		}
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(needle))}
+		return nil, unknownSymbolError(v.Type(), needle)
 	}
 	if v.CanInt() || v.CanUint() {
 		n, err := enumOrdinalIndex(v, len(s.symbols))
@@ -1456,7 +1481,7 @@ func (s *serEnum) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
 		}
 		return appendVarint(dst, int32(n)), nil
 	}
-	return nil, semErr(v, "enum")
+	return nil, semErrText(v, "enum", false)
 }
 
 type serArray struct {
@@ -1467,19 +1492,14 @@ type serArray struct {
 	zeroByteItems bool
 }
 
-// arrayZeroByteEncodeCompliance holds every array encoder to the decoder's
-// maxZeroByteItems cap. An empty encoded body means every item wrote zero
-// bytes, and the decoder rejects a cumulative count above the cap, so a
-// larger array would be a wire we cannot read back. Non-zero-byte items grow
-// the buffer, so this fires only for zero-byte element types.
-//
-// An encoder whose item schema has a minimum of 0 bytes also calls it before
-// the item loop. A slice of a zero-size Go type uses no memory at any length,
-// so a loop over its items before the check would be unbounded work.
+// arrayZeroByteEncodeCompliance refuses an array of n zero-byte items past
+// maxZeroByteItems, where emptyBody says that its items encode to no bytes.
+// Every array encoder whose items have a minimum of 0 bytes calls it before its
+// item loop, so a huge slice of zero-size Go values, which takes no memory, is
+// refused before we loop over it. It checks one array alone.
 func arrayZeroByteEncodeCompliance(emptyBody bool, n int) error {
 	if emptyBody && n > maxZeroByteItems {
-		return &SemanticError{AvroType: "array", Err: fmt.Errorf(
-			"array of %d zero-byte items exceeds the decoder's %d-element limit", n, maxZeroByteItems)}
+		return &SemanticError{AvroType: "array", Err: errZeroByteItems}
 	}
 	return nil
 }
@@ -1495,14 +1515,10 @@ func (s *serArray) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	if err := arrayZeroByteEncodeCompliance(s.zeroByteItems, l); err != nil {
 		return nil, err
 	}
-	bodyStart := len(dst)
 	for i := range l {
 		if dst, err = s.serItem(dst, v.Index(i), depth+1); err != nil {
 			return nil, err
 		}
-	}
-	if err := arrayZeroByteEncodeCompliance(len(dst) == bodyStart, l); err != nil {
-		return nil, err
 	}
 	return append(dst, 0), nil
 }
@@ -1515,6 +1531,9 @@ func (s *serArray) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 // the wire's own reader cannot decode.
 func unwrapElemPtr(v reflect.Value) (reflect.Value, error) {
 	if v.IsNil() {
+		if v.Kind() == reflect.Interface {
+			return v, errEncodeNil
+		}
 		return v, errIndirectNil
 	}
 	if e := v.Elem(); e.Kind() != reflect.Interface && e.Kind() != reflect.Pointer {
@@ -1523,10 +1542,10 @@ func unwrapElemPtr(v reflect.Value) (reflect.Value, error) {
 	return indirect(v)
 }
 
-// peelElem unwraps one Pointer/Interface layer from an array or map element.
-// A nil returns the bare unwrap error, as every other serializer returns it,
-// so the record around the element names itself and the field. Keep it a
-// direct call.
+// peelElem unwraps one Pointer/Interface layer from an array or map element. A
+// nil returns the bare unwrap error, which the caller passes through nilAs, so
+// the record around the element names itself and the field. Keep it a direct
+// call.
 func peelElem(v reflect.Value) (reflect.Value, error) {
 	if v.Kind() != reflect.Interface && v.Kind() != reflect.Pointer {
 		return v, nil
@@ -1642,7 +1661,7 @@ func appendArrayPrimitive(
 	for i := range l {
 		elem, err := peelElem(v.Index(i))
 		if err != nil {
-			return nil, err
+			return nil, nilAs(err, avroType)
 		}
 		if dst, err = appendFn(dst, elem); err != nil {
 			return nil, err
@@ -1757,7 +1776,7 @@ func appendMapPrimitive(
 		valV.SetIterValue(iter)
 		elem, err := peelElem(valV)
 		if err != nil {
-			return nil, err
+			return nil, nilAs(err, avroType)
 		}
 		if dst, err = appendFn(dst, elem); err != nil {
 			return nil, err
@@ -1772,7 +1791,7 @@ func appendMapPrimitive(
 func serArrayPreamble(dst []byte, v reflect.Value) ([]byte, reflect.Value, int, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, v, 0, err
+		return nil, v, 0, nilAs(err, "array")
 	}
 	if (v.Kind() != reflect.Array && v.Kind() != reflect.Slice) || v.Type() == arrayRecordType {
 		return nil, v, 0, semErr(v, "array")
@@ -1847,7 +1866,7 @@ func (s *serMap) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 func serMapPreamble(dst []byte, v reflect.Value) ([]byte, reflect.Value, int, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, v, 0, err
+		return nil, v, 0, nilAs(err, "map")
 	}
 	t := v.Type()
 	if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
@@ -1889,7 +1908,7 @@ type serSize struct {
 func (s *serSize) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "fixed")
 	}
 	t := v.Type()
 	// We take [N]byte arrays, []byte slices, and plain strings of the right
@@ -1899,12 +1918,18 @@ func (s *serSize) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	// json.Number fixed target.
 	switch t.Kind() {
 	case reflect.Array:
-		if t.Elem().Kind() != reflect.Uint8 || t.Len() != s.n {
+		if t.Elem().Kind() != reflect.Uint8 {
 			return nil, &SemanticError{GoType: t, AvroType: "fixed"}
 		}
+		if t.Len() != s.n {
+			return nil, fixedSizeError(t, t.Len(), s.n)
+		}
 	case reflect.Slice:
-		if t.Elem().Kind() != reflect.Uint8 || v.Len() != s.n {
+		if t.Elem().Kind() != reflect.Uint8 {
 			return nil, &SemanticError{GoType: t, AvroType: "fixed"}
+		}
+		if v.Len() != s.n {
+			return nil, fixedSizeError(t, v.Len(), s.n)
 		}
 		return append(dst, v.Bytes()...), nil
 	case reflect.String:
@@ -1913,7 +1938,7 @@ func (s *serSize) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		}
 		str := v.String()
 		if len(str) != s.n {
-			return nil, &SemanticError{GoType: t, AvroType: "fixed"}
+			return nil, fixedSizeError(t, len(str), s.n)
 		}
 		return append(dst, str...), nil
 	default:
@@ -2078,7 +2103,7 @@ func tryParseDateString(v reflect.Value) (time.Time, bool) {
 func serTimeAsLong(dst []byte, v reflect.Value, depth int, conv func(time.Time) (int64, error)) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "long")
 	}
 	if t, ok := extractTime(v); ok {
 		n, err := conv(t)
@@ -2122,7 +2147,7 @@ func serLocalTimestampNanos(dst []byte, v reflect.Value, depth int) ([]byte, err
 func serDate(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "int")
 	}
 	if v.Type() == timeType {
 		d, err := timeToDate(timeOf(v))
@@ -2147,7 +2172,7 @@ func serDate(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 func serTimeMillis(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "int")
 	}
 	if v.Type() == durationType {
 		ms, err := durationToTimeMillis(time.Duration(v.Int()))
@@ -2157,11 +2182,8 @@ func serTimeMillis(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 		return appendVarint(dst, ms), nil
 	}
 	if v.Type() == timeType {
-		ms, err := durationToTimeMillis(timeOfDay(timeOf(v)))
-		if err != nil {
-			return nil, &SemanticError{GoType: timeType, AvroType: "time-millis", Err: err}
-		}
-		return appendVarint(dst, ms), nil
+		// Time-of-day ms (< 86.4M) never overflows int32.
+		return appendVarint(dst, int32(timeOfDay(timeOf(v)).Milliseconds())), nil
 	}
 	return serInt(dst, v, depth)
 }
@@ -2171,7 +2193,7 @@ func serTimeMillis(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 func serTimeMicros(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "long")
 	}
 	if v.Type() == durationType {
 		return appendVarlong(dst, time.Duration(v.Int()).Microseconds()), nil
@@ -2185,7 +2207,7 @@ func serTimeMicros(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 func serDuration(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "fixed")
 	}
 	if v.Type() == avroDurationType {
 		b := durationOf(v).Bytes()
@@ -2202,7 +2224,7 @@ func serDuration(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 func coerceDecimalRat(v reflect.Value, avroType string) (reflect.Value, *big.Rat, bool, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return v, nil, false, err
+		return v, nil, false, nilAs(err, avroType)
 	}
 	r, ok, err := decimalRatFor(v)
 	if err != nil {
@@ -2328,12 +2350,6 @@ func appendDecimalFixed(dst, b []byte, size int, goType reflect.Type) ([]byte, e
 		return nil, &SemanticError{GoType: goType, AvroType: "fixed",
 			Err: fmt.Errorf("decimal value requires %d bytes, exceeds fixed size %d", len(b), size)}
 	}
-	// The padding below widens the payload to the schema's size, and *size* is
-	// what the decoder charges, not len(b). So a fixed wider than the bound can
-	// never carry a readable decimal, whatever the value.
-	if err := checkDecimalUnscaledSize(size); err != nil {
-		return nil, &SemanticError{GoType: goType, AvroType: "fixed", Err: err}
-	}
 	pad := byte(0)
 	if len(b) > 0 && b[0]&0x80 != 0 {
 		pad = 0xff
@@ -2364,20 +2380,31 @@ func rejectNonNumericStructuredString(v reflect.Value, avroType, logical string)
 // it is a framing whose length-prefixed inner value is charged. A framing we
 // cannot read is left alone, so the decoder fails on the framing itself.
 func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
-	if k := v.Kind(); k != reflect.Slice && k != reflect.Array {
-		return nil // not a byte carrier: the base serializer names its own error
+	// The base serializer names its own error for a value that is not a byte
+	// carrier. We do not check a wireBytes; see its doc.
+	if k := v.Kind(); k != reflect.Slice && k != reflect.Array || v.Type() == wireBytesType {
+		return nil
 	}
 	if v.Type().Elem().Kind() != reflect.Uint8 {
 		return nil
 	}
-	// We read a bounded prefix rather than materialize the payload, which may
-	// be an unaddressable array. Only the leading varlong is ever needed.
-	const varlongMax = 10 // a zigzag varlong is 1-10 bytes (appendVarlong)
-	prefix := make([]byte, 0, varlongMax)
-	for i := 0; i < v.Len() && i < varlongMax; i++ {
-		prefix = append(prefix, byte(v.Index(i).Uint()))
+	var payload []byte
+	if v.Kind() == reflect.Slice || v.CanAddr() {
+		payload = v.Bytes()
+	} else {
+		// A payload within the bound passes unless a big-decimal's length
+		// prefix, a varlong of at most 10 bytes, says otherwise, so we copy
+		// only that much of it.
+		n := v.Len()
+		if n <= maxDecimalUnscaledBytes {
+			n = min(n, 10)
+		}
+		payload = make([]byte, n)
+		for i := range payload {
+			payload[i] = byte(v.Index(i).Uint())
+		}
 	}
-	n, ok := decimalChargeLen(prefix, v.Len(), logical)
+	n, ok := decimalChargeLen(payload, logical)
 	if !ok {
 		return nil
 	}
@@ -2387,22 +2414,24 @@ func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
 	return nil
 }
 
-// decimalChargeLen answers how many bytes the decoder will hand
-// checkDecimalUnscaledLen for a payload this long whose leading bytes are
-// prefix. On "decimal" that is the payload; on "big-decimal" it is the
-// length-prefixed inner value, read from the leading varlong. ok is false
-// when that varlong is unreadable.
-func decimalChargeLen(prefix []byte, totalLen int, logical string) (int, bool) {
+// decimalChargeLen answers how many bytes checkDecimalUnscaledLen counts in
+// payload when the decoder hands it over. On "decimal" that is the payload;
+// on "big-decimal" it is the length-prefixed inner value. ok is false when
+// the length is unreadable.
+func decimalChargeLen(payload []byte, logical string) (int, bool) {
 	if logical != "big-decimal" {
-		return totalLen, true
+		return decimalSignificantLen(payload), true
 	}
-	uLen, _, err := readVarlong(prefix)
+	uLen, rest, err := readVarlong(payload)
 	if err != nil || uLen < 0 {
 		return 0, false
 	}
-	// We clamp so the int conversion cannot overflow on a 32-bit build.
-	// Anything at or past the bound rejects identically.
-	return int(min(uLen, int64(maxDecimalUnscaledBytes)+1)), true
+	if uLen > int64(len(rest)) {
+		// We clamp so the int conversion cannot overflow on a 32-bit build.
+		// Anything at or past the bound rejects identically.
+		return int(min(uLen, int64(maxDecimalUnscaledBytes)+1)), true
+	}
+	return decimalSignificantLen(rest[:uLen]), true
 }
 
 // chargeDecimalLeaf is the producer-compliance charge for a decimal payload
@@ -2413,7 +2442,7 @@ func chargeDecimalLeaf(payload []byte, logical string) error {
 	if logical != "decimal" && logical != "big-decimal" {
 		return nil
 	}
-	n, ok := decimalChargeLen(payload, len(payload), logical)
+	n, ok := decimalChargeLen(payload, logical)
 	if !ok {
 		return nil
 	}
@@ -2431,9 +2460,6 @@ const decimalStackWords = 8
 // and for every value that does not fit the scale or the precision, so the
 // big.Int path words each error.
 func appendDecimalWords(buf []byte, r *big.Rat, scale, precision int) ([]byte, bool) {
-	if scale < 0 || precision <= 0 {
-		return nil, false
-	}
 	pow, ok := cachedPow10(scale)
 	if !ok {
 		return nil, false
@@ -2555,11 +2581,8 @@ func (s *serFixedDecimal) ser(dst []byte, v reflect.Value, depth int) ([]byte, e
 	if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
 		return nil, err
 	}
-	// The opaque arm writes exactly s.size bytes, which is what the decoder
-	// charges. That is the same condition appendDecimalFixed applies to the
-	// numeric arm, so the two carriers agree on which schemas can emit at all.
-	if err := checkDecimalUnscaledSize(s.size); err != nil {
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: err}
+	if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+		return nil, err
 	}
 	return (&serSize{s.size}).ser(dst, v, depth)
 }
@@ -2755,9 +2778,6 @@ func ratToUnscaled(r *big.Rat, scale int) (*big.Int, error) {
 // decimals stored in this type", and Java's Conversions.DecimalConversion,
 // fastavro, and hamba/avro all enforce it on encode.
 func checkDecimalPrecision(unscaled *big.Int, precision int) error {
-	if precision <= 0 {
-		return nil
-	}
 	// A value fits precision digits when its magnitude is below 10^precision.
 	// Counting digits formats the whole value, so we do that only for a
 	// precision past the cache and to word the error.
@@ -2841,7 +2861,7 @@ func twosComplementLen(mag []big.Word, neg bool) int {
 func serFixedUUIDReflect(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "fixed")
 	}
 	// We trust a [16]byte: those raw 16 bytes *are* the UUID wire form, so we
 	// write them directly rather than round-trip through
@@ -2855,14 +2875,15 @@ func serFixedUUIDReflect(dst []byte, v reflect.Value, depth int) ([]byte, error)
 	// parity with the string encoders: your struct or string-kind type with a
 	// text method derives its UUID text that way. The text must be a parseable
 	// UUID; parseUUID validates it and yields the 16 wire bytes.
-	if text, ok, err := textValue(v, "fixed"); err != nil {
+	n := len(dst)
+	if out, ok, err := appendTextValue(dst, v, "fixed"); err != nil {
 		return nil, err
 	} else if ok {
-		u, err := parseUUID(text)
+		u, err := parseUUIDBytes(out[n:])
 		if err != nil {
 			return nil, err
 		}
-		return append(dst, u[:]...), nil
+		return append(out[:n], u[:]...), nil
 	}
 	if v.Kind() == reflect.String {
 		// We take a plain string with UUID-shaped content and parse it to the
@@ -2930,7 +2951,7 @@ func uuidToString(u [16]byte) string {
 func serUUID(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	v, err := indirect(v)
 	if err != nil {
-		return nil, err
+		return nil, nilAs(err, "string")
 	}
 	if u, ok := uuidBytes(v); ok {
 		return doSerString(dst, uuidToString(u)), nil

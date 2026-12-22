@@ -38,8 +38,8 @@ type fastFieldSer struct {
 	// omitzeroErr carries serRecordField.defaultErr through the compile, so
 	// this path refuses where the reflect path refuses.
 	omitzeroErr error
-	// omitzeroNest is the nesting of omitzeroBytes: the default's, or one
-	// for the null of a union.
+	// omitzeroNest is the nesting of omitzeroBytes: the default's. The null
+	// of a union nests none.
 	omitzeroNest int
 }
 
@@ -100,7 +100,6 @@ func compileFastSer(fields []serRecordField, names []string, cache *sync.Map, t 
 				case ozNull:
 					nb, _ := nullUnionBytes(f.meta != nil && f.meta.nullSecond)
 					ffs.omitzeroBytes = []byte{nb}
-					ffs.omitzeroNest = 1
 				}
 			}
 			fast.fields[i] = ffs
@@ -170,9 +169,6 @@ func computeFieldOffset(t reflect.Type, index []int) (uintptr, reflect.Type, boo
 }
 
 func serRecordFast(dst []byte, fast *fastRecordSer, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
-		return nil, errTooDeep
-	}
 	base := v.Addr().UnsafePointer()
 	var err error
 	for i := range fast.fields {
@@ -257,8 +253,8 @@ func serRecordFastPtr(dst []byte, fast *fastRecordSer, base unsafe.Pointer, dept
 // deserRecordFastPtr deserializes a record whose fields all have unsafe
 // deser fns.
 //
-// We decrement inline rather than defer, as udNullUnionRecord does: every
-// array element of a record runs this. Every post-bump return decrements first.
+// We decrement inline rather than defer: every array element of a record runs
+// this. Every post-bump return decrements first.
 func deserRecordFastPtr(src []byte, fast *fastRecordDeser, base unsafe.Pointer, sl *slab) ([]byte, error) {
 	if sl.depth >= maxDepth {
 		return nil, errTooDeep
@@ -333,9 +329,6 @@ func tryCompileFieldSer(f *serRecordField, goType reflect.Type) userfn {
 		}
 		nullByte, valByte := nullUnionBytes(f.meta.nullSecond)
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		innerGoType := goType.Elem()
 		// A non-nil *T wrapping a nil pointer, slice, map, or interface is
 		// nil-equivalent per isNilValue, so the reflect path encodes the
@@ -438,7 +431,7 @@ func tryCompileFieldSer(f *serRecordField, goType reflect.Type) userfn {
 			if pp == nil {
 				return nil, errIndirectNil
 			}
-			return inner(dst, pp, depth+1)
+			return inner(dst, pp, depth)
 		}
 	}
 
@@ -507,9 +500,6 @@ func tryCompileFieldDeser(f *deserRecordField, goType reflect.Type, skipUnknown 
 			valIdx = 0
 		}
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		innerGoType := goType.Elem()
 		// A multi-level pointer target (**T) declines to reflect: the
 		// unsafe path consumes the outer pointer and then indirectAllocs
@@ -543,9 +533,6 @@ func tryCompileFieldDeser(f *deserRecordField, goType reflect.Type, skipUnknown 
 			return nil
 		}
 		inner := f.meta.inner
-		if inner.hasCustomType {
-			return nil
-		}
 		elemGoType := goType.Elem()
 		switch inner.avroType {
 		case "record":
@@ -832,11 +819,7 @@ func usTimeMillis(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
 // usTimeMillisTime is usTimeMillis for a time.Time: we take the time-of-day
 // fields and encode those, mirroring serTimeMillis's timeType arm.
 func usTimeMillisTime(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-	ms, err := durationToTimeMillis(timeOfDay(*(*time.Time)(p)))
-	if err != nil {
-		return nil, &SemanticError{GoType: timeType, AvroType: "time-millis", Err: err}
-	}
-	return appendVarint(dst, ms), nil
+	return appendVarint(dst, int32(timeOfDay(*(*time.Time)(p)).Milliseconds())), nil
 }
 
 func usTimeMicros(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
@@ -1345,38 +1328,22 @@ func usNullUnionEnter(dst []byte, p unsafe.Pointer, nullByte, valByte byte) (pp 
 // serializer.
 func usNullUnionPtr(inner userfn, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		// Guard at the union node, mirroring the decode-side udNullUnionPtr
-		// and the reflect serNullUnionAt. The union is a schema node, so it
-		// must charge its edge (depth+1 into the branch below) and guard.
-		// See the depth-uniformity invariant in deserNullUnionAt.
-		if depth >= maxDepth {
-			return nil, errTooDeep
-		}
 		pp, dst, isNull := usNullUnionEnter(dst, p, nullByte, valByte)
 		if isNull {
 			return dst, nil
 		}
-		return inner(dst, pp, depth+1)
+		return inner(dst, pp, depth)
 	}
 }
 
 // usNullUnionRecord handles null-union ser for *T where T is a record.
 func usNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		// Guard at the union node, mirroring the decode-side
-		// udNullUnionRecord and the reflect serNullUnionAt. This guard
-		// charges the union node, the depth+1 below charges its edge to the
-		// inner record, and the record node self-charges on entry, so a
-		// ["null", Record] link costs two depth units on every path. See the
-		// depth-uniformity invariant in deserNullUnionAt.
-		if depth >= maxDepth {
-			return nil, errTooDeep
-		}
 		pp, dst, isNull := usNullUnionEnter(dst, p, nullByte, valByte)
 		if isNull {
 			return dst, nil
 		}
-		return serRecordVia(dst, rec.fastFor(innerType), rec, innerType, pp, depth+1)
+		return serRecordVia(dst, rec.fastFor(innerType), rec, innerType, pp, depth)
 	}
 }
 
@@ -1408,25 +1375,13 @@ func udNullUnionEnter(src []byte, p unsafe.Pointer, innerType reflect.Type, valI
 // udNullUnionPtr handles null-union deser for *T where T has a compiled
 // field decoder, inner: a primitive, a string, bytes, a logical type, or an
 // array.
-//
-// The union is a schema node and bumps sl.depth once, like the reflect
-// deserNullUnionAt, the general deserUnion.deser, and the encode side
-// (usNullUnionPtr passes its branch at depth+1). See the depth-uniformity
-// invariant in deserNullUnionAt. We decrement inline rather than defer, for the
-// same hot-path reason as udNullUnionRecord below.
 func udNullUnionPtr(inner udeserfn, innerType reflect.Type, valIdx int, nullByte, valByte byte) udeserfn {
 	return func(src []byte, p unsafe.Pointer, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
 		pp, src, isNull, fresh, err := udNullUnionEnter(src, p, innerType, valIdx, nullByte, valByte)
 		if err != nil || isNull {
-			sl.depth--
 			return src, err
 		}
 		src, err = inner(src, pp, sl)
-		sl.depth--
 		if err != nil && fresh {
 			// A nil pointer whose value fails stays nil.
 			*(*unsafe.Pointer)(p) = nil
@@ -1436,29 +1391,13 @@ func udNullUnionPtr(inner udeserfn, innerType reflect.Type, valIdx int, nullByte
 }
 
 // udNullUnionRecord handles null-union deser for *T where T is a record.
-//
-// The union node bumps sl.depth once here and the inner record bumps on its own
-// entry, so a ["null", Record] link costs two depth units on every path. See
-// the depth-uniformity invariant in deserNullUnionAt.
-//
-// We decrement inline rather than defer, here and in udNullUnionPtr. This is
-// the recursive-decode hot path, and benchstat showed the open-coded defer
-// costs ~10% per link on a recursive-record decode. Every post-bump return
-// decrements first, so depth is restored on success and error alike, and the
-// over-bound abort returns before the bump.
 func udNullUnionRecord(rec *deserRecord, innerType reflect.Type, valIdx int, nullByte, valByte byte) udeserfn {
 	return func(src []byte, p unsafe.Pointer, sl *slab) ([]byte, error) {
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
 		pp, src, isNull, fresh, err := udNullUnionEnter(src, p, innerType, valIdx, nullByte, valByte)
 		if err != nil || isNull {
-			sl.depth--
 			return src, err
 		}
 		src, err = deserRecordVia(src, rec.fastFor(innerType, sl.skipUnknown), rec, innerType, pp, sl)
-		sl.depth--
 		if err != nil && fresh {
 			// A nil pointer whose record fails stays nil.
 			*(*unsafe.Pointer)(p) = nil
@@ -1502,7 +1441,6 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type, zeroByteItems bool) 
 		if err := arrayZeroByteEncodeCompliance(zeroByteItems, n); err != nil {
 			return nil, err
 		}
-		bodyStart := len(dst)
 		data := unsafe.Pointer(unsafe.SliceData(bs))
 		fast := rec.fastFor(elemGoType)
 		useFast := fast != nil && fast.allFast
@@ -1517,9 +1455,6 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type, zeroByteItems bool) 
 			if err != nil {
 				return nil, err
 			}
-		}
-		if err := arrayZeroByteEncodeCompliance(len(dst) == bodyStart, n); err != nil {
-			return nil, err
 		}
 		return append(dst, 0), nil
 	}
@@ -1539,7 +1474,6 @@ func usArrayPtrRecord(rec *serRecord, innerType reflect.Type, zeroByteItems bool
 		if err := arrayZeroByteEncodeCompliance(zeroByteItems, n); err != nil {
 			return nil, err
 		}
-		bodyStart := len(dst)
 		fast := rec.fastFor(innerType)
 		useFast := fast != nil && fast.allFast
 		var err error
@@ -1556,19 +1490,12 @@ func usArrayPtrRecord(rec *serRecord, innerType reflect.Type, zeroByteItems bool
 				return nil, err
 			}
 		}
-		if err := arrayZeroByteEncodeCompliance(len(dst) == bodyStart, n); err != nil {
-			return nil, err
-		}
 		return append(dst, 0), nil
 	}
 }
 
 // usArrayNullUnionRecord handles array ser for []*T where items are
-// ["null", Record]. The union between the array and the record is a schema
-// node and costs one depth unit, as on every decode and JSON path: the array
-// at depth, each element's union at depth+1, the record at depth+2. The
-// per-element union guard is loop-invariant, so it is hoisted before the
-// loop; only the empty array, which enters no element union, escapes it.
+// ["null", Record].
 func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
 		if depth >= maxDepth {
@@ -1580,10 +1507,6 @@ func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, va
 		if n == 0 {
 			return dst, nil
 		}
-		// We enter each element's union node at depth+1; charge it.
-		if depth+1 >= maxDepth {
-			return nil, errTooDeep
-		}
 		fast := rec.fastFor(innerType)
 		useFast := fast != nil && fast.allFast
 		var err error
@@ -1594,9 +1517,9 @@ func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, va
 			}
 			dst = append(dst, valByte)
 			if useFast {
-				dst, err = serRecordFastPtr(dst, fast, pp, depth+2)
+				dst, err = serRecordFastPtr(dst, fast, pp, depth+1)
 			} else {
-				dst, err = rec.ser(dst, reflect.NewAt(innerType, pp).Elem(), depth+2)
+				dst, err = rec.ser(dst, reflect.NewAt(innerType, pp).Elem(), depth+1)
 			}
 			if err != nil {
 				return nil, err
@@ -1607,8 +1530,7 @@ func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, va
 }
 
 // usArrayNullUnionPtr handles array ser for []*T where items are
-// ["null", primitive], with the same depth accounting as
-// usArrayNullUnionRecord.
+// ["null", primitive].
 func usArrayNullUnionPtr(inner userfn, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
 		if depth >= maxDepth {
@@ -1620,17 +1542,13 @@ func usArrayNullUnionPtr(inner userfn, nullByte, valByte byte) userfn {
 		if n == 0 {
 			return dst, nil
 		}
-		// We enter each element's union node at depth+1; charge it.
-		if depth+1 >= maxDepth {
-			return nil, errTooDeep
-		}
 		var err error
 		for _, pp := range s {
 			if pp == nil {
 				dst = append(dst, nullByte)
 				continue
 			}
-			dst, err = inner(append(dst, valByte), pp, depth+2)
+			dst, err = inner(append(dst, valByte), pp, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -1651,7 +1569,6 @@ func usArrayDirect(inner userfn, elemSize uintptr) userfn {
 		if n == 0 {
 			return dst, nil
 		}
-		bodyStart := len(dst)
 		data := unsafe.Pointer(unsafe.SliceData(bs))
 		var err error
 		for i := range n {
@@ -1659,9 +1576,6 @@ func usArrayDirect(inner userfn, elemSize uintptr) userfn {
 			if err != nil {
 				return nil, err
 			}
-		}
-		if err := arrayZeroByteEncodeCompliance(len(dst) == bodyStart, n); err != nil {
-			return nil, err
 		}
 		return append(dst, 0), nil
 	}
@@ -1693,7 +1607,6 @@ func udArrayBlocks(
 	}()
 	v := reflect.NewAt(sliceType, p).Elem()
 	v.SetLen(0)
-	var totalItems int64
 	for {
 		count, _, rest, end, err := readBlockHeader(src, "array", false)
 		if err != nil {
@@ -1709,10 +1622,9 @@ func udArrayBlocks(
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), minItemBytes, sl); err != nil {
+		if err := checkArrayBlockBounds(count, len(src), minItemBytes, sl); err != nil {
 			return nil, err
 		}
-		totalItems += count
 		n := int(count)
 		start := v.Len()
 		if start > math.MaxInt-n {

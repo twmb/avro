@@ -28,7 +28,9 @@ func (s *Schema) hashSOEHeader() {
 		s.soe[0] = 0xC3
 		s.soe[1] = 0x01
 		h := NewRabin()
-		h.Write(s.Canonical())
+		for p := range canonChunks(s.c) {
+			h.Write(p)
+		}
 		binary.LittleEndian.PutUint64(s.soe[2:], h.Sum64())
 		s.soeHashed.Store(true)
 	})

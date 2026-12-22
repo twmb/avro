@@ -155,12 +155,12 @@ func checkSameKind(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) e
 	switch r.kind {
 	case "record":
 		if !namesMatch(r, w) {
-			return compatErr(path, r.name, w.name, "record names do not match")
+			return compatErr(path, r.fullname(), w.fullname(), "record names do not match")
 		}
 		return checkRecordCompat(r, w, path, seen)
 	case "enum":
 		if !namesMatch(r, w) {
-			return compatErr(path, r.name, w.name, "enum names do not match")
+			return compatErr(path, r.fullname(), w.fullname(), "enum names do not match")
 		}
 		return checkEnumCompat(r, w, path)
 	case "array":
@@ -169,7 +169,7 @@ func checkSameKind(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) e
 		return checkCompat(r.values, w.values, path.to(".values"), seen)
 	case "fixed":
 		if !namesMatch(r, w) {
-			return compatErr(path, r.name, w.name, "fixed names do not match")
+			return compatErr(path, r.fullname(), w.fullname(), "fixed names do not match")
 		}
 		if r.size != w.size {
 			return compatErr(path,
@@ -260,7 +260,7 @@ func checkEnumCompat(r, w *schemaNode, path *schemaPath) error {
 	}
 	for _, ws := range w.symbols {
 		if !readerSymbols[ws] && !r.hasEnumDef {
-			return compatErr(path, r.name, w.name,
+			return compatErr(path, r.fullname(), w.fullname(),
 				fmt.Sprintf("writer enum symbol %q not in reader and reader has no default", truncForError(ws)))
 		}
 	}
@@ -283,20 +283,13 @@ func namesMatch(r, w *schemaNode) bool {
 	if r.name == w.name {
 		return true
 	}
-	if unqualified(r.name) == unqualified(w.name) {
+	if r.name.short == w.name.short {
 		return true
 	}
 	if slices.Contains(r.aliases, w.name) {
 		return true
 	}
-	return slices.Contains(r.bareAliases, unqualified(w.name))
-}
-
-func unqualified(name string) string {
-	if i := strings.LastIndexByte(name, '.'); i >= 0 {
-		return name[i+1:]
-	}
-	return name
+	return slices.Contains(r.bareAliases, w.name.short)
 }
 
 func namespaceOf(name string) string {
@@ -340,7 +333,7 @@ type readerBranchLookup struct {
 // does not match and selection continues to a later branch.
 type branchMatchKey struct {
 	kind string
-	name string
+	name nameKey
 	size int
 }
 
@@ -350,8 +343,8 @@ type branchMatchKey struct {
 // different rules.
 type branchMatchTier struct {
 	name        string
-	readerNames func(r *schemaNode) []string
-	writerName  func(w *schemaNode) (string, bool)
+	readerNames func(r *schemaNode) []nameKey
+	writerName  func(w *schemaNode) (nameKey, bool)
 }
 
 // branchIsNamedKind reports whether a branch carries a name to match on. The
@@ -389,22 +382,22 @@ func branchSizeKey(n *schemaNode) int {
 var branchMatchTiers = []branchMatchTier{
 	{
 		name: "full name or alias",
-		readerNames: func(r *schemaNode) []string {
+		readerNames: func(r *schemaNode) []nameKey {
 			if !branchIsNamedKind(r) {
-				return []string{""}
+				return []nameKey{{}}
 			}
-			return append([]string{r.name}, r.aliases...)
+			return append([]nameKey{r.name}, r.aliases...)
 		},
-		writerName: func(w *schemaNode) (string, bool) {
+		writerName: func(w *schemaNode) (nameKey, bool) {
 			if !branchIsNamedKind(w) {
-				return "", true
+				return nameKey{}, true
 			}
 			return w.name, true
 		},
 	},
 	{
 		name: "unqualified short name",
-		readerNames: func(r *schemaNode) []string {
+		readerNames: func(r *schemaNode) []nameKey {
 			if !branchIsNamedKind(r) {
 				return nil
 			}
@@ -412,13 +405,17 @@ var branchMatchTiers = []branchMatchTier{
 			// namespaces; an explicitly-qualified alias denotes exactly
 			// its fullname and the exact tier already handles it. Same
 			// rule as namesMatch; see its alias-qualification comment.
-			return append([]string{unqualified(r.name)}, r.bareAliases...)
-		},
-		writerName: func(w *schemaNode) (string, bool) {
-			if !branchIsNamedKind(w) {
-				return "", false
+			names := []nameKey{{short: r.name.short}}
+			for _, a := range r.bareAliases {
+				names = append(names, nameKey{short: a})
 			}
-			return unqualified(w.name), true
+			return names
+		},
+		writerName: func(w *schemaNode) (nameKey, bool) {
+			if !branchIsNamedKind(w) {
+				return nameKey{}, false
+			}
+			return nameKey{short: w.name.short}, true
 		},
 	},
 }
@@ -429,10 +426,7 @@ var branchMatchTiers = []branchMatchTier{
 var promotionTargetKinds = func() map[string][]string {
 	m := make(map[string][]string, len(promotions))
 	for key := range promotions {
-		writerKind, readerKind, ok := strings.Cut(key, ">")
-		if !ok {
-			continue
-		}
+		writerKind, readerKind, _ := strings.Cut(key, ">")
 		m[writerKind] = append(m[writerKind], readerKind)
 	}
 	return m
@@ -484,9 +478,6 @@ func (lk readerBranchLookup) match(w *schemaNode) *schemaNode {
 	// since nothing promotes into record, enum or fixed.
 	best := -1
 	for _, readerKind := range promotionTargetKinds[w.kind] {
-		if readerKind == w.kind {
-			continue
-		}
 		if i, ok := lk.firstByKind[readerKind]; ok && (best < 0 || i < best) {
 			best = i
 		}

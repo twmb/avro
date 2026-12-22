@@ -22,6 +22,10 @@ import (
 // never saw (a preserved default, a struct tag).
 const maxJSONValueNesting = 10000
 
+// errJSONValueTooDeep is the error, behind an offset, for a value nested past
+// maxJSONValueNesting.
+var errJSONValueTooDeep = errors.New("exceeded max depth")
+
 // decodeSchemaAny decodes one JSON value out of schema text into the generic
 // tree every schema path is written against: map[string]any for objects,
 // []any for arrays, string, bool, nil, and json.Number for every number. We
@@ -135,12 +139,12 @@ func (d *schemaDecoder) value(depth int) (any, error) {
 	switch d.in[d.at] {
 	case '{':
 		if depth >= maxJSONValueNesting {
-			return nil, d.errorf("exceeded max depth at offset %d", d.at)
+			return nil, d.errorf("%w at offset %d", errJSONValueTooDeep, d.at)
 		}
 		return d.object(depth)
 	case '[':
 		if depth >= maxJSONValueNesting {
-			return nil, d.errorf("exceeded max depth at offset %d", d.at)
+			return nil, d.errorf("%w at offset %d", errJSONValueTooDeep, d.at)
 		}
 		return d.array(depth)
 	case '"':

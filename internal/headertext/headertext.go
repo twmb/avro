@@ -3,9 +3,10 @@
 // avro sets the functions when it initializes.
 package headertext
 
-// Dangles reports whether the text of s, an *avro.Schema, names a type that
-// the text does not define. A SchemaCache keeps such text when no text can
-// name the type, and no reader can parse a header with it.
+// Dangles reports whether the text of s, an *avro.Schema, names a type that the
+// text does not define. A SchemaCache keeps such text where the text it
+// rebuilds fails to parse or binds a reference to another type. No reader can
+// parse a header with such text.
 var Dangles func(s any) bool
 
 // Describes reports whether text and s, each an *avro.Schema, have the same

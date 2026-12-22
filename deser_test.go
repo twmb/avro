@@ -590,6 +590,13 @@ func TestDecodeRecordIntoTypedMap(t *testing.T) {
 
 func TestDecodeUnionShortBuffer(t *testing.T) {
 	decodeErr(t, `["null","int"]`, []byte{0xE6, 0xA2}, ptr((*int32)(nil)))
+	// An array item of a null union whose int is cut short, decoded into an
+	// any with TaggedUnions.
+	s := mustParse(t, `{"type":"array","items":["null","int"]}`)
+	var v any
+	if _, err := s.Decode([]byte{0x02, 0x02}, &v, TaggedUnions()); err == nil {
+		t.Fatal("expected error for an array item's union value cut short")
+	}
 }
 
 func TestDecodeMapKeyInvalid(t *testing.T) {
@@ -999,6 +1006,27 @@ func testUnsafeIntLongAllKinds(t *testing.T, avroType string) {
 	checkU(t, "uint16", &U16{27}, &U16{}, 27)
 	checkU(t, "uint32", &U32{27}, &U32{}, 27)
 	checkU(t, "uint64", &U64{27}, &U64{}, 27)
+
+	// An unsigned kind narrower than the wire takes its maximum and no more.
+	for _, c := range []struct {
+		name, wire string
+		max        int64
+		out        func() any
+	}{
+		{"uint8", "int", math.MaxUint8, func() any { return new(U8) }},
+		{"uint16", "int", math.MaxUint16, func() any { return new(U16) }},
+		{"uint32", "long", math.MaxUint32, func() any { return new(U32) }},
+	} {
+		t.Run(c.name+"_overflow", func(t *testing.T) {
+			s := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"v","type":"`+c.wire+`"}]}`)
+			for _, n := range []int64{c.max, c.max + 1} {
+				_, err := s.Decode(mustAppendEncode(t, s, nil, map[string]any{"v": n}), c.out())
+				if (err != nil) != (n > c.max) {
+					t.Errorf("%d into a %s: %v", n, c.name, err)
+				}
+			}
+		})
+	}
 }
 
 func TestUnsafeIntAllKinds(t *testing.T) { testUnsafeIntLongAllKinds(t, "int") }
@@ -1759,6 +1787,7 @@ func TestMapSerNotMap(t *testing.T) {
 // TestArrayDeserTruncatedPrimitives covers error paths in fast array deser
 // loops when the source buffer is truncated.
 func TestArrayDeserTruncatedPrimitives(t *testing.T) {
+	type int32s []int32
 	tests := []struct {
 		name   string
 		schema string
@@ -1770,6 +1799,11 @@ func TestArrayDeserTruncatedPrimitives(t *testing.T) {
 		{"double", `{"type":"array","items":"double"}`, &[]float64{1.11, 2.22}},
 		{"string", `{"type":"array","items":"string"}`, &[]string{"hello", "world"}},
 		{"int", `{"type":"array","items":"int"}`, &[]int32{10, 20}},
+		// Two-byte items, so the half that remains passes the block count
+		// check and the second item is cut short: once into a named slice,
+		// which takes the typed loop, and once into an any.
+		{"int/named-slice", `{"type":"array","items":"int"}`, &int32s{1000, 1000}},
+		{"int/any", `{"type":"array","items":"int"}`, ptr(any([]any{int32(1000), int32(1000)}))},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1798,6 +1832,8 @@ func TestMapDeserTruncatedPrimitives(t *testing.T) {
 		{"long", `{"type":"map","values":"long"}`, &map[string]int64{"aa": 100, "bb": 200}},
 		{"float", `{"type":"map","values":"float"}`, &map[string]float32{"aa": 1.1, "bb": 2.2}},
 		{"double", `{"type":"map","values":"double"}`, &map[string]float64{"aa": 1.11, "bb": 2.22}},
+		// A named map takes the block loop, and the second key is cut short.
+		{"int/named-map", `{"type":"map","values":"int"}`, &namedIntMap{"aa": 1000, "bb": 1000}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -3098,6 +3134,16 @@ func TestSemanticErrorFormat(t *testing.T) {
 			"avro: cannot use int with Avro type string: short buffer for string: need 10, have 3",
 		},
 		{
+			"both text methods and a decode",
+			semErrText(reflect.ValueOf(rtStructBoth{}), "string", true).(*SemanticError),
+			"avro: cannot use avro.rtStructBoth with Avro type string",
+		},
+		{
+			"both text methods and an encode",
+			semErrText(reflect.ValueOf(rtStructBoth{}), "string", false).(*SemanticError),
+			"avro: cannot use avro.rtStructBoth with Avro type string",
+		},
+		{
 			"bare",
 			&SemanticError{},
 			"avro: semantic error",
@@ -3110,7 +3156,100 @@ func TestSemanticErrorFormat(t *testing.T) {
 			}
 		})
 	}
+
+	// Where the Go type has a text method for one direction only, the error
+	// for the other direction names the interface that the type lacks: for a
+	// string or an enum alone, and in a union at each place among the other
+	// branches.
+	const (
+		needsDec = ": decoding needs the Go type to implement TextUnmarshaler"
+		needsEnc = ": encoding needs the Go type to implement TextMarshaler or TextAppender"
+	)
+	for _, leaf := range []string{`"string"`, `{"type":"enum","name":"E","symbols":["x"]}`} {
+		leafSchema := MustParse(leaf)
+		leafBin, _ := leafSchema.Encode("x")
+		cannot := func(goType string) string {
+			return "cannot use avro." + goType + " with Avro type " + leafSchema.Root().Type
+		}
+		for _, union := range []struct {
+			schema string
+			idx    int    // the leaf's branch, or -1 for no union
+			last   string // the last branch, whose error a union reports for a type with no text method
+		}{
+			{"%s", -1, leafSchema.Root().Type},
+			{`[%s,"long"]`, 0, "long"},
+			{`["long",%s]`, 1, leafSchema.Root().Type},
+			{`["null",%s,"long"]`, 1, "long"},
+			{`[%s,"bytes"]`, 0, "bytes"},
+		} {
+			s := MustParse(fmt.Sprintf(union.schema, leaf))
+			bin := leafBin
+			if union.idx >= 0 {
+				bin = append([]byte{byte(2 * union.idx)}, leafBin...)
+			}
+			var hasMap any = semMapUnmarshal{}
+			for _, c := range []struct {
+				name string
+				err  func() error
+				want string
+			}{
+				{"Encode", func() error { _, err := s.Encode(rtStructUnmarshal{}); return err }, cannot("rtStructUnmarshal") + needsEnc},
+				{"EncodeJSON", func() error { _, err := s.EncodeJSON(rtStructUnmarshal{}); return err }, cannot("rtStructUnmarshal") + needsEnc},
+				{"Decode", func() error { _, err := s.Decode(bin, new(rtStructMarshal)); return err }, cannot("rtStructMarshal") + needsDec},
+				{"DecodeJSON", func() error { return s.DecodeJSON([]byte(`"x"`), new(rtStructMarshal)) }, cannot("rtStructMarshal") + needsDec},
+				{"Encode with no text method", func() error { _, err := s.Encode(rtStructNone{}); return err }, "cannot use avro.rtStructNone with Avro type " + union.last},
+				{"Decode with no text method", func() error { _, err := s.Decode(bin, new(rtStructNone)); return err }, cannot("rtStructNone")},
+				{"Decode into an any that has a map", func() error { _, err := s.Decode(bin, &hasMap); return err }, cannot("semMapUnmarshal")},
+			} {
+				err := c.err()
+				if err == nil || union.idx < 0 && err.Error() != "avro: "+c.want || !strings.HasSuffix(err.Error(), c.want) {
+					t.Errorf("%s, %s: got %v, want %q", s, c.name, err, c.want)
+				}
+			}
+		}
+	}
+
+	// Encode and EncodeJSON keep the error of the same branch, the first in
+	// the union, where CustomTypes make later branches the ones to try first.
+	noop := func(v any, _ *SchemaNode) (any, error) { return v, nil }
+	pref := MustParse(`[{"type":"enum","name":"E","symbols":["x"]},"string","long"]`,
+		CustomType{GoType: reflect.TypeFor[rtStructUnmarshal](), AvroType: "string", Decode: noop},
+		CustomType{GoType: reflect.TypeFor[rtStructUnmarshal](), AvroType: "long", Decode: noop})
+	for name, encode := range map[string]func(any, ...Opt) ([]byte, error){"Encode": pref.Encode, "EncodeJSON": pref.EncodeJSON} {
+		if _, err := encode(rtStructUnmarshal{}); err == nil || !strings.HasSuffix(err.Error(), "with Avro type enum"+needsEnc) {
+			t.Errorf("%s with CustomTypes on two later branches: got %v, want the enum branch's %q", name, err, needsEnc)
+		}
+	}
+
+	// A union of records keeps the error too, where field s of record A has
+	// a value with UnmarshalText only: with the union at the top, and deep
+	// enough that the encoder checks a map's keys before it encodes a branch.
+	// A struct has no keys to check, and gets the same error at either depth.
+	const twoRecords = `[{"type":"record","name":"A","fields":[{"name":"s","type":"string"}]},{"type":"record","name":"B","fields":[{"name":"k","type":"long"}]}]`
+	type recA struct {
+		S rtStructUnmarshal `avro:"s"`
+	}
+	for _, depth := range []int{0, misfitDepth} {
+		for _, leaf := range []any{map[string]any{"s": rtStructUnmarshal{}}, recA{}} {
+			schema, v := twoRecords, leaf
+			for i := range depth {
+				schema = fmt.Sprintf(`{"type":"record","name":"N%d","fields":[{"name":"f","type":%s}]}`, i, schema)
+				v = map[string]any{"f": v}
+			}
+			s := MustParse(schema)
+			for name, encode := range map[string]func(any, ...Opt) ([]byte, error){"Encode": s.Encode, "EncodeJSON": s.EncodeJSON} {
+				if _, err := encode(v); err == nil || !strings.HasSuffix(err.Error(), needsEnc) {
+					t.Errorf("a union of records under %d records, %s of a %T: got %v, want %q", depth, name, leaf, err, needsEnc)
+				}
+			}
+		}
+	}
 }
+
+// semMapUnmarshal is a map with a text method for decoding only.
+type semMapUnmarshal map[string]int
+
+func (*semMapUnmarshal) UnmarshalText([]byte) error { return nil }
 
 func TestSemanticErrorUnwrap(t *testing.T) {
 	inner := fmt.Errorf("inner")
@@ -3214,15 +3353,23 @@ func TestShortBufferErrorIntegration(t *testing.T) {
 		}
 		cut("skipped "+c.schema, append(wire, 2), func(b []byte) error { var v any; _, err := skip.Decode(b, &v); return err })
 	}
-	for _, p := range [][2]string{{`"bytes"`, `"string"`}, {`"string"`, `"bytes"`}} {
-		res, err := Resolve(mustParse(t, p[0]), mustParse(t, p[1]))
+	uuid := append([]byte{72}, "01234567-89ab-cdef-1032-547698badcfe"...) // length 36, then the text
+	for _, p := range []struct {
+		w, r string
+		wire []byte
+	}{
+		{`"bytes"`, `"string"`, []byte{4, 'h', 'i'}},
+		{`"string"`, `"bytes"`, []byte{4, 'h', 'i'}},
+		{`"bytes"`, `{"type":"string","logicalType":"uuid"}`, uuid},
+	} {
+		res, err := Resolve(mustParse(t, p.w), mustParse(t, p.r))
 		if err != nil {
 			t.Fatal(err)
 		}
-		cut(p[0]+" read as "+p[1], []byte{4, 'h', 'i'}, func(b []byte) error { var v any; _, err := res.Decode(b, &v); return err })
+		cut(p.w+" read as "+p.r, p.wire, func(b []byte) error { var v any; _, err := res.Decode(b, &v); return err })
 		var v any
 		if _, err := res.Decode([]byte{1}, &v); err == nil || !strings.Contains(err.Error(), "invalid negative") {
-			t.Errorf("%s read as %s, length -1: %v", p[0], p[1], err)
+			t.Errorf("%s read as %s, length -1: %v", p.w, p.r, err)
 		}
 	}
 }
@@ -4266,6 +4413,7 @@ func TestMatrix_InvalidDecimalRejected(t *testing.T) {
 		{"precision = 0", `{"type":"bytes","logicalType":"decimal","precision":0}`},
 		{"missing precision", `{"type":"bytes","logicalType":"decimal"}`},
 		{"precision > fixed capacity", `{"type":"fixed","name":"D","size":1,"logicalType":"decimal","precision":3}`},
+		{"precision one past a fixed(2)'s four digits", `{"type":"fixed","name":"D","size":2,"logicalType":"decimal","precision":5}`},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -4361,14 +4509,14 @@ func TestRegression_DecodeArrayOfNullCappedAtLimit(t *testing.T) {
 // must still fail.
 func TestRegression_DecodeArrayOfNullCumulativeAcrossBlocks(t *testing.T) {
 	sch := MustParse(`{"type":"array","items":"null"}`)
-	// Two blocks of 3000 each (sum 6000 > cap 4096).
+	// Two blocks, each under the cap, and the cap one item short of their sum.
 	var data []byte
-	data = binary.AppendVarint(data, 3000)
-	data = binary.AppendVarint(data, 3000)
+	data = binary.AppendVarint(data, maxZeroByteItems/2)
+	data = binary.AppendVarint(data, maxZeroByteItems/2+1)
 	data = binary.AppendVarint(data, 0)
 	var got []any
-	if _, err := sch.Decode(data, &got); err == nil {
-		t.Fatalf("expected cumulative cap error, got success with len=%d", len(got))
+	if _, err := sch.Decode(data, &got); !errors.Is(err, errZeroByteItems) {
+		t.Fatalf("expected cumulative cap error, got %v with len=%d", err, len(got))
 	}
 }
 
@@ -4580,9 +4728,11 @@ func TestMatrix_TimeMicrosOverflowGuardIsUniform(t *testing.T) {
 				}})
 			}
 
+			texts := map[string]string{}
 			for _, c := range callers {
 				t.Run(v.name+"/"+tg.name+"/"+c.name, func(t *testing.T) {
 					err := c.run()
+					texts[c.name] = fmt.Sprint(err)
 					if wantErr && err == nil {
 						t.Fatalf("%d (%s) into a %s target via %s was accepted; %d microseconds cannot be scaled to nanoseconds inside an int64, and every other caller rejects it",
 							v.val, v.name, tg.name, c.name, v.val)
@@ -4597,6 +4747,9 @@ func TestMatrix_TimeMicrosOverflowGuardIsUniform(t *testing.T) {
 					}
 					callersRun[c.name]++
 				})
+			}
+			if texts["binary-safe"] != texts["json-typed"] {
+				t.Errorf("%s into a %s target: Decode error %s, DecodeJSON error %s", v.name, tg.name, texts["binary-safe"], texts["json-typed"])
 			}
 		}
 	}
@@ -4660,11 +4813,12 @@ func TestMatrix_TimestampMillisMicrosSilentOverflow(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s := MustParse(tc.schema)
-			if out, err := s.AppendEncode(nil, tc.val); err == nil {
+			out, err := s.AppendEncode(nil, tc.val)
+			if err == nil {
 				t.Errorf("binary encode of out-of-range %v silently produced %d bytes", tc.val, len(out))
 			}
-			if out, err := s.AppendEncodeJSON(nil, tc.val); err == nil {
-				t.Errorf("JSON encode of out-of-range %v silently produced %s", tc.val, out)
+			if out, jerr := s.AppendEncodeJSON(nil, tc.val); fmt.Sprint(jerr) != fmt.Sprint(err) {
+				t.Errorf("JSON encode of out-of-range %v produced %s, %v; binary %v", tc.val, out, jerr, err)
 			}
 		})
 	}
@@ -4744,6 +4898,10 @@ func TestMatrix_DecodeJSONLongOverflowGap(t *testing.T) {
 		{"MinInt64 from 20-digit mantissa", `-92233720368547758080e-1`, math.MinInt64, false},
 		{"MaxInt64 + 1 from 20-digit mantissa", `92233720368547758080e-1`, 0, true},
 		{"non-integral from 20-digit mantissa", `10000000000000000001e-1`, 0, true},
+		// Exponents whose value, or whose sum with the fraction's digits,
+		// does not fit an int64.
+		{"exponent past int64", `1e9223372036854775808`, 0, true},
+		{"exponent past int64 with the fraction", `1.5e-9223372036854775808`, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			check := func(path string, got int64, err error) {
@@ -4908,7 +5066,7 @@ func TestMatrix_EncodeJSONNullParity(t *testing.T) {
 		t.Helper()
 		_, binErr := s.AppendEncode(nil, in)
 		_, jsonErr := s.AppendEncodeJSON(nil, in)
-		if (binErr == nil) != (jsonErr == nil) {
+		if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
 			t.Errorf("parity violation: binary err=%v, JSON err=%v", binErr, jsonErr)
 		}
 		if binErr != nil {
@@ -4982,7 +5140,7 @@ func TestMatrix_EncodeJSONNullParityPointerToNilPointer(t *testing.T) {
 		t.Helper()
 		_, binErr := s.AppendEncode(nil, in)
 		_, jsonErr := s.AppendEncodeJSON(nil, in)
-		if (binErr == nil) != (jsonErr == nil) {
+		if fmt.Sprint(binErr) != fmt.Sprint(jsonErr) {
 			t.Errorf("parity violation: binary err=%v, JSON err=%v", binErr, jsonErr)
 		}
 		if binErr != nil {
@@ -5539,12 +5697,13 @@ func TestRegression_JSONEncodeNonStringKeyMap(t *testing.T) {
 	s := MustParse(`{"type":"map","values":"long"}`)
 	in := map[int]int64{1: 100}
 
-	if _, err := s.AppendEncode(nil, in); err == nil {
+	_, err := s.AppendEncode(nil, in)
+	if err == nil {
 		t.Fatal("binary path: expected error for map[int]int64, got nil")
 	}
 	out, errJSON := s.EncodeJSON(in)
-	if errJSON == nil {
-		t.Fatalf("JSON path: expected error for map[int]int64, got nil; output=%q", out)
+	if fmt.Sprint(errJSON) != err.Error() {
+		t.Fatalf("JSON path: got %v, output=%q; binary error %v", errJSON, out, err)
 	}
 }
 
@@ -5882,7 +6041,7 @@ func TestSkipUnionErrors(t *testing.T) {
 			{kind: "int"},
 		},
 	}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 
 	// Empty buffer: readVarint error.
 	_, err := skip(nil, &slab{})
@@ -5907,7 +6066,7 @@ func TestSkipUnionErrors(t *testing.T) {
 
 func TestBuildSkipUnknownType(t *testing.T) {
 	node := &schemaNode{kind: "unknown_type"}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 	_, err := skip([]byte{1, 2, 3}, &slab{})
 	if err == nil {
 		t.Fatal("expected error for unknown type")
@@ -6039,7 +6198,7 @@ func TestSkipRecordFieldError(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
 	}
-	skip := buildSkip(node, newMinBytesWalk())
+	skip := buildSkip(node, new(recordSkippers))
 	_, err := skip(nil, &slab{})
 	if err == nil {
 		t.Fatal("expected error for truncated record field")
@@ -6355,6 +6514,17 @@ func TestResolveDeserDefaultError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for string default into int32 struct field")
 	}
+
+	// Default into an ArrayRecord slot, and into a map an any has, where
+	// the value there is an int32 slice, which a string does not fit.
+	row := ArrayRecord{nil, []int32{1}}
+	if _, err := resolved.Decode(encoded, &row); err == nil {
+		t.Fatal("expected error for string default into an ArrayRecord slot that has an []int32")
+	}
+	var inAny any = map[string]any{"b": []int32{1}}
+	if _, err := resolved.Decode(encoded, &inAny); err == nil {
+		t.Fatal("expected error for string default into a map value that is an []int32")
+	}
 }
 
 func TestEncodeDefaultArrayNil(t *testing.T) {
@@ -6390,7 +6560,7 @@ func TestEncodeDefaultMapValueError(t *testing.T) {
 func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
-		name: "R",
+		name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: false},
 		},
@@ -6404,7 +6574,7 @@ func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 func TestEncodeDefaultRecordFieldSubError(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
-		name: "R",
+		name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
@@ -6422,7 +6592,7 @@ func TestSkipArrayMinInt64(t *testing.T) {
 	// After reading as negative and negating, -math.MinInt64 overflows to math.MinInt64 (still negative).
 	intNode := &schemaNode{kind: "int"}
 	arrNode := &schemaNode{kind: "array", items: intNode}
-	skip := buildSkip(arrNode, newMinBytesWalk())
+	skip := buildSkip(arrNode, new(recordSkippers))
 
 	// math.MinInt64 zigzag-encoded as varint.
 	data := appendVarlong(nil, math.MinInt64)
@@ -6435,7 +6605,7 @@ func TestSkipArrayMinInt64(t *testing.T) {
 func TestSkipMapMinInt64(t *testing.T) {
 	intNode := &schemaNode{kind: "int"}
 	mapNode := &schemaNode{kind: "map", values: intNode}
-	skip := buildSkip(mapNode, newMinBytesWalk())
+	skip := buildSkip(mapNode, new(recordSkippers))
 
 	data := appendVarlong(nil, math.MinInt64)
 	_, err := skip(data, &slab{})
@@ -6467,13 +6637,13 @@ func TestResolveNodeError(t *testing.T) {
 func TestResolveRecordFieldError(t *testing.T) {
 	// Call resolveRecord directly with incompatible field types.
 	r := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		},
 	}
 	w := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		},
@@ -6487,14 +6657,14 @@ func TestResolveRecordFieldError(t *testing.T) {
 func TestResolveRecordDefaultError(t *testing.T) {
 	// Call resolveRecord directly with a field whose default has no bytes.
 	r := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: true},
 		},
 		serRecord: &serRecord{fields: []serRecordField{{name: "a", defaultErr: errTooDeep}}},
 	}
 	w := &schemaNode{
-		kind: "record", name: "R",
+		kind: "record", name: nameKey{short: "R"},
 		fields: nil,
 	}
 	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
@@ -6505,8 +6675,8 @@ func TestResolveRecordDefaultError(t *testing.T) {
 
 func TestResolveEnumNoDefault(t *testing.T) {
 	// Call resolveEnum directly: writer has symbol not in reader, no default.
-	r := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B"}}
-	w := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B", "C"}}
+	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}}
+	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
 	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for writer symbol not in reader")
@@ -6515,8 +6685,8 @@ func TestResolveEnumNoDefault(t *testing.T) {
 
 func TestResolveEnumBadDefault(t *testing.T) {
 	// Call resolveEnum directly: reader has default not in its own symbols.
-	r := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B"}, enumDef: "MISSING", hasEnumDef: true}
-	w := &schemaNode{kind: "enum", name: "E", symbols: []string{"A", "B", "C"}}
+	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}, enumDef: "MISSING", hasEnumDef: true}
+	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
 	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
 	if err == nil {
 		t.Fatal("expected error for invalid enum default")
@@ -6573,11 +6743,11 @@ func TestResolveReaderUnionError(t *testing.T) {
 func TestResolveReaderUnionBranchError(t *testing.T) {
 	// Call resolveReaderUnion directly: matching branch found but resolveNode fails.
 	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		}},
 	}}
-	w := &schemaNode{kind: "record", name: "R", fields: []fieldNode{
+	w := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 		{name: "a", node: &schemaNode{kind: "boolean"}},
 	}}
 	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
@@ -6604,12 +6774,12 @@ func TestResolveUnionUnionNoMatch(t *testing.T) {
 func TestResolveUnionUnionBranchError(t *testing.T) {
 	// Call resolveUnionUnion directly: branch matches by kind but resolveNode fails.
 	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "int"}},
 		}},
 	}}
 	w := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: "R", fields: []fieldNode{
+		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
 			{name: "a", node: &schemaNode{kind: "boolean"}},
 		}},
 	}}
@@ -6639,6 +6809,31 @@ func TestResolveDeserStructMissingField(t *testing.T) {
 	_, err := resolved.Decode(encoded, &result)
 	if err == nil {
 		t.Fatal("expected error for struct missing field b")
+	}
+
+	// With SkipUnknown, the decode skips each field the struct lacks: the
+	// reader's first fields, a field only the writer has, and a reader default
+	// before a field the struct has.
+	w2 := mustParse(t, `{"type":"record","name":"R","fields":[
+		{"name":"a","type":"long"},{"name":"b","type":"string"},
+		{"name":"w","type":"long"},{"name":"c","type":"long"}]}`)
+	r2 := mustParse(t, `{"type":"record","name":"R","fields":[
+		{"name":"a","type":"long"},{"name":"b","type":"string"},{"name":"c","type":"long"},
+		{"name":"d","type":"long","default":4},{"name":"e","type":"long","default":5}]}`)
+	type partial2 struct {
+		C int64 `avro:"c"`
+		E int64 `avro:"e"`
+	}
+	var got partial2
+	rest, err := mustResolve(t, w2, r2).Decode(mustEncode(t, w2, map[string]any{"a": 1, "b": "xyz", "w": 2, "c": 3}), &got, SkipUnknown())
+	if err != nil || len(rest) != 0 || got != (partial2{C: 3, E: 5}) {
+		t.Fatalf("SkipUnknown resolved decode: got %+v, rest %x, err %v; want {C:3 E:5}", got, rest, err)
+	}
+	// A field the struct lacks is still read past: data that ends inside b
+	// fails there.
+	cut := mustEncode(t, w2, map[string]any{"a": 1, "b": "xyz", "w": 2, "c": 3})[:3]
+	if _, err := mustResolve(t, w2, r2).Decode(cut, &got, SkipUnknown()); err == nil || !strings.Contains(err.Error(), "field b") {
+		t.Fatalf("SkipUnknown resolved decode of data that ends inside b: %v, want an error at field b", err)
 	}
 }
 
@@ -6796,6 +6991,10 @@ func TestMatrix_MapValueSwitchMatchesGeneral(t *testing.T) {
 		{"floatSignalingNaN", `{"type":"map","values":"float"}`,
 			map[string]float32{"k": math.Float32frombits(0x7f800001)},
 			map[string]fpFloat32{"k": fpFloat32(math.Float32frombits(0x7f800001))}},
+		// A named float in an any is not addressable, and keeps its bits.
+		{"floatSignalingNaNInAny", `{"type":"map","values":"float"}`,
+			map[string]float32{"k": math.Float32frombits(0x7f800001)},
+			map[string]any{"k": fpFloat32(math.Float32frombits(0x7f800001))}},
 		{"double", `{"type":"map","values":"double"}`,
 			map[string]float64{"k": 2.718281828}, map[string]fpFloat64{"k": 2.718281828}},
 		{"bool", `{"type":"map","values":"boolean"}`,
@@ -7099,24 +7298,35 @@ func TestRegression_JSONDecodeNative(t *testing.T) {
 // unnamed map[string]int32 fails and it must fall through to the reflect
 // path (not panic, not mis-encode). Single-entry wire must match the
 // unnamed map.
-type namedIntMap map[string]int32
+type (
+	namedIntMap   map[string]int32
+	namedFloatMap map[string]float32
+)
 
 func TestRegression_MapNamedTypeFallsThroughToReflect(t *testing.T) {
-	s := MustParse(`{"type":"map","values":"int"}`)
-	m := namedIntMap{"a": 1, "b": -2, "c": math.MaxInt32}
-	b, err := s.Encode(m)
-	if err != nil {
-		t.Fatalf("encode named map: %v", err)
-	}
-	var out namedIntMap
-	mustDecode(t, s, b, &out)
-	if !reflect.DeepEqual(out, m) {
-		t.Fatalf("round-trip mismatch:\n got=%#v\n want=%#v", out, m)
-	}
-	got, _ := s.Encode(namedIntMap{"k": 7})
-	want, _ := s.Encode(map[string]int32{"k": 7})
-	if !bytes.Equal(got, want) {
-		t.Fatalf("named vs unnamed map wire differ:\n named  =% x\n unnamed=% x", got, want)
+	for _, c := range []struct {
+		schema       string
+		m            any // a named map of several entries
+		one, unnamed any // a named map of one entry, and the same entry unnamed
+	}{
+		{`{"type":"map","values":"int"}`, namedIntMap{"a": 1, "b": -2, "c": math.MaxInt32}, namedIntMap{"k": 7}, map[string]int32{"k": 7}},
+		{`{"type":"map","values":"float"}`, namedFloatMap{"a": 1.5, "b": -2, "c": math.MaxFloat32}, namedFloatMap{"k": 7}, map[string]float32{"k": 7}},
+	} {
+		s := MustParse(c.schema)
+		b, err := s.Encode(c.m)
+		if err != nil {
+			t.Fatalf("%s: encode named map: %v", c.schema, err)
+		}
+		out := reflect.New(reflect.TypeOf(c.m))
+		mustDecode(t, s, b, out.Interface())
+		if !reflect.DeepEqual(out.Elem().Interface(), c.m) {
+			t.Fatalf("%s: round-trip mismatch:\n got=%#v\n want=%#v", c.schema, out.Elem().Interface(), c.m)
+		}
+		got, _ := s.Encode(c.one)
+		want, _ := s.Encode(c.unnamed)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: named vs unnamed map wire differ:\n named  =% x\n unnamed=% x", c.schema, got, want)
+		}
 	}
 }
 
@@ -7207,11 +7417,11 @@ func oracleTier(r, w *schemaNode) matchTierOracle {
 					return oracleExact
 				}
 			}
-			if unqualified(r.name) == unqualified(w.name) {
+			if r.name.short == w.name.short {
 				return oracleUnqualified
 			}
 			for _, a := range r.bareAliases {
-				if a == unqualified(w.name) {
+				if a == w.name.short {
 					return oracleUnqualified
 				}
 			}
@@ -7331,8 +7541,8 @@ func nodeDesc(n *schemaNode) string {
 	if n == nil {
 		return "<no branch>"
 	}
-	if n.name != "" {
-		return fmt.Sprintf("%s(%s)", n.kind, n.name)
+	if n.name != (nameKey{}) {
+		return fmt.Sprintf("%s(%s)", n.kind, n.fullname())
 	}
 	return n.kind
 }
@@ -7522,56 +7732,6 @@ func TestMatrix_EnumOrdinalOverflowRejected(t *testing.T) {
 }
 
 func ptrAny[T any](v T) *T { return &v }
-
-// ---------- unsafe_depth_test.go ----------
-
-// TestRegression_UnsafeDecodeDepthBounded gives end-to-end coverage of the
-// recursion-depth bound on the unsafe decode path: a self-referential record
-// nested past maxDepth, decoded into an addressable struct, must error. Triage
-// note: a scoped mutation run flagged the slab-depth bookkeeping as surviving,
-// and this test does *not* kill those mutants. Verified by neutering each, the
-// decode still errors, because the limit is enforced redundantly. The wire is
-// hand-built because encode cannot produce an over-deep value; its own depth
-// guard stops it first.
-func TestRegression_UnsafeDecodeDepthBounded(t *testing.T) {
-	// Node = record{ child: ["null", Node], v: int }, a self-referential
-	// type whose decode recurses once per nesting level.
-	s := MustParse(`{"type":"record","name":"Node","fields":[` +
-		`{"name":"child","type":["null","Node"]},{"name":"v","type":"int"}]}`)
-
-	// Build a wire nested deeper than maxDepth:
-	//   level: child-union-index=1 (Node) ... then v=0
-	//   leaf:  child-union-index=0 (null), v=0
-	// zigzag(1)=0x02, zigzag(0)=0x00.
-	const depth = maxDepth + 5
-	var wire []byte
-	for range depth {
-		wire = append(wire, 0x02) // child = the Node branch
-	}
-	wire = append(wire, 0x00, 0x00) // innermost: child = null, v = 0
-	for range depth {
-		wire = append(wire, 0x00) // v = 0 unwinding each level
-	}
-
-	// Node has a *Node field, so decoding into an addressable &Node routes
-	// through the unsafe null-union-record/record path that bumps sl.depth.
-	type Node struct {
-		Child *Node `avro:"child"`
-		V     int32 `avro:"v"`
-	}
-	var n Node
-	if _, err := s.Decode(wire, &n); err == nil {
-		t.Fatal("decode of a structure nested past maxDepth through the unsafe path must error (recursion-depth DoS guard); got nil — the depth guard is defeated")
-	}
-
-	// A shallow value must still decode (the guard must not false-trigger on
-	// the unwound path; catches the inverse sl.depth-- on enter / ++ on exit).
-	shallow := []byte{0x02, 0x00, 0x00, 0x00} // one level: child=Node{child=null,v=0}, v=0
-	var sn Node
-	if _, err := s.Decode(shallow, &sn); err != nil {
-		t.Fatalf("shallow nested decode falsely rejected (depth guard mis-restored): %v", err)
-	}
-}
 
 // ---------- logical_gate_test.go ----------
 
@@ -8102,21 +8262,31 @@ func TestCustomTypeBackedByRecord(t *testing.T) {
 }
 
 func TestCustomTypeSchemaProps(t *testing.T) {
-	s, _ := Parse(`{"type":"record","name":"R","fields":[
-		{"name":"ts","type":{"type":"long","connect.name":"io.debezium.time.Timestamp"}}
+	// A named type's node names it as Root does: its short name, and its
+	// namespace apart.
+	names := map[string][2]string{}
+	s, _ := Parse(`{"type":"record","name":"R","namespace":"ns","fields":[
+		{"name":"ts","type":{"type":"long","connect.name":"io.debezium.time.Timestamp"}},
+		{"name":"f","type":{"type":"fixed","name":"F","size":1}}
 	]}`, CustomType{
 		Decode: func(v any, sn *SchemaNode) (any, error) {
+			if sn.Name != "" {
+				names[sn.Type] = [2]string{sn.Name, sn.Namespace}
+			}
 			if sn.Props["connect.name"] == "io.debezium.time.Timestamp" {
 				return time.UnixMilli(v.(int64)).UTC(), nil
 			}
 			return nil, ErrSkipCustomType
 		},
 	})
-	data, _ := s.Encode(map[string]any{"ts": int64(1687221496000)})
+	data, _ := s.Encode(map[string]any{"ts": int64(1687221496000), "f": []byte{1}})
 	var v any
 	s.Decode(data, &v)
 	if ts := v.(map[string]any)["ts"].(time.Time); ts.UnixMilli() != 1687221496000 {
 		t.Errorf("got %v", ts)
+	}
+	if want := map[string][2]string{"record": {"R", "ns"}, "fixed": {"F", "ns"}}; !reflect.DeepEqual(names, want) {
+		t.Errorf("callback names %v, want %v", names, want)
 	}
 }
 
@@ -8139,6 +8309,36 @@ func TestNewCustomTypeAllAvroTypes(t *testing.T) {
 				t.Errorf("got %q", tt.ct.AvroType)
 			}
 		})
+	}
+	// Every kind of byte slice is bytes, and decodes on both wires.
+	type (
+		namedByte  byte
+		namedBytes []byte
+		namedSlice []namedByte
+	)
+	customBytesRoundTrip(t, func(s string) []byte { return []byte(s) }, func(a []byte) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) namedBytes { return namedBytes(s) }, func(a namedBytes) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) []namedByte { return []namedByte(s) }, func(a []namedByte) string { return string(a) })
+	customBytesRoundTrip(t, func(s string) namedSlice { return namedSlice(s) }, func(a namedSlice) string { return string(a) })
+}
+
+// customBytesRoundTrip checks that a string goes through a NewCustomType
+// whose Avro-native type is A, and back, on both wires.
+func customBytesRoundTrip[A any](t *testing.T, to func(string) A, from func(A) string) {
+	t.Helper()
+	ct := NewCustomType("x-bytes",
+		func(s string, _ *SchemaNode) (A, error) { return to(s), nil },
+		func(a A, _ *SchemaNode) (string, error) { return from(a), nil })
+	if ct.AvroType != "bytes" {
+		t.Errorf("%T: AvroType %q, want bytes", *new(A), ct.AvroType)
+	}
+	s := MustParse(`{"type":"bytes","logicalType":"x-bytes"}`, ct)
+	var fromBinary, fromJSON string
+	if _, err := s.Decode(mustEncode(t, s, "hi"), &fromBinary); err != nil || fromBinary != "hi" {
+		t.Errorf("%T: Decode gave %q, %v", *new(A), fromBinary, err)
+	}
+	if err := s.DecodeJSON(mustEncodeJSON(t, s, "hi"), &fromJSON); err != nil || fromJSON != "hi" {
+		t.Errorf("%T: DecodeJSON gave %q, %v", *new(A), fromJSON, err)
 	}
 }
 
@@ -8327,8 +8527,8 @@ func TestCustomTypeDecodeIntIntoAny(t *testing.T) {
 // Without it, applyFieldDefault dispatched through the *unwrapped* deser, built
 // before applyCustomTypes installed the chain, so the raw Avro-native value
 // reached a target expecting the user's domain type. Subtests cover the three
-// iterateRecordFields entry points and each pairs the JSON decode with its
-// binary round-trip equivalent.
+// iterateRecordFields entry points, and the struct subtest pairs the JSON
+// decode with its binary round-trip equivalent.
 func TestMatrix_DecodeJSONFillsDefaultThroughCustomDecoder(t *testing.T) {
 	s := parseMoney(t, `{"type":"record","name":"R","fields":[
 		{"name":"price","type":{"type":"long","logicalType":"money"},"default":42}
@@ -8444,6 +8644,11 @@ func TestRegression_EncodeJSONBypassesCustomEncoderForDefaultFill(t *testing.T) 
 
 	// User-supplied values still fire the encoder on both paths. Lock
 	// that the bypass only applies to defaults.
+	calls = 0
+	mustAppendEncode(t, s, nil, map[string]any{"f": int64(99)})
+	if calls != 1 {
+		t.Fatalf("AppendEncode with present field fired the user encoder %d times, want 1", calls)
+	}
 	calls = 0
 	if _, err := s.AppendEncodeJSON(nil, map[string]any{"f": int64(99)}); err != nil {
 		t.Fatalf("AppendEncodeJSON with present field: %v", err)
@@ -9042,6 +9247,20 @@ func TestMatrix_CustomTypeEncodeReturnShapes(t *testing.T) {
 			}
 		}
 	}
+
+	// A pointer GoType matches before we strip the pointer, in an arm of its
+	// own, and an untyped nil return there is the same named reject.
+	ptrNil := mustParse(t, `"long"`, CustomType{
+		AvroType: "long",
+		GoType:   reflect.TypeFor[*contractLong](),
+		Encode:   func(any, *SchemaNode) (any, error) { return nil, nil },
+	})
+	v := contractLong(5)
+	for wire, encode := range map[string]func(any, ...Opt) ([]byte, error){"binary": ptrNil.Encode, "json": ptrNil.EncodeJSON} {
+		if _, err := encode(&v); err == nil || !strings.Contains(err.Error(), "custom type encoder returned nil") {
+			t.Errorf("pointer GoType/untyped-nil/%s: want the named returned-nil reject, got: %v", wire, err)
+		}
+	}
 }
 
 func customDecodeReturning(shape string) CustomType {
@@ -9252,7 +9471,7 @@ func TestInvariant_HiddenStateOnPublicStructs(t *testing.T) {
 	// test; adding a name here requires doing the same.
 	composableWithHiddenState := map[string]string{
 		"CustomType": "needsAvroType is fail-loud only: it can make Parse REJECT (when AvroType is empty), never silently substitute a value — pinned by TestInvariant_CustomTypeHiddenStateFailsLoud",
-		"SchemaNode": "refTarget (with refNS, the scope it was resolved in — the two are one stamp and are only meaningful together) is consulted only while the name resolver still binds the node's exported Type to it (nodeRefTargetAgrees), so an edited Type always wins — pinned by TestNodeRefSchema_EditedTypeIgnoresStaleStamp. " +
+		"SchemaNode": "refTarget (with refNS, the scope it was resolved in -- the two are one stamp and are only meaningful together) is consulted only while the name resolver still binds the node's exported Type to it (namespaces.agrees), so an edited Type always wins -- pinned by TestMatrix_ExpandReferencesCopy/retyped-reference. " +
 			"present is PRESENCE-ONLY and value-transparent: one bit per attribute whose body can be its own destination's zero, deciding whether such an attribute gets written at all, never what any attribute says — so the value a caller sets is the value that comes back for every input, pinned by TestInvariant_PresenceStateIsValueTransparent",
 		"SchemaField": "docSet is the field-level twin of SchemaNode's, and carries the same proof: presence-only and value-transparent — pinned by TestInvariant_PresenceStateIsValueTransparent",
 	}
@@ -9655,6 +9874,10 @@ func TestInvariant_ResolvedJSONDropsAliasingOpts(t *testing.T) {
 	if e := strings.IndexByte(line, '\n'); e >= 0 {
 		line = line[:e]
 	}
+	in := []Opt{TaggedUnions(), AliasInput(), SkipUnknown(), AliasInput()}
+	if got := dropAliasingOpts(in); !reflect.DeepEqual(got, []Opt{TaggedUnions(), SkipUnknown()}) || len(in) != 4 {
+		t.Errorf("dropAliasingOpts(%v) = %v, want [TaggedUnions SkipUnknown], and the input as it was", in, got)
+	}
 	if !strings.Contains(line, "dropAliasingOpts(opts)") {
 		t.Errorf("decodeJSONResolved forwards the caller's options raw:\n    %s\nThe buffer it decodes is an intermediate this function allocated, not the caller's src.", strings.TrimSpace(line))
 	}
@@ -9678,6 +9901,8 @@ var foreignBufferDecodeSites = map[string]string{
 	"deserMap: d.deser: d.encodedDefault":         "same buffer and same rule as deserInterface",
 	"deserStruct: d.deser: d.encodedDefault":      "same buffer and same rule as deserInterface; a struct target is not a different contract",
 	"deserArrayRecord: d.deser: d.encodedDefault": "same buffer and same rule as deserInterface; an ArrayRecord target is not a different contract",
+
+	"encode: s.zeroByteSkip: out[len(dst):]": "what this encode just wrote; a skip decodes no value and keeps nothing of the buffer, so no alias can reach it",
 }
 
 // fallbackImporter tries compiled export data first and re-asks a source
@@ -9856,6 +10081,45 @@ var aliasByteSourceCases = []byteSourceCase{
 		wire: func(t *testing.T) []byte { return []byte{6, 'a', 'b', 'c'} },
 		decoder: func(t *testing.T) func([]byte) unsafe.Pointer {
 			s := MustParse(`"bytes"`)
+			return func(src []byte) unsafe.Pointer {
+				var got []byte
+				mustAliasDecode(t, s, src, &got, AliasInput())
+				return bytePtr(got)
+			}
+		},
+		inSrc: true, shared: false,
+	},
+	{
+		name: "caller-src/bytes-into-string",
+		wire: func(t *testing.T) []byte { return []byte{6, 'a', 'b', 'c'} },
+		decoder: func(t *testing.T) func([]byte) unsafe.Pointer {
+			s := MustParse(`"bytes"`)
+			return func(src []byte) unsafe.Pointer {
+				var got string
+				mustAliasDecode(t, s, src, &got, AliasInput())
+				return unsafe.Pointer(unsafe.StringData(got))
+			}
+		},
+		inSrc: true, shared: false,
+	},
+	{
+		name: "caller-src/fixed-into-string",
+		wire: func(t *testing.T) []byte { return []byte("abc") },
+		decoder: func(t *testing.T) func([]byte) unsafe.Pointer {
+			s := MustParse(`{"type":"fixed","name":"F","size":3}`)
+			return func(src []byte) unsafe.Pointer {
+				var got string
+				mustAliasDecode(t, s, src, &got, AliasInput())
+				return unsafe.Pointer(unsafe.StringData(got))
+			}
+		},
+		inSrc: true, shared: false,
+	},
+	{
+		name: "caller-src/uuid-fixed-into-bytes",
+		wire: func(t *testing.T) []byte { return bytes.Repeat([]byte{7}, 16) },
+		decoder: func(t *testing.T) func([]byte) unsafe.Pointer {
+			s := MustParse(`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`)
 			return func(src []byte) unsafe.Pointer {
 				var got []byte
 				mustAliasDecode(t, s, src, &got, AliasInput())

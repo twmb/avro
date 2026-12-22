@@ -88,10 +88,9 @@ func jsonDecodeAppliesLogical(node *schemaNode) bool {
 		_, raw := decodeLogicalInt(0, node, nil).(int32)
 		return !raw
 	case "long":
-		v, err := decodeLogicalLong(0, node, nil)
-		if err != nil { // only a transforming arm (time-micros) can error
-			return true
-		}
+		// decodeLogicalLong errors only past time.Duration's range, and 0 is
+		// in range. On an error v is nil, so raw is false.
+		v, _ := decodeLogicalLong(0, node, nil)
 		_, raw := v.(int64)
 		return !raw
 	case "bytes":
@@ -556,11 +555,7 @@ func (ctx *jsonDecoder) decodeJSONFloat(bitSize int, typ string) (float64, error
 		}
 		return math.NaN(), nil
 	case isBareSpecialFloatStart(&ctx.scanner, p):
-		tok, err := ctx.scanner.consumeBareSpecialFloat()
-		if err != nil {
-			return 0, err
-		}
-		return parseSpecialFloat(tok)
+		return parseSpecialFloat(ctx.scanner.consumeBareSpecialFloat())
 	default:
 		nb, err := ctx.scanner.consumeNumberBytes()
 		if err != nil {
@@ -623,7 +618,7 @@ func (ctx *jsonDecoder) decodeString(v reflect.Value, node *schemaNode, toAny, r
 		v.SetBytes([]byte(s))
 		return nil
 	}
-	return semErr(v, "string")
+	return semErrText(v, "string", true)
 }
 
 func (ctx *jsonDecoder) decodeEnum(v reflect.Value, node *schemaNode) error {
@@ -665,7 +660,7 @@ func (ctx *jsonDecoder) decodeBytes(v reflect.Value, node *schemaNode, toAny, ra
 	}
 	if toAny {
 		if raw {
-			return setIface(v, reflect.ValueOf(b), "bytes")
+			return setIface(v, ctx.rawBytes(b, node), "bytes")
 		}
 		val, err := decodeLogicalBytes(b, node)
 		if err != nil {
@@ -674,6 +669,15 @@ func (ctx *jsonDecoder) decodeBytes(v reflect.Value, node *schemaNode, toAny, ra
 		return setIface(v, reflect.ValueOf(val), "bytes")
 	}
 	return assignBytes(v, b, node, raw, ctx.slab)
+}
+
+// rawBytes returns b as the value a raw bytes or fixed node decodes to in an
+// any: a wireBytes for a decimal under wireForm, otherwise a []byte.
+func (ctx *jsonDecoder) rawBytes(b []byte, node *schemaNode) reflect.Value {
+	if ctx.wire && (node.logical == "decimal" || node.logical == "big-decimal") {
+		return reflect.ValueOf(wireBytes(b))
+	}
+	return reflect.ValueOf(b)
 }
 
 func (ctx *jsonDecoder) decodeFixed(v reflect.Value, node *schemaNode, toAny, raw bool) error {
@@ -695,7 +699,7 @@ func (ctx *jsonDecoder) decodeFixed(v reflect.Value, node *schemaNode, toAny, ra
 	}
 	if toAny {
 		if raw {
-			return setIface(v, reflect.ValueOf(b), "fixed")
+			return setIface(v, ctx.rawBytes(b, node), "fixed")
 		}
 		return setIface(v, reflect.ValueOf(decodeLogicalFixed(b, node)), "fixed")
 	}
@@ -809,16 +813,19 @@ func (ctx *jsonDecoder) decodeBareDecimal(v reflect.Value, node *schemaNode, toA
 		if err != nil {
 			return true, err
 		}
-		b, err := bareDecimalWire(r, unscaled, node)
+		b, err := bareDecimalWire(unscaled, scale, node)
 		if err != nil {
 			return true, err
+		}
+		if toAny {
+			return true, setIface(v, ctx.rawBytes(b, node), node.kind)
 		}
 		return true, setBytesValue(v, b, node.kind, ctx.slab)
 	}
 	if applied, err := setDecimalRat(v, r, scale, node.kind); applied {
 		return true, err
 	}
-	return true, &SemanticError{GoType: v.Type(), AvroType: node.kind}
+	return true, semErr(v, node.kind)
 }
 
 // bareFinerError is the error for a bare number finer than the decimal's
@@ -874,49 +881,42 @@ func bareScale(lit string) int {
 			frac++
 		}
 	}
-	if !digits || exp-frac > decimalScaleLimit || exp-frac < -decimalScaleLimit {
+	// boundedRatFromString checks the exponent without the zeros that end
+	// the fraction.
+	if net := exp - frac + min(zeros, frac); !digits || net > decimalScaleLimit || net < -decimalScaleLimit {
 		return 0
 	}
 	return max(0, frac-zeros-exp)
 }
 
-// bareDecimalUnscaled returns the unscaled value of the bare number r at
-// scale. It returns an error for a value the binary form cannot carry: a
-// value finer than the scale, or, on a fixed, an unscaled value wider than
-// the size, as Encode does, and an unscaled value past
-// maxDecimalUnscaledBytes, as Decode does. A fixed is charged its size, as
-// Decode charges it. We check no precision, since Decode does not.
+// bareDecimalUnscaled returns the unscaled value of the bare number r at scale.
+// It returns an error for a value the binary form cannot carry: a value finer
+// than the scale, or, on a fixed, an unscaled value wider than the size, as
+// Encode does. We check no precision, and no unscaled length against
+// maxDecimalUnscaledBytes, since the resolving Decode checks the reader's
+// decimal.
 func bareDecimalUnscaled(r *big.Rat, scale int, node *schemaNode) (*big.Int, error) {
 	unscaled, err := ratToUnscaled(r, scale)
 	if err != nil {
 		return nil, fmt.Errorf("avro json: %w", err)
 	}
-	n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0)
-	if node.kind == "fixed" {
-		if n > node.size {
-			return nil, fmt.Errorf("avro json: decimal value requires %d bytes, exceeds fixed size %d", n, node.size)
-		}
-		n = node.size
-	}
-	if err := checkDecimalUnscaledSize(n); err != nil {
-		return nil, err
+	if n := twosComplementLen(unscaled.Bits(), unscaled.Sign() < 0); node.kind == "fixed" && n > node.size {
+		return nil, fmt.Errorf("avro json: decimal value requires %d bytes, exceeds fixed size %d", n, node.size)
 	}
 	return unscaled, nil
 }
 
-// bareDecimalWire returns the bytes or fixed value that Encode writes for
-// the bare number r, without the precision check. unscaled is r's from
-// bareDecimalUnscaled.
-func bareDecimalWire(r *big.Rat, unscaled *big.Int, node *schemaNode) ([]byte, error) {
-	if node.logical == "big-decimal" {
-		b, err := buildBigDecimalPayload(r)
-		if err != nil {
-			return nil, fmt.Errorf("avro json: %w", err)
-		}
-		return b, nil
-	}
+// bareDecimalWire returns the bytes or fixed value that Encode writes for the
+// unscaled value at scale that bareDecimalUnscaled returns, without the
+// precision check and that length check.
+func bareDecimalWire(unscaled *big.Int, scale int, node *schemaNode) ([]byte, error) {
 	b := appendBigIntBytes(nil, unscaled)
-	if node.kind == "fixed" {
+	switch {
+	case node.logical == "big-decimal":
+		// We write the framing that buildBigDecimalPayload writes. Its scale is
+		// the smallest that the number needs, and so is bareScale's.
+		return appendVarlong(append(appendVarlong(nil, int64(len(b))), b...), int64(scale)), nil
+	case node.kind == "fixed":
 		return appendDecimalFixed(nil, b, node.size, bigRatType)
 	}
 	return b, nil
@@ -933,6 +933,9 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 		arr = arr[:0]
 		if ctx.scanner.peek() != ']' {
 			for {
+				if err := ctx.chargeZeroByteItem(node); err != nil {
+					return err
+				}
 				arr = slices.Grow(arr, 1)[:len(arr)+1]
 				if err := ctx.decodeValue(reflect.ValueOf(&arr[len(arr)-1]).Elem(), node.items); err != nil {
 					return err
@@ -960,6 +963,9 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 			for {
 				if idx >= arrLen {
 					return &SemanticError{GoType: v.Type(), AvroType: "array", Err: fmt.Errorf("expected %d elements, got more", arrLen)}
+				}
+				if err := ctx.chargeZeroByteItem(node); err != nil {
+					return err
 				}
 				// A nil pointer element whose item fails stays nil.
 				ev := v.Index(idx)
@@ -996,6 +1002,16 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 	return ctx.decodeTypedSlice(v, node)
 }
 
+// chargeZeroByteItem counts an item of the array node against
+// maxZeroByteItems when the array's items encode to no bytes, as Decode
+// counts the item.
+func (ctx *jsonDecoder) chargeZeroByteItem(node *schemaNode) error {
+	if !node.zeroByteItems {
+		return nil
+	}
+	return ctx.slab.chargeZeroByteItems(1)
+}
+
 // decodeTypedSlice decodes each element in place, as the binary decoder does.
 // Grow keeps the elements of the old backing array. When the decode fails or
 // panics, the deferred call gives a nil pointer element whose item was
@@ -1020,6 +1036,9 @@ func (ctx *jsonDecoder) decodeTypedSlice(v reflect.Value, node *schemaNode) erro
 	v.SetLen(0)
 	if ctx.scanner.peek() != ']' {
 		for n := 0; ; n++ {
+			if err := ctx.chargeZeroByteItem(node); err != nil {
+				return err
+			}
 			if n == v.Cap() {
 				v.Grow(1)
 			}
@@ -1364,9 +1383,9 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 			}
 			if idx < 0 {
 				if ctx.rejectKeys {
-					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.name), truncForError(key))
+					return fmt.Errorf("avro json: record %q has no field %q", truncForError(node.fullname()), truncForError(key))
 				}
-				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
+				if err := ctx.scanner.skipValue(); err != nil {
 					return err
 				}
 			} else {
@@ -1382,7 +1401,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 					}
 					if prev != key {
 						return fmt.Errorf("avro json: record %q field %q resolved from both %q and %q in the same JSON object",
-							truncForError(node.name), truncForError(node.fields[idx].name), truncForError(prev), truncForError(key))
+							truncForError(node.fullname()), truncForError(node.fields[idx].name), truncForError(prev), truncForError(key))
 					}
 				}
 				seen[idx] = true
@@ -1415,7 +1434,7 @@ func (ctx *jsonDecoder) iterateRecordFields(node *schemaNode, handle func(idx in
 			continue
 		}
 		if !f.hasDefault {
-			return fmt.Errorf("avro json: record %q missing required field %q", truncForError(node.name), truncForError(f.name))
+			return fmt.Errorf("avro json: record %q missing required field %q", truncForError(node.fullname()), truncForError(f.name))
 		}
 		if fillDefault != nil {
 			if err := fillDefault(i); err != nil {
@@ -1571,7 +1590,7 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 			if mapping.unmapped(idx) {
 				// Its JSON must be valid. We do not check it as f's type, as
 				// the binary decoder cannot for a field it skips.
-				if err := ctx.scanner.skipValue(ctx.slab.depth); err != nil {
+				if err := ctx.scanner.skipValue(); err != nil {
 					return recordFieldError(v.Type(), f.name, err)
 				}
 				return nil
@@ -1681,7 +1700,9 @@ func (ctx *jsonDecoder) decodeUnion(v reflect.Value, node *schemaNode) error {
 }
 
 func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) error {
-	savedPos := ctx.scanner.pos
+	// We read the object again where its first reading fails, and the
+	// zero-byte items it charged count once.
+	savedPos, savedItems := ctx.scanner.pos, ctx.slab.zeroByteItems
 	// We keep the tagged interpretation's decode error so the final message
 	// names the real reason when the bare fallback also fails.
 	var taggedErr error
@@ -1736,7 +1757,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 					again := false
 					if ctx.restart && ctx.tagging == 0 {
 						ctx.restart = false
-						ctx.scanner.pos = valuePos
+						ctx.scanner.pos, ctx.slab.zeroByteItems = valuePos, savedItems
 						closes := ctx.closesAfterValue()
 						if closes && !under {
 							return err
@@ -1756,7 +1777,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 						}
 					}
 					if again {
-						ctx.scanner.pos = savedPos
+						ctx.scanner.pos, ctx.slab.zeroByteItems = savedPos, savedItems
 						return ctx.decodeUnionObject(v, node)
 					}
 					if ctx.restart {
@@ -1778,10 +1799,14 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 	}
 
 	// The tagged interpretation failed: backtrack and try bare.
-	ctx.scanner.pos = savedPos
+	ctx.scanner.pos, ctx.slab.zeroByteItems = savedPos, savedItems
 	if err := ctx.decodeUnionBare(v, node, '{'); err != nil {
+		// An object whose one key names a branch is that branch's tagged
+		// form, the spec's JSON encoding, which EncodeJSON writes under
+		// TaggedUnions. The error is the branch's, as Decode returns for the
+		// same value.
 		if taggedErr != nil {
-			return fmt.Errorf("%w (tagged-form: %s)", err, causeText(taggedErr))
+			return taggedErr
 		}
 		return err
 	}
@@ -1856,7 +1881,7 @@ func (ctx *jsonDecoder) decodeBranchInto(v reflect.Value, union, branch *schemaN
 // unionEmitTag keeps the key byte-identical to the encode side's.
 func (ctx *jsonDecoder) wrapBranch(v reflect.Value, union, branch *schemaNode) {
 	if ctx.slab.taggedUnions {
-		wrapEnvelope(v, unionEmitTag(union, branch, ctx.slab.tagLogicalTypes))
+		wrapEnvelope(v, unionEmitTag(union, branch, ctx.slab.tagLogicalTypes).text())
 	}
 }
 
@@ -1874,12 +1899,12 @@ func (ctx *jsonDecoder) undoTagged(target reflect.Value, branch *schemaNode, val
 	// Follow the pointers the decode followed, a pointer in an any included,
 	// and look at the map or slice an any has.
 	v := target
-	for range maxIndirectDepth {
+	for ptrs := 0; ; {
 		next := v
 		if v.Kind() == reflect.Interface && !v.IsNil() {
 			next = v.Elem()
 		}
-		if next.Kind() != reflect.Pointer || next.IsNil() {
+		if next.Kind() != reflect.Pointer || next.IsNil() || !followsIndirect(next, &ptrs) {
 			v = next
 			break
 		}
@@ -1902,7 +1927,7 @@ func (ctx *jsonDecoder) undoTagged(target reflect.Value, branch *schemaNode, val
 		if ctx.scanner.expect('{') == nil && ctx.scanner.peek() != '}' {
 			for {
 				key, err := ctx.consumeSlabString()
-				if err != nil || ctx.scanner.expect(':') != nil || ctx.scanner.skipValue(ctx.slab.depth) != nil {
+				if err != nil || ctx.scanner.expect(':') != nil || ctx.scanner.skipValue() != nil {
 					break
 				}
 				del(key)
@@ -1953,9 +1978,11 @@ func derefNoAlloc(v reflect.Value) reflect.Value {
 }
 
 func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byte) error {
-	// Match by JSON token type against branch kinds. We keep the last
-	// branch's decode error so the final message names the concrete reason.
-	var lastErr error
+	// Match by JSON token type against branch kinds. We keep a branch's decode
+	// error as branchErr does, so the final message names the concrete reason.
+	// oneErr is the error of the last branch that the value can be.
+	var lastErr, oneErr error
+	var tried int
 	for _, branch := range node.branches {
 		// decodeUnion already routed JSON null, so a peek byte of 'n' here is
 		// a bare special-float start and must not match the null branch.
@@ -1971,22 +1998,76 @@ func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byt
 		} else if errors.Is(err, errTooDeep) {
 			return err
 		} else {
-			lastErr = err
+			tried++
+			lastErr = branchErr(lastErr, err)
 			// We commit to the first container branch the token matches, since
 			// backtracking is 2^depth on a recursive union; use the tagged
 			// form to name a later container branch. Scalar branches keep
 			// their backtrack, so ["int","long"] still falls through to long
 			// for an int-overflowing value.
 			if unionBranchRecurses(branch.kind) {
+				oneErr = err
 				break
 			}
-			ctx.scanner.pos = savedPos
+			if ctx.scanner.pos = savedPos; ctx.canStart(p, branch) {
+				oneErr = err
+			}
 		}
 	}
 	if lastErr != nil {
+		// A value that only one branch can be is that branch's value, so the
+		// error is the branch's, as Decode returns. A value that no branch can
+		// be gets the error of the branch we tried only when we tried one.
+		switch ctx.unionBranchesFor(node, p) {
+		case 0:
+			if tried == 1 {
+				return lastErr
+			}
+		case 1:
+			return oneErr
+		}
 		return &causeError{fmt.Sprintf("avro json: no union branch matched at offset %d", ctx.scanner.pos), lastErr}
 	}
 	return fmt.Errorf("avro json: no union branch matched at offset %d", ctx.scanner.pos)
+}
+
+// unionBranchesFor returns how many branches of the union, other than null, the
+// bare JSON value at the scanner, which starts with p, can be.
+func (ctx *jsonDecoder) unionBranchesFor(union *schemaNode, p byte) int {
+	var n int
+	for _, branch := range union.branches {
+		if branch.kind == "null" {
+			continue
+		}
+		if ctx.canStart(p, branch) {
+			n++
+		}
+	}
+	return n
+}
+
+// canStart reports whether the JSON value at the scanner, which starts with p,
+// can be a value of branch. A string can be a float or a double only as NaN or
+// an infinity, and an enum only as one of its symbols.
+func (ctx *jsonDecoder) canStart(p byte, branch *schemaNode) bool {
+	if !jsonTokenMatchesBranch(p, branch) {
+		return false
+	}
+	if p != '"' || branch.kind != "float" && branch.kind != "double" && branch.kind != "enum" {
+		return true
+	}
+	pos := ctx.scanner.pos
+	s, err := ctx.scanner.consumeStringZeroCopy()
+	ctx.scanner.pos = pos
+	switch {
+	case err != nil:
+		return true // the decode returns the error
+	case branch.kind == "enum":
+		_, ok := branch.symbolIndex(s)
+		return ok
+	}
+	_, err = parseSpecialFloat(s)
+	return err == nil
 }
 
 func jsonTokenMatchesBranch(p byte, branch *schemaNode) bool {

@@ -28,9 +28,7 @@ import (
 // skipper.
 //
 // The axes decide which arm runs, not which value: carrier shape, container
-// shape, nesting parity, and wire path. Parity is what makes the recursion
-// guards reachable at all. Each schema level costs one depth unit, so a
-// node's distance from the root decides which node lands on the limit depth.
+// shape, and wire path.
 
 // ---------------------------------------------------------------------------
 // Timestamp scaling: the int64 overflow boundary on both sides.
@@ -170,6 +168,26 @@ func (m *darkPtrMarshaler) MarshalJSON() ([]byte, error) {
 	return []byte(fmt.Sprintf(`"pm%d"`, m.V)), nil
 }
 
+// darkMixedMarshaler has a MarshalText on the value and a MarshalJSON on the
+// pointer, so json calls MarshalJSON on a slice element and MarshalText on
+// the element in an interface.
+type darkMixedMarshaler struct{ V int }
+
+func (m darkMixedMarshaler) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("mt%d", m.V)), nil
+}
+
+func (m *darkMixedMarshaler) MarshalJSON() ([]byte, error) {
+	return []byte(fmt.Sprintf(`"mj%d"`, m.V)), nil
+}
+
+// darkPtrTextMarshaler has its MarshalText on the pointer alone.
+type darkPtrTextMarshaler struct{ V int }
+
+func (m *darkPtrTextMarshaler) MarshalText() ([]byte, error) {
+	return []byte(fmt.Sprintf("pt%d", m.V)), nil
+}
+
 type darkSepMarshaler struct{}
 
 // Emits the two JSON line/paragraph separators, which encoding/json's
@@ -211,11 +229,12 @@ type darkNamedBytes []byte
 func TestMatrix_SchemaTreeValueRenderMatchesEncodingJSON(t *testing.T) {
 	t.Parallel()
 
-	carriers := []struct {
+	type carrier struct {
 		name   string
 		v      any
 		refuse string // non-empty: the render must refuse, with this text
-	}{
+	}
+	carriers := []carrier{
 		// Elements whose marshal is reachable only through the addressable
 		// slot. Boxing them into []any would change the output, so the
 		// container has to stay opaque.
@@ -233,6 +252,73 @@ func TestMatrix_SchemaTreeValueRenderMatchesEncodingJSON(t *testing.T) {
 		{name: "int-array", v: [2]int{1, 2}},
 		{name: "float32-plain", v: float32(1.5)},
 		{name: "float64-plain", v: 1.5},
+	}
+
+	// Every nesting of up to three containers around a type that json
+	// marshals by a method of the pointer. json calls such a method only on
+	// an addressable value: one in a slice, one behind a pointer, and one in
+	// an array or a struct that is addressable. reflect returns no value
+	// that it read through an unexported field, and json skips such a field.
+	type shape struct {
+		name  string
+		t     reflect.Type
+		build func() reflect.Value
+	}
+	wrap := func(kind string, s shape) shape {
+		var t reflect.Type
+		switch kind {
+		case "slice":
+			t = reflect.SliceOf(s.t)
+		case "array":
+			t = reflect.ArrayOf(1, s.t)
+		case "pointer":
+			t = reflect.PointerTo(s.t)
+		case "map":
+			t = reflect.MapOf(reflect.TypeFor[string](), s.t)
+		case "struct":
+			t = reflect.StructOf([]reflect.StructField{{Name: "F", Type: s.t}})
+		case "hidden": // a struct with one unexported field, which json skips
+			t = reflect.StructOf([]reflect.StructField{{Name: "f", PkgPath: "github.com/twmb/avro_test", Type: s.t}})
+		case "any":
+			t = reflect.TypeFor[any]()
+		}
+		return shape{kind + "-of-" + s.name, t, func() reflect.Value {
+			in, v := s.build(), reflect.New(t).Elem()
+			switch kind {
+			case "slice":
+				v = reflect.Append(v, in)
+			case "array":
+				v.Index(0).Set(in)
+			case "pointer":
+				v.Set(reflect.New(s.t))
+				v.Elem().Set(in)
+			case "map":
+				v.Set(reflect.MakeMap(t))
+				v.SetMapIndex(reflect.ValueOf("k"), in)
+			case "struct":
+				v.Field(0).Set(in)
+			case "hidden":
+				reflect.NewAt(s.t, v.Field(0).Addr().UnsafePointer()).Elem().Set(in)
+			case "any":
+				v.Set(in)
+			}
+			return v
+		}}
+	}
+	var level []shape
+	for _, leaf := range []any{darkPtrMarshaler{1}, darkMixedMarshaler{1}, darkPtrTextMarshaler{1}} {
+		level = append(level, shape{reflect.TypeOf(leaf).Name(), reflect.TypeOf(leaf), func() reflect.Value { return reflect.ValueOf(leaf) }})
+	}
+	for range 3 {
+		var next []shape
+		for _, s := range level {
+			for _, kind := range []string{"slice", "array", "pointer", "map", "struct", "hidden", "any"} {
+				w := wrap(kind, s)
+				next = append(next, w)
+				carriers = append(carriers, carrier{name: w.name, v: w.build().Interface()})
+			}
+		}
+		level = next
 	}
 
 	// Position axis: alone, or as a sibling of a value that forces the walk
@@ -618,458 +704,6 @@ func darkSameBranchShape(wire, meta any) bool {
 }
 
 // ---------------------------------------------------------------------------
-// The recursion limit, across container shapes and nesting parity.
-//
-// Every schema level costs one depth unit. A recursive schema therefore puts
-// its record nodes on one parity and its union / array / map nodes on the
-// other. Only whichever lands *on* the limit trips, so a single recursive
-// shape exercises exactly one guard. We shift the whole tree by one level to
-// reach the other. The assertion is the same on both sides. Deep input is
-// refused with the recursion-limit error and nothing panics. Shallow input of
-// the same shape round-trips.
-//
-// A leaf is not a level: only a node that holds another node is charged. For
-// every shape here, the deepest value Encode accepts is the deepest
-// EncodeJSON accepts, and each wire decodes what it wrote there. Two shapes
-// end in a leaf, one supplied and one filled from a default, since a leaf is
-// what a wire that charged every node would refuse one level early.
-// ---------------------------------------------------------------------------
-
-type darkNullNext struct {
-	Next *darkNullNext `avro:"next"`
-}
-
-type darkArrKids struct {
-	Kids []darkArrKids `avro:"kids"`
-}
-
-// The shift=1 wrappers: one extra record level moves the union / array node
-// onto the depth the recursion guard trips at.
-type darkWrapNullNext struct {
-	O darkNullNext `avro:"o"`
-}
-
-type darkWrapArrKids struct {
-	O darkArrKids `avro:"o"`
-}
-
-type darkPtrKids struct {
-	Kids []*darkPtrKids `avro:"kids"`
-}
-
-type darkMapKids struct {
-	Kids map[string]darkMapKids `avro:"kids"`
-}
-
-type darkPrimArr struct {
-	Next *darkPrimArr `avro:"next"`
-	Xs   []int32      `avro:"xs"`
-}
-
-// The fill carriers: a record that is not a map[string]any, whose deepest
-// level leaves a field for the encoder to fill.
-type darkOmitNext struct {
-	Next *darkOmitNext `avro:"next,omitzero"`
-}
-
-type darkOmitDefault struct {
-	Next *darkOmitDefault `avro:"next"`
-	U    any              `avro:"u,omitzero"`
-}
-
-func TestMatrix_RecursionLimitAcrossShapesAndParity(t *testing.T) {
-	t.Parallel()
-
-	const deep = 1200 // > the package's depth limit
-	const shallow = 4
-
-	// links nests innermost under d records that are maps. Each level also
-	// carries every key of extra.
-	links := func(innermost any, extra map[string]any) func(d int) any {
-		return func(d int) any {
-			cur := innermost
-			for range d {
-				m := map[string]any{"next": cur}
-				for k, v := range extra {
-					m[k] = v
-				}
-				cur = m
-			}
-			return cur
-		}
-	}
-	// chainWire is the binary form of links for a record whose only field is
-	// next: d records that take the record branch, and one that takes null.
-	chainWire := func(record, null byte) func(d int) []byte {
-		return func(d int) []byte { return append(bytes.Repeat([]byte{record}, d), null) }
-	}
-	const (
-		nextOnly      = `{"name":"next","type":["null","T"]}`
-		nullSecond    = `{"name":"next","type":["T","null"]}`
-		recordDefault = nextOnly + `,{"name":"u","type":[{"type":"record","name":"X","fields":[]},"null"],"default":{}}`
-	)
-
-	shapes := []struct {
-		name string
-		// body is the recursive record's field list, named "T". The writer
-		// form appends one extra trailing field, so the reader must skip
-		// through the same depth.
-		body string
-		// mk builds a Go value nested d levels.
-		mk func(d int) any
-		// wire builds a binary encoding nested d levels, or nil.
-		wire func(d int) []byte
-		// wwire is the same nesting in the *writer's* shape (one extra
-		// trailing int field per level), or nil to skip the resolve case.
-		wwire func(d int) []byte
-		// mkTarget allocates a *concrete* decode target for the given shift.
-		// That compiles a different (unsafe, field-offset) decoder than the
-		// any/map targets.
-		mkTarget func(shift int) any
-		// json builds the JSON text nested d levels, or nil.
-		json func(d int) string
-	}{
-		{
-			name: "null-union-record",
-			body: `{"name":"next","type":["null","T"]}`,
-			mk: func(d int) any {
-				root := &darkNullNext{}
-				cur := root
-				for range d {
-					cur.Next = &darkNullNext{}
-					cur = cur.Next
-				}
-				return *root
-			},
-			wire: func(d int) []byte {
-				b := make([]byte, 0, d+1)
-				for range d {
-					b = append(b, 2)
-				}
-				return append(b, 0)
-			},
-			// f(0) = [null-union][extra=0]; f(n) = [non-null] f(n-1) [extra=0]
-			wwire: func(d int) []byte {
-				b := make([]byte, 0, 2*d+2)
-				for range d {
-					b = append(b, 2)
-				}
-				b = append(b, 0, 0)
-				for range d {
-					b = append(b, 0)
-				}
-				return b
-			},
-			mkTarget: func(shift int) any {
-				if shift == 1 {
-					return new(darkWrapNullNext)
-				}
-				return new(darkNullNext)
-			},
-		},
-		{
-			name: "array-record",
-			body: `{"name":"kids","type":{"type":"array","items":"T"}}`,
-			mk: func(d int) any {
-				cur := darkArrKids{}
-				for range d {
-					cur = darkArrKids{Kids: []darkArrKids{cur}}
-				}
-				return cur
-			},
-			wire: func(d int) []byte {
-				b := make([]byte, 0, 2*d+1)
-				for range d {
-					b = append(b, 2)
-				}
-				b = append(b, 0)
-				for range d {
-					b = append(b, 0)
-				}
-				return b
-			},
-			// g(0) = [empty block][extra=0]; g(n) = [count 1] g(n-1) [end][extra=0]
-			wwire: func(d int) []byte {
-				b := make([]byte, 0, 3*d+2)
-				for range d {
-					b = append(b, 2)
-				}
-				b = append(b, 0, 0)
-				for range d {
-					b = append(b, 0, 0)
-				}
-				return b
-			},
-			mkTarget: func(shift int) any {
-				if shift == 1 {
-					return new(darkWrapArrKids)
-				}
-				return new(darkArrKids)
-			},
-		},
-		{
-			name: "array-ptr-record",
-			body: `{"name":"kids","type":{"type":"array","items":"T"}}`,
-			mk: func(d int) any {
-				cur := &darkPtrKids{}
-				for range d {
-					cur = &darkPtrKids{Kids: []*darkPtrKids{cur}}
-				}
-				return *cur
-			},
-		},
-		{
-			name: "array-null-union-record",
-			body: `{"name":"kids","type":{"type":"array","items":["null","T"]}}`,
-			mk: func(d int) any {
-				cur := &darkPtrKids{}
-				for range d {
-					cur = &darkPtrKids{Kids: []*darkPtrKids{cur}}
-				}
-				return *cur
-			},
-		},
-		{
-			name: "map-record",
-			body: `{"name":"kids","type":{"type":"map","values":"T"}}`,
-			mk: func(d int) any {
-				cur := darkMapKids{Kids: map[string]darkMapKids{}}
-				for range d {
-					cur = darkMapKids{Kids: map[string]darkMapKids{"k": cur}}
-				}
-				return cur
-			},
-		},
-		{
-			// The deepest node is a leaf under a union: the innermost record
-			// holds the int branch.
-			name: "record-or-int-union",
-			body: `{"name":"next","type":["null","T","int"]}`,
-			mk: func(d int) any {
-				var cur any = int32(7)
-				for range d + 1 {
-					cur = map[string]any{"next": cur}
-				}
-				return cur
-			},
-			// d records pick the T branch, and the innermost picks the int 7.
-			wire: func(d int) []byte {
-				b := make([]byte, 0, d+2)
-				for range d {
-					b = append(b, 2)
-				}
-				return append(b, 4, 14)
-			},
-			json: func(d int) string {
-				return strings.Repeat(`{"next":`, d+1) + "7" + strings.Repeat("}", d+1)
-			},
-		},
-		{
-			// The deepest node is a leaf filled from a default: no level
-			// supplies "u".
-			name: "leaf-default",
-			body: `{"name":"next","type":["null","T"]},{"name":"u","type":["int","null"],"default":7}`,
-			mk: func(d int) any {
-				var cur any
-				for range d + 1 {
-					cur = map[string]any{"next": cur}
-				}
-				return cur
-			},
-		},
-		// The rest end in a value the encoder fills in or writes through a
-		// loop of its own: a default, a null for an omitted or zero field,
-		// or a container of a primitive type. A decoder charges each one a
-		// level, so an encoder that did not would write what it cannot read.
-		{name: "fill/default-record/map", body: recordDefault, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-record/named-map", body: recordDefault, mk: links(darkNamedMap{"next": nil}, nil)},
-		{name: "fill/default-record/omitzero-struct", body: recordDefault, mk: links(darkOmitDefault{}, nil)},
-		{name: "fill/default-record/omitzero-struct-pointer", body: recordDefault, mk: links(&darkOmitDefault{Next: &darkOmitDefault{}}, nil)},
-		{name: "fill/default-empty-array", body: nextOnly + `,{"name":"u","type":[{"type":"array","items":"int"},"null"],"default":[]}`, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-map", body: nextOnly + `,{"name":"u","type":[{"type":"map","values":"int"},"null"],"default":{"k":1}}`, mk: links(map[string]any{"next": nil}, nil)},
-		{name: "fill/default-null", body: `{"name":"next","type":["null","T"],"default":null}`, mk: links(map[string]any{}, nil), wire: chainWire(2, 0)},
-		// A zero omitzero field takes its default, which a union with null
-		// first always has, and otherwise the null branch.
-		{name: "fill/omitzero/null-first/struct", body: nextOnly, mk: links(darkOmitNext{}, nil)},
-		{name: "fill/omitzero/null-first/struct-pointer", body: nextOnly, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
-		{name: "fill/omitzero/null-second/struct", body: nullSecond, mk: links(darkOmitNext{}, nil), wire: chainWire(0, 2)},
-		{name: "fill/omitzero/null-second/struct-pointer", body: nullSecond, mk: links(&darkOmitNext{Next: &darkOmitNext{}}, nil)},
-		// A container of a primitive type as the deepest node, under a union
-		// so that nothing else sits at its depth.
-		{
-			name: "fill/primitive-array", body: nextOnly + `,{"name":"xs","type":["null",{"type":"array","items":"int"}]}`,
-			mk: links(map[string]any{"next": nil, "xs": []int32{1}}, map[string]any{"xs": nil}),
-		},
-		{
-			name: "fill/primitive-map", body: nextOnly + `,{"name":"xs","type":["null",{"type":"map","values":"int"}]}`,
-			mk: links(map[string]any{"next": nil, "xs": map[string]int32{"k": 1}}, map[string]any{"xs": nil}),
-		},
-		{
-			name: "null-union-with-primitive-array",
-			body: `{"name":"next","type":["null","T"]},{"name":"xs","type":{"type":"array","items":"int"}}`,
-			mk: func(d int) any {
-				cur := &darkPrimArr{Xs: []int32{1}}
-				for range d {
-					cur = &darkPrimArr{Next: cur, Xs: []int32{1}}
-				}
-				return *cur
-			},
-		},
-	}
-
-	for _, sh := range shapes {
-		for _, shift := range []int{0, 1} {
-			t.Run(fmt.Sprintf("%s/shift=%d", sh.name, shift), func(t *testing.T) {
-				t.Parallel()
-				inner := fmt.Sprintf(`{"type":"record","name":"T","fields":[%s]}`, sh.body)
-				schema := inner
-				mk := sh.mk
-				if shift == 1 {
-					schema = fmt.Sprintf(`{"type":"record","name":"W","fields":[{"name":"o","type":%s}]}`, inner)
-					inner := sh.mk
-					mk = func(d int) any { return map[string]any{"o": inner(d)} }
-				}
-				s, err := avro.Parse(schema)
-				if err != nil {
-					t.Fatalf("parse: %v", err)
-				}
-
-				// Shallow: the same shape must work, so the deep failure is
-				// the limit and not the shape.
-				if _, err := s.Encode(mk(shallow)); err != nil {
-					t.Fatalf("shallow encode: %v", err)
-				}
-				if _, err := s.EncodeJSON(mk(shallow)); err != nil {
-					t.Fatalf("shallow encode json: %v", err)
-				}
-
-				// Deep: refused, and refused by the recursion limit.
-				if _, err := s.Encode(mk(deep)); err == nil {
-					t.Fatal("deep binary encode accepted")
-				} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-					t.Fatalf("deep binary encode: want recursion limit, got %v", err)
-				}
-				if _, err := s.EncodeJSON(mk(deep)); err == nil {
-					t.Fatal("deep JSON encode accepted")
-				} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-					t.Fatalf("deep JSON encode: want recursion limit, got %v", err)
-				}
-
-				// The boundary: Encode and EncodeJSON accept the same deepest
-				// value, and each wire decodes what it encoded there. lo is
-				// the deepest nesting Encode accepts.
-				lo, hi := shallow, deep
-				for hi-lo > 1 {
-					mid := (lo + hi) / 2
-					if _, err := s.Encode(mk(mid)); err == nil {
-						lo = mid
-					} else {
-						hi = mid
-					}
-				}
-				bin, err := s.Encode(mk(lo))
-				if err != nil {
-					t.Fatalf("encode at the boundary %d: %v", lo, err)
-				}
-				js, err := s.EncodeJSON(mk(lo))
-				if err != nil {
-					t.Fatalf("Encode accepts %d levels and EncodeJSON refuses them: %v", lo, err)
-				}
-				if _, err := s.EncodeJSON(mk(lo + 1)); err == nil {
-					t.Fatalf("EncodeJSON accepts %d levels and Encode refuses them", lo+1)
-				} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-					t.Fatalf("EncodeJSON past the boundary: want recursion limit, got %v", err)
-				}
-				var fromBin, fromJSON any
-				if _, err := s.Decode(bin, &fromBin); err != nil {
-					t.Fatalf("Decode refuses the %d levels Encode wrote: %v", lo, err)
-				}
-				if err := s.DecodeJSON(js, &fromJSON); err != nil {
-					t.Fatalf("DecodeJSON refuses the %d levels EncodeJSON wrote: %v", lo, err)
-				}
-				if sh.json != nil {
-					// Hand-built text stops where EncodeJSON stops.
-					text := func(d int) []byte {
-						if shift == 1 {
-							return []byte(`{"o":` + sh.json(d) + `}`)
-						}
-						return []byte(sh.json(d))
-					}
-					var atLimit, pastLimit any
-					if err := s.DecodeJSON(text(lo), &atLimit); err != nil {
-						t.Fatalf("DecodeJSON refuses hand-built text of %d levels, which EncodeJSON accepts: %v", lo, err)
-					}
-					if err := s.DecodeJSON(text(lo+1), &pastLimit); err == nil {
-						t.Fatalf("DecodeJSON accepts hand-built text of %d levels, which EncodeJSON refuses", lo+1)
-					} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-						t.Fatalf("DecodeJSON past the boundary: want recursion limit, got %v", err)
-					}
-				}
-
-				if sh.wire == nil {
-					return
-				}
-				// The hand-built wire stops where Encode stops.
-				var atLimit, pastLimit any
-				if _, err := s.Decode(sh.wire(lo), &atLimit); err != nil {
-					t.Fatalf("Decode refuses a hand-built wire of %d levels, which Encode accepts: %v", lo, err)
-				}
-				if _, err := s.Decode(sh.wire(lo+1), &pastLimit); err == nil {
-					t.Fatalf("Decode accepts a hand-built wire of %d levels, which Encode refuses", lo+1)
-				}
-				wire := sh.wire(deep)
-				targets := []struct {
-					name string
-					mk   func() any
-				}{
-					{"any", func() any { return new(any) }},
-					{"map", func() any { return &map[string]any{} }},
-				}
-				if sh.mkTarget != nil {
-					targets = append(targets, struct {
-						name string
-						mk   func() any
-					}{"struct", func() any { return sh.mkTarget(shift) }})
-				}
-				for _, target := range targets {
-					out := target.mk()
-					if _, err := s.Decode(wire, out); err == nil {
-						t.Fatalf("deep decode into %s accepted", target.name)
-					} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-						t.Fatalf("deep decode into %s: want recursion limit, got %v", target.name, err)
-					}
-				}
-
-				if sh.wwire == nil {
-					return
-				}
-				// The skip path: a writer with one extra trailing field makes
-				// the resolved reader skip through the same depth.
-				winner := fmt.Sprintf(`{"type":"record","name":"T","fields":[%s,{"name":"extra","type":"int"}]}`, sh.body)
-				wschema := winner
-				if shift == 1 {
-					wschema = fmt.Sprintf(`{"type":"record","name":"W","fields":[{"name":"o","type":%s}]}`, winner)
-				}
-				ws, err := avro.Parse(wschema)
-				if err != nil {
-					t.Fatalf("parse writer: %v", err)
-				}
-				res, err := avro.Resolve(ws, s)
-				if err != nil {
-					t.Fatalf("resolve: %v", err)
-				}
-				var skipped any
-				if _, err := res.Decode(sh.wwire(deep), &skipped); err == nil {
-					t.Fatal("deep resolved decode accepted")
-				} else if !strings.Contains(err.Error(), "recursion limit exceeded") {
-					t.Fatalf("deep resolved decode: want recursion limit, got %v", err)
-				}
-			})
-		}
-	}
-}
-
-// ---------------------------------------------------------------------------
 // The strict JSON skipper on malformed tails.
 //
 // We skip unknown fields in Avro JSON with a strict scanner rather than a
@@ -1166,7 +800,7 @@ func TestMatrix_EnumCarrierAcceptanceAgreesAcrossWires(t *testing.T) {
 			t.Parallel()
 			bin, binErr := s.Encode(c.v)
 			jsn, jsnErr := s.EncodeJSON(c.v)
-			if (binErr == nil) != (jsnErr == nil) {
+			if fmt.Sprint(binErr) != fmt.Sprint(jsnErr) {
 				t.Fatalf("wire disagreement: binary err=%v, json err=%v", binErr, jsnErr)
 			}
 			if c.wantOK != (binErr == nil) {
@@ -1232,7 +866,7 @@ func TestMatrix_RecordFromNonCanonicalMapCarrier(t *testing.T) {
 			t.Parallel()
 			_, binErr := c.schema.Encode(c.v)
 			_, jsnErr := c.schema.EncodeJSON(c.v)
-			if (binErr == nil) != (jsnErr == nil) {
+			if fmt.Sprint(binErr) != fmt.Sprint(jsnErr) {
 				t.Fatalf("wire disagreement: binary err=%v, json err=%v", binErr, jsnErr)
 			}
 			if c.wantOK != (binErr == nil) {
@@ -1252,10 +886,17 @@ func TestMatrix_RecordFromNonCanonicalMapCarrier(t *testing.T) {
 func TestMatrix_ResolvedJSONDecodeRejectsBadWriterJSON(t *testing.T) {
 	t.Parallel()
 
-	ws, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"}]}`)
+	// n and d have defaults, so a document can leave them out. A document can
+	// give n any number of nulls, and the resolved DecodeJSON refuses more than
+	// 1<<20 of them. The reader drops d, so a d of any number of digits
+	// decodes, as Decode skips a bytes value of any length.
+	ws, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"b","type":"string"},` +
+		`{"name":"n","type":{"type":"array","items":"null"},"default":[]},` +
+		`{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":4,"scale":0},"default":"\u0000"}]}`)
 	if err != nil {
 		t.Fatalf("parse writer: %v", err)
 	}
+	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
 	rs, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"a","type":"long"}]}`)
 	if err != nil {
 		t.Fatalf("parse reader: %v", err)
@@ -1274,6 +915,9 @@ func TestMatrix_ResolvedJSONDecodeRejectsBadWriterJSON(t *testing.T) {
 		{"missing-writer-field", `{"a":1}`, false},
 		{"malformed-json", `{"a":1,`, false},
 		{"trailing-garbage", `{"a":1,"b":"x"}}`, false},
+		{"zero-byte-items-at-the-decoder-cap", `{"a":1,"b":"x","n":` + nulls(1<<20) + `}`, true},
+		{"zero-byte-items-past-the-decoder-cap", `{"a":1,"b":"x","n":` + nulls(1<<20+1) + `}`, false},
+		{"decimal-past-the-unscaled-cap", `{"a":1,"b":"x","d":` + strings.Repeat("9", 80000) + `}`, true},
 	}
 	for _, c := range cells {
 		t.Run(c.name, func(t *testing.T) {

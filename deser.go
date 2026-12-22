@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 	"unsafe"
+
+	"github.com/twmb/avro/internal/blockcount"
 )
 
 type deserfn func(src []byte, v reflect.Value, sl *slab) ([]byte, error)
@@ -93,7 +95,7 @@ type slab struct {
 	// wrapDeserWithCustomDecoders.
 	customMatches int
 	// zeroByteItems counts the array items of zero bytes that this call has
-	// read; see maxZeroByteItemsPerDecode.
+	// read; see maxZeroByteItems.
 	zeroByteItems int64
 	// bypassCustom, when set, makes a custom-decoder wrapper skip its probe and
 	// chain and decode straight through its base deserializer. A no-match
@@ -165,14 +167,14 @@ var numSlabOK = func() bool {
 // compare each element's type word with that of the last element whose type
 // is never a target, and ask isTarget only for an element of another type.
 // names are the envelope keys of a union with TaggedUnions, or nil.
-func hasTarget(s []any, names []string) bool {
+func hasTarget(s []any, names []tagName) bool {
 	if !numSlabOK || names != nil {
 		for _, x := range s {
 			// With TaggedUnions, an envelope of an earlier decode stands
 			// for the value inside it.
 			if m, ok := x.(map[string]any); ok && len(m) == 1 && names != nil {
 				for k, in := range m {
-					if slices.Contains(names, k) {
+					if isTag(names, k) {
 						x = in
 					}
 				}
@@ -351,8 +353,8 @@ func (sl *slab) put() {
 // If you reuse v, copy out what you need before you decode into v again.
 //
 // We limit what a few bytes of src can make us allocate. Array items that take
-// no bytes, such as nulls, are limited to 4,096 in one array and 1,048,576 in
-// one Decode, and a big-decimal's scale is limited to 16,384.
+// no bytes, such as nulls, are limited to 1,048,576 in one value, all its
+// arrays together, and a big-decimal's scale is limited to 16,384.
 //
 // To produce JSON from decoded *any data use [Schema.EncodeJSON], not a
 // generic JSON encoder: EncodeJSON is schema-aware and converts decoded values
@@ -365,7 +367,7 @@ func (sl *slab) put() {
 func (s *Schema) Decode(src []byte, v any, opts ...Opt) ([]byte, error) {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
-		return nil, errors.New("decode requires a non-nil pointer")
+		return nil, errNonPointerTarget
 	}
 	// A nil pointer that v points at, and that the decode allocates before
 	// its value fails, stays nil.
@@ -410,8 +412,8 @@ type deserUnion struct {
 	// are always full length, a branch with no logical type or whose qualified
 	// spelling another branch owns repeating its standard name, since
 	// maybeWrap indexes without a length check.
-	branchNames  []string
-	logicalNames []string
+	branchNames  []tagName
+	logicalNames []tagName
 	// noWrap disables maybeWrap. Set by resolveWriterUnion when the
 	// reader is non-union: wrapping there would leak the writer's branch
 	// name onto a target that has no union to dispatch through.
@@ -439,7 +441,7 @@ type unionShape struct {
 	// names are the keys a TaggedUnions envelope of the union has: each
 	// branch's name and its logical name. A one-key map with another key
 	// is not an envelope.
-	names []string
+	names []tagName
 }
 
 // unionClass returns the unionShape class of one branch.
@@ -543,7 +545,7 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 	direct = true
 	// We follow the pointers the decoders follow, a pointer and a pointer in
 	// an any, without allocating one.
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() == reflect.Pointer && !v.IsNil() {
 			v = v.Elem()
 			continue
@@ -556,7 +558,7 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 		if w, ok := x.(map[string]any); ok && len(w) == 1 && tagged {
 			for k, in := range w {
 				// The rules apply to the value inside an envelope.
-				if slices.Contains(u.names, k) {
+				if isTag(u.names, k) {
 					tagged, env, direct = false, true, false
 					x = in
 				}
@@ -564,6 +566,9 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 		}
 		replace := u.replaces(x, c)
 		if p := reflect.ValueOf(x); !replace && p.Kind() == reflect.Pointer && !p.IsNil() {
+			if !followsIndirect(p, &ptrs) {
+				break
+			}
 			if env {
 				t.env, t.inside = v, x
 			}
@@ -666,11 +671,6 @@ func readerShape(r *schemaNode, custom map[*schemaNode]*customWiring, branches .
 }
 
 func (s *deserUnion) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if sl.depth >= maxDepth {
-		return nil, errTooDeep
-	}
-	sl.depth++
-	defer func() { sl.depth-- }()
 	idx, src, err := readVarint(src)
 	if err != nil {
 		return nil, err
@@ -719,7 +719,7 @@ func (s *deserUnion) maybeWrap(v reflect.Value, sl *slab, idx int32) {
 	if sl.tagLogicalTypes {
 		name = s.logicalNames[idx]
 	}
-	wrapEnvelope(v, name)
+	wrapEnvelope(v, name.text())
 }
 
 // deserNullUnion handles ["null", T] unions. The branch index is a varint:
@@ -768,14 +768,6 @@ func readNullUnionIndex(src []byte, valIdx int, nullByte, valByte byte) (bool, [
 // wire-format bytes for the null and value branches.
 func deserNullUnionAt(u *deserUnion, valIdx int, nullByte, valByte byte) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		// The union is a schema node and costs one depth unit, as on every
-		// other path; without the bump a ["null", Self] list would decode
-		// deeper than it can encode.
-		if sl.depth >= maxDepth {
-			return nil, errTooDeep
-		}
-		sl.depth++
-		defer func() { sl.depth-- }()
 		isVal, src, err := readNullUnionIndex(src, valIdx, nullByte, valByte)
 		if err != nil {
 			return nil, err
@@ -814,11 +806,6 @@ func deserNullUnionIface(meta *fieldMeta, fn deserfn) deserIfaceFn {
 				return nil, nil, err
 			}
 			return cell.Interface(), src, nil
-		}
-		// deserNullUnionAt bumps the depth around T's decode. A primitive T
-		// never reads the depth, so the check alone does the same here.
-		if sl.depth >= maxDepth {
-			return nil, nil, errTooDeep
 		}
 		isVal, src, err := readNullUnionIndex(src, valIdx, nullByte, valByte)
 		if err != nil {
@@ -985,11 +972,10 @@ type deserRecord struct {
 	// mode: map[reflect.Type]*fastRecordDeser. A reflect.Type key hashes as
 	// one pointer, and a mappingKey key hashes field by field.
 	fast [2]sync.Map
-	// node and mbw back the per-field skippers [SkipUnknown] needs; see
-	// fieldSkips. mbw is the parse's skip walk, shared by every record it
-	// built.
+	// fieldSkips compiles the per-field skippers [SkipUnknown] needs from node
+	// and skippers. skippers is the parse's, shared by every record it built.
 	node     *schemaNode
-	mbw      *minBytesWalk
+	skippers *recordSkippers
 	skipOnce sync.Once
 	skips    []skipfn
 }
@@ -1001,15 +987,7 @@ func (s *deserRecord) fieldSkips() []skipfn {
 	s.skipOnce.Do(func() {
 		s.skips = make([]skipfn, len(s.fields))
 		for i := range s.skips {
-			// No fresh walk when mbw is nil: a per-record walk would multiply
-			// the per-walk allowance by a record count the schema picks. Every
-			// record built by a parse carries the parse's walk, so nil here is
-			// a wiring bug, and refusing is the only sound answer.
-			if s.mbw == nil || s.node == nil || i >= len(s.node.fields) || s.node.fields[i].node == nil {
-				s.skips[i] = skipUnbuildable
-				continue
-			}
-			s.skips[i] = buildSkip(s.node.fields[i].node, s.mbw)
+			s.skips[i] = buildSkip(s.node.fields[i].node, s.skippers)
 		}
 	})
 	return s.skips
@@ -1140,7 +1118,7 @@ func (s *deserRecord) deser(src []byte, v reflect.Value, sl *slab) ([]byte, erro
 		return src, nil
 	}
 	if k != reflect.Struct && (k != reflect.Map || t.Key().Kind() != reflect.String) {
-		return nil, &SemanticError{GoType: t, AvroType: "record"}
+		return nil, semErr(v, "record")
 	}
 	if k == reflect.Map {
 		return s.deserMapTarget(src, v, sl)
@@ -1278,7 +1256,7 @@ func setEnumTarget(v reflect.Value, idx int, symbol string) error {
 		v.SetUint(uint64(idx))
 		return nil
 	}
-	return semErr(v, "enum")
+	return semErrText(v, "enum", true)
 }
 
 func (s *deserEnum) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
@@ -1328,74 +1306,54 @@ type deserArray struct {
 	// Used to tightly bound block counts: count > len(src)/minItemBytes
 	// rejects DoS-sized counts. 0 means items can take 0 wire bytes
 	// (e.g. array<null>, array<EmptyRecord>); the maxZeroByteItems
-	// absolute cap applies in that case.
+	// cap applies in that case.
 	minItemBytes int
 }
 
-// maxZeroByteItems caps the cumulative element count for arrays whose
-// items take 0 wire bytes (array<null>, array<EmptyRecord>, etc.). Without
-// this cap a 10-byte input claiming 10 billion nulls would allocate a
-// 160 GiB []any. Hardcoded rather than configurable: legitimate use of
-// zero-byte arrays with more than a few thousand elements is essentially
-// always a schema-design problem.
-const maxZeroByteItems = 4 << 10
+// maxZeroByteItems caps the array items that take 0 wire bytes
+// (array<null>, array<EmptyRecord>, etc.) in one value, all its arrays
+// together. Without it a 10-byte input claiming 10 billion nulls would
+// allocate a 160 GiB []any, and an array of such arrays claims many items for
+// every two bytes. Encode, EncodeJSON, Decode, and DecodeJSON each count the
+// items of a value against it, so none writes a value another refuses. An OCF
+// reader caps a block of records that encode to no bytes at the same count.
+const maxZeroByteItems = 1 << 20
 
-// maxZeroByteItemsPerDecode caps the zero-byte items of every array in one
-// Decode together. An array of arrays can claim maxZeroByteItems for every two
-// bytes, where an input of 1 KiB would otherwise allocate tens of MiB.
-const maxZeroByteItemsPerDecode = 1 << 20
+var errZeroByteItems = fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItems)
+
+func init() { blockcount.Max = maxBlockRecords }
+
+// maxBlockRecords is blockcount.Max.
+func maxBlockRecords(s any, n int) int64 {
+	if m := s.(*Schema).node.minBytes; m > 0 {
+		return int64(n / m)
+	}
+	return maxZeroByteItems
+}
 
 // checkArrayBlockBounds validates a block's count against the
-// buffer-relative cap for non-zero-minimum items and the cumulative
-// zero-byte-element cap. The zero-byte branch uses the pre-add form, since
-// the post-add total wraps negative for a hostile count near MaxInt64.
+// buffer-relative cap for non-zero-minimum items and the zero-byte item cap.
 // minItemBytes selects the rule, not only the magnitude, and neither rule
-// is uniformly looser, so a per-item minimum may never be rounded up;
-// minBytesUnknown is the third rule.
-func checkArrayBlockBounds(count int64, totalItems int64, srcLen int, minItemBytes int, sl *slab) error {
-	if minItemBytes == minBytesUnknown {
-		// Unknown: admit the union of what both rules admit, so an
-		// uncomputed minimum can only ever loosen. A valid wire satisfies
-		// one of them: count <= srcLen/m for a true minimum m >= 1 (hence
-		// count <= srcLen), or count <= the zero-byte cap when m is 0.
-		// Their union false-rejects neither, and it still bounds the count
-		// by the input rather than by the declared number.
-		if lim := max(int64(srcLen), int64(maxZeroByteItems)-totalItems); count > lim {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d with an uncomputed per-item minimum: %w", count, srcLen, &ShortBufferError{Type: "array block", Have: srcLen})
-		}
-		if count > int64(srcLen) {
-			return sl.chargeZeroByteItems(count) // some of them take no bytes
-		}
-		return nil
-	}
+// is uniformly looser, so a per-item minimum may never be rounded up.
+func checkArrayBlockBounds(count int64, srcLen int, minItemBytes int, sl *slab) error {
 	if minItemBytes > 0 {
 		if count > int64(srcLen)/int64(minItemBytes) {
 			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
 		}
 		return nil
 	}
-	if count > int64(maxZeroByteItems)-totalItems {
-		return fmt.Errorf("array of zero-byte items exceeds %d-element limit", maxZeroByteItems)
-	}
 	return sl.chargeZeroByteItems(count)
 }
 
+// chargeZeroByteItems counts count more zero-byte items against
+// maxZeroByteItems. We compare before we add, since a hostile count near
+// MaxInt64 would wrap the sum negative.
 func (s *slab) chargeZeroByteItems(count int64) error {
-	if s.zeroByteItems += count; s.zeroByteItems > maxZeroByteItemsPerDecode {
-		return fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItemsPerDecode)
+	if count > maxZeroByteItems-s.zeroByteItems {
+		return errZeroByteItems
 	}
+	s.zeroByteItems += count
 	return nil
-}
-
-// mapEntryMinBytes converts a map value's minimum into the per-entry minimum
-// every map block bound uses, so no site can reach checkMapBlockBounds'
-// divisor with an unknown. Unknown collapses to a 1-byte entry, which is
-// exact: a map entry always carries its key's length varint.
-func mapEntryMinBytes(valueMin int) int {
-	if valueMin == minBytesUnknown {
-		return 1
-	}
-	return 1 + valueMin
 }
 
 // checkMapBlockBounds bounds a map block's declared entry count against the
@@ -1411,10 +1369,10 @@ func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
 	return nil
 }
 
-// decimalScaleLimit caps decimal/big-decimal scale and precision so a
-// hostile scale cannot drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB
-// big.Int. Java and avro-rs never eagerly evaluate 10^scale; we materialize
-// the magnitude at decode time, so the cap has to live here.
+// decimalScaleLimit caps decimal/big-decimal scale so a hostile scale cannot
+// drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB big.Int. Java and
+// avro-rs never eagerly evaluate 10^scale; we materialize the magnitude at
+// decode time, so the cap has to live here.
 const decimalScaleLimit = 1 << 14
 
 // maxRatInputLen caps the byte length boundedRatFromString routes through
@@ -1423,24 +1381,44 @@ const decimalScaleLimit = 1 << 14
 // every schema-conforming input.
 const maxRatInputLen = 1 << 17 // 128 KiB
 
-// maxDecimalUnscaledBytes caps a decimal unscaled value on decode, the
-// orthogonal axis to decimalScaleLimit. Precision is parse-capped at
-// decimalScaleLimit, so a value within the declared precision needs at most
-// ~6.6 KiB. Past that, materializing the big.Int and base-converting is
-// superlinear; Java, fastavro and avro-rs never base-convert.
+// maxDecimalUnscaledBytes caps a decimal unscaled value on decode and encode,
+// the orthogonal axis to decimalScaleLimit. Past it, materializing the big.Int
+// and base-converting is superlinear; Java, fastavro, and avro-rs never
+// base-convert.
 const maxDecimalUnscaledBytes = 32 << 10
 
+// maxDecimalPrecision is the most digits a decimal's precision may name: the
+// digits of the longest unscaled value that maxDecimalUnscaledBytes allows,
+// so every value within a schema's precision decodes.
+var maxDecimalPrecision = maxDecimalDigits(maxDecimalUnscaledBytes)
+
 // checkDecimalUnscaledLen rejects an over-long decimal unscaled value before
-// the big.Int materialization it would drive. Every decimal decode and
-// encode path on both wire formats asks it, so encode rejects exactly the
-// payloads decode rejects and a wire we produce is a wire we can read.
+// the big.Int materialization it would drive. Every decimal decode and encode
+// path on both wire formats asks it or checkDecimalUnscaledSize, so encode
+// rejects exactly the payloads decode rejects and a wire we produce is a wire
+// we can read. Encode does not check a wireBytes, which only decodeJSONResolved
+// builds.
 func checkDecimalUnscaledLen(b []byte) error {
-	return checkDecimalUnscaledSize(len(b))
+	return checkDecimalUnscaledSize(decimalSignificantLen(b))
 }
 
-// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a caller that knows
-// the length before it has the bytes. That is a fixed carrier: its padded
-// width is the schema's size, decidable without building the payload.
+// decimalSignificantLen returns the length of b, a big-endian two's complement
+// integer, without the leading bytes that only extend its sign, such as the
+// padding of a fixed. They cost nothing to convert. Every caller compares the
+// length with maxDecimalUnscaledBytes, so we return a b within it whole.
+func decimalSignificantLen(b []byte) int {
+	if len(b) <= maxDecimalUnscaledBytes {
+		return len(b)
+	}
+	i := 0
+	for i+1 < len(b) && (b[i] == 0 && b[i+1]&0x80 == 0 || b[i] == 0xff && b[i+1]&0x80 != 0) {
+		i++
+	}
+	return len(b) - i
+}
+
+// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a caller that has the
+// length of the value rather than its bytes.
 func checkDecimalUnscaledSize(n int) error {
 	if n > maxDecimalUnscaledBytes {
 		return fmt.Errorf("decimal unscaled value of %d bytes exceeds %d byte limit", n, maxDecimalUnscaledBytes)
@@ -1516,7 +1494,9 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	if len(s) > maxRatInputLen {
 		return nil, false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
 	}
-	if !isJSONNumber(s) {
+	if isJSONNumber(s) {
+		s = trimFractionZeros(s)
+	} else {
 		// Numeric-looking but JSON-invalid input ("0x10", "+5", ".5") errors
 		// so the caller's typed path does not drop into the raw-bytes
 		// fallback. The predicate is broader than JSON's number start: '+'
@@ -1542,6 +1522,20 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		return nil, false, nil
 	}
 	return r, true, nil
+}
+
+// trimFractionZeros returns s, a JSON number, without the zeros that end its
+// fraction. They do not change the value, and each would count toward the
+// power of ten that SetString computes.
+func trimFractionZeros(s string) string {
+	mant, exp := s, ""
+	if i := strings.IndexAny(s, "eE"); i >= 0 {
+		mant, exp = s[:i], s[i:]
+	}
+	if strings.IndexByte(mant, '.') < 0 || mant[len(mant)-1] != '0' {
+		return s
+	}
+	return strings.TrimSuffix(strings.TrimRight(mant, "0"), ".") + exp
 }
 
 // magnitudeWidestMultiplier is the largest constant factor this package
@@ -1576,249 +1570,192 @@ func saturateSchemaMagnitude(n int) int {
 	return n
 }
 
-// schemaMinBytes returns the minimum number of wire bytes required to encode
-// one value of node's type, used at decode time to bound block counts. The
-// result is always in [0, maxSchemaMagnitude]: three callers compute 1 plus
-// it and one divides by it, so a wrapped or negative return would crash or
-// misclassify. This spins up a fresh walk for one node; computing minimums
-// for several containers in one operation must share one walk
-// (newMinBytesWalk), or the operation costs the container count times the
-// per-walk allowance.
-func schemaMinBytes(n *schemaNode) int {
-	return newMinBytesWalk().minBytesOf(n)
-}
-
-// newMinBytesWalk returns a walk carrying a full allowance and an empty memo.
-// One walk threads through all the container sites of a single operation,
-// so maxMinBytesWork bounds the operation's total min-bytes work and a
-// schema pointing N containers at one shared subtree pays once.
-func newMinBytesWalk() *minBytesWalk {
-	return &minBytesWalk{
-		path:      make(map[*schemaNode]bool),
-		done:      make(map[*schemaNode]int),
-		allowance: maxMinBytesWork,
+// setMinBytes stores on each node reachable from roots the least number of
+// bytes a value of the node encodes to. A node that has its minimum already
+// comes from an earlier parse through a SchemaCache: we read it and never write
+// it, since another goroutine may be reading that graph.
+//
+// The minimum is the least solution of these rules: null is 0, a fixed is its
+// size, a float is 4, a double is 8, and every other primitive, an enum, an
+// array, and a map is 1, where a container's 1 is the count that ends an empty
+// one. A record is the sum of its fields, and a union is 1 plus its least
+// branch. Every rule is monotone and never below its inputs, so Knuth's
+// generalization of Dijkstra's algorithm is exact: a node leaves the heap with
+// its minimum, a union enters the heap when its first branch leaves, and a
+// record enters it once all of its fields have left. Sums saturate, as every
+// schema-declared magnitude does.
+//
+// sites has the copies of named nodes that siteNodeWith made, as
+// builder.sites does. A copy has the fields of the node it copies, so it
+// waits on that node alone: a schema that references a wide record many times
+// costs one step per reference rather than the record's width.
+//
+// A node with no finite value, such as a record that must contain itself, never
+// enters the heap. We store 1 for it and set noMinBytes: no wire decodes to
+// such a node, and a positive minimum keeps an array of it on the
+// buffer-relative block bound. A later parse keeps such a node out of the heap
+// too, so a union of it and a finite branch takes the finite branch.
+func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (steps int) {
+	copyOf := make(map[*schemaNode]*schemaNode)
+	for n, copies := range sites {
+		for _, c := range copies {
+			copyOf[c] = n
+		}
 	}
-}
-
-// minBytesOf returns node n's minimum wire bytes, consuming this walk's shared
-// memo and allowance so the cost joins that of every prior container computed
-// on the same walk.
-func (w *minBytesWalk) minBytesOf(n *schemaNode) int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	v, _ := w.minBytes(n)
-	return v
-}
-
-// maxMinBytesWork bounds the work one walk may perform, counted in children
-// examined, across every container of an operation. The memo makes an
-// acyclic graph linear however many paths reach a node, but a cyclic one
-// cannot be memoized and mutually recursive levels fan out per reference;
-// this is the backstop. It is charged per child, not per node entered,
-// since a record's field count is a second author-picked magnitude.
-// Exhausting it is sound: reaching the cap requires cyclic references, and
-// the node asked about then costs at least one wire byte, so the stand-in
-// is never above the true minimum. The value sits far above what an honest
-// schema costs.
-const maxMinBytesWork = 1 << 22
-
-// minBytesUnknown is what the walk reports when it cannot compute a node's
-// minimum: an unwired forward reference, or an exhausted allowance. It is a
-// distinct rule rather than a number because checkArrayBlockBounds switches
-// between two incomparable rules on whether the minimum is 0, so no numeric
-// stand-in is safe in both directions. A reported minimum must be a sound
-// lower bound on the true per-value wire size: under-reporting only loosens
-// a bound, over-reporting changes which bound applies.
-const minBytesUnknown = -1
-
-// minBytesWalk carries the shared state of one operation's min-bytes work.
-// A named type referenced twice binds both references to one *schemaNode,
-// so the walk descends a DAG, and re-descending per reference is 2^depth
-// work on a schema whose text grows linearly; the memo bounds it. The memo
-// is separate from cycle detection, since a cycle mark must come off on the
-// way back out while a memo entry must survive. A back-edge returns a
-// conservative stand-in, so any result computed through one is a property
-// of the path rather than the node and must not be remembered; the exact
-// condition is that n's subtree is entirely cycle-free, which minBytes
-// reports alongside the value. A weaker condition is wrong in a way no cost
-// test can see, since a wrong memo is faster, so a parity check against an
-// unmemoized walk settles it.
-type minBytesWalk struct {
-	// mu guards the fields below. The skip path's share of an operation
-	// runs at decode time, inside a record's sync.Once, so two records of one
-	// resolved schema can compile concurrently on one walk. It is uncontended
-	// in steady state. Drain order is nondeterministic and need not be
-	// otherwise: an exhausted allowance yields minBytesUnknown, so which record
-	// drains the walk can only loosen a later bound.
-	mu        sync.Mutex
-	path      map[*schemaNode]bool   // the nodes currently being computed
-	done      map[*schemaNode]int    // results for nodes whose subtree has no cycle
-	allowance int                    // children left to examine; see maxMinBytesWork
-	skips     map[*schemaNode]skipfn // the skipper of each record; see skipRecord
-}
-
-// take charges n children about to be examined, reporting false once the
-// allowance cannot cover them. Mirrors walkBudget.takeNodes: an over-large
-// request drives the allowance to zero rather than partially spending it, so
-// exhaustion is permanent and every later entry takes the stand-in.
-func (w *minBytesWalk) take(n int) bool {
-	if n > w.allowance {
-		w.allowance = 0
-		return false
+	idx := make(map[*schemaNode]int)
+	var nodes []*schemaNode
+	add := func(n *schemaNode) {
+		if _, ok := idx[n]; n != nil && !ok {
+			idx[n] = len(nodes)
+			nodes = append(nodes, n)
+		}
 	}
-	w.allowance -= n
-	return true
-}
-
-// minBytesChildren is how many children entering n will examine: the cost of
-// one entry, and so what it is charged. We read it off the same fields
-// minBytesFromChildren iterates, so the charge cannot drift from the work. An
-// arm that grows a new child list has to be added to both or neither. The
-// container arms are absent from both, since an array or a map
-// answers with its own terminator byte and never descends into its element.
-func minBytesChildren(n *schemaNode) int {
-	switch n.kind {
-	case "union":
-		return len(n.branches)
-	case "record":
-		return len(n.fields)
+	for _, n := range roots {
+		add(n)
 	}
-	return 0
-}
-
-// minBytes returns node n's minimum wire bytes and whether n's subtree is
-// entirely free of cycles, the condition for remembering the result.
-func (w *minBytesWalk) minBytes(n *schemaNode) (int, bool) {
-	if n == nil {
-		// An unwired forward reference during build. Its subtree is not
-		// reachable yet, so its minimum is not merely expensive but unknown.
-		// Unknown is the only sound answer: 0 and 1 select different
-		// block-bound rules (see checkArrayBlockBounds), and this node's
-		// true minimum may be either.
-		return minBytesUnknown, false
-	}
-	if w.path[n] {
-		// A cycle through n. The stand-in is 1 because every finite value
-		// of n must somewhere decline to re-enter it, through a union's
-		// branch index or a container's terminating block count, each at
-		// least one byte of n's own encoding. The false travels back so
-		// every enclosing node knows its result came through a back-edge
-		// and must not be remembered.
-		return 1, false
-	}
-	if v, ok := w.done[n]; ok {
-		return v, true
-	}
-	// Charged before descending, and charged for the whole child list. The
-	// loops below iterate a count the schema author chose, so charging one
-	// unit for the entry would bound the number of entries and leave the work
-	// each one does unbounded.
-	if !w.take(1 + minBytesChildren(n)) {
-		// Exhausted. Unknown, not a magnitude: exhaustion is permanent and
-		// global to the walk, so every later node takes this arm, including
-		// nodes with nothing cyclic about them, whose true minimum is 0. A
-		// numeric stand-in here would be a claim about a node the walk never
-		// looked at.
-		return minBytesUnknown, false
-	}
-	w.path[n] = true
-	v, acyclic := w.minBytesFromChildren(n)
-	delete(w.path, n)
-	if acyclic {
-		w.done[n] = v
-	}
-	return v, acyclic
-}
-
-func (w *minBytesWalk) minBytesFromChildren(n *schemaNode) (int, bool) {
-	switch n.kind {
-	case "null":
-		return 0, true
-	case "boolean", "int", "long", "enum":
-		return 1, true
-	case "float":
-		return 4, true
-	case "double":
-		return 8, true
-	case "bytes", "string":
-		return 1, true
-	case "fixed":
-		// The declared size is the one magnitude here that the schema text
-		// names outright and the parser leaves unbounded. Every wrap below is
-		// built from it, so we saturate it at the point it enters.
-		return saturateSchemaMagnitude(n.size), true
-	case "array", "map":
-		return 1, true // empty-collection terminator is 1 byte
-	case "union":
-		// found, not a sentinel value: a branch minimum that happened to equal
-		// the sentinel would otherwise read as "no branches at all" and report
-		// the union as costing one byte.
-		m, found := 0, false
-		acyclic := true
-		unknown := false
+	edges := 0 // the waits below: one per field, branch, and copy
+	for i := 0; i < len(nodes); i++ {
+		n := nodes[i]
+		if n.hasMinBytes {
+			continue // so does everything it reaches
+		}
+		if c := copyOf[n]; c != nil {
+			add(c)
+			edges++
+			continue
+		}
+		edges += len(n.fields) + len(n.branches)
+		for j := range n.fields {
+			add(n.fields[j].node)
+		}
 		for _, b := range n.branches {
-			v, ba := w.minBytes(b)
-			acyclic = acyclic && ba
-			if v == minBytesUnknown {
-				unknown = true
-				continue
-			}
-			if !found || v < m {
-				m, found = v, true
-			}
+			add(b)
 		}
-		if unknown {
-			// A union never needs the unknown rule: whatever the unreadable
-			// branch costs, it is at least 0, so the union is at least its own
-			// branch-index varint. 1 is a sound lower bound and, unlike a
-			// record's, it is positive, so it keeps the buffer-relative rule
-			// that a union's guaranteed byte justifies.
-			return 1, false
-		}
-		if !found {
-			return 1, acyclic
-		}
-		return saturateSchemaMagnitude(1 + m), acyclic
-	case "record":
-		// Saturating the running sum, not just the result: every term is
-		// already in range, so `s + term` cannot wrap, and the clamp keeps it
-		// that way for the next field. A guard on the result alone would test
-		// a value the wrap already destroyed.
-		var s int
-		acyclic := true
-		unknown := false
-		for i := range n.fields {
-			v, fa := w.minBytes(n.fields[i].node)
-			acyclic = acyclic && fa
-			if v == minBytesUnknown {
-				// Keep summing the readable fields: their total is still a
-				// sound lower bound on the record, since the unknown ones
-				// contribute at least 0.
-				unknown = true
-				continue
-			}
-			s = saturateSchemaMagnitude(s + v)
-			if s == maxSchemaMagnitude {
-				// Already at the ceiling from the readable fields alone, so
-				// the ceiling is a sound lower bound whatever the rest cost.
-				return maxSchemaMagnitude, acyclic && !unknown
-			}
-		}
-		if unknown && s == 0 {
-			// Nothing readable to stand on. The record's true minimum may be
-			// 0 or positive, and those select different rules, so neither can
-			// be guessed.
-			return minBytesUnknown, false
-		}
-		if unknown {
-			// The readable fields alone guarantee s bytes; the unknown ones
-			// only add. A positive lower bound is all the buffer-relative
-			// rule needs.
-			return s, false
-		}
-		return s, acyclic
+		add(n.items)
+		add(n.values)
 	}
-	return 1, true
+
+	// A node's users are the records and unions that contain it, once per
+	// field or branch, and its copies: users has the first of them in waits,
+	// and each wait has the next, so the lists of every node share one slice.
+	// left counts what a node still waits on, and acc is the sum it has so
+	// far; the node enters the heap when left reaches 0. A union starts at its
+	// index byte and waits on one branch, since the first to leave the heap is
+	// its least, and its later branches take left below 0. A copy starts at 0
+	// and waits on the node it copies.
+	users := make([]int, len(nodes))
+	for i := range users {
+		users[i] = -1
+	}
+	waits := make([]struct{ user, next int }, 0, edges)
+	left := make([]int, len(nodes))
+	acc := make([]int, len(nodes))
+	wait := func(u int, c *schemaNode) {
+		if c != nil {
+			k := idx[c]
+			users[k], waits = len(waits), append(waits, struct{ user, next int }{u, users[k]})
+		}
+	}
+	h := make(minBytesHeap, 0, len(nodes))
+	for i, n := range nodes {
+		if n.hasMinBytes {
+			if !n.noMinBytes {
+				h.push(n.minBytes, i)
+			}
+			continue
+		}
+		if c := copyOf[n]; c != nil {
+			wait(i, c)
+			left[i] = 1
+			continue
+		}
+		switch n.kind {
+		case "record":
+			for j := range n.fields {
+				wait(i, n.fields[j].node)
+			}
+			if left[i] = len(n.fields); left[i] == 0 {
+				h.push(0, i)
+			}
+		case "union":
+			for _, b := range n.branches {
+				wait(i, b)
+			}
+			if acc[i], left[i] = 1, 1; len(n.branches) == 0 {
+				h.push(1, i) // no branch to add to its index byte
+			}
+		case "null":
+			h.push(0, i)
+		case "float":
+			h.push(4, i)
+		case "double":
+			h.push(8, i)
+		case "fixed":
+			h.push(saturateSchemaMagnitude(n.size), i)
+		default:
+			h.push(1, i)
+		}
+	}
+	for len(h) > 0 {
+		v, top := h.pop()
+		steps++
+		if nd := nodes[top]; !nd.hasMinBytes {
+			nd.minBytes, nd.hasMinBytes = v, true
+		}
+		for w := users[top]; w >= 0; w = waits[w].next {
+			steps++
+			u := waits[w].user
+			acc[u] = saturateSchemaMagnitude(acc[u] + v)
+			if left[u]--; left[u] == 0 {
+				h.push(acc[u], u)
+			}
+		}
+	}
+	for _, n := range nodes {
+		if !n.hasMinBytes {
+			n.minBytes, n.hasMinBytes, n.noMinBytes = 1, true, true
+		}
+	}
+	return steps
+}
+
+// minBytesHeap is setMinBytes' min-heap of node indexes by minimum.
+type minBytesHeap []struct{ minBytes, node int }
+
+func (h *minBytesHeap) push(minBytes, node int) {
+	*h = append(*h, struct{ minBytes, node int }{minBytes, node})
+	s := *h
+	for k := len(s) - 1; k > 0; {
+		p := (k - 1) / 2
+		if s[p].minBytes <= s[k].minBytes {
+			break
+		}
+		s[p], s[k] = s[k], s[p]
+		k = p
+	}
+}
+
+func (h *minBytesHeap) pop() (minBytes, node int) {
+	s := *h
+	top := s[0]
+	s[0] = s[len(s)-1]
+	s = s[:len(s)-1]
+	for k := 0; ; {
+		c := 2*k + 1
+		if c >= len(s) {
+			break
+		}
+		if c+1 < len(s) && s[c+1].minBytes < s[c].minBytes {
+			c++
+		}
+		if s[k].minBytes <= s[c].minBytes {
+			break
+		}
+		s[k], s[c] = s[c], s[k]
+		k = c
+	}
+	*h = s
+	return top.minBytes, top.node
 }
 
 // fastPathSafeForElem reports whether a primitive fast loop with expected
@@ -1897,7 +1834,7 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 	// have a target takes the generic loop below.
 	useFastIface := iface && s.fastIfaceLoop != nil
 	// envNames are the envelope keys of a union of items with TaggedUnions.
-	var envNames []string
+	var envNames []tagName
 	if useFastIface && sl.taggedUnions && s.items != nil && s.items.kind == "union" {
 		envNames = unionShapeOf(s.items).names
 	}
@@ -1906,7 +1843,6 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 	// array. Negative means |N| elements follow, and the next varint is
 	// the block's byte size, for skipping without decoding.
 	var err error
-	var totalItems int64
 	for {
 		count, _, rest, end, headerErr := readBlockHeader(src, "array", false)
 		if headerErr != nil {
@@ -1929,12 +1865,8 @@ func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 			at = nil
 			return src, nil
 		}
-		if err := checkArrayBlockBounds(count, totalItems, len(src), s.minItemBytes, sl); err != nil {
+		if err := checkArrayBlockBounds(count, len(src), s.minItemBytes, sl); err != nil {
 			return nil, err
-		}
-		totalItems += count
-		if count > math.MaxInt {
-			return nil, fmt.Errorf("array block count %d exceeds platform max int", count)
 		}
 		n := int(count)
 		start := len(anys)
@@ -2128,6 +2060,13 @@ func (s *deserArray) deserFixedArray(src []byte, v reflect.Value, sl *slab) ([]b
 			}
 			return src, nil
 		}
+		// DecodeJSON counts the items up to the array's length before it
+		// finds one too many, so we count those first too.
+		if s.minItemBytes == 0 {
+			if err := sl.chargeZeroByteItems(min(count, int64(arrLen-idx))); err != nil {
+				return nil, err
+			}
+		}
 		// Compare in int64-sized arithmetic before narrowing to int.
 		// idx+int(count) > arrLen wraps for huge count (e.g. count
 		// near MaxInt64), bypassing the bound and panicking on
@@ -2303,7 +2242,7 @@ type deserMap struct {
 	// through the record's compiled fields, which we look up once per block.
 	rec *deserRecord
 	// minEntryBytes is 1 (key length varint, >=1 byte for empty key)
-	// + schemaMinBytes(values). Used to bound block-count against
+	// + the values' minimum. Used to bound block-count against
 	// remaining buffer length, preventing the same memory-amplification
 	// DoS shape that the array path's minItemBytes guards against.
 	minEntryBytes int
@@ -2351,7 +2290,7 @@ func (s *deserMap) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) 
 	} else {
 		t := v.Type()
 		if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
-			return nil, &SemanticError{GoType: t, AvroType: "map"}
+			return nil, semErr(v, "map")
 		}
 		mapTyp = t
 		elemTyp = t.Elem()
@@ -2764,7 +2703,11 @@ func deserFixedUUIDReflect(src []byte, v reflect.Value, sl *slab) ([]byte, error
 		copy(buf, src[:16])
 		v.SetBytes(buf)
 	default:
-		return nil, &SemanticError{GoType: v.Type(), AvroType: "fixed", Err: errors.New("uuid")}
+		// setBytesValue refuses v, with the error that assignBytes returns
+		// for DecodeJSON.
+		if err := setBytesValue(v, src[:16], "fixed", sl); err != nil {
+			return nil, err
+		}
 	}
 	return src[16:], nil
 }
@@ -2810,7 +2753,7 @@ func (s *deserFixed) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 		return nil, &SemanticError{GoType: t, AvroType: "fixed"}
 	}
 	if t.Len() != s.n {
-		return nil, &SemanticError{GoType: t, AvroType: "fixed"}
+		return nil, byteArrayLenError(t, "fixed", s.n)
 	}
 	copyBytesToArray(v, src[:s.n])
 	return src[s.n:], nil
@@ -2835,9 +2778,9 @@ func rejectJSONNumberStringTarget(v reflect.Value, content, avroType string) err
 
 // setStringTarget is the combined "guard + SetString" applied at every
 // string-like-wire setter. Single entry point for the
-// rejectJSONNumberStringTarget + SetString pair across all 12 setter
-// sites, so a future setter can't accidentally call SetString without
-// the guard. v.Kind() must be reflect.String.
+// rejectJSONNumberStringTarget + SetString pair across every setter site,
+// so a future setter can't accidentally call SetString without the guard.
+// v.Kind() must be reflect.String.
 func setStringTarget(v reflect.Value, s, avroType string) error {
 	if err := rejectJSONNumberStringTarget(v, s, avroType); err != nil {
 		return err
@@ -2941,13 +2884,14 @@ func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *sl
 		v.Set(reflect.ValueOf(json.Number(strconv.FormatFloat(f, 'g', -1, bits))))
 		return nil
 	}
-	return &SemanticError{GoType: v.Type(), AvroType: avroType}
+	return semErr(v, avroType)
 }
 
 // setBytesValue sets v to a fresh copy of b, handling interface, []byte,
 // [N]byte, and string targets. b may alias the wire buffer, so the slice and
-// interface arms allocate owned storage. Every bytes and fixed decode path
-// shares it, so all agree on the accepted targets and the never-alias rule.
+// interface arms allocate owned storage. Every bytes decode path, and every
+// fixed decode path other than deserFixed, shares it, so all agree on the
+// accepted targets and the never-alias rule.
 func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 	switch v.Kind() {
 	case reflect.Interface:
@@ -2957,15 +2901,15 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 		return setIface(v, reflect.ValueOf(sl.bytes(b, len(b))), avroType)
 	case reflect.Slice:
 		if v.Type().Elem().Kind() != reflect.Uint8 {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType}
+			return semErr(v, avroType)
 		}
 		v.SetBytes(sl.bytes(b, len(b)))
 	case reflect.Array:
 		if v.Type().Elem().Kind() != reflect.Uint8 {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType}
+			return semErr(v, avroType)
 		}
 		if v.Len() != len(b) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", len(b), v.Len())}
+			return byteArrayLenError(v.Type(), avroType, len(b))
 		}
 		copyBytesToArray(v, b)
 	case reflect.String:
@@ -2977,7 +2921,7 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 		}
 		return setStringTarget(v, string(b), avroType)
 	default:
-		return &SemanticError{GoType: v.Type(), AvroType: avroType}
+		return semErr(v, avroType)
 	}
 	return nil
 }
@@ -3009,7 +2953,7 @@ func setStringValue(v reflect.Value, src []byte, n int, sl *slab) error {
 		v.SetBytes(sl.bytes(src, n))
 		return nil
 	}
-	return semErr(v, "string")
+	return semErrText(v, "string", true)
 }
 
 // setIntegerWire stores the wire integer into v, handling interface, int,
@@ -3052,7 +2996,7 @@ func setIntegerWire[T int32 | int64](v reflect.Value, val T, avroType string) er
 		v.Set(reflect.ValueOf(json.Number(strconv.FormatInt(v64, 10))))
 		return nil
 	}
-	return &SemanticError{GoType: v.Type(), AvroType: avroType}
+	return semErr(v, avroType)
 }
 
 func setLongValue(v reflect.Value, val int64) error { return setIntegerWire(v, val, "long") }
@@ -3122,10 +3066,7 @@ func deserDate(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	// targets are excluded so they get the raw days-since-epoch as a JSON
 	// number literal via setIntValue's json.Number arm.
 	if wrote, err := formatToStringKindTarget(v, dateToTime(val).Format(time.DateOnly), "int"); wrote {
-		if err != nil {
-			return nil, err
-		}
-		return src, nil
+		return src, err
 	}
 	return src, setIntValue(v, val)
 }
@@ -3229,7 +3170,7 @@ func setDecimalValue(v reflect.Value, b []byte, scale int, avroType string) (boo
 // includes the big.Rat of Decode(src, r) for an r of type *big.Rat, which we
 // cannot tell from the address of a field.
 func ratTarget(v reflect.Value) *big.Rat {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Pointer:
 			if v.IsNil() || !v.CanInterface() {
@@ -3459,7 +3400,7 @@ func bytesToRat(b []byte, scale int) *big.Rat {
 		// RatFromBytes use with hostile input.
 		return new(big.Rat)
 	}
-	if len(b) > maxDecimalUnscaledBytes {
+	if decimalSignificantLen(b) > maxDecimalUnscaledBytes {
 		// Public-API safety: the decode paths reject an over-long unscaled
 		// value (via checkDecimalUnscaledLen) before reaching here, so this
 		// fires only for direct RatFromBytes use with hostile input. Return a

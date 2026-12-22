@@ -86,7 +86,7 @@ jobs:
           - arch: s390x
             flags: >-
               -exec qemu-s390x -short
-              -skip '^(TestMatrix_|TestGenerative_|TestDoSBattery_|TestInvariant_|TestCensus_|TestDepth|Fuzz)|SchemaNode|SchemaFor|ExpandReferences|Canonical|SchemaCache|Root|Scope|Namespace|Alias|Compat'
+              -skip '^(TestMatrix_|TestGenerative_|TestDoSBattery_|TestInvariant_|TestCensus_|Fuzz)|SchemaNode|SchemaFor|ExpandReferences|Canonical|SchemaCache|Root|Scope|Namespace|Alias|Compat'
     name: test (${{ matrix.arch }})
     env:
       GOARCH: ${{ matrix.arch }}

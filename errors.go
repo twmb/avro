@@ -76,6 +76,16 @@ type causeError struct {
 func (e *causeError) Error() string { return e.msg + ": " + causeText(e.cause) }
 func (e *causeError) Unwrap() error { return e.cause }
 
+// boundedError is an error with a shortened message. It unwraps to the error
+// whose message it shortens.
+type boundedError struct {
+	msg string
+	err error
+}
+
+func (e *boundedError) Error() string { return e.msg }
+func (e *boundedError) Unwrap() error { return e.err }
+
 func formatGoType(t reflect.Type) string {
 	if t == nil {
 		return ""
@@ -85,12 +95,92 @@ func formatGoType(t reflect.Type) string {
 
 func (e *SemanticError) Unwrap() error { return e.Err }
 
+// semErr is the error for a value v that cannot be avroType. A v that is still
+// a pointer is one past maxIndirectDepth pointers, since we follow pointers
+// before we look at a value, and we name that limit.
 func semErr(v reflect.Value, avroType string) error {
+	if v.Kind() == reflect.Pointer {
+		return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: errIndirectDeep}
+	}
 	return &SemanticError{GoType: v.Type(), AvroType: avroType}
 }
 
 func semErrW(v reflect.Value, avroType string, err error) error {
 	return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
+}
+
+// semErrText is semErr for a string or an enum that we cannot encode from v,
+// or cannot decode into v if decode is true. If v's type has a text method
+// for the other direction only, the error names the interface that the type
+// lacks.
+func semErrText(v reflect.Value, avroType string, decode bool) error {
+	switch enc, dec := implementsTextMarshaler(v.Type()), implementsTextUnmarshaler(v.Type()); {
+	case decode && enc && !dec:
+		return semErrW(v, avroType, errNoTextUnmarshaler)
+	case !decode && dec && !enc:
+		return semErrW(v, avroType, errNoTextMarshaler)
+	}
+	return semErr(v, avroType)
+}
+
+var (
+	errNoTextUnmarshaler = errors.New("decoding needs the Go type to implement TextUnmarshaler")
+	errNoTextMarshaler   = errors.New("encoding needs the Go type to implement TextMarshaler or TextAppender")
+)
+
+var errNonPointerTarget = errors.New("avro: decode requires a non-nil pointer")
+
+// The constructors below build the error for one failure. The binary and JSON
+// codecs both call them, so the two return the same error for the same input.
+
+// nilEncodeError is the error for an untyped nil encoded as kind, where kind
+// has no null.
+func nilEncodeError(kind string) error {
+	return &SemanticError{AvroType: kind, Err: errEncodeNil}
+}
+
+// errEncodeNil is what indirect and unwrapElemPtr return for an untyped nil: a
+// nil interface, or no value at all. Their caller knows its kind and returns
+// nilEncodeError through nilAs.
+var errEncodeNil = errors.New("cannot encode nil")
+
+func nilAs(err error, kind string) error {
+	if err == errEncodeNil {
+		return nilEncodeError(kind)
+	}
+	return err
+}
+
+func unknownSymbolError(t reflect.Type, symbol string) error {
+	return &SemanticError{GoType: t, AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(symbol))}
+}
+
+// fixedSizeError is the error for a value of Go type t, got bytes long, for a
+// fixed of size need.
+func fixedSizeError(t reflect.Type, got, need int) error {
+	return &SemanticError{GoType: t, AvroType: "fixed", Err: fmt.Errorf("size mismatch: got %d bytes, need %d", got, need)}
+}
+
+// byteArrayLenError is the error for n bytes of avroType decoded into the byte
+// array type t of another length.
+func byteArrayLenError(t reflect.Type, avroType string, n int) error {
+	return &SemanticError{GoType: t, AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", n, t.Len())}
+}
+
+// missingKeyError is the error for a map of type t, encoded as a record, that
+// has no key for field, a field with no default.
+func missingKeyError(t reflect.Type, field string) error {
+	return &SemanticError{GoType: t, AvroType: "record", Field: field, Err: errors.New("missing key")}
+}
+
+// branchErr returns the error a union keeps when a branch fails with err and
+// prev is the error kept so far: prev if prev names a text interface that the
+// Go type lacks, and err otherwise.
+func branchErr(prev, err error) error {
+	if errors.Is(prev, errNoTextUnmarshaler) || errors.Is(prev, errNoTextMarshaler) {
+		return prev
+	}
+	return err
 }
 
 // recordFieldError builds the dotted path for nested records. For an inner
@@ -143,8 +233,7 @@ func (e *ShortBufferError) Error() string {
 // CompatibilityError describes an incompatibility between a reader and writer
 // schema, as returned by [CheckCompatibility] and [Resolve].
 type CompatibilityError struct {
-	// Path is the dotted path to the incompatible element, e.g.
-	// "User.address.zip".
+	// Path is the dotted path to the incompatible element, e.g. "address.zip".
 	Path string
 	// ReaderType is the Avro type in the reader schema.
 	ReaderType string

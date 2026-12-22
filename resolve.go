@@ -1,7 +1,6 @@
 package avro
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"reflect"
@@ -44,26 +43,27 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	}
 	// A text that names a type it does not define can have the canonical form
 	// of a schema that names another type there.
-	if bytes.Equal(reader.Canonical(), writer.Canonical()) && (writer == reader || !writer.danglingText && !reader.danglingText) {
+	if writer == reader || canonEqual(reader.c, writer.c) && !writer.danglingText && !reader.danglingText {
 		return reader, nil
 	}
 	ctx := &resolveCtx{
 		seen:     make(map[nodePair]*schemaNode),
 		custom:   reader.custom,
-		minBytes: newMinBytesWalk(),
+		skippers: &recordSkippers{walk: writer.zeroByteSkip != nil},
 	}
 	resolved, err := resolveNode(reader.node, writer.node, nil, ctx)
 	if err != nil {
 		return nil, err
 	}
 	s := &Schema{
-		ser:         reader.ser,
-		deser:       resolved.deser,
-		c:           reader.c,
-		node:        reader.node,
-		full:        reader.full,
-		custom:      reader.custom,
-		customBaked: reader.customBaked,
+		ser:          reader.ser,
+		deser:        resolved.deser,
+		c:            reader.c,
+		node:         reader.node,
+		full:         reader.full,
+		custom:       reader.custom,
+		customBaked:  reader.customBaked,
+		zeroByteSkip: reader.zeroByteSkip,
 	}
 	s.danglingText = reader.danglingText
 	s.resolveWriter = writer
@@ -100,28 +100,22 @@ type resolvedRecord struct {
 	wireOps        []wireOp
 	defaults       []defaultOp
 	cache          sync.Map
-	// mbw is the resolution's walk, reused for the skippers [SkipUnknown]
-	// compiles lazily in wireSkips: the same walk the dropped-field skippers
-	// above were built on.
-	mbw      *minBytesWalk
+	// skippers has the resolution's record skippers. wireSkips compiles
+	// with it, as resolveRecord does for a dropped writer field.
+	skippers *recordSkippers
 	skipOnce sync.Once
 	skips    []skipfn
 }
 
-// wireSkips compiles a skipper per matched wire op, once. Only a decode into
-// a struct that omits a reader field ever asks, so we keep the compile off
-// Resolve, where it would cost one walk of the writer per field.
+// wireSkips compiles a skipper per matched wire op, once. Only a decode into a
+// struct that omits a reader field ever asks, so we compile here rather than in
+// Resolve, where every resolution would run the compile.
 func (rr *resolvedRecord) wireSkips() []skipfn {
 	rr.skipOnce.Do(func() {
 		rr.skips = make([]skipfn, len(rr.wireOps))
 		for i, op := range rr.wireOps {
-			// No fresh walk when mbw is nil; see deserRecord.fieldSkips.
-			switch {
-			case op.readerIdx < 0:
-			case op.wnode == nil || rr.mbw == nil:
-				rr.skips[i] = skipUnbuildable
-			default:
-				rr.skips[i] = buildSkip(op.wnode, rr.mbw)
+			if op.readerIdx >= 0 {
+				rr.skips[i] = buildSkip(op.wnode, rr.skippers)
 			}
 		}
 	})
@@ -149,12 +143,9 @@ type defaultOp struct {
 type resolveCtx struct {
 	seen   map[nodePair]*schemaNode
 	custom map[*schemaNode]*customWiring
-	// minBytes is shared across every container this resolution derives a
-	// per-element bound for. resolveArray/resolveMap and the dropped-field
-	// skip compiler all consult it, so a writer pointing many containers at
-	// one subtree pays for that subtree once, not once per container. See
-	// newMinBytesWalk.
-	minBytes *minBytesWalk
+	// skippers has the record skippers of the dropped writer fields this
+	// resolution compiles, and of the ones [SkipUnknown] compiles later.
+	skippers *recordSkippers
 }
 
 func (ctx *resolveCtx) customDecodersFor(r *schemaNode) []func(any, *SchemaNode) (any, error) {
@@ -173,6 +164,7 @@ func maybeWrapResolvedNode(r *schemaNode, ctx *resolveCtx) *schemaNode {
 	nd := &schemaNode{
 		kind:  r.kind,
 		name:  r.name,
+		full:  r.full,
 		ser:   r.ser,
 		deser: r.deser,
 	}
@@ -301,7 +293,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 	rr := &resolvedRecord{
 		readerNames:    make([]string, len(r.fields)),
 		readerNameVals: make([]reflect.Value, len(r.fields)),
-		mbw:            ctx.minBytes,
+		skippers:       ctx.skippers,
 	}
 	for i, rf := range r.fields {
 		rr.readerNames[i] = rf.name
@@ -319,7 +311,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 		if ri < 0 {
 			rr.wireOps = append(rr.wireOps, wireOp{
 				readerIdx: -1,
-				skip:      buildSkip(wf.node, ctx.minBytes),
+				skip:      buildSkip(wf.node, ctx.skippers),
 			})
 			continue
 		}
@@ -373,6 +365,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 	nd := &schemaNode{
 		kind:        "record",
 		name:        r.name,
+		full:        r.full,
 		aliases:     r.aliases,
 		bareAliases: r.bareAliases,
 		fields:      r.fields,
@@ -478,7 +471,7 @@ func (rr *resolvedRecord) buildDeser() deserfn {
 		if k == reflect.Struct {
 			return rr.deserStruct(src, v, t, sl)
 		}
-		return nil, &SemanticError{GoType: t, AvroType: "record"}
+		return nil, semErr(v, "record")
 	}
 }
 
@@ -685,9 +678,9 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 			identity = false
 			if !r.hasEnumDef {
 				return nil, &CompatibilityError{
-					Path:       r.name,
-					ReaderType: r.name,
-					WriterType: w.name,
+					Path:       r.fullname(),
+					ReaderType: r.fullname(),
+					WriterType: w.fullname(),
 					Detail:     fmt.Sprintf("writer symbol %q not in reader and no default", truncForError(ws)),
 				}
 			}
@@ -718,6 +711,7 @@ func resolveEnum(r, w *schemaNode, ctx *resolveCtx) (*schemaNode, error) {
 	nd := &schemaNode{
 		kind:        "enum",
 		name:        r.name,
+		full:        r.full,
 		aliases:     r.aliases,
 		bareAliases: r.bareAliases,
 		symbols:     r.symbols,
@@ -748,7 +742,7 @@ func resolveArray(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaN
 		// reader's resolved schema. Per the spec, items are encoded with the
 		// writer's type: an int-on-wire promoted to a double reader is still
 		// 1 byte minimum on the wire. Mirrors the resolveMap site below.
-		deser: (&deserArray{deserItem: resolved.deser, minItemBytes: ctx.minBytes.minBytesOf(w.items)}).deser,
+		deser: (&deserArray{deserItem: resolved.deser, minItemBytes: w.items.minBytes}).deser,
 	}
 	ctx.applyCustomToNode(nd, r)
 	return nd, nil
@@ -769,7 +763,7 @@ func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNod
 		// minEntryBytes: bound against the writer's wire format, not the
 		// reader's resolved schema (a long-on-wire promoted to a double
 		// reader is still 1 byte minimum on the wire).
-		deser: (&deserMap{deserItem: resolved.deser, minEntryBytes: mapEntryMinBytes(ctx.minBytes.minBytesOf(w.values))}).deser,
+		deser: (&deserMap{deserItem: resolved.deser, minEntryBytes: 1 + w.values.minBytes}).deser,
 	}
 	ctx.applyCustomToNode(nd, r)
 	return nd, nil
@@ -783,8 +777,8 @@ func resolveMap(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNod
 // and you see the mismatch at config time rather than mid-stream.
 func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
-	bnames := make([]string, len(w.branches))
-	lnames := make([]string, len(w.branches))
+	bnames := make([]tagName, len(w.branches))
+	lnames := make([]tagName, len(w.branches))
 	for i, wb := range w.branches {
 		resolved, err := resolveNode(r, wb, path, ctx)
 		if err != nil {
@@ -802,6 +796,7 @@ func resolveWriterUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 	return &schemaNode{
 		kind:  r.kind,
 		name:  r.name,
+		full:  r.full,
 		ser:   r.ser,
 		deser: du.deser,
 	}, nil
@@ -832,7 +827,7 @@ func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 	// unionEmitTag, resolved against the reader union, whose other branches
 	// may own the logical spelling.
 	bn, _ := unionBranchNames(rb)
-	wrap := &deserUnion{branchNames: []string{bn}, logicalNames: []string{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
+	wrap := &deserUnion{branchNames: []tagName{bn}, logicalNames: []tagName{unionEmitTag(r, rb, true)}, shape: readerShape(r, ctx.custom, rb)}
 	inner := unionBranchDeser(rb, resolved.deser)
 	deser := func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 		return wrap.branch(src, v, sl, 0, inner)
@@ -852,8 +847,8 @@ func resolveReaderUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*s
 // branch to its best matching reader branch.
 func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode, error) {
 	branchDesers := make([]deserfn, len(w.branches))
-	bnames := make([]string, len(w.branches))
-	lnames := make([]string, len(w.branches))
+	bnames := make([]tagName, len(w.branches))
+	lnames := make([]tagName, len(w.branches))
 	// Built once for the whole loop: this asks per writer branch, and the
 	// answer is a property of the reader union.
 	readerBranches := newReaderBranchLookup(r)
@@ -907,8 +902,8 @@ func resolveUnionUnion(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*sc
 type defaultChargeSink struct {
 	err error
 	// nest is how many levels of nesting a decoder charges to read the
-	// default back: its deepest record, array, map, or union, counting the
-	// default's own node as level one. Zero for a default that is a leaf.
+	// default back: its deepest record, array, or map, counting the default's
+	// own node as level one. Zero for a default with none of them.
 	nest int
 	// union is whether the default has a value in a union.
 	union bool
@@ -917,17 +912,57 @@ type defaultChargeSink struct {
 	room int
 }
 
-// maxDefaultWork bounds the bytes that a schema's defaults encode to, with each
-// value inside them counting as one more. A default of {} takes every field
-// from its own default, so each record that has two fields of the record before
-// it doubles what it encodes, and a few KiB of schema encode to GiBs. It bounds
-// the steps of finding the branches of those defaults too; see defaultResolver.
+// maxDefaultWork, plus the size of the defaults, bounds the bytes that a
+// schema's defaults encode to, with each value inside them counting as one
+// more. A default of {} takes every field from its own default, so each
+// record that has two fields of the record before it doubles what it encodes,
+// and a few KiB of schema encode to GiBs. It bounds the steps of finding the
+// branches of those defaults too; see defaultResolver.
 const maxDefaultWork = 16 << 20
 
 var (
-	errDefaultsTooLarge = fmt.Errorf("the schema's defaults encode to more than %d bytes", maxDefaultWork)
-	errDefaultSteps     = fmt.Errorf("the schema's defaults take more than %d steps to check", maxDefaultWork)
+	errDefaultsTooLarge = fmt.Errorf("the schema's defaults encode to more than %d bytes plus %d for each value and key in them and the bytes of their strings and keys, counting each value as one more byte", maxDefaultWork, defaultValueSize)
+	errDefaultSteps     = fmt.Errorf("the schema's defaults take more than %d steps plus %d for each value and key in them and the bytes of their strings and keys to check", maxDefaultWork, defaultValueSize)
 )
+
+// defaultValueSize is what defaultsSize counts for each value and object key of
+// a default, beyond the bytes of a string or key. A value costs at most 23
+// beyond its string's bytes: the charge for it and for a union around it, at
+// most 10 bytes for the union's index, at most 10 for a number or for a
+// string's length or a container's count, and an array's or map's terminator. A
+// key adds a length of at most 10 bytes. So a default that fills nothing from
+// another default always fits its own size.
+const defaultValueSize = 32
+
+// defaultsSize returns the size of the defaults of one parse:
+// defaultValueSize for each value and object key in them, plus the bytes of
+// each string and key. The spacing of a schema's text and how it writes a
+// number do not change it, so every way to parse one schema gets the same
+// bound.
+func defaultsSize(fixups []defaultFixup) int {
+	n := 0
+	for _, m := range fixups {
+		n += defaultSize(m.val)
+	}
+	return n
+}
+
+func defaultSize(v any) int {
+	n := defaultValueSize
+	switch t := v.(type) {
+	case string:
+		n += len(t)
+	case []any:
+		for _, e := range t {
+			n += defaultSize(e)
+		}
+	case map[string]any:
+		for k, e := range t {
+			n += defaultValueSize + len(k) + defaultSize(e)
+		}
+	}
+	return n
+}
 
 func (s *defaultChargeSink) record(err error) {
 	if s != nil && err != nil && s.err == nil {
@@ -960,7 +995,9 @@ func encodeDefaultCharged(val any, node *schemaNode, room *int) ([]byte, int, er
 		sink = defaultChargeSink{room: *room}
 		b, err = encodeDefaultDepth(nil, val, node, 0, &sink, true)
 	}
-	*room = sink.room - len(b)
+	if *room = sink.room - len(b); *room < 0 && err == nil {
+		err = errDefaultsTooLarge
+	}
 	if err == errTooDeep && sink.union {
 		return nil, 0, err, nil
 	}
@@ -974,7 +1011,7 @@ func encodeDefaultCharged(val any, node *schemaNode, room *int) ([]byte, int, er
 // codec's maxDepth turns that into an errTooDeep parse error, and a finite
 // default nests far below it. `sorted` has a map encode in key order.
 func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *defaultChargeSink, sorted bool) ([]byte, error) {
-	if depth >= maxDepth {
+	if depth >= maxDepth && kindNests(node.kind) {
 		return nil, errTooDeep
 	}
 	if sink != nil {
@@ -1077,8 +1114,8 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 				return nil, err
 			}
 		}
-		// Every array encoder routes through the shared compliance helper,
-		// this default walk included.
+		// Every array encoder routes through the shared compliance helper, this
+		// default walk included.
 		sink.record(arrayZeroByteEncodeCompliance(len(dst) == bodyStart, len(arr)))
 		return append(dst, 0), nil
 	case "map":
@@ -1125,11 +1162,10 @@ func encodeDefaultDepth(dst []byte, val any, node *schemaNode, depth int, sink *
 		if err != nil {
 			return nil, err
 		}
-		sink.nests(depth)
 		if sink != nil {
 			sink.union = true
 		}
-		return encodeDefaultDepth(appendVarlong(dst, int64(branch)), val, node.branches[branch], depth+1, sink, sorted)
+		return encodeDefaultDepth(appendVarlong(dst, int64(branch)), val, node.branches[branch], depth, sink, sorted)
 	default:
 		return nil, fmt.Errorf("unsupported default encoding for type %q", node.kind)
 	}

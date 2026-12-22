@@ -473,16 +473,30 @@ func TestEncodeJSONTimestampVariants(t *testing.T) {
 }
 
 func TestEncodeJSONUintValues(t *testing.T) {
-	s, _ := Parse(`"int"`)
-	encoded := mustEncodeJSON(t, s, uint16(42))
-	if string(encoded) != "42" {
-		t.Errorf("got %s, want 42", encoded)
+	for _, c := range []struct {
+		schema string
+		v      any
+		want   string
+	}{
+		{`"int"`, uint16(42), "42"},
+		{`"long"`, uint32(100), "100"},
+		{`"int"`, uint32(math.MaxInt32), "2147483647"},
+		{`"long"`, uint64(math.MaxInt64), "9223372036854775807"},
+	} {
+		if got := string(mustEncodeJSON(t, mustParse(t, c.schema), c.v)); got != c.want {
+			t.Errorf("%s %T(%v): got %s, want %s", c.schema, c.v, c.v, got, c.want)
+		}
 	}
-
-	s2, _ := Parse(`"long"`)
-	encoded = mustEncodeJSON(t, s2, uint32(100))
-	if string(encoded) != "100" {
-		t.Errorf("got %s, want 100", encoded)
+	for _, c := range []struct {
+		schema string
+		v      any
+	}{
+		{`"int"`, uint32(math.MaxInt32 + 1)},
+		{`"long"`, uint64(math.MaxInt64 + 1)},
+	} {
+		if out, err := mustParse(t, c.schema).EncodeJSON(c.v); err == nil {
+			t.Errorf("%s %T(%v): got %s, want an overflow error", c.schema, c.v, c.v, out)
+		}
 	}
 }
 
@@ -1822,7 +1836,7 @@ func TestDecodeJSONScannerEdgeCases(t *testing.T) {
 	})
 	t.Run("skipValue EOF", func(t *testing.T) {
 		sc := &jsonScanner{data: []byte{}}
-		if err := sc.skipValue(0); err == nil {
+		if err := sc.skipValue(); err == nil {
 			t.Fatal("expected error")
 		}
 	})
@@ -1967,6 +1981,11 @@ func TestDecodeJSONMapTypedErrors2(t *testing.T) {
 	if err := s.DecodeJSON([]byte(`{"a" 1}`), &m); err == nil {
 		t.Fatal("expected error")
 	}
+	// Bad colon, into a named map, which takes the reflect loop.
+	var nm namedIntMap
+	if err := s.DecodeJSON([]byte(`{"a" 1}`), &nm); err == nil {
+		t.Fatal("expected error")
+	}
 	// Bad value type.
 	if err := s.DecodeJSON([]byte(`{"a":"notanint"}`), &m); err == nil {
 		t.Fatal("expected error")
@@ -2056,10 +2075,11 @@ func TestDecodeJSONWalkEscapesDefaultChar(t *testing.T) {
 
 // TestResolveJSONEscapesError exercises resolveJSONEscapes error path.
 func TestResolveJSONEscapesError(t *testing.T) {
-	// Short \u escape.
-	_, err := resolveJSONEscapes([]byte(`\u00`))
-	if err == nil {
-		t.Fatal("expected error")
+	// Short \u escape, with two digits and with three.
+	for _, in := range []string{`\u00`, `\u000`} {
+		if _, err := resolveJSONEscapes([]byte(in)); err == nil || !strings.Contains(err.Error(), "short") {
+			t.Errorf("%s: got %v, want the short \\u escape error", in, err)
+		}
 	}
 }
 
@@ -2087,9 +2107,19 @@ func TestScanAvroJSONBytesError(t *testing.T) {
 // TestSkipCompoundUnterminated exercises unterminated object/array skip.
 func TestSkipCompoundUnterminated(t *testing.T) {
 	s, _ := Parse(`{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`)
-	var out any
-	if err := s.DecodeJSON([]byte(`{"unknown":{"nested":true`), &out); err == nil {
-		t.Fatal("expected error for unterminated nested object")
+	for _, c := range []struct{ doc, want string }{
+		{`{"unknown":{"nested":true`, "unterminated object"},
+		{`{"unknown":[1`, "unterminated array"},
+		{`{"unknown":[`, "unexpected EOF"},
+		{`{"unknown":{`, "expected object key string"},
+		{`{"unknown":{"a":1,`, "expected object key string"},
+		{`{"unknown":{"a"`, "expected ':' after object key"},
+		{`{"unknown":{"a"x1},"a":1}`, "expected ':' after object key"},
+	} {
+		var out any
+		if err := s.DecodeJSON([]byte(c.doc), &out); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("DecodeJSON(%s) = %v, want an error containing %q", c.doc, err, c.want)
+		}
 	}
 }
 
@@ -2590,6 +2620,9 @@ func TestGenerative_BareScale(t *testing.T) {
 		}
 		if rng.IntN(2) == 0 {
 			lit += "." + digits(1+rng.IntN(8))
+			if big && rng.IntN(2) == 0 { // zeros that end the fraction, about the limit
+				lit += strings.Repeat("0", decimalScaleLimit+rng.IntN(60)-30)
+			}
 		}
 		exp, scale := rng.IntN(41)-20, rng.IntN(24)
 		if big {
@@ -2650,10 +2683,11 @@ func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
 		K int64 `avro:"k"`
 	}
 	ran := 0
-	s := mustParse(t, schema, CustomType{LogicalType: "decimal", AvroType: "bytes", Decode: func(any, *SchemaNode) (any, error) {
+	ct := CustomType{LogicalType: "decimal", AvroType: "bytes", Decode: func(any, *SchemaNode) (any, error) {
 		ran++
 		return nil, errors.New("ran")
-	}})
+	}}
+	s := mustParse(t, schema, ct)
 	var p partial
 	if err := s.DecodeJSON([]byte(`{"x":"\u0001","k":7}`), &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
 		t.Errorf("DecodeJSON: got %v, %v, with %d custom decodes", p, err, ran)
@@ -2661,6 +2695,13 @@ func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
 	p = partial{}
 	if _, err := s.Decode([]byte{14, 2, 1}, &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
 		t.Errorf("Decode: got %v, %v, with %d custom decodes", p, err, ran)
+	}
+	// A field your struct lacks and the document lacks too takes no default,
+	// so the custom type does not run for the default either.
+	withDefault := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"k","type":"long"},{"name":"x","type":`+dec+`,"default":"\u0001"}]}`, ct)
+	p = partial{}
+	if err := withDefault.DecodeJSON([]byte(`{"k":7}`), &p, SkipUnknown()); err != nil || p.K != 7 || ran != 0 {
+		t.Errorf("DecodeJSON without the field: got %v, %v, with %d custom decodes", p, err, ran)
 	}
 
 	for _, c := range []struct {

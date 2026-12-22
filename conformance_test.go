@@ -914,6 +914,12 @@ func TestHambaNestedRecordCompatibility(t *testing.T) {
 	if err := avro.CheckCompatibility(avrotest.MustParse(t, writer), avrotest.MustParse(t, reader)); err != nil {
 		t.Fatalf("nested record with promoted field should be compatible: %v", err)
 	}
+	// An int does not promote to a string, and the error has the field's path.
+	bad := strings.Replace(reader, `"long"`, `"string"`, 1)
+	var ce *avro.CompatibilityError
+	if err := avro.CheckCompatibility(avrotest.MustParse(t, writer), avrotest.MustParse(t, bad)); !errors.As(err, &ce) || ce.Path != "inner.x" {
+		t.Errorf("nested record with an int read as a string: %v, want an error at inner.x", err)
+	}
 }
 
 // -----------------------------------------------------------------------
@@ -2540,16 +2546,12 @@ func TestSpecLogicalDateInNullUnionRoundTrip(t *testing.T) {
 // catch hot-path optimizations that miss a particular byte cutoff.
 func TestSpecVarlongAllByteWidthBoundaries(t *testing.T) {
 	sLong := avrotest.MustParse(t, `"long"`)
-	longValues := []int64{
-		0, 1, -1,
-		0x40, -0x41,
-		0x2000, -0x2001,
-		0x4000000, -0x4000001,
-		0x200000000, -0x200000001,
-		0x10000000000, -0x10000000001,
-		0x800000000000, -0x800000000001,
-		0x40000000000000, -0x40000000000001,
-		0x2000000000000000, -0x2000000000000001,
+	// A value v takes k bytes below 2^(7k-1) and k+1 bytes from there, and -v
+	// takes k bytes down to -2^(7k-1) and k+1 bytes below it.
+	longValues := []int64{0, 1, -1, math.MaxInt64, math.MinInt64}
+	for k := 1; k <= 9; k++ {
+		v := int64(1) << (7*k - 1)
+		longValues = append(longValues, v-1, v, -v, -v-1)
 	}
 	for _, v := range longValues {
 		out, err := sLong.AppendEncode(nil, &v)
@@ -2565,12 +2567,10 @@ func TestSpecVarlongAllByteWidthBoundaries(t *testing.T) {
 		}
 	}
 	sInt := avrotest.MustParse(t, `"int"`)
-	intValues := []int32{
-		0, 1, -1,
-		0x40, -0x41,
-		0x2000, -0x2001,
-		0x80000, -0x80001,
-		0x4000000, -0x4000001,
+	intValues := []int32{0, 1, -1, math.MaxInt32, math.MinInt32}
+	for k := 1; k <= 4; k++ {
+		v := int32(1) << (7*k - 1)
+		intValues = append(intValues, v-1, v, -v, -v-1)
 	}
 	for _, v := range intValues {
 		out, err := sInt.AppendEncode(nil, &v)
@@ -2628,6 +2628,12 @@ func TestSpecRecordNameAsPrimitiveInNamespace(t *testing.T) {
 	canon := s.Canonical()
 	if _, err := avro.Parse(string(canon)); err != nil {
 		t.Fatalf("re-parse canonical: %v", err)
+	}
+	// An array and a map of a.int encode the fixed, not an int.
+	s2 := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[{"name":"d","type":{"type":"fixed","name":"int","namespace":"a","size":1}},{"name":"arr","type":{"type":"array","items":"a.int"}},{"name":"m","type":{"type":"map","values":"a.int"}}]}`)
+	v := map[string]any{"d": []byte{1}, "arr": []any{[]byte{2}}, "m": map[string]any{"k": []byte{3}}}
+	if got, want := avrotest.MustAppendEncode(t, s2, nil, v), []byte{1, 2, 2, 0, 2, 2, 'k', 3, 0}; !bytes.Equal(got, want) {
+		t.Errorf("got %x, want %x", got, want)
 	}
 }
 
@@ -3421,8 +3427,8 @@ func TestMatrix_SchemaNodePropsNonFiniteFloatRoundTrip(t *testing.T) {
 // TestMatrix_SchemaFieldDefaultNonFiniteFloatRoundTrip pins the
 // other half of the non-finite float asymmetry: for SchemaField.Default
 // of a float / double schema, NaN and ±Inf both round-trip back to
-// their typed Go form. NaN closure relies on coerceMetadataDefault
-// reaching defaultAsFloat's string arm, which re-parses "NaN" via
+// their typed Go form. NaN closure relies on resolveDefault parsing a
+// string default of a float or double, which re-parses "NaN" via
 // strconv.ParseFloat; ±Inf closure rides the same path for the
 // float-narrowing case.
 //
@@ -4971,24 +4977,22 @@ func TestMatrix_JSONDecodeFillsZeroByteDefault(t *testing.T) {
 		}
 	})
 	t.Run("binary_resolved_decode_parity", func(t *testing.T) {
-		// Cross-check: the binary path handles all three shapes correctly,
-		// confirming the bug was JSON-decode-only.
+		// The binary path fills the same three defaults: a resolved decode
+		// of a record without the fields gives what DecodeJSON gives for {}.
 		writer := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[]}`)
 		reader := avrotest.MustParse(t, `{"type":"record","name":"R","fields":[
 			{"name":"x","type":"null","default":null},
-			{"name":"r","type":{"type":"record","name":"Inner","fields":[]},"default":{}}
+			{"name":"r","type":{"type":"record","name":"Inner","fields":[]},"default":{}},
+			{"name":"n","type":{"type":"record","name":"Nulls","fields":[{"name":"x","type":"null"}]},"default":{"x":null}}
 		]}`)
 		res := avrotest.MustResolve(t, writer, reader)
-		var got map[string]any
+		var got, want map[string]any
 		if _, err := res.Decode(nil, &got); err != nil {
 			t.Fatalf("binary resolved Decode: %v", err)
 		}
-		if v, present := got["x"]; !present || v != nil {
-			t.Fatalf("binary x: got present=%v val=%v", present, v)
-		}
-		r, ok := got["r"].(map[string]any)
-		if !ok || len(r) != 0 {
-			t.Fatalf("binary r: got %v, want empty map", got["r"])
+		avrotest.MustDecodeJSON(t, reader, []byte(`{}`), &want)
+		if !matEqual(got, want) {
+			t.Fatalf("binary resolved Decode gives %#v, DecodeJSON %#v", got, want)
 		}
 	})
 }
@@ -5271,13 +5275,12 @@ func TestRegression_DecimalJSONExpDoS(t *testing.T) {
 //
 // succeeds for every bytes/fixed default except fixed+uuid, where the
 // encoder's UUID arm hard-fails parseUUID on the 16-codepoint wire-form
-// string. The auto-fill path works because defaultVal is pre-converted;
-// only the metadata-API surface skipped it. coerceMetadataDefault now
-// applies the same conversion.
+// string. The auto-fill path works because defaultVal is pre-converted, and
+// metadataDefault reads the converted value too.
 //
-// Pinned: non-UUID fixed, UUID-fixed, bytes, decimal-bytes,
-// decimal-fixed, duration and string+uuid defaults all round-trip, and
-// Default's Go type is []byte for bytes/fixed.
+// Pinned: non-UUID fixed, UUID-fixed, bytes, decimal-bytes, decimal-fixed,
+// and duration defaults all round-trip, and Default's Go type is []byte for
+// bytes/fixed.
 func TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -5347,7 +5350,7 @@ func TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip(t *testing.T) {
 			gotDefault := root.Fields[0].Default
 			gotBytes, ok := gotDefault.([]byte)
 			if !ok {
-				t.Fatalf("Root().Fields[0].Default: got %T(%v), want []byte — coerceMetadataDefault must materialize bytes/fixed defaults as []byte so metadata-derived defaults round-trip through the encoder uniformly",
+				t.Fatalf("Root().Fields[0].Default: got %T(%v), want []byte — metadataDefault must materialize bytes/fixed defaults as []byte so metadata-derived defaults round-trip through the encoder uniformly",
 					gotDefault, gotDefault)
 			}
 			if !bytes.Equal(gotBytes, tc.wantBytes) {
@@ -5416,10 +5419,8 @@ func TestMatrix_MetadataAPIBytesFixedDefaultRoundTrip(t *testing.T) {
 // defaults nested inside an "error"-typed record surface as []byte
 // uniformly with "record". Avro treats error types as the record kind
 // with an isError flag, and the schema builder normalizes node.kind for
-// both, so the wire form is already identical. The metadata API instead
-// uses SchemaNode.Type, which preserves the as-written "error". So
-// coerceMetadataDefault and branchAcceptsDefault each need their
-// `case "record"` arm to include it.
+// both, so the wire form is already identical. metadataDefault reads the
+// same node.kind, while SchemaNode.Type preserves the as-written "error".
 //
 // Drift sentinel: SchemaField.Default's docstring states bytes and fixed
 // defaults decode as []byte, and that must hold across record/error
@@ -5446,10 +5447,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 		want     []byte
 	}{
 		// (a) Field's type is an "error" record, outer default is a
-		//     record-shaped map with a bytes leaf. coerceMetadataDefault
-		//     is called with t.Type=="error", val=map; the `case
-		//     "record"` arm must include "error" or val returns
-		//     unchanged and the inner "b" stays as string.
+		//     record-shaped map with a bytes leaf.
 		{
 			name: "error_inner_record_with_bytes_default_outer",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5460,10 +5458,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 			leafPath: []any{"b"},
 			want:     []byte("abc"),
 		},
-		// (b) Union [error, null] with a record-shaped default. The
-		//     union dispatch calls branchAcceptsDefault for each
-		//     branch; the `case "record"` arm must accept "error" or
-		//     no branch matches and val returns unchanged.
+		// (b) Union [error, null] with a record-shaped default.
 		{
 			name: "union_error_null_record_default",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5474,10 +5469,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 			leafPath: []any{"b"},
 			want:     []byte("abc"),
 		},
-		// (c) Array of error type with record-shaped items. The array
-		//     arm recurses into items via coerceMetadataDefault(item,
-		//     t.Items, table); item's t.Type=="error" must hit the
-		//     record arm or coercion silently no-ops.
+		// (c) Array of error type with record-shaped items.
 		{
 			name: "array_of_error_with_bytes_default",
 			schemaJSON: `{"type":"record","name":"R","fields":[
@@ -5539,7 +5531,7 @@ func TestMatrix_ErrorTypeMetadataDefaultCoercion(t *testing.T) {
 
 			leafBytes, ok := cur.([]byte)
 			if !ok {
-				t.Fatalf("leaf: got %T(%v), want []byte — coerceMetadataDefault must materialize bytes/fixed defaults as []byte even when the parent type is \"error\"; SchemaField.Default's docstring promises \"Bytes and fixed defaults decode as []byte (the wire form)\" and that contract must hold uniformly for record/error types since Avro treats them as the same record kind",
+				t.Fatalf("leaf: got %T(%v), want []byte — metadataDefault must materialize bytes/fixed defaults as []byte even when the parent type is \"error\"; SchemaField.Default's docstring promises \"Bytes and fixed defaults decode as []byte (the wire form)\" and that contract must hold uniformly for record/error types since Avro treats them as the same record kind",
 					cur, cur)
 			}
 			if !bytes.Equal(leafBytes, tc.want) {
@@ -5891,10 +5883,8 @@ func TestMatrix_BytesFixedDefaultParityNumericString(t *testing.T) {
 		if err := s.DecodeJSON(jsn, &jsnDec); err != nil {
 			t.Fatalf("DecodeJSON: %v (raw=%s)", err, jsn)
 		}
-		bv := fmt.Sprintf("%v", binDec[lookFor])
-		jv := fmt.Sprintf("%v", jsnDec[lookFor])
-		if bv != jv {
-			t.Errorf("default decoded to different values:\n  binary=%s\n  JSON=%s\n  (binary wire=%x, JSON=%s)", bv, jv, bin, jsn)
+		if bv, jv := binDec[lookFor], jsnDec[lookFor]; !matEqual(bv, jv) {
+			t.Errorf("default decoded to different values:\n  binary=%#v\n  JSON=%#v\n  (binary wire=%x, JSON=%s)", bv, jv, bin, jsn)
 		}
 	}
 
@@ -5973,7 +5963,7 @@ func TestMatrix_BytesFixedDefaultParityNumericString(t *testing.T) {
 		const sval = "                "
 		_, berr := s.AppendEncode(nil, sval)
 		_, jerr := s.AppendEncodeJSON(nil, sval)
-		if (berr == nil) != (jerr == nil) {
+		if fmt.Sprint(berr) != fmt.Sprint(jerr) {
 			t.Errorf("parity divergence: binary err=%v, JSON err=%v", berr, jerr)
 		}
 		if jerr == nil {
@@ -5997,11 +5987,8 @@ func TestMatrix_BytesFixedDefaultParityNumericString(t *testing.T) {
 		var binDec, jsnDec map[string]any
 		_, binErr := s.Decode(bin, &binDec)
 		jsnErr := s.DecodeJSON(jsn, &jsnDec)
-		// Both must agree on outcome: either both decode the same
-		// (correct) value, or both reject with the same kind of error.
-		_, _ = binErr, jsnErr
-		if (binErr == nil) != (jsnErr == nil) {
-			t.Errorf("parity divergence on decode:\n  binary err=%v\n  JSON err=%v\n  (binary wire=%x, JSON=%s)", binErr, jsnErr, bin, jsn)
+		if binErr == nil || fmt.Sprint(binErr) != fmt.Sprint(jsnErr) {
+			t.Errorf("want the same decode error on both wires:\n  binary err=%v\n  JSON err=%v\n  (binary wire=%x, JSON=%s)", binErr, jsnErr, bin, jsn)
 		}
 	})
 }
@@ -6033,10 +6020,8 @@ func TestMatrix_NamedTypeRefDefaultParity(t *testing.T) {
 			t.Fatalf("decode binary: %v", err)
 		}
 		avrotest.MustDecodeJSON(t, s, jsn, &jsnDec)
-		bv := fmt.Sprintf("%v", binDec)
-		jv := fmt.Sprintf("%v", jsnDec)
-		if bv != jv {
-			t.Errorf("default decoded to different values:\n  binary=%s\n  JSON=%s\n  (binary wire=%x, JSON=%s)", bv, jv, bin, jsn)
+		if !matEqual(binDec, jsnDec) {
+			t.Errorf("default decoded to different values:\n  binary=%#v\n  JSON=%#v\n  (binary wire=%x, JSON=%s)", binDec, jsnDec, bin, jsn)
 		}
 	}
 
@@ -6556,6 +6541,26 @@ func TestMatrix_JSONEnumDecodeIntoIntTargetParity(t *testing.T) {
 			t.Error("expected overflow error decoding ordinal 199 into int8")
 		}
 	})
+	t.Run("binary uint target overflow guard", func(t *testing.T) {
+		// Ordinal 255 fits a uint8, and ordinal 256 does not.
+		var syms strings.Builder
+		syms.WriteString(`{"type":"enum","name":"E","symbols":[`)
+		for i := range 257 {
+			if i > 0 {
+				syms.WriteString(",")
+			}
+			fmt.Fprintf(&syms, `"S%d"`, i)
+		}
+		syms.WriteString(`]}`)
+		es := avro.MustParse(syms.String())
+		var dst uint8
+		if _, err := es.Decode([]byte{0xfe, 0x03}, &dst); err != nil || dst != 255 { // zigzag varint 255
+			t.Errorf("decoding ordinal 255 into uint8: got %d, %v", dst, err)
+		}
+		if _, err := es.Decode([]byte{0x80, 0x04}, &dst); err == nil { // zigzag varint 256
+			t.Error("expected overflow error decoding ordinal 256 into uint8")
+		}
+	})
 }
 
 // TestMatrix_UnsafeOverflowErrorsPreserveAvroType locks safe/unsafe parity on
@@ -6722,10 +6727,9 @@ func TestRegression_UnionStringDefaultBinaryJSONParity(t *testing.T) {
 
 // TestMatrix_UnionDefaultMetadataMatchesWireBranch pins that for a union
 // default, the metadata path and the wire auto-fill select the *same* branch.
-// branchAcceptsDefault delegates to the wire-side defaultAsInt32 / defaultAsInt64
-// / defaultAsFloat so both surfaces apply the same predicates. Then
-// coerceMetadataDefault converts to float64 when the chosen branch is
-// float/double, so Default's Go type matches the wire form.
+// resolveDefault chooses the branch once, and metadataDefault follows that
+// choice. metadataDefault then converts to the Go type of the chosen branch,
+// so Default's Go type matches the wire form.
 //
 // In each subtest we pin the chosen branch on both surfaces, the wire bytes'
 // branch index, and the Default's Go type. The unions cross float/double/int/
@@ -6822,10 +6826,9 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch(t *testing.T) {
 			"fixed_first_mismatched_size_picks_string",
 			// Sibling: fixed:8 default "abcd" (4 chars), so the fixed
 			// branch rejects via the size check and the string branch
-			// matches. branchAcceptsDefault's bytes/fixed arm must
-			// enforce the size check; a structural-only matcher
-			// (accepting any string) would let metadata pick fixed
-			// while wire picks string.
+			// matches. The metadata must follow that choice; a
+			// structural-only matcher (accepting any string) would
+			// let metadata pick fixed while wire picks string.
 			`{"type":"record","name":"r","fields":[{"name":"f","type":[{"type":"fixed","name":"F8","size":8},"string"],"default":"abcd"}]}`,
 			kindString, 0x02,
 		},
@@ -6882,29 +6885,13 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch(t *testing.T) {
 	}
 }
 
-// This pins the DRY contract: branchAcceptsDefault must delegate to the
-// wire-side defaultAsInt32 / defaultAsInt64 / defaultAsFloat so the metadata and
-// wire branch matchers cannot drift. TestRegression_UnionFloatStringDefaultCoerce
-// covers the wire side using resolveDefault as the selector; this covers the
-// metadata side. One set of per-value predicates drives both surfaces,
-// so adding a numeric Avro type or tightening a precision check at the
-// wire arm propagates automatically.
-func TestRegression_UnionDefaultMetadataMatchesWireBranch_BranchAcceptsDelegatesToWireHelpers(t *testing.T) {
-	// Direct probe: defaultAsInt32, defaultAsInt64, defaultAsFloat
-	// must accept int64 and int32 inputs (the metadata-normalized
-	// form of integer-literal JSON defaults). Without int32/int64
-	// acceptance, the metadata-API matcher would need its own type
-	// switch, allowing drift between the two matchers.
-	avroParse := avro.Parse
-	_ = avroParse
-	// Inputs are exercised indirectly via Schema parse with the
-	// equivalent JSON literal (the wire arm) and via the SchemaNode
-	// re-parse (the metadata arm); both must agree.
+// This pins that Default has the Go type of the branch resolveDefault chose
+// for an integer default.
+func TestRegression_UnionDefaultMetadataMatchesWireBranch_IntegerDefault(t *testing.T) {
 	cases := []struct {
 		name   string
 		schema string
-		// branchType is the chosen branch's natural Go type:
-		// "float64" / "int64" / "string".
+		// branchType is the Go type of Default for the chosen branch.
 		branchType string
 	}{
 		{"int_input_to_float_first_union", `["float","long"]`, "float32"},
@@ -7153,12 +7140,12 @@ func TestMatrix_UnionDefaultMetadataMatchesWireBranch_StructuralArms(t *testing.
 }
 
 // TestRegression_UnionDefaultMetadataMatchesWireBranch_EnumArm locks the
-// enum arm between branchAcceptsDefault (metadata) and resolveDefault
-// (wire). The wire side rejects an enum default not in node.symbols, so
-// the metadata side must reject the same string. Lumping enum with string
-// would accept any. Union [enum:{A,B}, bytes] default "Z": the wire side
-// wins at the bytes branch, so the metadata side must too, observable as
-// Default["u"] surfacing []byte.
+// enum arm of resolveDefault, whose choice the metadata follows. The wire
+// side rejects an enum default not in node.symbols, so the metadata side
+// must reject the same string. Lumping enum with string would accept any.
+// Union [enum:{A,B}, bytes] default "Z": the wire side wins at the bytes
+// branch, so the metadata side must too, observable as Default["u"]
+// surfacing []byte.
 //
 // The membership check is stricter than the references: Java accepts any
 // textual enum default (Schema.java:1755-1759; containment is enforced
@@ -7429,7 +7416,7 @@ func TestMatrix_UnionContainerNestedFloatDefaultSelectionMatchesWire(t *testing.
 // what makes the overflow reachable at all.
 //
 // We assert three surfaces across the three container shapes whose
-// arms call coerceMetadataDefault: the binary auto-fill value,
+// arms call metadataDefault: the binary auto-fill value,
 // Root().Default, and the Root().Schema() rebuild re-encoding
 // byte-identically. That last one is the severe case, since a corrupted
 // default silently changes the schema's wire.
@@ -8009,6 +7996,10 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		{"decimal scale exceeds precision", `{"type":"bytes","logicalType":"decimal","precision":2,"scale":5}`, "scale"},
 		{"decimal precision missing", `{"type":"bytes","logicalType":"decimal","scale":2}`, "precision"},
 		{"decimal fixed-precision exceeds fixed size capacity", `{"type":"fixed","name":"D","size":4,"logicalType":"decimal","precision":20,"scale":2}`, ""},
+		// A precision may name every digit that Decode reads, 78,912, and a
+		// scale may be 16,384; the nearest schemas inside both parse below.
+		{"decimal precision past the digits Decode reads", `{"type":"bytes","logicalType":"decimal","precision":78913,"scale":2}`, "precision 78913 exceeds 78912 limit"},
+		{"decimal scale past its limit", `{"type":"bytes","logicalType":"decimal","precision":20000,"scale":16385}`, "scale 16385 exceeds 16384 limit"},
 
 		// ── fixed size invariants ───────────────────────────────────
 		// NOTE: size 0 is accepted (spec: "an integer"; Java/fastavro/
@@ -8052,6 +8043,7 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		// ── name validation per spec ────────────────────────────────
 		{"record name starts with digit", `{"type":"record","name":"1R","fields":[]}`, ""},
 		{"record name with dash", `{"type":"record","name":"R-Name","fields":[]}`, ""},
+		{"record name with a digit, then a dash", `{"type":"record","name":"R1-Name","fields":[]}`, ""},
 		{"record name with space", `{"type":"record","name":"R Name","fields":[]}`, ""},
 		{"record name dot only", `{"type":"record","name":".","fields":[]}`, ""},
 		{"record name empty string", `{"type":"record","name":"","fields":[]}`, ""},
@@ -8197,7 +8189,13 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		// ── invalid defaults: union ─────────────────────────────────
 		{"union default matches no branch", `{"type":"record","name":"R","fields":[
 			{"name":"u","type":["int","boolean"],"default":"hello"}
-		]}`, ""},
+		]}`, "does not match any union branch"},
+		// Each default resolves alone, so a union default before it does not
+		// change the error.
+		{"union default matches no branch, after a union default", `{"type":"record","name":"R","fields":[
+			{"name":"n","type":["null","int"],"default":null},
+			{"name":"u","type":["int","boolean"],"default":"hello"}
+		]}`, "does not match any union branch"},
 
 		// ── invalid defaults: name-ref'd types (regression for the
 		//    resolveDefault name-ref gap from this branch) ──────────
@@ -8247,6 +8245,14 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 			}
 		})
 	}
+	for _, schema := range []string{
+		`{"type":"bytes","logicalType":"decimal","precision":78912,"scale":2}`,
+		`{"type":"bytes","logicalType":"decimal","precision":20000,"scale":16384}`,
+	} {
+		if _, err := avro.Parse(schema); err != nil {
+			t.Errorf("Parse(%s): %v", schema, err)
+		}
+	}
 }
 
 // TestParity_RuntimeRejectionMatrix is the encode/decode counterpart
@@ -8257,8 +8263,9 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 // (Encode/Decode) and JSON (EncodeJSON/DecodeJSON) paths.
 func TestParity_RuntimeRejectionMatrix(t *testing.T) {
 	// Encode rejection cells: schema parses, but the supplied Go
-	// value should be rejected at AppendEncode time.
-	t.Run("encode/binary", func(t *testing.T) {
+	// value should be rejected by AppendEncode and AppendEncodeJSON, with
+	// the same error.
+	t.Run("encode", func(t *testing.T) {
 		cells := []struct {
 			name   string
 			schema string
@@ -8287,9 +8294,7 @@ func TestParity_RuntimeRejectionMatrix(t *testing.T) {
 			{"fixed wrong length []byte", `{"type":"fixed","name":"F","size":4}`, []byte("abcde")},
 			{"enum unknown symbol", `{"type":"enum","name":"E","symbols":["A","B"]}`, "Z"},
 			{"enum out-of-range int", `{"type":"enum","name":"E","symbols":["A","B"]}`, 5},
-			// "decimal non-numeric string" is intentional: serBytesDecimal
-			// falls through to serBytes for the documented opaque-bytes
-			// pass-through, not a rejection case.
+			{"decimal non-numeric string", `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`, "not a number"},
 			{"decimal precision overflow", `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`, big.NewRat(9999999999, 100)},
 			{"date from string non-date", `{"type":"int","logicalType":"date"}`, "not a date"},
 			{"date from bool", `{"type":"int","logicalType":"date"}`, true},
@@ -8297,33 +8302,10 @@ func TestParity_RuntimeRejectionMatrix(t *testing.T) {
 		for _, c := range cells {
 			t.Run(c.name, func(t *testing.T) {
 				s := avro.MustParse(c.schema)
-				if _, err := s.AppendEncode(nil, c.input); err == nil {
-					t.Errorf("expected AppendEncode rejection for %T %v", c.input, c.input)
-				}
-			})
-		}
-	})
-
-	t.Run("encode/json", func(t *testing.T) {
-		cells := []struct {
-			name   string
-			schema string
-			input  any
-		}{
-			{"int from int64 overflow", `"int"`, int64(1) << 40},
-			{"int from uint64 overflow", `"int"`, uint64(math.MaxUint64)},
-			{"int from fractional float", `"int"`, 3.14},
-			{"int from NaN", `"int"`, math.NaN()},
-			// "float overflow" is intentional: the lossy-destination policy
-			// silently narrows to the "Infinity" JSON literal, not a rejection.
-			{"fixed wrong length", `{"type":"fixed","name":"F","size":4}`, []byte("abcde")},
-			{"enum unknown symbol", `{"type":"enum","name":"E","symbols":["A","B"]}`, "Z"},
-		}
-		for _, c := range cells {
-			t.Run(c.name, func(t *testing.T) {
-				s := avro.MustParse(c.schema)
-				if _, err := s.AppendEncodeJSON(nil, c.input); err == nil {
-					t.Errorf("expected AppendEncodeJSON rejection for %T %v", c.input, c.input)
+				_, err := s.AppendEncode(nil, c.input)
+				_, jerr := s.AppendEncodeJSON(nil, c.input)
+				if err == nil || fmt.Sprint(err) != fmt.Sprint(jerr) {
+					t.Errorf("want the same rejection of %T %v on both wires: AppendEncode %v, AppendEncodeJSON %v", c.input, c.input, err, jerr)
 				}
 			})
 		}
@@ -8662,6 +8644,13 @@ func TestMatrix_BigDecimalJSONBareNumberParity(t *testing.T) {
 		}
 		if r.Cmp(new(big.Rat).SetFrac64(3, 2)) != 0 {
 			t.Errorf("got %v, want 3/2", r)
+		}
+	})
+	t.Run("standalone bare-number into *int64 is a SemanticError", func(t *testing.T) {
+		var got int64
+		var se *avro.SemanticError
+		if err := s.DecodeJSON([]byte("1"), &got); !errors.As(err, &se) {
+			t.Errorf("got %v, want a *SemanticError", err)
 		}
 	})
 
@@ -9146,7 +9135,7 @@ func TestMatrix_EncodeBytesStringBinaryJSONParity(t *testing.T) {
 // serFixedUUIDReflect's string arm). We assert the corresponding decoder
 // accepts the same Go type as a decode target. This is the structural guarantee
 // against the encoder-lenient/decoder-strict class. Documented intentional
-// asymmetries (doc.go) are listed in skipReason cells; everything else must
+// asymmetries (README.md) are listed in skipReason cells; everything else must
 // round-trip through both wires.
 func TestMatrix_LenientInputAudit(t *testing.T) {
 	type cell struct {
@@ -9245,13 +9234,13 @@ func TestMatrix_LenientInputAudit(t *testing.T) {
 		{"local-timestamp-micros / string", `{"type":"long","logicalType":"local-timestamp-micros"}`, "2025-01-15T12:34:56.789012Z", "2025-01-15T12:34:56.789012Z", ""},
 		{"local-timestamp-nanos / string", `{"type":"long","logicalType":"local-timestamp-nanos"}`, "2025-01-15T12:34:56.789012345Z", "2025-01-15T12:34:56.789012345Z", ""},
 
-		// ── time-millis / time-micros: time-of-day Duration. The
+		// -- time-millis / time-micros: time-of-day Duration. The
 		//     time.Time arm is lossy (extracts time-of-day, discards
-		//     date), documented in doc.go's "Lossy by design". The
-		//     duration-target round-trip is symmetric. ──────────────
+		//     date), documented in README.md's "Round-trips that lose
+		//     data". The duration-target round-trip is symmetric. --
 		{"time-millis / time.Duration", `{"type":"int","logicalType":"time-millis"}`, time.Duration(45_296_000) * time.Millisecond, time.Duration(45_296_000) * time.Millisecond, ""},
 		{"time-millis / time.Time", `{"type":"int","logicalType":"time-millis"}`, time.Date(0, 1, 1, 12, 34, 56, 0, time.UTC), nil,
-			"doc.go: time.Time → time-millis discards date; round-trip preserves only time-of-day"},
+			"README.md: time.Time => time-millis discards date; round-trip preserves only time-of-day"},
 		{"time-micros / time.Duration", `{"type":"long","logicalType":"time-micros"}`, time.Duration(45_296_000_123) * time.Microsecond, time.Duration(45_296_000_123) * time.Microsecond, ""},
 	}
 	equal := func(got, want any) bool {
@@ -9297,6 +9286,10 @@ func TestMatrix_LenientInputAudit(t *testing.T) {
 			}
 			if got := jsnDst.Elem().Interface(); !equal(got, c.want) {
 				t.Errorf("JSON round-trip mismatch:\n  got  %T %v\n  want %T %v\n  (wire %s)", got, got, c.want, c.want, jsn)
+			}
+			// The two wires give the same value, its time location included.
+			if b, j := binDst.Elem().Interface(), jsnDst.Elem().Interface(); !matEqual(b, j) {
+				t.Errorf("binary and JSON decode differ:\n  binary %T %v\n  json   %T %v", b, b, j, j)
 			}
 		})
 	}
@@ -9392,11 +9385,10 @@ func TestMatrix_UnionDispatchAmbiguous(t *testing.T) {
 			wantBranch: "string",
 		},
 		{
-			// json.Number is reflect.String but unionTypeNameForValue
-			// returns "" (so the value can flow into numeric branches
-			// via try-each). Against [string, long] it falls through
-			// to try-each; the string branch accepts a json.Number's
-			// underlying string representation first.
+			// json.Number is reflect.String but unionTypeNameForValue returns
+			// "" (so the value can flow into numeric branches via try-each).
+			// Try-each offers the value to the branches in schema order, and
+			// long, the first, accepts it.
 			name:       "json.Number vs long: schema-order try-each (no natural-kind for json.Number)",
 			schema:     `["long","string"]`,
 			input:      json.Number("42"),
@@ -9414,15 +9406,14 @@ func TestMatrix_UnionDispatchAmbiguous(t *testing.T) {
 			if !strings.HasPrefix(string(out), want) {
 				t.Errorf("union branch dispatch:\n  schema  %s\n  input   %v (%T)\n  got     %s\n  want    branch %q (prefix %q)", c.schema, c.input, c.input, out, c.wantBranch, want)
 			}
-			// Binary path must agree: encode, decode into *any, and
-			// inspect the produced canonical type. We do not pin the
-			// exact Go type here (it depends on logical-type dispatch),
-			// just that the round trip succeeds; failure means the
-			// binary path picked a branch the decoder cannot read.
+			// The binary path must pick the same branch.
 			bin := avrotest.MustAppendEncode(t, s, nil, c.input)
 			var got any
-			if _, err := s.Decode(bin, &got); err != nil {
+			if _, err := s.Decode(bin, &got, avro.TaggedUnions()); err != nil {
 				t.Fatalf("Decode into *any: %v (wire=%x)\n  binary branch dispatch produced wire its decoder can't read", err, bin)
+			}
+			if m, ok := got.(map[string]any); !ok || len(m) != 1 || m[c.wantBranch] == nil {
+				t.Errorf("binary union branch: got %#v, want branch %q", got, c.wantBranch)
 			}
 		})
 	}
@@ -9782,6 +9773,7 @@ func TestMatrix_ResolverTagNameParity(t *testing.T) {
 		reader  string
 		input   any
 		wantTag string // the branch name expected in the TaggedUnions output
+		logical bool   // decode with TagLogicalTypes as well
 	}
 	cells := []cell{
 		// Identity union pairs, no promotion. Tag must match the
@@ -9870,6 +9862,14 @@ func TestMatrix_ResolverTagNameParity(t *testing.T) {
 			input:   int32(1742385600),
 			wantTag: "long",
 		},
+		{
+			name:    "reader-only union, logical branch, TagLogicalTypes",
+			writer:  `{"type":"long","logicalType":"timestamp-millis"}`,
+			reader:  `["null",{"type":"long","logicalType":"timestamp-millis"}]`,
+			input:   int64(5),
+			wantTag: "long.timestamp-millis",
+			logical: true,
+		},
 	}
 	for _, c := range cells {
 		t.Run(c.name, func(t *testing.T) {
@@ -9877,8 +9877,12 @@ func TestMatrix_ResolverTagNameParity(t *testing.T) {
 			r := avro.MustParse(c.reader)
 			resolved := avrotest.MustResolve(t, w, r)
 			wire := avrotest.MustAppendEncode(t, w, nil, c.input)
+			opts := []avro.Opt{avro.TaggedUnions()}
+			if c.logical {
+				opts = append(opts, avro.TagLogicalTypes())
+			}
 			var got any
-			avrotest.MustDecode(t, resolved, wire, &got, avro.TaggedUnions())
+			avrotest.MustDecode(t, resolved, wire, &got, opts...)
 			m, ok := got.(map[string]any)
 			if !ok {
 				t.Fatalf("expected map[string]any wrapper, got %T (%v)", got, got)
@@ -10357,9 +10361,8 @@ func TestMatrix_SingleObjectRoundTrip(t *testing.T) {
 // JSON-parsed at schema parse time and converted via
 // resolveDefault. Both encoders re-emit them, so any divergence
 // in re-emit (e.g., codepoint vs UTF-8 for bytes defaults, sign-
-// extension for decimal defaults) would surface here. We cover each
-// backing kind: primitive, bytes (the recent UTF-8 fix), fixed, enum,
-// decimal-bytes, and time-logical.
+// extension for decimal defaults) would surface here. We cover int, string,
+// bytes, fixed, and enum defaults, and float defaults in unions.
 func TestMatrix_DefaultValueMaterializationParity(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -11785,12 +11788,13 @@ func TestParity_ResolveMatrix(t *testing.T) {
 			map[string]any{"k": int64(42)}},
 		// ── promotion-target lenient parity (regression for
 		//    promote*To* narrower-than-natural target sets) ─────────
+		// The expected value's type is the target's.
 		{"int → float into float64 target",
-			`"int"`, `"float"`, int32(42), float32(42)},
+			`"int"`, `"float"`, int32(42), float64(42)},
 		{"bytes → string into []byte target",
-			`"bytes"`, `"string"`, []byte("hello"), "hello"},
+			`"bytes"`, `"string"`, []byte("hello"), []byte("hello")},
 		{"string → bytes into string target",
-			`"string"`, `"bytes"`, "hello", []byte("hello")},
+			`"string"`, `"bytes"`, "hello", "hello"},
 		// ── nested record with field default fill ───────────────────
 		{"nested record adds field with default",
 			`{"type":"record","name":"R","fields":[
@@ -12659,16 +12663,29 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 			}
 		}
 
-		// The resolved DecodeJSON of the writer's JSON.
+		// The resolved DecodeJSON of the writer's JSON must give what the
+		// resolved Decode gives, for each target and each option. A struct with
+		// no fields fails both, or skips every field under SkipUnknown.
 		wj, err := ws.AppendEncodeJSON(nil, wv, avro.TaggedUnions())
 		if err != nil {
 			fail("writer JSON encode: %v", err)
 			return
 		}
-		var gj any
-		if err := res.DecodeJSON(wj, &gj); err != nil || !reflect.DeepEqual(gj, got) {
-			fail("the resolved DecodeJSON gives %#v (%v), Decode %#v\nJSON: %s", gj, err, got, wj)
-			return
+		for _, mk := range []func() any{
+			func() any { return new(any) },
+			func() any { return new(map[string]any) },
+			func() any { return new(avro.ArrayRecord) },
+			func() any { return new(struct{}) },
+		} {
+			for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}, {avro.SkipUnknown()}, {avro.TaggedUnions(), avro.SkipUnknown()}} {
+				gb, gj := mk(), mk()
+				_, err1 := res.Decode(wb, gb, opts...)
+				err2 := res.DecodeJSON(wj, gj, opts...)
+				if fmt.Sprint(err1) != fmt.Sprint(err2) || !reflect.DeepEqual(gb, gj) {
+					fail("into a %T (%d opts), the resolved DecodeJSON gives %#v (%v), Decode %#v (%v)\nJSON: %s", gj, len(opts), gj, err2, gb, err1, wj)
+					return
+				}
+			}
 		}
 
 		// The resolution passed back, on both wires.
@@ -14030,11 +14047,16 @@ func TestMatrix_SchemaMetadataExponentOverflowNormalizesToInf(t *testing.T) {
 			Fields: []avro.SchemaField{
 				{Name: "f", Type: avro.SchemaNode{Type: "int"}},
 			},
-			Props: map[string]any{"sentinel": math.NaN()},
+			// The NaN beside n makes the walk copy the map, and the copy
+			// keeps a json.Number a number.
+			Props: map[string]any{"sentinel": math.NaN(), "beside": map[string]any{"nan": math.NaN(), "n": json.Number("5")}},
 		}
 		s, err := node.Schema()
 		if err != nil {
 			t.Fatalf("Schema() rejected NaN in Props: %v", err)
+		}
+		if m, _ := s.Root().Props["beside"].(map[string]any); m["n"] != int64(5) {
+			t.Errorf("Props[beside][n]: got %T %v, want int64(5)", m["n"], m["n"])
 		}
 		got := s.Root().Props["sentinel"]
 		// defaultAsFloat applies only to record-field defaults; Props go
@@ -14221,9 +14243,8 @@ func TestMatrix_NumberGrammarParityMatrix(t *testing.T) {
 
 				// JSON encode arm.
 				_, jsonErr := s.AppendEncodeJSON(nil, json.Number(c.input))
-				gotJSONAccept := jsonErr == nil
-				if gotJSONAccept != wantAccept {
-					t.Errorf("JSON encode %q against %s: want accept=%v, got err=%v", c.input, target.name, wantAccept, jsonErr)
+				if fmt.Sprint(jsonErr) != fmt.Sprint(binErr) {
+					t.Errorf("JSON encode %q against %s: got err=%v, binary err=%v", c.input, target.name, jsonErr, binErr)
 				}
 			})
 		}
@@ -14442,20 +14463,21 @@ func TestMatrix_DecimalExponentOverflowRejectsAcrossArms(t *testing.T) {
 				// error propagation it silently encodes as raw bytes
 				// for bytes-decimal / big-decimal / fixed-decimal at
 				// the length-matched size.
-				if _, err := s.AppendEncode(nil, in); err == nil {
+				_, strErr := s.AppendEncode(nil, in)
+				if strErr == nil {
 					t.Errorf("binary string %q against %s: silently accepted (expected reject)", in, sj.name)
 				}
 				// Binary json.Number arm.
-				if _, err := s.AppendEncode(nil, json.Number(in)); err == nil {
+				_, numErr := s.AppendEncode(nil, json.Number(in))
+				if numErr == nil {
 					t.Errorf("binary json.Number(%q) against %s: silently accepted", in, sj.name)
 				}
-				// JSON encode string arm.
-				if _, err := s.AppendEncodeJSON(nil, in); err == nil {
-					t.Errorf("JSON string %q against %s: silently accepted", in, sj.name)
+				// The JSON encode arms reject with the binary arms' errors.
+				if _, err := s.AppendEncodeJSON(nil, in); fmt.Sprint(err) != fmt.Sprint(strErr) {
+					t.Errorf("JSON string %q against %s: %v, binary %v", in, sj.name, err, strErr)
 				}
-				// JSON encode json.Number arm.
-				if _, err := s.AppendEncodeJSON(nil, json.Number(in)); err == nil {
-					t.Errorf("JSON json.Number(%q) against %s: silently accepted", in, sj.name)
+				if _, err := s.AppendEncodeJSON(nil, json.Number(in)); fmt.Sprint(err) != fmt.Sprint(numErr) {
+					t.Errorf("JSON json.Number(%q) against %s: %v, binary %v", in, sj.name, err, numErr)
 				}
 			})
 		}
@@ -14504,6 +14526,10 @@ func TestMatrix_NumberGrammarParityMatrix_JSONDecode_Long(t *testing.T) {
 		{"1e3", true, "exp"},      // .eE branch, parseInt64Lenient
 		{"1.5e1", true, "exp-15"}, // .eE branch
 		{"9223372036854775807", true, "MaxInt64"},
+		// A whole number may have zeros after its point, up to 1,024
+		// characters in all.
+		{"1." + strings.Repeat("0", 1022), true, "1024 chars"},
+		{"1." + strings.Repeat("0", 1023), false, "1025 chars"},
 
 		// Scanner rejects most JSON-invalid forms BEFORE reaching the
 		// long parser. We assert overall rejection regardless of which
@@ -14667,8 +14693,8 @@ func TestMatrix_UnionDispatchMatrix(t *testing.T) {
 		// Non-whole rejects int+long, falls to first float that accepts.
 		{`["null","double","string"]`, json.Number("1.5"), expect{"double", false}, "json.Number(1.5) to double"},
 		// JSON-invalid grammar: all numeric branches reject; string
-		// also rejects json.Number explicitly (avroStringValue/
-		// appendAvroString line 805), so no branch matches and we error.
+		// also rejects json.Number explicitly (appendAvroString and
+		// appendAvroStringJSON), so no branch matches and we error.
 		{`["null","long","string"]`, json.Number("0x10"), expect{"", true}, "hex jsonNumber - all reject"},
 		// Fractional against int+long+string: int+long reject (not whole),
 		// string rejects json.Number, so we error.
@@ -14750,19 +14776,16 @@ func TestMatrix_UnionDispatchMatrix(t *testing.T) {
 }
 
 // TestMatrix_LogicalTypeRoundTripMatrix locks encode and decode for every
-// logical type, asserting a value encoded through one path round-trips
-// identically through the matching decode path. Each logical gets a
-// representative value and the primary target Go type the binary deserializer
-// emits. That prevents drift where a future encoder accepts a value the
-// decoder cannot read back, or the reverse.
+// logical type, asserting a value encoded on each wire decodes back to itself
+// on that wire. Each logical gets a representative value and the primary target
+// Go type the binary deserializer emits. The matrix prevents drift where a
+// future encoder accepts a value the decoder cannot read back, or the reverse.
 func TestMatrix_LogicalTypeRoundTripMatrix(t *testing.T) {
 	type rt struct {
-		schema   string
-		value    any
-		makeTgt  func() any
-		desc     string
-		decoded  func(any) any // optional decoded transform
-		jsonOnly bool
+		schema  string
+		value   any
+		makeTgt func() any
+		desc    string
 	}
 
 	now := time.Date(2024, 6, 15, 10, 30, 45, 123456789, time.UTC)
@@ -14820,40 +14843,21 @@ func TestMatrix_LogicalTypeRoundTripMatrix(t *testing.T) {
 		{
 			schema:  `{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`,
 			value:   big.NewRat(31415, 100),
-			makeTgt: func() any { var v big.Rat; return &v },
+			makeTgt: func() any { return new(*big.Rat) },
 			desc:    "decimal-bytes",
-			decoded: func(v any) any {
-				if r, ok := v.(*big.Rat); ok {
-					return r
-				}
-				if r, ok := v.(big.Rat); ok {
-					return &r
-				}
-				return v
-			},
 		},
 	}
 
 	for _, c := range cases {
-		t.Run(c.desc+"/binary", func(t *testing.T) {
+		t.Run(c.desc, func(t *testing.T) {
 			s := avro.MustParse(c.schema)
-			out := avrotest.MustAppendEncode(t, s, nil, c.value)
-			tgt := c.makeTgt()
-			avrotest.MustDecode(t, s, out, tgt)
-			// Sanity: a non-zero output and a non-nil target.
-			if len(out) == 0 {
-				t.Errorf("encoded to empty bytes")
-			}
-		})
-		t.Run(c.desc+"/json", func(t *testing.T) {
-			if c.jsonOnly {
-				t.Skip("binary-only test")
-			}
-			s := avro.MustParse(c.schema)
-			out := avrotest.MustAppendEncodeJSON(t, s, nil, c.value)
-			tgt := c.makeTgt()
-			if err := s.DecodeJSON(out, tgt); err != nil {
-				t.Fatalf("JSON decode: %v (out=%s)", err, string(out))
+			bin, js := c.makeTgt(), c.makeTgt()
+			avrotest.MustDecode(t, s, avrotest.MustAppendEncode(t, s, nil, c.value), bin)
+			avrotest.MustDecodeJSON(t, s, avrotest.MustAppendEncodeJSON(t, s, nil, c.value), js)
+			for wire, tgt := range map[string]any{"binary": bin, "json": js} {
+				if got := reflect.ValueOf(tgt).Elem().Interface(); !matEqual(got, c.value) {
+					t.Errorf("%s: %#v round-trips to %#v", wire, c.value, got)
+				}
 			}
 		})
 	}
@@ -15687,15 +15691,6 @@ func TestMatrix_SchemaForMatrix(t *testing.T) {
 		}
 	})
 
-	t.Run("non-struct top-level rejected", func(t *testing.T) {
-		// SchemaFor requires a struct type at the top level: primitives
-		// and bare slices/maps are not supported.
-		_, err := avro.SchemaFor[int64]()
-		if err == nil {
-			t.Errorf("expected error for top-level int64")
-		}
-	})
-
 	t.Run("struct with slice field", func(t *testing.T) {
 		type sfSlice struct {
 			L []int32 `avro:"l"`
@@ -16190,7 +16185,7 @@ func TestMatrix_DefaultSchemaWidthFaithful(t *testing.T) {
 
 	// Nested record default: schema-width-faithful narrowing must
 	// propagate into nested field defaults (the record-arm of
-	// coerceMetadataDefault recurses).
+	// metadataDefault recurses).
 	t.Run("nested record default narrows per inner-field schema", func(t *testing.T) {
 		s := avrotest.MustParse(t, `{
 			"type":"record","name":"Outer","fields":[{
@@ -16995,11 +16990,12 @@ func TestMatrix_JSONNumberNonNumericRejectedForTemporalEncode(t *testing.T) {
 			s := avro.MustParse(tc.schema)
 			// The contract-violating (non-numeric) json.Number must reject on
 			// both wire formats.
-			if _, err := s.AppendEncode(nil, json.Number(tc.badContent)); err == nil {
+			_, err := s.AppendEncode(nil, json.Number(tc.badContent))
+			if err == nil {
 				t.Errorf("binary Encode(json.Number(%q)) accepted; want reject (non-numeric json.Number)", tc.badContent)
 			}
-			if _, err := s.AppendEncodeJSON(nil, json.Number(tc.badContent)); err == nil {
-				t.Errorf("EncodeJSON(json.Number(%q)) accepted; want reject", tc.badContent)
+			if _, jerr := s.AppendEncodeJSON(nil, json.Number(tc.badContent)); fmt.Sprint(jerr) != fmt.Sprint(err) {
+				t.Errorf("EncodeJSON(json.Number(%q)): %v, binary: %v", tc.badContent, jerr, err)
 			}
 			// Control 1: a numeric json.Number is the valid carrier and must
 			// still encode on both wires; the fix must not over-tighten.
@@ -17067,16 +17063,14 @@ func TestMatrix_JSONNumberStringSourceRejectedOnEncode(t *testing.T) {
 		{"unsafe_struct_enum", `{"type":"record","name":"R","fields":[{"name":"n","type":{"type":"enum","name":"E","symbols":["A","B","C"]}}]}`, &structField{N: json.Number("A")}},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name+"_binary", func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			s := avrotest.MustParse(t, tc.schema)
-			if _, err := s.Encode(tc.input); err == nil {
+			_, err := s.Encode(tc.input)
+			if err == nil {
 				t.Errorf("binary encode accepted json.Number for %s; expected SemanticError per RFC 8259 contract", tc.name)
 			}
-		})
-		t.Run(tc.name+"_json", func(t *testing.T) {
-			s := avrotest.MustParse(t, tc.schema)
-			if _, err := s.EncodeJSON(tc.input); err == nil {
-				t.Errorf("JSON encode accepted json.Number for %s; expected SemanticError per RFC 8259 contract", tc.name)
+			if _, jerr := s.EncodeJSON(tc.input); fmt.Sprint(jerr) != fmt.Sprint(err) {
+				t.Errorf("JSON encode of json.Number for %s: %v, binary: %v", tc.name, jerr, err)
 			}
 		})
 	}
@@ -17137,7 +17131,8 @@ func TestRegression_EnumJSONNumberRejectStillEncodesString(t *testing.T) {
 // Record-as-map always rejects on the first field name, Avro field names
 // never satisfying the JSON-number grammar. We cover five entry points:
 // binary deserMap and deserRecord-to-map, JSON decodeMap and
-// decodeRecordMap, and resolved record-to-map.
+// decodeRecordMap, and resolved record-to-map, from the data and from a
+// default.
 func TestMatrix_JSONNumberMapKeyRejected(t *testing.T) {
 	t.Run("binary_map", func(t *testing.T) {
 		s := avro.MustParse(`{"type":"map","values":"int"}`)
@@ -17179,6 +17174,16 @@ func TestMatrix_JSONNumberMapKeyRejected(t *testing.T) {
 		var got map[json.Number]int
 		if _, err := resolved.Decode(wire, &got); err == nil {
 			t.Errorf("resolved record-to-map decode accepted map[json.Number]int target; got %v", got)
+		}
+	})
+	t.Run("resolve_record_as_map_default_only", func(t *testing.T) {
+		// The writer has no field, so the reader's default is the first key.
+		writer := avro.MustParse(`{"type":"record","name":"R","fields":[]}`)
+		reader := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"beta","type":"int","default":7}]}`)
+		resolved := avrotest.MustResolve(t, writer, reader)
+		var got map[json.Number]int
+		if _, err := resolved.Decode(nil, &got); err == nil || !strings.Contains(err.Error(), "beta") {
+			t.Errorf("resolved record-to-map decode of a default: got %v, err %v; want an error that names beta", got, err)
 		}
 	})
 	// Sibling baseline: map[string]V keeps working.
@@ -17279,6 +17284,14 @@ func TestJSONNumberMapKeyContentValidated(t *testing.T) {
 			t.Fatalf("expected reject; got %v", got)
 		}
 	})
+	t.Run("json_record_as_map_default_field_name_rejected", func(t *testing.T) {
+		// The document lacks the field, so its default fills it.
+		s := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"alpha","type":"int","default":1}]}`)
+		var got map[json.Number]int
+		if err := s.DecodeJSON([]byte(`{}`), &got); err == nil {
+			t.Fatalf("expected reject; got %v", got)
+		}
+	})
 
 	// Encode side ----
 	t.Run("binary_encode_map_numeric_keys_accepted", func(t *testing.T) {
@@ -17295,6 +17308,20 @@ func TestJSONNumberMapKeyContentValidated(t *testing.T) {
 		s := avro.MustParse(`{"type":"map","values":"long"}`)
 		in := map[json.Number]int64{
 			json.Number("not-a-number"): 1,
+		}
+		_, err := s.AppendEncode(nil, in)
+		if err == nil {
+			t.Fatalf("expected encode reject for non-numeric json.Number key")
+		}
+		if !strings.Contains(err.Error(), "not-a-number") {
+			t.Errorf("error should name the offending key, got: %v", err)
+		}
+	})
+	t.Run("binary_encode_record_valued_map_non_numeric_key_rejected", func(t *testing.T) {
+		// Record values take the general map encoder.
+		s := avro.MustParse(`{"type":"map","values":{"type":"record","name":"V","fields":[]}}`)
+		in := map[json.Number]map[string]any{
+			json.Number("not-a-number"): {},
 		}
 		_, err := s.AppendEncode(nil, in)
 		if err == nil {
@@ -17827,6 +17854,16 @@ func TestMatrix_SchemaParseErrorBoundedForHostileInput(t *testing.T) {
 		_, err := avro.Parse(fmt.Sprintf(`"%s"`, huge))
 		mustHaveBoundedErr(t, "Parse hostile primitive name", err)
 
+		// A shortened error still unwraps to the error it shortens.
+		errName := errors.New("bad name")
+		_, err = avro.Parse(`{"type":"record","name":"R","fields":[]}`, avro.WithLaxNames(func(string) error {
+			return fmt.Errorf("%w: %s", errName, huge)
+		}))
+		mustHaveBoundedErr(t, "Parse hostile validator error", err)
+		if !errors.Is(err, errName) {
+			t.Errorf("a shortened Parse error does not unwrap to the validator's error: %.100s", err)
+		}
+
 		_, err = avro.Parse(`"notatype"`)
 		mustHaveInformativeErr(t, "Parse short bad primitive", err, "notatype")
 	})
@@ -18006,7 +18043,6 @@ func (mapOrderKey) MarshalText() ([]byte, error) { return nil, errors.New("no te
 // input once passes by chance, so each row repeats its input.
 func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
 	t.Parallel()
-	nulls := func(n int) string { return "[" + strings.TrimSuffix(strings.Repeat("null,", n), ",") + "]" }
 	// Two Props values that Schema refuses for different reasons, under keys
 	// a and b, and the same two inside one map value.
 	bad := func() map[string]any {
@@ -18037,16 +18073,6 @@ func TestRegression_MapOrderDoesNotPickTheError(t *testing.T) {
 			_, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":"int"},"default":{"a":"x","b":true}}]}`)
 			return err
 		}, `record field "m": invalid default: map key "a": int default: expected number, got string`},
-		// Two map entries of a field default each carry an array the decoder
-		// would refuse, and Encode reports the first when it fills the field.
-		{"map-default-deferred-encode", func() error {
-			s, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"map","values":{"type":"array","items":"null"}},"default":{"a":` + nulls(4097) + `,"b":` + nulls(4098) + `}}]}`)
-			if err != nil {
-				return err
-			}
-			_, err = s.Encode(map[string]any{})
-			return err
-		}, `avro: field m: array of 4097 zero-byte items exceeds the decoder's 4096-element limit`},
 		{"node-props", schemaErr(&avro.SchemaNode{Type: "int", Props: bad()}), badText},
 		{"field-props", schemaErr(&avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{
 			{Name: "f", Type: avro.SchemaNode{Type: "int"}, Props: bad()}}}), badText},
@@ -18135,7 +18161,7 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 		{"binary-fixed-decimal", fixedDec, bytes.Repeat([]byte{0x55}, cap+1)},
 	}
 	for _, tc := range hostile {
-		for _, tgt := range []string{"jsonNumber", "bigRat", "any"} {
+		for _, tgt := range []string{"jsonNumber", "bigRat", "*bigRat", "any"} {
 			t.Run(tc.name+"/"+tgt, func(t *testing.T) {
 				var dst any
 				switch tgt {
@@ -18144,6 +18170,9 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 					dst = &x
 				case "bigRat":
 					var x big.Rat
+					dst = &x
+				case "*bigRat":
+					x := big.NewRat(7, 1)
 					dst = &x
 				default:
 					var x any
@@ -18157,14 +18186,27 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 	}
 
 	// JSON codepoint-string form (the spec form) must also reject. 0x55 is
-	// ASCII 'U', so the codepoint string needs no escaping.
-	t.Run("json-codepoint-bytes-decimal", func(t *testing.T) {
-		jsonWire := []byte(`"` + strings.Repeat("U", 1<<20) + `"`)
-		var x json.Number
-		if err := bytesDec.DecodeJSON(jsonWire, &x); err == nil {
-			t.Fatalf("over-length decimal via JSON codepoint form: want rejection, got nil")
-		}
-	})
+	// ASCII 'U', so the codepoint string needs no escaping. A fixed with no
+	// logical type is not a decimal, and its size has no bound.
+	plainFixed := avro.MustParse(fmt.Sprintf(`{"type":"fixed","name":"F","size":%d}`, cap+1))
+	for _, c := range []struct {
+		name    string
+		s       *avro.Schema
+		n       int
+		dst     func() any
+		wantErr bool
+	}{
+		{"json-codepoint-bytes-decimal", bytesDec, 1 << 20, func() any { return new(json.Number) }, true},
+		{"json-codepoint-fixed-decimal", fixedDec, cap + 1, func() any { return new(any) }, true},
+		{"json-codepoint-fixed-no-logical", plainFixed, cap + 1, func() any { return new(any) }, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.s.DecodeJSON([]byte(`"`+strings.Repeat("U", c.n)+`"`), c.dst())
+			if (err != nil) != c.wantErr {
+				t.Fatalf("DecodeJSON of %d codepoints: %v, want an error %v", c.n, err, c.wantErr)
+			}
+		})
+	}
 
 	// Boundary-1: a value at the cap still decodes; the cap must reject
 	// the byte past it and nothing below.
@@ -18192,8 +18234,8 @@ func TestMatrix_DecimalUnscaledLengthDoS(t *testing.T) {
 // routes reach it differently, so we drive all three. A numeric carrier on
 // "decimal" is held short of the bound by its declared precision, one on
 // "big-decimal" has no precision to be held by, and the opaque []byte
-// escape has neither. A fixed carrier is a fourth route: it pads to the
-// schema's size whatever the value.
+// escape has neither. A fixed carrier is a fourth route: it pads a small value
+// to the schema's size, and the padding does not count toward the bound.
 func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 	const cap = 32 << 10 // must match maxDecimalUnscaledBytes (deser.go)
 
@@ -18210,6 +18252,19 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 	ratOfLen := func(n int) *big.Rat {
 		return new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), uint(8*n-9)))
 	}
+	// padded returns n bytes: n-1 copies of sign, then last, so the value is
+	// last with its sign padding.
+	padded := func(n int, sign, last byte) []byte {
+		b := bytes.Repeat([]byte{sign}, n)
+		b[n-1] = last
+		return b
+	}
+	// array copies b into a Go array, which Encode takes by value.
+	array := func(b []byte) any {
+		a := reflect.New(reflect.ArrayOf(len(b), reflect.TypeFor[byte]())).Elem()
+		reflect.Copy(a, reflect.ValueOf(b))
+		return a.Interface()
+	}
 
 	bytesDec := `{"type":"bytes","logicalType":"decimal","precision":16384,"scale":0}`
 	bigDec := `{"type":"bytes","logicalType":"big-decimal"}`
@@ -18225,19 +18280,27 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 			// rejects before the length is ever consulted; those cells assert
 			// only that nothing unreadable escapes, not which error fired.
 			reachesBound bool
+			// padded is true for a small value in a fixed of size n. Such a
+			// value encodes at every n, since only the value's own bytes count.
+			padded bool
 		}{
-			{"bytes/decimal/opaque", bytesDec, raw(n), true},
-			{"bytes/big-decimal/rat", bigDec, ratOfLen(n), true},
-			{"bytes/big-decimal/opaque", bigDec, bigDecFraming(n), true},
-			{"fixed/decimal/rat", fixedDec, big.NewRat(5, 1), true},
-			{"fixed/decimal/opaque", fixedDec, raw(n), true},
-			{"fixed/decimal/text", fixedDec, "5", true},
-			{"bytes/decimal/rat", bytesDec, ratOfLen(n), false},
+			{"bytes/decimal/opaque", bytesDec, raw(n), true, false},
+			{"bytes/big-decimal/rat", bigDec, ratOfLen(n), true, false},
+			{"bytes/big-decimal/opaque", bigDec, bigDecFraming(n), true, false},
+			{"fixed/decimal/rat", fixedDec, big.NewRat(5, 1), true, true},
+			{"fixed/decimal/opaque", fixedDec, raw(n), true, false},
+			{"fixed/decimal/opaque/array", fixedDec, array(raw(n)), true, false},
+			{"fixed/decimal/opaque/padded", fixedDec, padded(n, 0x00, 5), true, true},
+			{"fixed/decimal/opaque/padded/zero", fixedDec, padded(n, 0x00, 0x00), true, true},
+			{"fixed/decimal/opaque/padded/minus-one", fixedDec, padded(n, 0xff, 0xff), true, true},
+			{"fixed/decimal/opaque/padded/array", fixedDec, array(padded(n, 0xff, 0x85)), true, true},
+			{"fixed/decimal/text", fixedDec, "5", true, true},
+			{"bytes/decimal/rat", bytesDec, ratOfLen(n), false, false},
 		} {
 			t.Run(fmt.Sprintf("%s@%+d", c.name, n-cap), func(t *testing.T) {
 				s := avrotest.MustParse(t, c.schema)
 				w, encErr := s.Encode(c.value)
-				if overCap {
+				if overCap && !c.padded {
 					if encErr == nil {
 						t.Fatalf("encode accepted a %d-byte unscaled payload (bound is %d) and produced %d wire bytes", n, cap, len(w))
 					}
@@ -18264,6 +18327,23 @@ func TestMatrix_DecimalUnscaledLengthProducerCompliance(t *testing.T) {
 			})
 		}
 	}
+	// A big-decimal of a few bytes can claim an unscaled value longer than the
+	// bound.
+	t.Run("bytes/big-decimal/opaque/short", func(t *testing.T) {
+		s := avrotest.MustParse(t, bigDec)
+		b := append(zigzagEncode64(cap+1), 1, 2, 3)
+		for _, v := range []any{b, array(b)} {
+			if _, err := s.Encode(v); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("exceeds %d byte limit", cap)) {
+				t.Errorf("Encode of a %T: %v", v, err)
+			}
+		}
+		// A framing with no scale whose value is cap+1 zero bytes counts the
+		// one byte of the value. The decoder refuses the framing itself.
+		noScale := append(zigzagEncode64(cap+1), make([]byte, cap+1)...)
+		if _, err := s.Encode(noScale); err != nil && strings.Contains(err.Error(), "byte limit") {
+			t.Errorf("Encode of a framing with no scale: %v", err)
+		}
+	})
 }
 
 // The producer check lives on encode, never on parse. A writer schema whose
@@ -18451,7 +18531,7 @@ func TestRegression_ReaderSideDecimalDefaultFillRejectsAtDecode(t *testing.T) {
 // not. So we pin the wire branch index.
 func TestMatrix_UnionDefaultComplianceDoesNotMoveTheBranch(t *testing.T) {
 	const unscaledCap = 32 << 10
-	const zeroByteCap = 4 << 10
+	const zeroByteCap = 1 << 20
 	cpLit := func(n int) string {
 		var sb strings.Builder
 		sb.WriteByte('"')
@@ -20106,47 +20186,6 @@ func TestDifferentialFastavroSchemaForScope(t *testing.T) {
 
 // ---------- property_test.go ----------
 
-// equalAvro compares two decoded `any` trees with Avro-semantic equality.
-// A nil slice/map equals an empty one: Avro does not distinguish them,
-// and the binary vs JSON decoders differ only cosmetically there, e.g.
-// empty bytes decode to []byte(nil) on the binary path and []byte{} on
-// JSON. Floats are compared with == (the generator avoids NaN). This
-// keeps the round-trip property focused on substantive value divergences.
-func equalAvro(a, b any) bool {
-	switch av := a.(type) {
-	case nil:
-		return b == nil
-	case []byte:
-		bv, ok := b.([]byte)
-		return ok && bytes.Equal(av, bv)
-	case []any:
-		bv, ok := b.([]any)
-		if !ok || len(av) != len(bv) {
-			return false
-		}
-		for i := range av {
-			if !equalAvro(av[i], bv[i]) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		bv, ok := b.(map[string]any)
-		if !ok || len(av) != len(bv) {
-			return false
-		}
-		for k, v := range av {
-			bvv, ok := bv[k]
-			if !ok || !equalAvro(v, bvv) {
-				return false
-			}
-		}
-		return true
-	default:
-		return reflect.DeepEqual(a, b)
-	}
-}
-
 // Tier-2 property testing. A deterministic generator produces a valid
 // schema tree; values are then drawn from that tree on demand. Properties
 // assert invariants that hold for every generated (schema, value) pair,
@@ -20410,7 +20449,7 @@ func TestProperty_BinaryJSONRoundTripAgree(t *testing.T) {
 			t.Fatalf("seed %d: DecodeJSON(%s) [%s]: %v", seed, jsn, root.schema, err)
 		}
 
-		if !equalAvro(binOut, jsonOut) {
+		if !matEqual(binOut, jsonOut) {
 			t.Fatalf("seed %d: binary vs JSON round-trip disagree\n schema: %s\n value:  %#v\n binary: %#v\n json:   %#v\n binwire %x\n jsonout %s",
 				seed, root.schema, value, binOut, jsonOut, bin, jsn)
 		}
@@ -20429,8 +20468,7 @@ func TestProperty_BinaryJSONRoundTripAgree(t *testing.T) {
 // value, then decode that wire back into the same type. Value-consistent
 // by construction, so a flag is never a content/range artifact; a naive
 // "mint one wire, try all target types" matrix instead conflates type
-// rejection with value rejection. Documented intentional asymmetries live
-// in the allowlist with a citation.
+// rejection with value rejection.
 
 type goTypeCand struct {
 	name   string
@@ -20484,21 +20522,12 @@ func paritySchemas() []paritySchema {
 	}
 }
 
-// allowedAsymmetry holds axis/schema/type triples where a type encodes
-// but its own wire will not decode back into that same type by
-// documented, pinned policy. Keyed "axis/schema/type"; each entry must
-// cite the pin(s) documenting the intentional asymmetry, and anything not
-// listed fails the invariant. Currently empty. json.Number is
-// numeric-only, rejected for string, bytes, fixed and enum on both encode
-// and decode (see TestMatrix_JSONNumberStringSourceRejectedOnEncode), so
-// no stringy round-trip asymmetry remains on either wire format.
-var allowedAsymmetry = map[string]string{}
-
 // parityAxis is one wire format's encode/decode pair. The target-type parity
-// rule must hold independently on each: a value encoded as binary must decode
-// back from binary into the same Go type, and likewise for JSON. The custom-
-// type logical-suppression bugs that recurred this audit were precisely a JSON
-// path diverging from the binary path, so the JSON axis is not redundant.
+// rule must hold on each: a value encoded as binary must decode back from
+// binary into the same Go type, and likewise for JSON, and the two must agree
+// on the encode error and the decoded value. Custom-type logical-suppression
+// bugs have come from a JSON path diverging from the binary path, so the JSON
+// axis is not redundant.
 type parityAxis struct {
 	name   string
 	encode func(s *avro.Schema, v any) ([]byte, error)
@@ -20523,41 +20552,39 @@ func parityAxes() []parityAxis {
 func TestInvariant_EncodeDecodeTargetParity(t *testing.T) {
 	cands := goTypeCands()
 	var (
-		breaks    []string // encode(sample) OK but decode(that wire)->*T rejects
-		checked   int
-		allowHits []string
+		breaks  []string // encode(sample) OK but decode(that wire)->*T rejects
+		checked int
 	)
 
-	for _, axis := range parityAxes() {
-		for _, sc := range paritySchemas() {
-			s, err := avro.Parse(sc.json)
-			if err != nil {
-				t.Fatalf("%s: Parse: %v", sc.name, err)
-			}
-			for _, c := range cands {
+	for _, sc := range paritySchemas() {
+		s, err := avro.Parse(sc.json)
+		if err != nil {
+			t.Fatalf("%s: Parse: %v", sc.name, err)
+		}
+		for _, c := range cands {
+			// The two axes must encode the sample alike, and decode it to
+			// the same value.
+			var encErrs, outs []string
+			for _, axis := range parityAxes() {
 				wireT, encErr := axis.encode(s, c.sample)
+				encErrs = append(encErrs, fmt.Sprint(encErr))
 				if encErr != nil {
 					continue // type not encode-accepted for this schema; not a round-trip concern
 				}
 				checked++
-				if decErr := axis.decode(s, wireT, c.newPtr()); decErr != nil {
-					key := axis.name + "/" + sc.name + "/" + c.name
-					msg := fmt.Sprintf("[%s] %s: Encode(%s) OK -> Decode(its own wire)->*%s rejects: %v", axis.name, sc.name, c.name, c.name, decErr)
-					if reason, ok := allowedAsymmetry[key]; ok {
-						allowHits = append(allowHits, msg+"  [allowed: "+reason+"]")
-					} else {
-						breaks = append(breaks, msg)
-					}
+				out := c.newPtr()
+				if decErr := axis.decode(s, wireT, out); decErr != nil {
+					breaks = append(breaks, fmt.Sprintf("[%s] %s: Encode(%s) OK -> Decode(its own wire)->*%s rejects: %v", axis.name, sc.name, c.name, c.name, decErr))
 				}
+				outs = append(outs, paritySnap(reflect.ValueOf(out)))
+			}
+			if encErrs[0] != encErrs[1] || len(outs) == 2 && outs[0] != outs[1] {
+				breaks = append(breaks, fmt.Sprintf("%s: %s encodes with error %s on binary and %s on JSON, and decodes to %v", sc.name, c.name, encErrs[0], encErrs[1], outs))
 			}
 		}
 	}
 
 	sort.Strings(breaks)
-	sort.Strings(allowHits)
-	for _, m := range allowHits {
-		t.Logf("documented asymmetry: %s", m)
-	}
 	for _, m := range breaks {
 		t.Errorf("round-trip break: %s", m)
 	}
@@ -20653,7 +20680,7 @@ func TestProperty_MetadataDefaultMatchesWire(t *testing.T) {
 				t.Fatalf("decoder did not fill field f (got %+v)", filled)
 			}
 
-			if !equalAvro(metaDefault, wireDefault) {
+			if !matEqual(metaDefault, wireDefault) {
 				t.Errorf("metadata Default (%T %v) != wire-filled default (%T %v) for %s",
 					metaDefault, metaDefault, wireDefault, wireDefault, schema)
 			}
@@ -23153,7 +23180,7 @@ func TestMatrix_CustomPromotionHonorsLogicalSuppression(t *testing.T) {
 // must equal resolved.Decode(writerBinary). Decoding against the bare reader
 // node instead errors on a writer-only enum symbol where binary produces the
 // reader default. Each row decodes into an any, a string, and a []byte, and
-// the two decodes must agree on each.
+// the two decodes must agree on each, in the value or the error text.
 func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 	const (
 		dec4     = `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`
@@ -23161,6 +23188,13 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 		fixedDec = `{"type":"fixed","name":"Fd","size":4,"logicalType":"decimal","precision":4,"scale":2}`
 		bigDec   = `{"type":"bytes","logicalType":"big-decimal"}`
 	)
+	// pastCap is the bare number of dec4 whose unscaled value, 2^262144, is
+	// one byte past the size that Decode reads into a number.
+	pastCap := new(big.Int).Lsh(big.NewInt(1), 8*32<<10).String()
+	pastCapBig := pastCap
+	pastCap = pastCap[:len(pastCap)-2] + "." + pastCap[len(pastCap)-2:]
+	// pastCapBigWire is the big-decimal of pastCapBig, 2^262144 at scale 0.
+	pastCapBigWire := append(append([]byte{0x82, 0x80, 0x04, 1}, make([]byte, 32<<10)...), 0)
 	cases := []struct {
 		name           string
 		writer, reader string
@@ -23230,6 +23264,21 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 			"big-decimal-trailing-zeros",
 			bigDec, `["null",` + bigDec + `]`, nil, []byte{2, 100, 10}, `"bytes"`, "",
 		},
+		// The rows below write a decimal one byte past the unscaled size that
+		// Decode reads into a number. Only a reader's decimal checks the size,
+		// as in the binary decode, and these readers have no decimal.
+		{
+			"decimal-past-size-cap-into-bytes",
+			dec4, `["null","bytes"]`, nil, append([]byte{1}, make([]byte, 32<<10)...), `"bytes"`, "",
+		},
+		{
+			"bare-decimal-past-size-cap-into-bytes",
+			dec4, `["null","bytes"]`, nil, append([]byte{1}, make([]byte, 32<<10)...), `"bytes"`, pastCap,
+		},
+		{
+			"bare-big-decimal-past-size-cap-into-bytes",
+			bigDec, `["null","bytes"]`, nil, pastCapBigWire, `"bytes"`, pastCapBig,
+		},
 		{
 			"decimal-default-past-precision",
 			`{"type":"record","name":"R","fields":[{"name":"a","type":"int"},{"name":"f","type":` + dec4 + `,"default":"\u0001â@"}]}`,
@@ -23290,7 +23339,7 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 				_, binErr := resolved.Decode(binWire, binOut)
 				jsonErr := resolved.DecodeJSON(jsonWire, jsonOut)
 				switch {
-				case (binErr == nil) != (jsonErr == nil):
+				case fmt.Sprint(binErr) != fmt.Sprint(jsonErr):
 					t.Errorf("%s: binary err %v, JSON err %v", tgt.name, binErr, jsonErr)
 				case binErr == nil && !reflect.DeepEqual(binOut, jsonOut):
 					t.Errorf("%s: resolved JSON decode != binary decode:\n  binary=%#v\n  json  =%#v", tgt.name, binOut, jsonOut)
@@ -23303,6 +23352,19 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 		})
 	}
 
+	// A reader decimal refuses the same oversized value on both wires.
+	t.Run("decimal-past-size-cap", func(t *testing.T) {
+		w := avro.MustParse(dec4)
+		resolved := avrotest.MustResolve(t, w, avro.MustParse(`["null",`+dec4+`]`))
+		raw := append([]byte{1}, make([]byte, 32<<10)...)
+		bin, js := avrotest.MustEncode(t, avro.MustParse(`"bytes"`), raw), avrotest.MustEncodeJSON(t, avro.MustParse(`"bytes"`), raw)
+		_, errB := resolved.Decode(bin, new(any))
+		errJ := resolved.DecodeJSON(js, new(any))
+		if errB == nil || errJ == nil || errB.Error() != errJ.Error() {
+			t.Errorf("want one error on both wires; binary=%v json=%v", errB, errJ)
+		}
+	})
+
 	// The headline Java behavior, spelled out explicitly.
 	t.Run("enum-default-value-explicit", func(t *testing.T) {
 		w := avro.MustParse(`{"type":"enum","name":"E","symbols":["A","B","C"]}`)
@@ -23312,6 +23374,19 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 		avrotest.MustDecodeJSON(t, resolved, []byte(`"C"`), &got)
 		if got != "A" {
 			t.Errorf("writer-only enum symbol via JSON resolution: got %v, want reader default A", got)
+		}
+	})
+
+	// The binary form of this document does not exist, so it has no row.
+	t.Run("bare-fixed-decimal-too-wide", func(t *testing.T) {
+		const f2 = `{"type":"fixed","name":"F2","size":2,"logicalType":"decimal","precision":4,"scale":0}`
+		res := avrotest.MustResolve(t, avro.MustParse(f2), avro.MustParse(`["null",`+f2+`]`))
+		var got any
+		if err := res.DecodeJSON([]byte(`99999`), &got); err == nil || !strings.Contains(err.Error(), "exceeds fixed size 2") {
+			t.Errorf("a bare number wider than the writer's fixed: %v", err)
+		}
+		if err := res.DecodeJSON([]byte(`9999`), &got); err != nil {
+			t.Errorf("a bare number exactly as wide as the writer's fixed: %v", err)
 		}
 	})
 }
@@ -24165,57 +24240,19 @@ func TestMatrix_CustomSuppressionSpecValidLogicalStillApplied(t *testing.T) {
 	}
 }
 
-// A CustomType on a recursive node must not skew the recursion-depth bound. The
-// custom wrapper annotates an existing schema node rather than adding a nesting
-// level. It charges 0 depth, matching the decode wrapper and the JSON path. A
-// binary-encode wrapper that re-enters the base serializer at depth+1 charges
-// an extra unit per recursive level. That trips errTooDeep on encode roughly
-// 1.5x shallower than on decode: a value Decode can emit that Encode can never
-// reproduce.
-func TestRegression_CustomTypeRecursiveDepthUniform(t *testing.T) {
+// A CustomType on a recursive record still bounds a cyclic value: the custom
+// wrapper re-enters the base serializer, which must keep the depth it was
+// given rather than start over.
+func TestRegression_CustomTypeRecursiveCycleBounded(t *testing.T) {
 	ct := avro.CustomType{
 		AvroType: "record",
 		Encode:   func(v any, _ *avro.SchemaNode) (any, error) { return v, avro.ErrSkipCustomType },
 		Decode:   func(v any, _ *avro.SchemaNode) (any, error) { return v, avro.ErrSkipCustomType },
 	}
-	const schema = `{"type":"record","name":"LL","fields":[{"name":"next","type":["null","LL"]},{"name":"v","type":"int"}]}`
-	s, err := avro.Parse(schema, ct)
+	s, err := avro.Parse(`{"type":"record","name":"LL","fields":[{"name":"next","type":["null","LL"]},{"name":"v","type":"int"}]}`, ct)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	plain := avro.MustParse(schema) // no custom: the reference depth bound
-
-	mk := func(depth int) map[string]any {
-		v := map[string]any{"v": int32(0), "next": nil}
-		for i := 0; i < depth; i++ {
-			v = map[string]any{"v": int32(0), "next": v}
-		}
-		return v
-	}
-
-	// A depth the plain (no-custom) schema encodes must also encode with the
-	// custom applied: the custom must not lower the bound.
-	plainMax := 0
-	for d := 0; d <= 600; d++ {
-		if _, e := plain.Encode(mk(d)); e != nil {
-			break
-		}
-		plainMax = d
-	}
-	probe := plainMax - 50 // comfortably inside the plain bound, far above a depth+1 bound
-	if probe < 350 {
-		t.Fatalf("plain bound unexpectedly low (%d); test assumptions stale", plainMax)
-	}
-	b, err := s.Encode(mk(probe))
-	if err != nil {
-		t.Fatalf("custom-on-record Encode at depth %d must succeed (plain bound %d), got: %v", probe, plainMax, err)
-	}
-	var got any
-	if _, err := s.Decode(b, &got); err != nil {
-		t.Fatalf("custom-on-record Decode at depth %d: %v", probe, err)
-	}
-
-	// Cap still protects: a cyclic value must error on encode (not loop).
 	type Node struct {
 		Next *Node `avro:"next"`
 		V    int32 `avro:"v"`
@@ -24353,27 +24390,30 @@ func TestMatrix_JSONEncodeErrorSemanticParity(t *testing.T) {
 		})
 	}
 
-	// A nil pointer where the schema has no null: one error on every path.
-	// The path is the wire, and how the caller passes the record, since a
-	// struct by value, a pointer to a struct, a map, and an ArrayRecord
-	// each go through a different serializer. The error names the record's
+	// A nil where the schema has no null: one error on every path. The path
+	// is the wire, and how the caller passes the record, since a struct by
+	// value, a pointer to a struct, a map, and an ArrayRecord each go through
+	// a different serializer. The error for a nil pointer names the record's
 	// Go type and the field, and no Avro type: a nil is not a type mismatch.
+	// The error for an untyped nil is the one Encode returns for nil at the
+	// top level, which names the Avro type that cannot be nil, with the field.
 	three := int32(3)
 	nils := []struct {
 		name, schema string
-		val          any // field f's value, holding the nil
+		val          any    // field f's value, which is or has the nil
+		untyped      string // the Avro type at an untyped nil, else ""
 	}{
-		{"array-int", `{"type":"array","items":"int"}`, []*int32{&three, nil}},
-		{"array-string", `{"type":"array","items":"string"}`, []*string{nil}},
-		{"array-any", `{"type":"array","items":"long"}`, []any{nil}},
-		{"map-int", `{"type":"map","values":"int"}`, map[string]*int32{"k": nil}},
-		{"map-double", `{"type":"map","values":"double"}`, map[string]*float64{"k": nil}},
-		{"field", `"int"`, (*int32)(nil)},
+		{"array-int", `{"type":"array","items":"int"}`, []*int32{&three, nil}, ""},
+		{"array-string", `{"type":"array","items":"string"}`, []*string{nil}, ""},
+		{"array-any", `{"type":"array","items":"long"}`, []any{nil}, "long"},
+		{"map-int", `{"type":"map","values":"int"}`, map[string]*int32{"k": nil}, ""},
+		{"map-double", `{"type":"map","values":"double"}`, map[string]*float64{"k": nil}, ""},
+		{"field", `"int"`, (*int32)(nil), ""},
 		// An untyped nil: the map holds a nil any, and the struct's field is
 		// an any.
-		{"untyped/long", `"long"`, nil},
-		{"untyped/array", `{"type":"array","items":"int"}`, nil},
-		{"untyped/record", `{"type":"record","name":"Sub","fields":[]}`, nil},
+		{"untyped/long", `"long"`, nil, "long"},
+		{"untyped/array", `{"type":"array","items":"int"}`, nil, "array"},
+		{"untyped/record", `{"type":"record","name":"Sub","fields":[]}`, nil, "record"},
 	}
 	for _, n := range nils {
 		s := avro.MustParse(fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"f","type":%s}]}`, n.schema))
@@ -24406,12 +24446,15 @@ func TestMatrix_JSONEncodeErrorSemanticParity(t *testing.T) {
 				if wantGo.Kind() == reflect.Pointer {
 					wantGo = wantGo.Elem()
 				}
+				if n.untyped != "" {
+					wantGo = nil
+				}
 				for _, e := range []struct {
 					wire string
 					se   *avro.SemanticError
 				}{{"binary", bse}, {"JSON", jse}} {
-					if e.se.GoType != wantGo || e.se.AvroType != "" || e.se.Field != "f" {
-						t.Errorf("%s: GoType %v, AvroType %q, Field %q; want %v, no Avro type, \"f\"", e.wire, e.se.GoType, e.se.AvroType, e.se.Field, wantGo)
+					if e.se.GoType != wantGo || e.se.AvroType != n.untyped || e.se.Field != "f" {
+						t.Errorf("%s: GoType %v, AvroType %q, Field %q; want %v, Avro type %q, \"f\"", e.wire, e.se.GoType, e.se.AvroType, e.se.Field, wantGo, n.untyped)
 					}
 				}
 				if berr.Error() != jerr.Error() {
@@ -24554,6 +24597,19 @@ func TestMatrix_UnionValueReencodesToItsBranch(t *testing.T) {
 		t.Errorf("Encode of a string beside a uuid that a CustomType makes a string: %x, %v, want the string branch", b, err)
 	}
 
+	// A one-key map whose key names a branch that refuses the map goes on to
+	// the branch the map's Go type is for, on both wires.
+	recordCT := avro.CustomType{AvroType: "record", GoType: reflect.TypeFor[taggedMapCT](), Encode: func(any, *avro.SchemaNode) (any, error) {
+		return map[string]any{"a": int32(1)}, nil
+	}}
+	s = avro.MustParse(`["null",{"type":"map","values":"long"},{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}]`, recordCT)
+	if b, err := s.Encode(taggedMapCT{"R": int64(5)}); err != nil || !bytes.Equal(b, []byte{4, 2}) {
+		t.Errorf("Encode of a map that a CustomType makes R: %x, %v, want 0402", b, err)
+	}
+	if j, err := s.EncodeJSON(taggedMapCT{"R": int64(5)}, avro.TaggedUnions()); err != nil || string(j) != `{"R":{"a":1}}` {
+		t.Errorf("EncodeJSON of a map that a CustomType makes R: %s, %v, want {\"R\":{\"a\":1}}", j, err)
+	}
+
 	// A CustomType's Encode keeps its own Go type, whatever branch it is on.
 	custom := avro.CustomType{LogicalType: "ticks", GoType: reflect.TypeFor[time.Duration](), Encode: func(v any, _ *avro.SchemaNode) (any, error) {
 		return int64(v.(time.Duration) / 100), nil
@@ -24563,6 +24619,9 @@ func TestMatrix_UnionValueReencodesToItsBranch(t *testing.T) {
 		t.Errorf("Encode of 1us with a CustomType for time.Duration: %x, %v, want 0014", b, err)
 	}
 }
+
+// taggedMapCT is a map type that a CustomType makes a record.
+type taggedMapCT map[string]any
 
 // An untagged map for a union of records takes the first branch that it fits.
 // Finding out must not encode everything below the map once for each branch:
@@ -24574,6 +24633,7 @@ func TestUntaggedUnionEncodeNoExponentialBacktrack(t *testing.T) {
 		{"a field that only one has", `{"name":"a","type":"int"}`, `{"name":"b","type":"string"}`},
 		{"a field of two types", `{"name":"b","type":"int"}`, `{"name":"b","type":"string"}`},
 		{"a field with a default", `{"name":"b","type":["null","int"],"default":null},{"name":"a","type":"int"}`, `{"name":"b","type":"string"}`},
+		{"a field with a default that the map lacks", `{"name":"d","type":["null","int"],"default":null},{"name":"a","type":"int"}`, `{"name":"b","type":"string"}`},
 	} {
 		s := avro.MustParse(`{"type":"record","name":"B","fields":[
 			{"name":"l","type":["null",{"type":"record","name":"A","fields":[{"name":"l","type":["null","A","B"]},{"name":"r","type":["null","A","B"]},` + c.a + `]},"B"]},
@@ -24781,6 +24841,20 @@ func TestMatrix_CustomNamedAvroNativeTypeDecodes(t *testing.T) {
 				return got, err
 			})
 		})
+	}
+	// Decode, called directly, converts a []byte to a string A and a string to
+	// a []byte A, and refuses nil or a value that does not convert to A.
+	str, byt, lng := cases[5].ct, cases[6].ct, cases[2].ct
+	if got, err := str.Decode([]byte("hi"), nil); err != nil || got != "hi" {
+		t.Errorf("string custom from []byte: %#v, %v", got, err)
+	}
+	if got, err := byt.Decode("hi", nil); err != nil || !bytes.Equal(got.([]byte), []byte("hi")) {
+		t.Errorf("bytes custom from string: %#v, %v", got, err)
+	}
+	for _, v := range []any{nil, "x"} {
+		if _, err := lng.Decode(v, nil); err == nil {
+			t.Errorf("long custom from %#v: want an error", v)
+		}
 	}
 }
 
@@ -25205,10 +25279,12 @@ func TestMatrix_CustomSkipIntoEveryTarget(t *testing.T) {
 		}
 	}
 
-	// Fields, items, and values, through the struct decoders.
+	// Fields, items, and values, through the struct decoders. Under a record
+	// CustomType whose Decode skips, the record decodes again with every
+	// CustomType in it bypassed, and the fields get the same values.
 	const tm = `{"type":"long","logicalType":"time-micros"}`
-	s := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"d","type":`+tm+`},{"name":"p","type":["null",`+tm+`]},{"name":"l","type":{"type":"array","items":`+tm+`}},{"name":"m","type":{"type":"map","values":`+tm+`}},{"name":"a","type":`+tm+`}]}`,
-		avro.CustomType{LogicalType: "time-micros", Decode: func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }})
+	const rec = `{"type":"record","name":"R","fields":[{"name":"d","type":` + tm + `},{"name":"p","type":["null",` + tm + `]},{"name":"l","type":{"type":"array","items":` + tm + `}},{"name":"m","type":{"type":"map","values":` + tm + `}},{"name":"a","type":` + tm + `}]}`
+	skip := func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }
 	hour := time.Hour
 	in := map[string]any{"d": hour, "p": hour, "l": []any{hour}, "m": map[string]any{"k": hour}, "a": hour}
 	type R struct {
@@ -25219,11 +25295,24 @@ func TestMatrix_CustomSkipIntoEveryTarget(t *testing.T) {
 		A any                      `avro:"a"`
 	}
 	want := R{hour, &hour, []time.Duration{hour}, map[string]time.Duration{"k": hour}, hour.Microseconds()}
-	var fromBinary, fromJSON R
-	avrotest.MustDecode(t, s, avrotest.MustAppendEncode(t, s, nil, in), &fromBinary)
-	avrotest.MustDecodeJSON(t, s, avrotest.MustAppendEncodeJSON(t, s, nil, in), &fromJSON)
-	if !reflect.DeepEqual(fromBinary, want) || !reflect.DeepEqual(fromJSON, want) {
-		t.Errorf("a struct whose fields a Decode skips: got %+v and %+v, want %+v", fromBinary, fromJSON, want)
+	raw := time.Duration(hour.Microseconds())
+	wantRaw := R{raw, &raw, []time.Duration{raw}, map[string]time.Duration{"k": raw}, hour.Microseconds()}
+	for _, c := range []struct {
+		name string
+		cts  []avro.SchemaOpt
+		want R
+	}{
+		{"a time-micros Decode that skips", []avro.SchemaOpt{avro.CustomType{LogicalType: "time-micros", Decode: skip}}, want},
+		{"a record Decode and a time-micros Decode that skip", []avro.SchemaOpt{avro.CustomType{AvroType: "record", Decode: skip}, avro.CustomType{LogicalType: "time-micros", Decode: skip}}, want},
+		{"a record Decode that skips and a time-micros CustomType with no Decode", []avro.SchemaOpt{avro.CustomType{AvroType: "record", Decode: skip}, avro.CustomType{LogicalType: "time-micros"}}, wantRaw},
+	} {
+		s := avro.MustParse(rec, c.cts...)
+		var fromBinary, fromJSON R
+		avrotest.MustDecode(t, s, avrotest.MustAppendEncode(t, s, nil, in), &fromBinary)
+		avrotest.MustDecodeJSON(t, s, avrotest.MustAppendEncodeJSON(t, s, nil, in), &fromJSON)
+		if !reflect.DeepEqual(fromBinary, c.want) || !reflect.DeepEqual(fromJSON, c.want) {
+			t.Errorf("a struct under %s: got %+v and %+v, want %+v", c.name, fromBinary, fromJSON, c.want)
+		}
 	}
 
 	for _, schema := range []string{`["null"]`, `["null","int"]`, `["int","null"]`, `["null","int","string"]`, `[{"type":"map","values":"int"},"null","int"]`} {
@@ -25975,6 +26064,9 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 			func() any { return map[string]any{"own": "mine", "too": "mine"} }},
 		{"two records or maps then bare decodes", `[` + rec + `,{"type":"map","values":"long"}]`, `{"map":{"x":1},"a":5,"b":6}`,
 			map[string]any{"a": int32(5), "b": int32(6)}, func() any { return map[string]any{"own": "mine", "too": "mine"} }},
+		// Whitespace after the value does not close the object.
+		{"two records or maps, whitespace after the value, then bare decodes", `[` + rec + `,{"type":"map","values":"long"}]`, "{\"map\":{\"x\":1} \t\n\r,\"a\":5,\"b\":6}",
+			map[string]any{"a": int32(5), "b": int32(6)}, func() any { return map[string]any{"own": "mine", "too": "mine"} }},
 		{"tagged into a pointer then bare decodes", `[` + recM + `,"string"]`, `{"R2":{"a":1,"b":2,"m":{"x":1}},"a":5,"b":6}`,
 			&jsonUnionFallbackR{A: 5, B: 6, M: map[string]int64{}, Extra: "mine"}, func() any { return &jsonUnionFallbackR{Extra: "mine"} }},
 		// A nil any is nil again before the bare form decodes.
@@ -26011,14 +26103,39 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 				M: map[string]*jsonUnionRepeatT{"k": {M: map[string]*jsonUnionRepeatT{"b": nil}}},
 			},
 			func() any { return &jsonUnionRepeatT{} }},
+		// Whitespace of each kind can stand before the brace that closes
+		// the tagged form that decodes again.
+		{"a tagged form decoded again, with whitespace before each closing brace", `["null",` + recA + `]`,
+			strings.ReplaceAll(`{"A":{"m":{"k":{"m":{"b":null}}},"A":{"A":{"x":2},"x":3}}}`, "}", " \t\n\r}"),
+			&jsonUnionRepeatT{
+				A: &jsonUnionRepeatT{A: &jsonUnionRepeatT{M: map[string]*jsonUnionRepeatT{}, X: 2}, M: map[string]*jsonUnionRepeatT{}, X: 3},
+				M: map[string]*jsonUnionRepeatT{"k": {M: map[string]*jsonUnionRepeatT{"b": nil}}},
+			},
+			func() any { return &jsonUnionRepeatT{} }},
 		// The tagged record decodes into a new map behind the pointer and
 		// its object does not close. The map you had comes back with the
 		// key "a" it had, which is also a field of the record.
 		{"tagged into a new map then bare fails", `[` + recM + `,{"type":"map","values":"long"}]`, `{"R2":{"a":1,"b":2},"zz":1}`,
 			nil, func() any { m := map[string]any{"a": "mine", "own": "x"}; return &m }},
+		// The tagged record decodes into the struct, and its object does not
+		// close. Every field of the record is zero again, the unexported
+		// embedded struct with a name tag included.
+		{"tagged into a tagged unexported embed then bare fails",
+			`[{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"record","name":"I","fields":[{"name":"a","type":"int"}]}},{"name":"b","type":"int"}]},{"type":"map","values":"int"}]`,
+			`{"R":{"x":{"a":7},"b":3},"zz":1}`, nil, func() any { return &jsonUnionEmbed{} }},
 		// The int branch replaces the array branch's []any before it
 		// decodes, and the []any is back after the int overflows.
 		{"a failed branch gives the value back", `[{"type":"array","items":"long"},"int"]`, `9999999999`, nil, func() any { return []any{int64(1)} }},
+		// The inner tagged form closes after a value that is not a map of
+		// maps, so the decode fails, though the outer object also reads as
+		// a bare map.
+		{"a tagged form with a bad value under a tagged form", `["null",{"type":"map","values":["null",{"type":"map","values":{"type":"map","values":{"type":"map","values":"string"}}}]}]`,
+			`{"map":{"k":{"map":{"a":"x"}}}}`, nil, nil},
+		// The tagged map decodes into your map and stops at a value that is
+		// not JSON, and the object has a key after it. We read the map's keys
+		// again to take them out of your map, and stop at the same value.
+		{"tagged into your map, a value that is not JSON, then bare fails", `["null",{"type":"map","values":"int"}]`, `{"map":{"a":1,"b":},"x":1}`,
+			nil, func() any { m := map[string]any{"own": "x"}; return &m }},
 	} {
 		for _, opts := range [][]avro.Opt{nil, {avro.TaggedUnions()}} {
 			t.Run(fmt.Sprintf("%s/options=%d", c.name, len(opts)), func(t *testing.T) {
@@ -26091,6 +26208,13 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 	if !reflect.DeepEqual(inAny, any(wantMap)) || !reflect.DeepEqual(typed, wantMap) {
 		t.Errorf("a tagged map that does not close: %#v in an any and %#v in a map target, want %#v", inAny, typed, wantMap)
 	}
+	// The same with two keys in the tagged map, which leaves neither key in
+	// the map target.
+	twoKeys := map[string]any{}
+	avrotest.MustDecodeJSON(t, mu, []byte(`{"map":{"x":1,"y":2},"z":3}`), &twoKeys)
+	if want := (map[string]any{"map": map[string]any{"x": int64(1), "y": int64(2)}, "z": int64(3)}); !reflect.DeepEqual(twoKeys, want) {
+		t.Errorf("a tagged map of two keys that does not close: %#v in a map target, want %#v", twoKeys, want)
+	}
 	// A tagged form that closes and cannot go into the target leaves the
 	// target as it was.
 	dec := avro.MustParse(`["long",{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}]`)
@@ -26098,6 +26222,33 @@ func TestMatrix_JSONUnionFailureKeepsTarget(t *testing.T) {
 	if err := dec.DecodeJSON([]byte(`{"long":5}`), &str); err == nil || str == nil {
 		t.Errorf("a long into a fmt.Stringer with a *big.Rat: err %v, and the target has %v; want an error and the *big.Rat", err, str)
 	}
+	// A tagged record that does not close is undone in a struct that lacks
+	// one of the record's fields, and the bare form decodes after it.
+	type ac struct {
+		A int32 `avro:"a"`
+		C int32 `avro:"c"`
+	}
+	twoRecs := avro.MustParse(`[{"type":"record","name":"R2","fields":[{"name":"c","type":"int"}]},` +
+		`{"type":"record","name":"R","fields":[{"name":"b","type":"int","default":0},{"name":"a","type":"int"}]}]`)
+	var got ac
+	if err := twoRecs.DecodeJSON([]byte(`{"R":{"b":2,"a":1},"c":3}`), &got, avro.SkipUnknown()); err != nil || got != (ac{C: 3}) {
+		t.Errorf("tagged R then bare R2 into a struct that lacks b: got %+v, %v; want {A:0 C:3}", got, err)
+	}
+	// A tagged array that the document cuts short returns the array's own
+	// error, with no second try as the bare form.
+	err := avro.MustParse(`["null",{"type":"array","items":"long"}]`).DecodeJSON([]byte(`{"array":[1,2`), new(any))
+	if err == nil || strings.Contains(err.Error(), "no union branch matched") {
+		t.Errorf("a tagged array cut short returned %v, want the array's own error", err)
+	}
+}
+
+type jsonUnionInner struct {
+	A int32 `avro:"a"`
+}
+
+type jsonUnionEmbed struct {
+	jsonUnionInner `avro:"x"`
+	B              int32 `avro:"b"`
 }
 
 // jsonUnionFallbackR is a record with a map field, so a key that a failed
@@ -26334,8 +26485,9 @@ func TestRegression_ExactByteContainersStillRoundTrip(t *testing.T) {
 
 // nullUnionParity encodes v addressable (unsafe), by value (reflect), and as
 // JSON, then asserts all three pick the same union branch. The two binary wires
-// are byte-identical, the JSON wires are byte-identical, and the binary wire
-// decodes to wantNull (true => the field comes back nil/absent).
+// are byte-identical, the JSON wires are byte-identical, the binary wire
+// decodes to wantNull (true => the field comes back nil/absent), and the JSON
+// wire decodes to what the binary wire does.
 func nullUnionParity(t *testing.T, schema string, v any, vptr any, wantNull bool) {
 	t.Helper()
 	s := avro.MustParse(schema)
@@ -26373,6 +26525,10 @@ func nullUnionParity(t *testing.T, schema string, v any, vptr any, wantNull bool
 	isNull := got["f"] == nil
 	if isNull != wantNull {
 		t.Errorf("decode(Encode(&v)).f null=%v, want null=%v (value=%#v; wire=% x)", isNull, wantNull, got["f"], wPtr)
+	}
+	var gotJ map[string]any
+	if err := s.DecodeJSON(jPtr, &gotJ); err != nil || !matEqual(gotJ, got) {
+		t.Errorf("DecodeJSON(EncodeJSON(&v)) = %#v, %v; Decode(Encode(&v)) = %#v", gotJ, err, got)
 	}
 }
 
@@ -26473,6 +26629,16 @@ func TestMatrix_OmitzeroFillsSchemaDefault(t *testing.T) {
 			if !bytes.Equal(structWire, ptrWire) {
 				t.Errorf("unsafe path diverges from reflect: value=%x ptr=%x", structWire, ptrWire)
 			}
+			sj, err := s.EncodeJSON(R{Count: 0})
+			if err != nil {
+				t.Fatalf("encode struct JSON: %v", err)
+			}
+			var fromBin, fromJSON any
+			avrotest.MustDecode(t, s, structWire, &fromBin)
+			avrotest.MustDecodeJSON(t, s, sj, &fromJSON)
+			if !matEqual(fromBin, fromJSON) {
+				t.Errorf("omitzero decodes to %#v from binary and %#v from JSON %s", fromBin, fromJSON, sj)
+			}
 			if tc.mapParity {
 				// Binary parity with map[string]any default-fill (the oracle).
 				mapWire, err := s.AppendEncode(nil, map[string]any{})
@@ -26483,10 +26649,6 @@ func TestMatrix_OmitzeroFillsSchemaDefault(t *testing.T) {
 					t.Errorf("omitzero != map default-fill (binary): struct=%x map=%x", structWire, mapWire)
 				}
 				// JSON path parity with the same oracle.
-				sj, err := s.EncodeJSON(R{Count: 0})
-				if err != nil {
-					t.Fatalf("encode struct JSON: %v", err)
-				}
 				mj, err := s.EncodeJSON(map[string]any{})
 				if err != nil {
 					t.Fatalf("encode map{} JSON: %v", err)

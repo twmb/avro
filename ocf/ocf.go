@@ -55,11 +55,16 @@
 //
 // # Block size limits
 //
-// We cap both the compressed block we read off the wire
-// ([WithMaxBlockBytes]) and what that block decompresses to
-// ([WithMaxDecompressedBlockBytes]), each 64 MiB by default, to bound memory
-// and decode time on untrusted input. We do not cap the writer, matching
-// Java's DataFileWriter and fastavro: we write whatever blocks you give us.
+// We cap both the compressed block we read off the wire ([WithMaxBlockBytes])
+// and what that block decompresses to ([WithMaxDecompressedBlockBytes]), each
+// 64 MiB by default, to bound memory and decode time on untrusted input. We
+// also refuse a block that claims more records than fit in its bytes. A record
+// that encodes to no bytes ("null", an empty record) takes none of a block, so
+// we refuse a block of more than 1,048,576 such records. The Writer applies
+// neither byte cap, matching Java's DataFileWriter and fastavro, so it writes a
+// block as large as the datums you give it. It flushes records that encode to
+// no bytes every 4,096, so a Reader never refuses a Writer's block for its
+// count.
 //
 // A single Avro datum cannot be split across blocks, so a value larger than
 // the reader's default cap (say an 80 MiB blob) is written as one block that
@@ -95,6 +100,7 @@ import (
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 	"github.com/twmb/avro"
+	"github.com/twmb/avro/internal/blockcount"
 	"github.com/twmb/avro/internal/headertext"
 	"github.com/twmb/avro/internal/optmark"
 )
@@ -259,7 +265,8 @@ func WithBlockCount(n int) WriterOpt { return optBlockCount{n} }
 func WithBlockBytes(n int) WriterOpt { return optBlockBytes{n} }
 
 // WithMetadata adds custom metadata to the file header. The spec reserves
-// keys starting with "avro.". Repeated calls are cumulative.
+// keys starting with "avro.". Repeated calls are cumulative, and a later
+// call's value for a key replaces an earlier one.
 func WithMetadata(m map[string][]byte) WriterOpt { return optMetadata{m} }
 
 // WithSyncMarker sets the 16-byte sync marker between blocks, overriding the
@@ -336,10 +343,12 @@ const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 // a single block we accept when reading, overriding the default of 64 MiB.
 // [WithMaxBlockBytes] bounds the compressed size of a block we read off the
 // wire; WithMaxDecompressedBlockBytes bounds what the block decompresses to,
-// guarding against "zip bomb" inputs where a tiny compressed block expands to
-// a huge output. A block's record count is bounded by its decompressed length,
-// so the limit also bounds the per-block decode loop. Raise the limit if you
-// write blocks (via [WithBlockBytes]) that decompress beyond the default.
+// guarding against "zip bomb" inputs where a tiny compressed block expands to a
+// huge output. We refuse a block that claims more records than fit in its
+// decompressed length, so the limit also bounds the per-block decode loop. A
+// block of records that encode to no bytes can claim at most 1,048,576. Raise
+// the limit if you write blocks (via [WithBlockBytes]) that decompress beyond
+// the default.
 //
 // We pass the limit to the codec's [BoundedDecompressor.DecompressBounded],
 // which refuses an over-cap block before allocating it. The exception is a
@@ -482,11 +491,10 @@ var errClosed = errors.New("ocf: operation on a closed OCF")
 const defaultBlockBytes = 64 << 10 // 64 KiB
 
 func (w *Writer) shouldFlush() bool {
-	// The third clause keeps every written block within the Reader's
-	// zero-byte bounds: zero-byte datums never grow the buffer, so without
-	// it the byte-driven flush never triggers and the whole file ends up in
-	// one block the Reader rejects. Flushing at equality is exact, since
-	// each datum raises count by 1.
+	// The third clause bounds a block of records that encode to no bytes:
+	// they never grow the buffer, so without it the byte-driven flush never
+	// triggers and the whole file ends up in one block. Flushing at equality
+	// is exact, since each datum raises count by 1.
 	return (w.maxCount > 0 && w.count >= w.maxCount) ||
 		len(w.buf) >= w.maxBytes ||
 		w.count >= len(w.buf)+maxOCFZeroByteSlack
@@ -509,6 +517,7 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (ret *Writer, err
 	var supplied []Codec
 	adopted := -1
 	defer func() { closeCodecs(supplied, adopted, wr.codec, ret != nil) }()
+	var metaAt map[string]int // the index of each key in wr.userMeta
 
 	for _, o := range opts {
 		switch o := o.(type) {
@@ -521,6 +530,14 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (ret *Writer, err
 		case optMetadata:
 			// Sorted, so the header is the same from run to run.
 			for _, k := range slices.Sorted(maps.Keys(o.m)) {
+				if i, ok := metaAt[k]; ok {
+					wr.userMeta[i].val = o.m[k]
+					continue
+				}
+				if metaAt == nil {
+					metaAt = make(map[string]int)
+				}
+				metaAt[k] = len(wr.userMeta)
 				wr.userMeta = append(wr.userMeta, kv{k, o.m[k]})
 			}
 		case optSyncMarker:
@@ -600,19 +617,8 @@ func (w *Writer) writeHeader() error {
 	}
 	meta = append(meta, w.userMeta...)
 
-	// We refuse to write metadata the reader would reject, since emitting it
-	// would be a self-incompatible file: decodeMap caps the entry count, each
-	// key length, and each value length, so we mirror all three.
-	if int64(len(meta)) > ocfMetadataSafetyLimit {
-		return fmt.Errorf("ocf: %d metadata entries exceed the %d-entry limit", len(meta), ocfMetadataSafetyLimit)
-	}
-	for _, e := range meta {
-		if int64(len(e.key)) > ocfMetadataSafetyLimit {
-			return fmt.Errorf("ocf: metadata key %q length %d exceeds the %d-byte limit", truncForError(e.key), len(e.key), ocfMetadataSafetyLimit)
-		}
-		if lim := metadataValueLimit(e.key); int64(len(e.val)) > lim {
-			return fmt.Errorf("ocf: metadata %q value length %d exceeds the %d-byte limit", truncForError(e.key), len(e.val), lim)
-		}
+	if len(schemaBytes) > ocfSchemaSafetyLimit {
+		return fmt.Errorf("ocf: schema length %d exceeds the %d-byte limit", len(schemaBytes), ocfSchemaSafetyLimit)
 	}
 
 	var hdr []byte
@@ -626,9 +632,10 @@ func (w *Writer) writeHeader() error {
 }
 
 // Encode serializes v and appends it to the current block. We flush the block
-// when it hits the count or byte limit, or when a run of zero-byte datums
-// reaches the Reader's per-block bound, so a file of zero-byte datums
-// ("null", all-null records, size-0 fixed) always reads back.
+// when it hits the count or byte limit, or when its datums outnumber its bytes
+// by 4,096, so datums that encode to no bytes ("null", all-null records, size-0
+// fixed) do not all go in one block. A [Reader] refuses a block of more than
+// 1,048,576 of them.
 //
 // If v does not fit the schema, we discard that datum and the Writer remains
 // usable: we had only appended it to the in-memory block, never the file, so
@@ -1032,11 +1039,13 @@ type Reader struct {
 	meta            map[string][]byte
 	block           []byte
 	remain          int64
-	zeroRun         int64 // consecutive zero-byte-consuming datums in the current block
 	maxBlockBytes   int64
 	maxDecompressed int64
 	closed          bool
 	err             error // why the rest of r cannot be read: a block was cut or corrupt
+	// header is the schema from the file header, which the blocks are written
+	// with. readBlock asks it how many records fit in a block.
+	header *avro.Schema
 	// decodeOpts are the caller's [WithDecodeOpts], already stripped of
 	// anything that would alias block.
 	decodeOpts []avro.Opt
@@ -1204,6 +1213,7 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (ret *Reader, err error) {
 		r:               br,
 		src:             src,
 		schema:          schema,
+		header:          schema,
 		codec:           codec,
 		sync:            sync,
 		meta:            meta,
@@ -1244,8 +1254,10 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (ret *Reader, err error) {
 // Decoding into v follows the rules of [avro.Schema.Decode]. An error decoding
 // a datum leaves the datum unconsumed: the next Decode decodes the same datum,
 // so you can retry it with another v. A Reader cannot skip a datum, so a datum
-// that fails for every v fails every later Decode. To read past it, give a new
-// Reader the file's header followed by the blocks after the failing one.
+// that fails for every v fails every later Decode, and so does a block that
+// fails to decompress or claims more records than fit in it. To read past it,
+// give a new Reader the file's header followed by the blocks after the failing
+// one.
 func (rd *Reader) Decode(v any) error {
 	if rd.closed {
 		return errClosed
@@ -1263,19 +1275,6 @@ func (rd *Reader) Decode(v any) error {
 		// noEOF: a datum error matching io.EOF (e.g. a CustomType decode
 		// callback returning it) must not come back as the clean-end sentinel.
 		return fmt.Errorf("ocf: decoding datum: %w", noEOF(err))
-	}
-	// Bound zero-byte records: a datum that consumes 0 wire bytes lets a
-	// block's declared count drive the decode loop without exhausting the
-	// block. readBlock caps count against len(block) plus slack, but padding
-	// inflates that bound, so this caps consecutive zero-consumption datums
-	// per block absolutely.
-	if len(rest) == len(rd.block) {
-		rd.zeroRun++
-		if rd.zeroRun > maxOCFZeroByteSlack {
-			return fmt.Errorf("ocf: block yields more than %d zero-byte records (corrupt or hostile count)", maxOCFZeroByteSlack)
-		}
-	} else {
-		rd.zeroRun = 0
 	}
 	rd.block = rest
 	rd.remain--
@@ -1343,19 +1342,17 @@ func (rd *Reader) readBlock() error {
 			// noEOF: a codec error matching io.EOF must not come back as
 			// Decode's clean-end sentinel (the user's failing Decompress would
 			// read as a silently shorter file).
-			return fmt.Errorf("ocf: decompressing block: %w", noEOF(err))
+			rd.err = fmt.Errorf("ocf: decompressing block: %w", noEOF(err))
+			return rd.err
 		}
-		// Bound count against the decompressed length plus slack for
-		// zero-byte schemas, where count is otherwise unbounded relative to
-		// len(block) and a 5-byte varint claiming 10^9 would iterate your
-		// Decode loop that many times. Java and fastavro leave this uncapped.
-		if count > int64(len(block))+maxOCFZeroByteSlack {
-			return fmt.Errorf("ocf: block claims %d records but decompressed block is %d bytes (zero-byte slack: %d)",
-				count, len(block), maxOCFZeroByteSlack)
+		// We refuse a count of more records than fit in the block before you
+		// loop over it. Java and fastavro leave the count uncapped.
+		if most := blockcount.Max(rd.header, len(block)); count > most {
+			rd.err = fmt.Errorf("ocf: block claims %d records, more than the %d that fit in a %d-byte block", count, most, len(block))
+			return rd.err
 		}
 		rd.block = block
 		rd.remain = count
-		rd.zeroRun = 0
 		return nil
 	}
 }
@@ -1398,11 +1395,8 @@ func (rd *Reader) readFrame() (count int64, compressed []byte, err error) {
 	return count, compressed, nil
 }
 
-// maxOCFZeroByteSlack is the cap on count - len(block) for an OCF block.
-// Records that encode to >= 1 wire byte are bounded by len(block) directly;
-// records that encode to 0 bytes (EmptyRecord and records whose every field
-// is "null"-typed) consume this slack instead. Matches maxZeroByteItems in
-// deser.go for Avro array<null>/array<EmptyRecord> block-counts.
+// maxOCFZeroByteSlack is how far a block's record count may exceed its length
+// in bytes before the Writer flushes the block.
 const maxOCFZeroByteSlack = 4 << 10
 
 // ---------- codecs ----------
@@ -1746,7 +1740,7 @@ func isNilCodec(c Codec) bool {
 }
 
 // truncForError caps a wire-derived string at 80 chars for error messages,
-// since a metadata value can be 1 MiB. It mirrors the root package's
+// since a metadata value can be any length. It mirrors the root package's
 // unexported helper.
 func truncForError(s string) string {
 	const max = 80
@@ -1777,25 +1771,9 @@ func encodeMap(dst []byte, entries []kv) []byte {
 	return append(dst, 0) // terminating zero-count block
 }
 
-// ocfMetadataSafetyLimit caps the per-entry length and per-block count
-// for the OCF metadata map. 1 MiB is generous (real metadata keys/
-// values are tens of bytes); the cap bounds hostile-input memory
-// amplification (a malicious header claiming 2^62 entries would
-// otherwise drive an unbounded make).
-const ocfMetadataSafetyLimit = 1 << 20
-
-// ocfSchemaSafetyLimit is the larger bound for the avro.schema metadata
-// value, since a wide record's JSON legitimately exceeds 1 MiB. The schema
-// parser's own guards bound the parse cost. The writer enforces the same
-// bound, so a file we write is a file we can read.
+// ocfSchemaSafetyLimit bounds the avro.schema metadata value. The writer
+// enforces the same bound, so a file we write is a file we can read.
 const ocfSchemaSafetyLimit = 1 << 26 // 64 MiB
-
-func metadataValueLimit(key string) int64 {
-	if key == "avro.schema" {
-		return ocfSchemaSafetyLimit
-	}
-	return ocfMetadataSafetyLimit
-}
 
 // readDeclared reads the size bytes that a block or a header value declares,
 // and returns how many it read. Where allocDeclared declines, we read
@@ -1832,26 +1810,25 @@ func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
 				return nil, err
 			}
 		}
-		if count > ocfMetadataSafetyLimit {
-			return nil, fmt.Errorf("map block count %d exceeds safety limit", count)
-		}
-		for range int(count) {
+		// Each entry takes at least two bytes, so the count is bounded by the
+		// header, and readDeclared allocates only the bytes that arrive.
+		for range count {
 			keyLen, err := binary.ReadVarint(r)
 			if err != nil {
 				return nil, err
 			}
-			if keyLen < 0 || keyLen > ocfMetadataSafetyLimit {
+			if keyLen < 0 {
 				return nil, fmt.Errorf("map key length %d out of range", keyLen)
 			}
-			key := make([]byte, int(keyLen))
-			if _, err := io.ReadFull(r, key); err != nil {
+			key, _, err := readDeclared(r, src, keyLen)
+			if err != nil {
 				return nil, err
 			}
 			valLen, err := binary.ReadVarint(r)
 			if err != nil {
 				return nil, err
 			}
-			if valLen < 0 || valLen > metadataValueLimit(string(key)) {
+			if valLen < 0 || string(key) == "avro.schema" && valLen > ocfSchemaSafetyLimit {
 				return nil, fmt.Errorf("map value length %d out of range", valLen)
 			}
 			val, _, err := readDeclared(r, src, valLen)

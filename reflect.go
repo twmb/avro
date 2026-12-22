@@ -247,27 +247,45 @@ func textOutFor(v reflect.Value) (encoding.TextAppender, encoding.TextMarshaler)
 	return appender, marshaler
 }
 
-// textValue materializes v's TextAppender or TextMarshaler output as a string:
-// (text, true, nil) on success, ("", false, nil) when v has no text-out method
-// and you should fall through, ("", false, SemanticError) when the method
-// itself errored. Every text-shaped encode site uses it, so they share one wrap
-// shape and one AppendText-over-MarshalText preference.
-func textValue(v reflect.Value, avroType string) (string, bool, error) {
+// appendTextValue appends v's TextAppender or TextMarshaler output to dst:
+// (dst with the text, true, nil) on success, (dst, false, nil) when v has no
+// text-out method and you should fall through, (nil, false, SemanticError)
+// when the method itself errored. Every text-shaped encode site uses it, so
+// they share one wrap shape and one AppendText-over-MarshalText preference.
+func appendTextValue(dst []byte, v reflect.Value, avroType string) ([]byte, bool, error) {
 	a, m := textOutFor(v)
 	if a == nil && m == nil {
-		return "", false, nil
+		return dst, false, nil
 	}
-	var text []byte
 	var err error
 	if a != nil {
-		text, err = a.AppendText(nil)
+		dst, err = appendText(dst, a)
 	} else {
+		var text []byte
 		text, err = m.MarshalText()
+		dst = append(dst, text...)
 	}
 	if err != nil {
-		return "", false, &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
+		return nil, false, &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
 	}
-	return string(text), true, nil
+	return dst, true, nil
+}
+
+// appendText appends a's text to dst. We pass AppendText an empty slice over
+// dst's spare room, so an appender that appends writes in place. We copy in
+// a result that is not in place: a fresh slice, as `return []byte(s), nil`
+// gives, or a slice the appender grew past dst's capacity.
+func appendText(dst []byte, a encoding.TextAppender) ([]byte, error) {
+	n := len(dst)
+	spare := dst[n:]
+	text, err := a.AppendText(spare)
+	if err != nil {
+		return nil, err
+	}
+	if len(text) <= cap(spare) && unsafe.SliceData(text) == unsafe.SliceData(spare) {
+		return dst[:n+len(text)], nil
+	}
+	return append(dst, text...), nil
 }
 
 // implementsTextMarshaler reports whether t's value or pointer method set
@@ -319,40 +337,52 @@ var (
 	errIndirectDeep = errors.New("avro: pointer/interface chain on input is cyclic or nests deeper than supported")
 )
 
-// maxIndirectDepth bounds the indirect/indirectAlloc unwrap loops. A
-// self-referential interface (`var p any; p = &p`) is a real cycle in Go that
-// would otherwise spin forever in reflect.Value.Elem(). Five levels of
-// pointer/interface wrapping is a generous cap; deeper chains error.
+// maxIndirectDepth bounds the pointers that a walk of pointers and interfaces
+// follows. A self-referential interface (`var p any; p = &p`) is a real cycle
+// in Go that would otherwise spin forever in reflect.Value.Elem(). Five
+// pointers is a generous cap; deeper chains error.
 const maxIndirectDepth = 5
 
+// followsIndirect reports whether a walk of pointers and interfaces may follow
+// v, where ptrs counts the pointers the walk has followed. Only a pointer
+// counts: what an interface has is never another interface, so every cycle
+// goes through a pointer, and maxIndirectDepth pointers end any walk.
+func followsIndirect(v reflect.Value, ptrs *int) bool {
+	if v.Kind() != reflect.Pointer {
+		return true
+	}
+	*ptrs++
+	return *ptrs <= maxIndirectDepth
+}
+
+// indirect returns the value under v's pointers and interfaces, or the error
+// for a nil or for more than maxIndirectDepth pointers. It counts pointers in
+// its own switch rather than through followsIndirect, since the binary
+// serializers call it on each value they encode, and a count whose address goes
+// to followsIndirect stays in memory.
 func indirect(v reflect.Value) (reflect.Value, error) {
-	for range maxIndirectDepth {
+	for ptrs := 0; ; {
 		switch v.Kind() {
 		case reflect.Invalid:
-			// Defensive: an invalid Value (reflect.ValueOf(nil) somewhere
-			// internally) ends up here instead of panicking on a later
-			// v.Type() call. We treat it as nil.
-			return v, errIndirectNil
-		case reflect.Pointer, reflect.Interface:
+			// An invalid Value is reflect.ValueOf(nil), as a container of
+			// interfaces gives for a nil element: an untyped nil.
+			return v, errEncodeNil
+		case reflect.Pointer:
+			if ptrs++; ptrs > maxIndirectDepth {
+				return v, errIndirectDeep
+			}
 			if v.IsNil() {
 				return v, errIndirectNil
+			}
+			v = v.Elem()
+		case reflect.Interface:
+			if v.IsNil() {
+				return v, errEncodeNil
 			}
 			v = v.Elem()
 		default:
 			return v, nil
 		}
-	}
-	// A base reached at exactly the cap is accepted, matching indirectAlloc,
-	// isNilValue, and serNull; otherwise a maxIndirectDepth-deep pointer
-	// value would decode but fail to encode. Only a still-indirect value is
-	// too deep.
-	switch v.Kind() {
-	case reflect.Invalid:
-		return v, errIndirectNil
-	case reflect.Pointer, reflect.Interface:
-		return v, errIndirectDeep
-	default:
-		return v, nil
 	}
 }
 
@@ -412,7 +442,7 @@ func nilPointerBelow(v reflect.Value) reflect.Value {
 }
 
 func indirectAlloc(v reflect.Value) reflect.Value {
-	for range maxIndirectDepth {
+	for ptrs := 0; followsIndirect(v, &ptrs); {
 		switch v.Kind() {
 		case reflect.Pointer:
 			if v.IsNil() {
@@ -513,12 +543,14 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 	return v, nil
 }
 
-// fieldByIndexZero is the read-only (encode) counterpart of fieldByIndex. We
-// walk index from v and return the target field's zero value when the path
-// crosses a nil embedded pointer, rather than panicking. So a nil embedded
-// *struct encodes its promoted fields as zero, symmetric with fieldByIndex
-// allocating them on decode.
+// fieldByIndexZero is the counterpart of fieldByIndex that leaves a nil
+// embedded pointer nil, for the encoders and for undoTagged. We walk index
+// from v and return the target field's zero value when the path crosses a nil
+// embedded pointer, rather than panicking. So a nil embedded *struct encodes
+// its promoted fields as zero, symmetric with fieldByIndex allocating them on
+// decode.
 func fieldByIndexZero(v reflect.Value, index []int) reflect.Value {
+	root := v
 	for n, i := range index {
 		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -528,7 +560,23 @@ func fieldByIndexZero(v reflect.Value, index []int) reflect.Value {
 		}
 		v = v.Field(i)
 	}
+	if !v.CanInterface() {
+		return readableField(root, v, index)
+	}
 	return v
+}
+
+// readableField returns v, the field of root at index, as a value that reflect
+// lets us call Interface and methods on. reflect refuses both on a value read
+// through an unexported field, such as an unexported embedded struct with a
+// name tag. We read v at its address, in a copy of root if root has none.
+func readableField(root, v reflect.Value, index []int) reflect.Value {
+	if !v.CanAddr() {
+		box := reflect.New(root.Type()).Elem()
+		box.Set(root)
+		v = box.FieldByIndex(index)
+	}
+	return reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
 }
 
 func fieldTypeByIndex(t reflect.Type, index []int) reflect.Type {
