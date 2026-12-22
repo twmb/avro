@@ -5,7 +5,7 @@ name: Fuzz
 # Every input fuzzing has already found is regression-tested by the ordinary
 # suite: `go test` without -fuzz runs each target's f.Add seeds AND every
 # recorded crasher in testdata/fuzz/<Fuzz>/ as subtests, so test.yml's
-# `go test -race ./...` covers all of it in ~2 minutes. Running -fuzz on
+# `go test ./...` covers all of it in ~2 minutes. Running -fuzz on
 # every PR only re-searched for NEW inputs, at a budget (~10s per target)
 # too small to plausibly find any, for 7m36s of a 9m46s job.
 #
@@ -35,6 +35,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The whole suite under the race detector. test.yml runs only the tests that
+  # share a value between goroutines.
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+      - run: go test -race ./...
+
   fuzz:
     runs-on: ubuntu-latest
     # Worst case per shard is every target failing and retrying:
