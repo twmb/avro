@@ -5804,10 +5804,12 @@ type raceRelaxation struct {
 var raceRelaxations = []raceRelaxation{
 	{file: "deser_test.go", sites: 1, kind: "skip",
 		why: "TestKeptMemory measures what stays allocated. Under the race detector sync.Pool drops a part of what it is given, so decodes keep more slabs than they do otherwise, and the measure says nothing about us"},
-	{file: "internal_nets_test.go", sites: 4, kind: "authority, and one case size",
-		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
+	{file: "internal_nets_test.go", sites: 5, kind: "authority, one case size, and the bridge to avro_test",
+		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. RaceEnabledForTest gives the answer to package avro_test. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
 	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
 		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
+	{file: "schema_semantics_test.go", sites: 1, kind: "skip",
+		why: "TestMatrix_CapProducerCompliance does not drive maxZeroByteItems under the race detector. Each cell counts a million items on one goroutine, which has no race to find. The 386 job runs the row without the detector"},
 }
 
 // raceConstrained reports whether src carries a build constraint mentioning
