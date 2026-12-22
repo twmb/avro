@@ -7630,9 +7630,9 @@ func FuzzEncodeHostile(f *testing.F) {
 //
 // A value the resolution decodes must encode under the reader and decode
 // back to itself. When the writer decodes the same bytes, both decodes
-// consume the same bytes. When the writer's JSON for its value decodes back
-// to that value, the resolved DecodeJSON of that JSON gives the value the
-// resolved Decode gave.
+// consume the same bytes, unless a block states a wrong byte size. When the
+// writer's JSON for its value decodes back to that value, the resolved
+// DecodeJSON of that JSON gives the value the resolved Decode gave.
 func FuzzResolveBroad(f *testing.F) {
 	for i := range fuzzSchemas {
 		for j := range fuzzSchemas {
@@ -7646,6 +7646,8 @@ func FuzzResolveBroad(f *testing.F) {
 		}
 	}
 	f.Add(uint8(40), uint8(40), []byte("00000000")) // a 19-digit decimal, past the precision of 18
+	// The reader drops an array of one 0, after an int and a double.
+	f.Add(uint8(0x8a), uint8('O'), append(append(make([]byte, 9), 2), make([]byte, 54)...))
 	f.Fuzz(func(t *testing.T, wIdx, rIdx uint8, data []byte) {
 		w := fuzzSchemas[int(wIdx)%len(fuzzSchemas)]
 		r := fuzzSchemas[int(rIdx)%len(fuzzSchemas)]
@@ -7678,6 +7680,16 @@ func FuzzResolveBroad(f *testing.F) {
 			return
 		}
 		if len(wrest) != len(rest) {
+			// A block can state a byte size that its items do not fill. A
+			// skip trusts the size and a decode reads the items, so the two
+			// end apart on such data.
+			walked, err := buildSkip(w.node, &recordSkippers{walk: true})(data, new(slab))
+			if err != nil || len(walked) != len(wrest) {
+				t.Fatalf("the writer left %d bytes, a skip of each item %d: %v", len(wrest), len(walked), err)
+			}
+			if jumped, err := buildSkip(w.node, new(recordSkippers))(data, new(slab)); err != nil || len(jumped) != len(walked) {
+				return
+			}
 			t.Fatalf("the writer consumed %d bytes, the resolution %d", len(data)-len(wrest), len(data)-len(rest))
 		}
 		_, binErr := w.Encode(wv)
@@ -7704,8 +7716,8 @@ func FuzzResolveBroad(f *testing.F) {
 			return
 		}
 		var want any
-		if _, err := res.Decode(wb, &want); err != nil {
-			t.Fatalf("the resolution cannot decode the writer's binary of its JSON value: %v", err)
+		if rest, err := res.Decode(wb, &want); err != nil || len(rest) != 0 {
+			t.Fatalf("the resolution left %d bytes of the writer's binary of its JSON value: %v", len(rest), err)
 		}
 		var vj any
 		if err := res.DecodeJSON(js, &vj); err != nil || !fuzzEqual(vj, want) {
