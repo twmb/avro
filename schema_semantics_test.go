@@ -12974,6 +12974,12 @@ func TestMatrix_CapProducerCompliance(t *testing.T) {
 	t.Parallel()
 	var driven, unruled int
 	for _, row := range capRows() {
+		if row.konst == "maxZeroByteItems" && avro.RaceEnabledForTest {
+			// Each cell counts a million items on one goroutine, which is
+			// minutes of work for the race detector and nothing for it to find.
+			t.Logf("not driven under the race detector: %s", row.konst)
+			continue
+		}
 		if row.limit != nil {
 			capLimitCells(t, row)
 		}

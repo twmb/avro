@@ -6127,6 +6127,9 @@ func TestCoverage_RatFromBytesHostileScale(t *testing.T) {
 // two comments agreeing with each other.
 func RaceRelaxedForTest(normal time.Duration) time.Duration { return raceRelaxed(normal) }
 
+// RaceEnabledForTest is raceEnabled, for tests outside the package.
+const RaceEnabledForTest = raceEnabled
+
 // CapLimitForTest maps each limit that a row of capRows drives to its value, so
 // the row reads the number from the constant rather than retyping it.
 var CapLimitForTest = map[string]int{
