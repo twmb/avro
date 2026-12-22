@@ -61,13 +61,26 @@ jobs:
         with:
           go-version: ${{ matrix.go }}
 
-      - run: go test -race ./...
+      # checkptr checks our unsafe pointer use, which -race would turn on.
+      - run: go test -gcflags=github.com/twmb/avro/...=-d=checkptr ./...
+
+  # The tests that share a value between goroutines. The race detector slows
+  # every other test about four times and has nothing to find in most of them,
+  # so fuzz.yml runs the whole suite under it nightly.
+  race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+      - run: go test -race -run 'Concurren|CacheSharing|Livelock|DoesNotMutate' ./...
 
   # A 32-bit and a big-endian target. int is 32 bits on 386, so a count or
   # length that fits an int64 can overflow an int there, and s390x is
   # big-endian, so a byte-order assumption shows as wrong bytes. No other job
-  # runs either. Neither takes -race: the race detector does not support 386,
-  # and the `test` job above already runs it.
+  # runs either.
   #
   # s390x runs under QEMU's user-mode emulation, about twenty times slower
   # than native, and is here for byte order. It runs the unit and regression

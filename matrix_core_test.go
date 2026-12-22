@@ -5901,7 +5901,7 @@ func cacheGenWires(r *rand.Rand) [][]byte {
 // risks are the lazily-initialized internals (sync.Once field tables, the
 // slab pool, cached canonical bytes) and any shared scratch state. We compare
 // every result byte-for-byte against the precomputed single-threaded
-// answer, under the race detector in CI's `go test -race ./...`.
+// answer, under the race detector in CI's race job.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_ConcurrentSchemaUse(t *testing.T) {
