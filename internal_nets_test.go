@@ -143,6 +143,9 @@ var censusRegistry = []censusQuestion{
 				"resolve.go",
 				"schema_for.go", // both inside isNullBranchTree
 				"schema.go",     // both inside isNullBranch
+				// Not an answerer of this question: jsonNullBody (Q18) matches
+				// the JSON literal of an attribute's body.
+				"schema_parse.go",
 			}},
 			{pattern: `!= "null"`, files: []string{
 				"json_codec.go",
@@ -237,9 +240,9 @@ var censusRegistry = []censusQuestion{
 			"answerer set in the package: the schema-tree budget models json.Marshal's recursion, and " +
 			"anything it fails to model is emitted for free",
 		answerers: []censusAnswerer{
-			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit + marshalEmitLen + mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit + takeMarshaled + mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / jsonEscapedLenBytes / asciiEscapedLen / avroCodepointEscapedLen / compactedEmitLen", file: "schema_node.go",
+				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / asciiEscapedLen / avroCodepointEscapedLen", file: "schema_node.go",
 				note: "RESTATES the authority rather than delegating, which this census otherwise treats as the bug. Permitted only because delegation is impossible for MEASUREMENT: asking the emitter how long its output is means producing that output, which is the allocation the budget exists to prevent. The licence is conditional on the executed differential over the authority's COMPLETE domain — every one of the 256 single-byte values, the multi-byte runes, invalid UTF-8, the HTML trio and the two-character escapes — derived from marshalSchemaTree, the package's own emitter, so a future SetEscapeHTML(false) moves the expectation and reds this until the restatement follows. Escaping below utf8.RuneSelf is byte-LOCAL, so per-byte totality is a proof over that part of the domain, not a sample of it.",
 			},
 			{
@@ -623,6 +626,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "size, all three surfaces", site: "decodeLaxInt", file: "schema_parse.go"},
 			{repr: "precision/scale, type and field level", site: "intPtrFrom", file: "schema_parse.go"},
+			{repr: "a namespace or a name in Props", site: "marshaledString", file: "schema_node.go"},
 			{
 				repr: "enum-level default", site: "the token-type check before json.Unmarshal", file: "schema.go",
 				note: "different-by-design as a SITE: the default's body is kept as raw JSON, so the question is asked of the raw TOKEN (its first byte must be a quote) rather than of a decoded any. It is registered here because it is the same question and the same hazard — its own ruling records that the pre-fix membership check let the Unmarshal zero flow through — and because it is the shape the two decoded-value answerers were brought into line with.",
@@ -638,6 +642,7 @@ var censusRegistry = []censusQuestion{
 				// decode helpers, and one doc reference from intPtrFrom, whose
 				// comment records what the guard restores.
 				"schema_parse.go",
+				"schema_node.go",
 			}},
 			// Rejected tell: `== nil` is the most common comparison in the
 			// package, answering "is this pointer/error/interface unset" almost
@@ -1981,9 +1986,6 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOverEveryByte(t *testing.T) {
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("byte 0x%02x: jsonEscapedLen=%d, emitter wrote %d", v, got, want)
 		}
-		if got := jsonEscapedLenBytes([]byte{byte(v)}, noLimit); got != want {
-			t.Errorf("byte 0x%02x: jsonEscapedLenBytes=%d, emitter wrote %d", v, got, want)
-		}
 	}
 }
 
@@ -2009,9 +2011,6 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOnMultiByte(t *testing.T) {
 		want := emittedContentLen(t, s)
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("%q: jsonEscapedLen=%d, emitter wrote %d", s, got, want)
-		}
-		if got := jsonEscapedLenBytes([]byte(s), noLimit); got != want {
-			t.Errorf("%q: jsonEscapedLenBytes=%d, emitter wrote %d", s, got, want)
 		}
 	}
 }

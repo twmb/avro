@@ -444,11 +444,17 @@ func hasZeroByteArray(n *schemaNode, seen map[any]bool) bool {
 // bound, so one on a deep node has fewer brackets left.
 const maxSchemaJSONDepth = 4*maxDepth + 3
 
-// checkSchemaNestingDepth is one linear pass counting '{'/'[' nesting against
-// maxSchemaJSONDepth, skipping brackets inside JSON strings (backslash escapes
-// honored). O(len(schema)) and constant space, cheap enough to gate every
-// parse.
 func checkSchemaNestingDepth(schema string) error {
+	if nestsDeeper(schema, maxSchemaJSONDepth) {
+		return fmt.Errorf("avro: schema JSON nests deeper than the supported limit (%d brackets)", maxSchemaJSONDepth)
+	}
+	return nil
+}
+
+// nestsDeeper is one linear pass counting '{'/'[' nesting against limit,
+// skipping brackets inside JSON strings (backslash escapes honored).
+// O(len(schema)) and constant space, cheap enough to gate every parse.
+func nestsDeeper[T string | []byte](schema T, limit int) bool {
 	depth := 0
 	inStr := false
 	esc := false
@@ -470,14 +476,14 @@ func checkSchemaNestingDepth(schema string) error {
 			inStr = true
 		case '{', '[':
 			depth++
-			if depth > maxSchemaJSONDepth {
-				return fmt.Errorf("avro: schema JSON nests deeper than the supported limit (%d brackets)", maxSchemaJSONDepth)
+			if depth > limit {
+				return true
 			}
 		case '}', ']':
 			depth--
 		}
 	}
-	return nil
+	return false
 }
 
 // collectCanonDefs records every named-type definition (the aobject whose body

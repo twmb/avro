@@ -6494,7 +6494,17 @@ func TestMatrix_TreeValueLeafTwins(t *testing.T) {
 		{name: "empty_json_number_is_zero", expect: int64(0), control: int64(0),
 			variants: []any{json.Number("")}},
 		{name: "typed_nils", expect: nil, control: nil,
-			variants: []any{(*int)(nil), json.RawMessage(nil)}},
+			variants: []any{(*int)(nil), json.RawMessage(nil), (*tvStrMar)(nil), ptr[any]((*tvTextStr)(nil))}},
+		// A nil pointer whose value has a marshal method is null in any
+		// container.
+		{name: "nil_marshalers_in_a_list", expect: []any{nil, nil}, control: []any{nil, nil},
+			variants: []any{[]any{(*tvStrMar)(nil), (*tvTextStr)(nil)}, [2]any{(*tvStrMar)(nil), (*tvTextStr)(nil)},
+				[]*tvTextStr{nil, nil}, []*any{ptr[any]((*tvStrMar)(nil)), nil}}},
+		{name: "nil_marshalers_in_a_map", expect: map[string]any{"1": nil}, control: map[string]any{"1": nil},
+			variants: []any{map[string]any{"1": (*tvStrMar)(nil)}, map[int]any{1: (*tvTextStr)(nil)},
+				struct {
+					F any `json:"1"`
+				}{(*tvTextStr)(nil)}}},
 		{name: "nil_bytes_empty_codepoint", expect: "", control: []byte(nil),
 			variants: []any{tvNamedBytes(nil)}},
 		{name: "empty_map", expect: map[string]any{}, control: map[string]any{},
@@ -6632,6 +6642,78 @@ func TestMatrix_TreeValueDefaultWire(t *testing.T) {
 		}
 	})
 
+	t.Run("float32_whole", func(t *testing.T) {
+		if got := fill(t, SchemaNode{Type: "long"}, float32(123456789)); got != int64(123456792) {
+			t.Errorf("float32(123456789) fills %#v, want its value, 123456792", got)
+		}
+		intOrFloat := SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "int"}, {Type: "float"}}}
+		for _, v := range []float32{1 << 30, -1 << 31} {
+			if got := fill(t, intOrFloat, v); got != int32(v) {
+				t.Errorf("%v fills %#v", v, got)
+			}
+		}
+		for _, v := range []any{float32(1 << 62), float64(1 << 62), float32(-1 << 63), float64(-1 << 63), 1<<53 + 2.0} {
+			want := int64(reflect.ValueOf(v).Float())
+			if got := fill(t, SchemaNode{Type: "long"}, v); got != want {
+				t.Errorf("%T(%v) fills %#v, want its value, %d", v, v, got, want)
+			}
+		}
+	})
+
+	// Only a float or a double outside a union reads the string "NaN" as a NaN.
+	t.Run("nan_in_union", func(t *testing.T) {
+		nan := math.NaN()
+		u := SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "double"}, {Type: "string"}}}
+		rec := func(typ SchemaNode) SchemaNode {
+			return SchemaNode{Type: "record", Name: "S", Fields: []SchemaField{{Name: "c", Type: typ}}}
+		}
+		// beside is a union of a record with the fields e, a typ, and c, a u,
+		// and one that takes any string and number for them.
+		beside := func(typ SchemaNode) SchemaNode {
+			return SchemaNode{Type: "union", Branches: []SchemaNode{
+				{Type: "record", Name: "A", Fields: []SchemaField{{Name: "e", Type: typ}, {Name: "c", Type: u}}},
+				{Type: "record", Name: "B", Fields: []SchemaField{{Name: "e", Type: SchemaNode{Type: "string"}}, {Name: "c", Type: SchemaNode{Type: "double"}}}},
+			}}
+		}
+		for _, c := range []struct {
+			typ SchemaNode
+			def any
+			err bool
+		}{
+			{u, nan, true},
+			{u, float32(nan), true},
+			{SchemaNode{Type: "array", Items: &u}, []any{1.5, nan}, true},
+			{SchemaNode{Type: "map", Values: &u}, map[string]float64{"a": nan}, true},
+			{rec(u), map[string]any{"c": &nan}, true},
+			{SchemaNode{Type: "map", Values: &u}, map[jsonTextKey]any{"a": nan}, true},
+			{SchemaNode{Type: "string"}, nan, true},
+			{SchemaNode{Type: "bytes"}, nan, true},
+			{SchemaNode{Type: "fixed", Name: "F", Size: 3}, nan, true},
+			{SchemaNode{Type: "enum", Name: "E", Symbols: []string{"NaN"}}, nan, true},
+			{SchemaNode{Type: "string"}, "NaN", false},
+			{SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, rec(u)}}, map[string]any{"c": nan}, true},
+			{u, "NaN", false},
+			{u, math.Inf(1), false},
+			{SchemaNode{Type: "array", Items: &SchemaNode{Type: "double"}}, []any{nan}, false},
+			{SchemaNode{Type: "union", Branches: []SchemaNode{rec(SchemaNode{Type: "double"}), {Type: "null"}}}, map[string]any{"c": nan}, false},
+			// The first branch that takes the default has it.
+			{SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "map", Values: &SchemaNode{Type: "double"}}, rec(u)}}, map[string]any{"c": nan}, false},
+			{SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "map", Values: &SchemaNode{Type: "long"}}, rec(u)}}, map[string]any{"c": nan}, true},
+			{SchemaNode{Type: "union", Branches: []SchemaNode{rec(u), {Type: "map", Values: &SchemaNode{Type: "double"}}}}, map[string]any{"d": nan}, false},
+			{beside(SchemaNode{Type: "enum", Name: "E", Symbols: []string{"A"}}), map[string]any{"e": "B", "c": nan}, false},
+			{beside(SchemaNode{Type: "enum", Name: "E", Symbols: []string{"A"}}), map[string]any{"e": "A", "c": nan}, true},
+			{beside(SchemaNode{Type: "fixed", Name: "F", Size: 2}), map[string]any{"e": "B", "c": nan}, false},
+			{beside(SchemaNode{Type: "fixed", Name: "F", Size: 1}), map[string]any{"e": "B", "c": nan}, true},
+			{beside(SchemaNode{Type: "long"}), map[string]any{"e": "B", "c": nan}, false},
+			{beside(SchemaNode{Type: "string"}), map[string]any{"e": "B", "c": nan}, true},
+		} {
+			_, err := (&SchemaNode{Type: "record", Name: "R", Fields: []SchemaField{{Name: "v", Type: c.typ, Default: c.def, HasDefault: true}}}).Schema()
+			if c.err != (err != nil && strings.Contains(err.Error(), "no JSON default for NaN")) || !c.err && err != nil {
+				t.Errorf("%s with default %v: got error %v, want one: %v", c.typ.Type, c.def, err, c.err)
+			}
+		}
+	})
+
 	t.Run("string_array_twin", func(t *testing.T) {
 		arr := SchemaNode{Type: "array", Items: &SchemaNode{Type: "string"}}
 		control := fill(t, arr, []any{"a", "b"})
@@ -6650,6 +6732,11 @@ func TestMatrix_TreeValueDefaultWire(t *testing.T) {
 		}
 	})
 }
+
+// jsonTextKey is a string whose JSON object key comes from MarshalText.
+type jsonTextKey string
+
+func (k jsonTextKey) MarshalText() ([]byte, error) { return []byte(k), nil }
 
 // TestMatrix_TreeValueFieldProps pins the SchemaField.Props position: field
 // property values follow the same marshal-image contract as node Props.
@@ -7560,6 +7647,9 @@ func TestMatrix_TreeValueJSONRulesPinned(t *testing.T) {
 		{name: "interface keys that share a name", v: map[any]any{pinnedTextKey("k?"): "a", tvTextStr("text:k"): "b"},
 			err: "share the JSON object name"},
 		{name: "int-kind keys", v: map[int]any{1: "a", 2: "b"}, want: map[string]any{"1": "a", "2": "b"}},
+		{name: "run of invalid UTF-8", v: "a\x80\x81b", want: "a\uFFFD\uFFFDb", utf8: true},
+		{name: "nil slice", v: []any(nil), want: nil},
+		{name: "nil map", v: map[string]any(nil), want: nil},
 	}
 	for _, surface := range treeValueSurfaces {
 		for _, pos := range positions {
@@ -12005,6 +12095,18 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "value nodes x depth",
 		binds:         "walkBudget + the depthLeft cap",
 		reachingPaths: "one walkBudget per Props/value bounding pass (shared with toJSONWalk's budget)"},
+	{fn: "boundMarshal", file: "schema_node.go", class: valueTree,
+		factors:       "value nodes, with the fields of each struct",
+		binds:         "a copy of the walkBudget; a value inside itself is not walked again",
+		reachingPaths: "one: takeMarshaled, for each value that json.Marshal writes"},
+	{fn: "checkNaNs", file: "schema_node.go", class: textTree,
+		factors:       "nodes of the tree that Schema or SchemaFor wrote",
+		binds:         "the written tree is a tree, which the walk budget bounded",
+		reachingPaths: "one: per SchemaNode.Schema or SchemaFor, after the parse"},
+	{fn: "lostNaN", file: "schema_node.go", class: valueTree,
+		factors:       "default value nodes",
+		binds:         "follows a default that valueWalkLimit bounded",
+		reachingPaths: "one: checkNaNs, per field"},
 	{fn: "inlineTreeDefs", file: "cache.go", class: textTree,
 		factors:       "JSON tree nodes (each definition inlined once), in step with the compiled node at each position",
 		binds:         "the seen map[string]bool set: a definition splices only while its name is not in seen, and splicing it adds the name, so the output is linear in the definition set; the compiled twin is read, never walked on its own",
@@ -12998,6 +13100,8 @@ func TestMatrix_WalkBudgetMapKeyMatchesJSONKeyResolver(t *testing.T) {
 		{name: "pointer-textmarshaler-nil", v: map[*textKeyPtr]int{nil: 1}},
 		{name: "interface-textmarshaler", v: map[encoding.TextMarshaler]int{textKeyVal{s: "a"}: 1}},
 		{name: "interface-textmarshaler-nil", v: map[encoding.TextMarshaler]int{nil: 1}},
+		{name: "interface-textmarshaler-nil-pointer", v: map[encoding.TextMarshaler]int{(*textKeyVal)(nil): 1}},
+		{name: "any-textmarshaler-nil-pointer", v: map[any]int{(*textKeyVal)(nil): 1}},
 		{name: "array-kind", v: map[[2]int]int{{1, 2}: 1}},
 		{name: "string-kind-textmarshaler", v: map[resolverTextKey]int{"a": 1}, pinned: `{"t:a":1}`},
 		{name: "float-kind", v: map[float64]int{1.5: 1}, refuse: "a float has no single text form"},

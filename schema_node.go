@@ -2,6 +2,7 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -111,7 +112,8 @@ type SchemaNode struct {
 	// error, and invalid UTF-8 in a string or key becomes U+FFFD. No part
 	// of this handling depends on the Go version: encoding/json changed
 	// all three behaviors between Go 1.26 and Go 1.27, so we name keys and
-	// replace bytes ourselves before encoding/json runs.
+	// replace bytes ourselves before encoding/json runs. A struct, and a
+	// value with a marshal method, is what encoding/json writes for it.
 	Props map[string]any
 
 	// refTarget is set only by [Schema.Root], on name-reference nodes, and
@@ -231,7 +233,14 @@ func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("avro: marshaling schema node: %w", err)
 	}
-	return Parse(string(b), opts...)
+	s, err := Parse(string(b), opts...)
+	if err == nil && writesNaN(b) {
+		err = checkNaNs(tree, s.node)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // ExpandReferences returns a copy of n's tree with every name reference
@@ -962,7 +971,7 @@ func liftOnNode(fm map[string]any, n *SchemaNode) (logical string, precision, sc
 // Props fm lifts onto, which is n, the field's type, or a branch of it, or nil
 // when the field lifts nothing. typeOf gives the Type to read on each.
 func fieldLiftNode(fm map[string]any, n *SchemaNode, typeOf func(*SchemaNode) string) *SchemaNode {
-	if l, _ := fm["logicalType"].(string); l == "" {
+	if propString(fm["logicalType"]) == "" {
 		return nil
 	}
 	// fieldLogicalLift picks the target from the type at each position, so
@@ -1292,13 +1301,21 @@ func jsonSerializableValue(v any) any {
 // type: a NaN there keeps json.Marshal's unsupported-value error, rather than
 // change to a string.
 func fixFloat(v any, f float64, named bool) (any, bool) {
-	switch {
+	exact := float64(1 << 53)
+	if reflect.TypeOf(v).Kind() == reflect.Float32 {
+		exact = 1 << 24
+	}
+	switch a := math.Abs(f); {
+	case a >= exact && a <= 1<<63:
+		// json shortens these to a nearby whole number: float32(1<<31) is
+		// 2147483600, which an int default would take. We write every digit.
+		return json.Number(strconv.FormatFloat(f, 'f', 0, 64)), true
 	case math.IsInf(f, 1):
 		return json.Number("1e1000"), true
 	case math.IsInf(f, -1):
 		return json.Number("-1e1000"), true
 	case math.IsNaN(f) && !named:
-		return "NaN", true
+		return nanText("NaN"), true
 	case f == 0 && math.Signbit(f):
 		return json.Number("-0.0"), true
 	}
@@ -1317,15 +1334,11 @@ func jsonFixup(v any, rebuild bool) (out any, fix bool) {
 	case float64:
 		return fixFloat(v, tv, false)
 	case float32:
-		if tv == 1<<31 || tv == 1<<63 {
-			// No int or long can have these, but json shortens them to a
-			// number that one can: float32(1<<31) is 2147483600, so a union
-			// default of it would move to the int branch. We write the exact
-			// value.
-			return float64(tv), true
-		}
 		return fixFloat(v, float64(tv), false)
 	case map[string]any:
+		if tv == nil {
+			return v, false
+		}
 		if !rebuild { // without reflect, which allocates for each entry
 			for k, e := range tv {
 				if _, fix := jsonFixup(e, false); fix || !utf8.ValidString(k) {
@@ -1359,8 +1372,8 @@ func jsonFixup(v any, rebuild bool) (out any, fix bool) {
 			}
 			return bytesToAvroJSONString(b), true
 		}
-		if marshalPositionDependent(rv.Type().Elem()) {
-			return v, false
+		if marshalPositionDependent(rv.Type().Elem()) || rv.Kind() == reflect.Slice && rv.IsNil() {
+			return v, false // a nil slice is null
 		}
 		var out []any
 		if rebuild {
@@ -1381,6 +1394,9 @@ func jsonFixup(v any, rebuild bool) (out any, fix bool) {
 		if rv.Type().Key().Kind() != reflect.String {
 			// The JSON name of any other key comes from its MarshalText or its
 			// integer formatting under both encoding/json implementations.
+			return v, false
+		}
+		if rv.IsNil() {
 			return v, false
 		}
 		if !rebuild {
@@ -1421,7 +1437,10 @@ func jsonFixup(v any, rebuild bool) (out any, fix bool) {
 // bytes), have nothing left to disagree on. Parse applies the same
 // replacement on the way in, so a Root tree never carries one either.
 func validUTF8(s string) string {
-	return strings.ToValidUTF8(s, string(utf8.RuneError))
+	if utf8.ValidString(s) {
+		return s
+	}
+	return replaceInvalidUTF8(s)
 }
 
 var jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
@@ -1484,16 +1503,16 @@ var errBadMapKey = errors.New("avro: SchemaNode default/property value contains 
 // method for string kinds). A nil pointer key is named "" without calling
 // the method. A string kind is its raw string and an integer kind its
 // decimal. Everything else has no name: a float has no single text form, so
-// we keep v1's refusal where v2 formats one, and a nil interface key errors
-// where encoding/json panics. The name comes back as written; the copies
-// replace invalid UTF-8 in it.
+// we keep v1's refusal where v2 formats one, and where encoding/json panics, on
+// a nil interface key or in the key's method, we error. The name comes back as
+// written; the copies replace invalid UTF-8 in it.
 func mapKeyName(k reflect.Value) (string, error) {
 	if k.CanInterface() {
 		if tm, ok := k.Interface().(encoding.TextMarshaler); ok {
 			if k.Kind() == reflect.Pointer && k.IsNil() {
 				return "", nil
 			}
-			out, err := tm.MarshalText()
+			out, err := marshalOutput(tm.MarshalText)
 			if err != nil {
 				return "", fmt.Errorf("avro: SchemaNode default/property value map key MarshalText: %w", err)
 			}
@@ -1644,38 +1663,142 @@ var (
 	errValueTooLarge = fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d bytes", maxSchemaJSONBytes)
 )
 
-// marshalEmitLen reports how many bytes json.Marshal will emit for a value
-// that defines its own JSON form, checking json.Marshaler then
-// encoding.TextMarshaler in json.Marshal's order. json.Number is not here:
-// the String arm charges it by content. Measuring costs one call to the
-// caller's method, charged and dropped. A method returning an error is left
-// uncharged, since json.Marshal will return that same error.
-func marshalEmitLen(rv reflect.Value, limit int) (int, bool) {
-	if !rv.IsValid() || !rv.CanInterface() {
-		return 0, false
+// jsonWrites reports whether jsonFixup leaves a value of type t for json.Marshal
+// to write: a struct, a value with a marshal method, or a container of a value
+// whose method json.Marshal calls only in place.
+func jsonWrites(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Struct:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		if marshalPositionDependent(t.Elem()) {
+			return true
+		}
+	}
+	return t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType)
+}
+
+// takeMarshaled charges what json.Marshal writes for rv. We ask json.Marshal,
+// since only it knows which fields and methods it reads. A value that it
+// refuses costs nothing: Schema returns the same error where it writes rv.
+func (b *walkBudget) takeMarshaled(rv reflect.Value, depthLeft int) error {
+	bound := *b
+	if err := bound.boundMarshal(rv, 10*maxSchemaJSONDepth, make(map[openValue]bool)); err != nil {
+		return err
+	}
+	out, err := marshalOutput(func() ([]byte, error) { return json.Marshal(rv.Interface()) })
+	switch {
+	case err != nil:
+		return nil
+	case nestsDeeper(out, depthLeft):
+		return errValueTooDeep
+	case !b.takeBytes(len(out)):
+		return errValueTooLarge
+	}
+	return nil
+}
+
+// openValue is a pointer, map, or slice that boundMarshal is inside.
+type openValue struct {
+	t reflect.Type
+	p unsafe.Pointer
+	n int
+}
+
+// boundMarshal returns an error if rv has more nodes or bytes than b, before
+// json.Marshal writes all of them. It takes a value with a marshal method for
+// one node, and a value inside itself for none, since json.Marshal refuses
+// that. It counts an embedded struct's field that another field hides, which
+// json.Marshal does not write.
+//
+// depthLeft only keeps this walk and json.Marshal from overflowing the stack. A
+// pointer, an interface, and an embedded struct each take a level here and none
+// in the JSON, so takeMarshaled checks the depth of what json.Marshal wrote.
+func (b *walkBudget) boundMarshal(rv reflect.Value, depthLeft int, open map[openValue]bool) error {
+	if depthLeft < 0 {
+		return errValueTooDeep
+	}
+	if !b.takeNode() {
+		return errValueTooWide
+	}
+	if !rv.IsValid() {
+		return nil
+	}
+	t := rv.Type()
+	if rv.CanAddr() {
+		t = reflect.PointerTo(t) // which has the methods of both
+	}
+	if t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
+		if rv.Type() == reflect.TypeFor[json.RawMessage]() && !b.takeBytes(rv.Len()) {
+			return errValueTooLarge
+		}
+		return nil
+	}
+	switch k := rv.Kind(); k {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		at := openValue{rv.Type(), rv.UnsafePointer(), 0}
+		if k == reflect.Slice {
+			at.n = rv.Len()
+		}
+		if rv.IsNil() || open[at] {
+			return nil
+		}
+		open[at] = true
+		defer delete(open, at)
+		if k == reflect.Pointer {
+			return b.boundMarshal(rv.Elem(), depthLeft-1, open)
+		}
+	case reflect.Interface:
+		return b.boundMarshal(rv.Elem(), depthLeft-1, open)
 	}
 	switch rv.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return 0, false // json.Marshal emits "null" without calling the method
+	case reflect.String:
+		if !b.takeBytes(rv.Len()) {
+			return errValueTooLarge
+		}
+	case reflect.Map:
+		for it := rv.MapRange(); it.Next(); {
+			if k := it.Key(); k.Kind() == reflect.String && !b.takeBytes(k.Len()) {
+				return errValueTooLarge
+			}
+			if err := b.boundMarshal(it.Value(), depthLeft-1, open); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			if !b.takeBytes(rv.Len()) {
+				return errValueTooLarge
+			}
+			return nil
+		}
+		for i := range rv.Len() {
+			if err := b.boundMarshal(rv.Index(i), depthLeft-1, open); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		for i := range rv.NumField() {
+			if f := rv.Type().Field(i); (f.IsExported() || f.Anonymous) && f.Tag.Get("json") != "-" {
+				if err := b.boundMarshal(rv.Field(i), depthLeft-1, open); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	switch m := rv.Interface().(type) {
-	case json.Marshaler:
-		out, err := m.MarshalJSON()
-		if err != nil {
-			return 0, false
+	return nil
+}
+
+// marshalOutput returns what the marshal method returns, or an error if it
+// panics. Where json.Marshal calls the method to write the value, it panics
+// itself.
+func marshalOutput(method func() ([]byte, error)) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
 		}
-		return compactedEmitLen(out, limit), true
-	case encoding.TextMarshaler:
-		out, err := m.MarshalText()
-		if err != nil {
-			return 0, false
-		}
-		// Emitted as a quoted JSON string, through the same escaper.
-		return jsonEscapedLenBytes(out, limit) + 2, true
-	}
-	return 0, false
+	}()
+	return method()
 }
 
 // jsonInvalidUTF8EmitLen is what marshalSchemaTree writes for one invalid
@@ -1760,13 +1883,6 @@ func jsonEscapedLen(s string, limit int) int {
 	return n
 }
 
-// jsonEscapedLenBytes is jsonEscapedLen over a byte slice, for text a
-// TextMarshaler returned (the emitter runs it through the same escaper).
-// The count only reads, so a string view of the bytes is safe.
-func jsonEscapedLenBytes(s []byte, limit int) int {
-	return jsonEscapedLen(unsafe.String(unsafe.SliceData(s), len(s)), limit)
-}
-
 // avroCodepointEscapedLen is the emitted length of a byte slice that the JSON
 // fixup renders as the Avro codepoint string. Byte v becomes U+00v, so a byte
 // at or above 0x80 costs the two bytes of its UTF-8 form and everything below
@@ -1779,28 +1895,6 @@ func avroCodepointEscapedLen(rv reflect.Value, limit int) int {
 			n += asciiEscapedLen(b)
 		} else {
 			n += 2
-		}
-		if n > limit {
-			return n
-		}
-	}
-	return n
-}
-
-// compactedEmitLen upper-bounds what the emitter writes for JSON a
-// json.Marshaler returned. That output is re-scanned by encoding/json's
-// compactor, which escapes <, > and & (one byte becoming six) and U+2028 /
-// U+2029 (three becoming six), and drops insignificant whitespace. We count
-// only the growth: ignoring the shrinkage over-charges slightly, which is
-// the safe direction for a cap, and it avoids re-running a JSON scanner.
-func compactedEmitLen(out []byte, limit int) int {
-	n := len(out)
-	for i := 0; i < len(out); i++ {
-		switch c := out[i]; {
-		case c == '<' || c == '>' || c == '&':
-			n += 5
-		case c == 0xE2 && i+2 < len(out) && out[i+1] == 0x80 && out[i+2]&^1 == 0xA8:
-			n += 3
 		}
 		if n > limit {
 			return n
@@ -1829,30 +1923,29 @@ func valueWalkLimit(rv reflect.Value, depthLeft int, b *walkBudget) error {
 	if !b.takeNode() {
 		return errValueTooWide
 	}
-	// json.Marshal never walks a value carrying its own MarshalJSON /
-	// MarshalText: the method's return is the emission. Recursing here would
-	// charge the Go shape while json emits something else entirely (an empty
-	// struct whose MarshalJSON returns a megabyte charges one node, no bytes).
-	// Charge what the method emits and stop, mirroring json's own dispatch.
-	// Charging reads the output and discards it, so rendering is unchanged.
-	if n, ok := marshalEmitLen(rv, b.bytes); ok {
-		if !b.takeBytes(n) {
-			return errValueTooLarge
-		}
+	if !rv.IsValid() {
 		return nil
+	}
+	if jsonWrites(rv.Type()) {
+		return b.takeMarshaled(rv, depthLeft)
 	}
 	switch rv.Kind() {
 	case reflect.Interface, reflect.Pointer:
-		if rv.IsNil() {
-			return nil
+		// JSON writes neither as a bracket, so the value inside charges what
+		// it writes. We count the pointers of one chain, so that a cycle of
+		// them ends.
+		for ptrs := 0; (rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer) && !jsonWrites(rv.Type()); rv = rv.Elem() {
+			if rv.IsNil() {
+				return nil
+			}
+			if rv.Kind() == reflect.Pointer {
+				ptrs++
+			}
+			if ptrs > depthLeft {
+				return errValueTooDeep
+			}
 		}
-		// JSON writes neither as a bracket. A pointer charges a level so that
-		// a cycle of pointers ends, and an interface holds no interface, so
-		// the value inside charges what it writes.
-		if rv.Kind() == reflect.Interface {
-			return valueWalkLimit(rv.Elem(), depthLeft, b)
-		}
-		return valueWalkLimit(rv.Elem(), depthLeft-1, b)
+		return valueWalkLimit(rv, depthLeft, b)
 	case reflect.Map:
 		return valueWalkMap(rv, depthLeft, b)
 	case reflect.Slice, reflect.Array:
@@ -1870,20 +1963,6 @@ func valueWalkLimit(rv reflect.Value, depthLeft int, b *walkBudget) error {
 		}
 		for i := 0; i < rv.Len(); i++ {
 			if err := valueWalkLimit(rv.Index(i), depthLeft-1, b); err != nil {
-				return err
-			}
-		}
-	case reflect.Struct:
-		t := rv.Type()
-		for i := 0; i < rv.NumField(); i++ {
-			if !t.Field(i).IsExported() {
-				continue // json.Marshal skips unexported fields
-			}
-			// json.Marshal emits the field name (or json tag) as an object key.
-			if !b.takeBytes(len(t.Field(i).Name)) {
-				return errValueTooLarge
-			}
-			if err := valueWalkLimit(rv.Field(i), depthLeft-1, b); err != nil {
 				return err
 			}
 		}
@@ -2001,7 +2080,15 @@ func boundedProp(d *deduper, depth int, b *walkBudget, k string, v any) (pv any,
 		d.fail(errSchemaTreeBytes())
 		return nil, false
 	}
-	return boundedSerializableValue(d, depth, b, v), true
+	pv = boundedSerializableValue(d, depth, b, v)
+	if k == "logicalType" {
+		// What we write is compared and read as a tree, so a string type of
+		// your own is written as the string that it marshals as.
+		if s := propString(pv); s != "" {
+			pv = s
+		}
+	}
+	return pv, true
 }
 
 // toJSONShared renders r.n, a named type's definition, for compareRepeat,
@@ -2056,10 +2143,13 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		d.fail(errSchemaTreeBytes())
 	case string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ):
 		err := conflictError(d.ns.fullnameOf(prev))
-		if s := d.treeNames; s == nil || s.names == nil {
+		if s := d.treeNames; s == nil {
 			d.fail(err)
+		} else if s.names == nil {
+			// The two can name a type of another CustomType, one by its short
+			// name, which the second inference binds.
+			s.again = true
 		} else if s.conflict == nil {
-			// The first inference found the two equal.
 			s.conflict = &causeError{"avro: SchemaFor: CustomType.Schema", err}
 		}
 	}
@@ -2555,7 +2645,11 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	// written in the same scope.
 	var typ any = refType
 	if d.snapshot && isRef && !stampedRef {
-		if k, _, ok := d.allNames.lookupKey(n.Type, enclosingNS); ok {
+		k, _, ok := d.allNames.lookupKey(n.Type, enclosingNS)
+		if s := d.treeNames; !ok && s != nil && s.names != nil {
+			k, _, ok = s.names.lookupKey(n.Type, enclosingNS) // another CustomType's type
+		}
+		if ok {
 			typ = k.fullname()
 			if d.shadowed && typ != n.Type && d.allNames.has(n.Type) && !d.ns.stampedRef(n) {
 				typ = map[string]any{"ref": n.Type, "in": enclosingNS}
@@ -2760,13 +2854,69 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	return m
 }
 
+// nanText is a NaN as we write it, which a parse reads as a NaN only for a
+// float or a double outside a union.
+type nanText string
+
+// writesNaN reports whether b, the JSON of a schema tree, can have a nanText.
+func writesNaN(b []byte) bool { return bytes.Contains(b, []byte(`"NaN"`)) }
+
+// checkNaNs returns an error if a default in tree, which Schema wrote and node
+// is the parse of, has a NaN that the parse read as a string.
+func checkNaNs(tree any, node *schemaNode) (err error) {
+	switch t := tree.(type) {
+	case []any:
+		for i := range t {
+			err = cmp.Or(err, checkNaNs(t[i], wireBranch(node, i)))
+		}
+	case map[string]any:
+		err = cmp.Or(checkNaNs(t["items"], wireItems(node)), checkNaNs(t["values"], wireValues(node)))
+		fields, _ := t["fields"].([]map[string]any)
+		for i, fd := range fields {
+			if wf := wireField(node, i); wf != nil {
+				if lostNaN(fd["default"], wf.defaultVal) {
+					return fmt.Errorf("avro: field %q: there is no JSON default for NaN here", wf.name)
+				}
+				err = cmp.Or(err, checkNaNs(fd["type"], wf.node))
+			}
+		}
+	}
+	return err
+}
+
+// lostNaN reports whether v, a default as we wrote it, has a NaN where got, the
+// default as the parse resolved it, has none.
+func lostNaN(v, got any) (lost bool) {
+	if u, ok := got.(unionDefault); ok {
+		got = u.val
+	}
+	switch v := v.(type) {
+	case nanText:
+		_, ok := got.(float64)
+		return !ok
+	case []any:
+		g, _ := got.([]any)
+		for i := range min(len(v), len(g)) {
+			lost = lost || lostNaN(v[i], g[i])
+		}
+	case map[string]any:
+		g, _ := got.(map[string]any)
+		for k := range v {
+			if e, ok := g[k]; ok {
+				lost = lost || lostNaN(v[k], e)
+			}
+		}
+	}
+	return lost
+}
+
 // dropNamedLift deletes the logicalType, precision, and scale of fd, a field
 // of a record rendered for a comparison, where its type, or its union's first
 // non-null branch, is a named type. Beside a reference the three do nothing,
 // and beside a definition they apply to the type, which we compare with its
 // own definition, so two copies of the record can differ in them.
 func dropNamedLift(fd map[string]any) {
-	if l, _ := fd["logicalType"].(string); l == "" {
+	if propString(fd["logicalType"]) == "" {
 		return
 	}
 	t := fd["type"]
@@ -3055,10 +3205,24 @@ func marshaledString(v any, b *walkBudget) (s string, ok, spent bool) {
 		return "", false, err == errValueTooWide || err == errValueTooLarge
 	}
 	out, err := json.Marshal(jsonSerializableValue(v))
-	if err != nil || json.Unmarshal(out, &s) != nil {
+	if err != nil || jsonNullBody(out) || json.Unmarshal(out, &s) != nil {
 		return "", false, false
 	}
 	return s, true, false
+}
+
+// propString returns the string that Schema writes for the Props value v, or ""
+// where it writes anything else.
+func propString(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	}
+	b := newWalkBudget()
+	s, _, _ := marshaledString(v, &b)
+	return s
 }
 
 // nsForChildren returns the namespace scope in effect inside n: a named
@@ -3696,7 +3860,7 @@ func logicalCarrier(m map[string]any) *aobject {
 
 func fillLogicalCarrier(o *aobject, m map[string]any) {
 	o.Type, _ = m["type"].(string)
-	o.Logical, _ = m["logicalType"].(string)
+	o.Logical = propString(m["logicalType"])
 	o.Precision, _ = intPtrFrom(m, "precision")
 	o.Scale, _ = intPtrFrom(m, "scale")
 	if v, ok := m["size"]; ok {
@@ -3730,7 +3894,7 @@ func (n *SchemaNode) OkLogicalType() bool {
 	// otherwise from Props, which the parse reads.
 	o := &aobject{Type: n.Type, Logical: n.LogicalType}
 	if !logicalFieldWins(n, "logicalType") {
-		o.Logical, _ = n.Props["logicalType"].(string)
+		o.Logical = propString(n.Props["logicalType"])
 	}
 	if o.Logical != "decimal" && logicalUnderlyingAccept[o.Logical] == nil {
 		return false
@@ -3767,7 +3931,7 @@ func (n *SchemaNode) logicalParam(k string, v int) (*int, error) {
 // the object there after the lift; ok is false when the field lifts nothing.
 func fieldLogicalLift(fm map[string]any, tv any) (branch int, target *aobject, ok bool) {
 	f := afield{Type: &aschema{}}
-	if f.Logical, _ = fm["logicalType"].(string); f.Logical == "" {
+	if f.Logical = propString(fm["logicalType"]); f.Logical == "" {
 		return 0, nil, false
 	}
 	f.Precision, _ = intPtrFrom(fm, "precision")
@@ -3923,7 +4087,7 @@ func schemaKeyBinds(k string, v any, typ, logical string) bool {
 		// non-matching value as inert). Mirrors the parse arm's
 		// string-conditional read.
 		_, isString := v.(string)
-		return isString
+		return isString || propString(v) != ""
 	}
 	return strayKeyBinds(typ, k)
 }

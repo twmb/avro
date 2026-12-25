@@ -425,15 +425,17 @@ func stringSliceFrom(m map[string]any, key string) ([]string, bool, error) {
 	return out, true, nil
 }
 
-// jsonNullBody reports whether a decoded JSON body is the null literal. A
-// typed decode accepts null in silence, leaving the zero value, and that zero
-// is not neutral: a fixed of size 0 is a usable schema and a decimal of
-// scale 0 changes what every wire value means. So every typed body read asks
-// this first and treats null as malformed, rejecting where the kind binds the
-// key and routing to props where it does not. Keys read by type assertion
-// need no guard, since a nil any satisfies no assertion.
-func jsonNullBody(v any) bool {
-	return v == nil
+// jsonNullBody reports whether a marshaled JSON body is the null literal. We
+// ask it of the marshaled body, since Props can also have a nil pointer or a
+// json.RawMessage that marshals as null. A typed decode accepts null in
+// silence, leaving the zero value, and that zero is not neutral: a fixed of
+// size 0 is a usable schema and a decimal of scale 0 changes what every wire
+// value means. So every typed body read asks this first and treats null as
+// malformed, rejecting where the kind binds the key and routing to props where
+// it does not. Keys read by type assertion need no guard, since a nil any
+// satisfies no assertion.
+func jsonNullBody(raw []byte) bool {
+	return string(raw) == "null"
 }
 
 // decodeLaxInt re-marshals a decoded JSON value and reads it back through
@@ -442,12 +444,12 @@ func jsonNullBody(v any) bool {
 // "size", shared by the parse arm, the metadata capture, and the stray shape
 // verdict, so a value that fails here rides to props on every path.
 func decodeLaxInt(key string, v any) (laxInt, error) {
-	if jsonNullBody(v) {
-		return 0, schemaTypeMismatch(key, "integer")
-	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return 0, err
+	}
+	if jsonNullBody(raw) {
+		return 0, schemaTypeMismatch(key, "integer")
 	}
 	var l laxInt
 	if err := l.UnmarshalJSON(raw); err != nil {
@@ -466,12 +468,12 @@ func intPtrFrom(m map[string]any, key string) (*int, error) {
 	if !ok {
 		return nil, nil
 	}
-	if jsonNullBody(v) {
-		return nil, schemaTypeMismatch(key, "integer")
-	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
+	}
+	if jsonNullBody(raw) {
+		return nil, schemaTypeMismatch(key, "integer")
 	}
 	var n int
 	if err := json.Unmarshal(raw, &n); err != nil {

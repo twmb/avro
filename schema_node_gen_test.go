@@ -2,6 +2,7 @@ package avro
 
 import (
 	"cmp"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -343,6 +344,18 @@ func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails
 	}
 	genRename(n, "N", odd)
 	genRename(twin, "N", plain)
+	// A logicalType of a string type of its own marshals as the same string.
+	typed := func(props map[string]any) {
+		if l, ok := props["logicalType"].(string); ok {
+			props["logicalType"] = pinnedNamedString(l)
+		}
+	}
+	for _, m := range genStampReach(twin) {
+		typed(m.Props)
+		for i := range m.Fields {
+			typed(m.Fields[i].Props)
+		}
+	}
 	schemaFor := func(n *SchemaNode, opts ...SchemaOpt) (*Schema, error) {
 		return SchemaFor[customHolder](append(opts, CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})...)
 	}
@@ -2620,6 +2633,304 @@ func genDiff(a, b string) string {
 		}
 	}
 	return fmt.Sprintf("%d lines before, %d after", len(al), len(bl))
+}
+
+type (
+	propTextV struct{ S string }
+	propTextP struct{ S string }
+	propJSONV struct{ S string }
+	propEmbed struct { // its MarshalText panics where the pointer is nil
+		*propTextV
+		N int
+	}
+	propInner struct{ I any }
+	propTags  struct {
+		propInner
+		Skip any       `json:"-"`
+		Zero propEmbed `json:",omitzero"`
+		Omit any       `json:"o,omitempty"`
+		Str  int       `json:",string"`
+	}
+	propNode struct {
+		Up   *propNode `json:"-"`
+		Kids []*propNode
+	}
+	propHidden struct {
+		Up   *propShadow
+		Tags map[any]any
+	}
+	propShadow struct { // its own fields hide those of propHidden
+		propHidden
+		Up, Tags int
+	}
+	propZero   struct{ Up *propIsZero }
+	propIsZero struct {
+		Z propZero `json:",omitzero"`
+	}
+	propOwned     struct{ Owner *propOwner }
+	propOwner     struct{ Kids []propOwned }
+	propEmbedSelf struct {
+		X int
+		*propEmbedSelf
+	}
+)
+
+func (propZero) IsZero() bool                   { return true }
+func (*propOwned) MarshalJSON() ([]byte, error) { return []byte("1"), nil }
+
+func (t propTextV) MarshalText() ([]byte, error)  { return []byte("v" + t.S), nil }
+func (t *propTextP) MarshalText() ([]byte, error) { return []byte("p" + t.S), nil }
+func (t propJSONV) MarshalJSON() ([]byte, error)  { return json.Marshal([]any{t.S}) }
+
+// genPropType returns a random Go type for a Props value. The kinds of key are
+// those that we name as encoding/json does.
+func genPropType(r *rand.Rand, depth int) reflect.Type {
+	leaves := []reflect.Type{
+		reflect.TypeFor[any](), reflect.TypeFor[encoding.TextMarshaler](), reflect.TypeFor[json.RawMessage](), reflect.TypeFor[int](), reflect.TypeFor[string](), reflect.TypeFor[chan int](),
+		reflect.TypeFor[propTextV](), reflect.TypeFor[propTextP](), reflect.TypeFor[propJSONV](), reflect.TypeFor[propEmbed](), reflect.TypeFor[propTags](), reflect.TypeFor[propNode](),
+		reflect.TypeFor[propShadow](), reflect.TypeFor[propIsZero](), reflect.TypeFor[propOwner](), reflect.TypeFor[propEmbedSelf](),
+	}
+	if depth > 3 {
+		return leaves[r.IntN(len(leaves))]
+	}
+	switch r.IntN(8) {
+	case 0, 1:
+		return reflect.PointerTo(genPropType(r, depth+1))
+	case 2:
+		return reflect.SliceOf(genPropType(r, depth+1))
+	case 3:
+		return reflect.ArrayOf(2, genPropType(r, depth+1))
+	case 4:
+		keys := []reflect.Type{reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[propTextV](), reflect.TypeFor[*propTextV](), reflect.TypeFor[encoding.TextMarshaler](), reflect.TypeFor[propEmbed]()}
+		return reflect.MapOf(keys[r.IntN(len(keys))], genPropType(r, depth+1))
+	}
+	return leaves[r.IntN(len(leaves))]
+}
+
+// genPropValue sets v, of a type that genPropType returns, to a random value.
+func genPropValue(r *rand.Rand, v reflect.Value, depth int) {
+	switch n := v.Addr().Interface().(type) {
+	case *propNode:
+		n.Kids = []*propNode{{Up: n}}
+		return
+	case *propShadow:
+		n.propHidden = propHidden{n, map[any]any{1.5: 1}}
+		return
+	case *propIsZero:
+		n.Z.Up = n
+		return
+	case *propOwner:
+		n.Kids = []propOwned{{n}}
+		return
+	case *propEmbedSelf:
+		n.propEmbedSelf = n
+		return
+	}
+	switch t := v.Type(); t.Kind() {
+	case reflect.Int:
+		v.SetInt(int64(r.IntN(3)))
+	case reflect.String:
+		v.SetString([]string{"", "a", "<\u2028"}[r.IntN(3)])
+	case reflect.Pointer:
+		if r.IntN(3) != 0 {
+			v.Set(reflect.New(t.Elem()))
+			genPropValue(r, v.Elem(), depth+1)
+		}
+	case reflect.Interface:
+		if ct := genPropType(r, depth+1); depth < 8 && ct.Kind() != reflect.Interface {
+			if !ct.Implements(t) {
+				ct = reflect.PointerTo(ct)
+			}
+			if c := reflect.New(ct).Elem(); ct.Implements(t) {
+				genPropValue(r, c, depth+1)
+				v.Set(c)
+			}
+		}
+	case reflect.Slice:
+		if t == reflect.TypeFor[json.RawMessage]() {
+			v.SetBytes([][]byte{nil, []byte(`{"r":[1, null]}`), []byte("null"), []byte("{")}[r.IntN(4)])
+		} else if r.IntN(4) != 0 {
+			v.Set(reflect.MakeSlice(t, 1, 1))
+			genPropValue(r, v.Index(0), depth+1)
+		}
+	case reflect.Array:
+		for i := range t.Len() {
+			genPropValue(r, v.Index(i), depth+1)
+		}
+	case reflect.Map:
+		if r.IntN(4) != 0 {
+			k, e := reflect.New(t.Key()).Elem(), reflect.New(t.Elem()).Elem()
+			for genPropValue(r, k, depth+1); !k.Comparable(); k.SetZero() {
+			}
+			genPropValue(r, e, depth+1)
+			v.Set(reflect.MakeMap(t))
+			v.SetMapIndex(k, e)
+		}
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if t.Field(i).IsExported() {
+				genPropValue(r, v.Field(i), depth+1)
+			}
+		}
+	}
+}
+
+// TestGenerative_PropsMatchJSON checks that Schema writes a random Go value in
+// Props as encoding/json does, and refuses one that encoding/json refuses.
+// Where encoding/json panics, a method of the value did, and we may too.
+func TestGenerative_PropsMatchJSON(t *testing.T) {
+	var wrote, refused, panicked int
+	for seed := range uint64(20000) {
+		r := rand.New(rand.NewPCG(seed, 0))
+		v := reflect.New(genPropType(r, 0)).Elem()
+		genPropValue(r, v, 0)
+		props := map[string]any{"p": v.Interface()}
+		want, wantErr, jsonPanic := callNoPanic(func() (string, error) {
+			b, err := json.Marshal(props["p"])
+			return string(b), err
+		})
+		if jsonPanic != nil {
+			panicked++
+			continue
+		}
+		got, err, p := callNoPanic(func() (string, error) {
+			s, err := (&SchemaNode{Type: "int", Props: props}).Schema()
+			if err != nil {
+				return "", err
+			}
+			return s.String(), nil
+		})
+		switch {
+		case p != nil:
+			t.Errorf("seed %d, %v: panic: %v", seed, v.Type(), p)
+		case (err != nil) != (wantErr != nil):
+			t.Errorf("seed %d, %v: got error %v, and encoding/json has %v", seed, v.Type(), err, wantErr)
+		case err != nil:
+			refused++
+		default:
+			wrote++
+			var g struct{ P any }
+			var w any
+			if json.Unmarshal([]byte(got), &g) != nil || json.Unmarshal([]byte(want), &w) != nil || !reflect.DeepEqual(g.P, w) {
+				t.Errorf("seed %d, %v: got %s, want p to be %s", seed, v.Type(), got, want)
+			}
+		}
+	}
+	if wrote < 5000 || refused < 1000 || panicked > 5000 {
+		t.Errorf("wrote %d, refused %d, and encoding/json panicked for %d", wrote, refused, panicked)
+	}
+
+	// The size limit counts what an embedded unexported struct writes.
+	var wide any = strings.Repeat("a", 1<<10)
+	for range 17 {
+		wide = []any{wide, wide}
+	}
+	if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": struct{ propInner }{propInner{wide}}}}).Schema(); err == nil {
+		t.Error("a value over the size limit in an embedded struct was accepted")
+	}
+
+	// A value of a few nodes that encoding/json would write as 2^40.
+	wide = 1
+	for range 40 {
+		wide = []any{wide, wide}
+	}
+	for _, p := range []any{propInner{wide}, &propInner{wide}, struct{ propInner }{propInner{wide}}, struct{ M map[string]any }{map[string]any{"k": wide}}} {
+		if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": p}}).Schema(); err == nil || !strings.Contains(err.Error(), "nodes") {
+			t.Errorf("a value over the node limit in a %T: got error %v", p, err)
+		}
+	}
+
+	// A struct that nests so deep that walking it would overflow the stack, by
+	// pointer and by value, and one just inside the limit on depth.
+	type link struct{ Next any }
+	for _, c := range []struct {
+		levels int
+		err    bool
+	}{{maxSchemaJSONDepth - 10, false}, {maxSchemaJSONDepth + 10, true}, {450_000, true}} {
+		var ptr, val any
+		for range c.levels {
+			ptr, val = &link{ptr}, link{val}
+		}
+		for _, p := range []any{ptr, val} {
+			_, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": p}}).Schema()
+			if c.err != (err != nil && strings.Contains(err.Error(), "nests deeper")) || !c.err && err != nil {
+				t.Errorf("%d levels of %T: got error %v, want one: %v", c.levels, p, err, c.err)
+			}
+		}
+	}
+
+	// A pointer around each map adds no level to the JSON.
+	var maps any
+	for range maxSchemaJSONDepth - 10 {
+		inner := maps
+		maps = map[string]any{"d": &inner}
+	}
+	if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": maps}}).Schema(); err != nil {
+		t.Errorf("maps behind pointers inside the depth limit: %v", err)
+	}
+
+	// Each part that encoding/json writes counts toward the limits before
+	// json.Marshal runs, however few bytes it takes in memory.
+	big, prefixes := strings.Repeat("k", 1<<20), make([]any, 40)
+	for i := range prefixes {
+		prefixes[i] = prefixes[:i]
+	}
+	repeat := func(v any) (vs []any) { return slices.Repeat([]any{v}, 300) }
+	for name, p := range map[string]any{
+		"string":      repeat(big),
+		"key":         repeat(map[string]any{big: 1}),
+		"RawMessage":  repeat(json.RawMessage(`"` + big + `"`)),
+		"json.Number": repeat(json.Number(strings.Repeat("1", 1<<20))),
+		"prefixes":    prefixes,
+	} {
+		ran := false
+		_, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": struct{ A, B any }{marshalRan{&ran}, p}}}).Schema()
+		if err == nil || !strings.Contains(err.Error(), "expands to more") || ran {
+			t.Errorf("%s: got error %v, and json.Marshal ran: %v", name, err, ran)
+		}
+	}
+}
+
+// marshalRan records that json.Marshal wrote it.
+type marshalRan struct{ ran *bool }
+
+func (m marshalRan) MarshalJSON() ([]byte, error) { *m.ran = true; return []byte("1"), nil }
+
+// TestMatrix_SchemaForCopiesSpellReferences crosses how two copies of a
+// definition in one CustomType's Schema spell a type that another CustomType
+// defines. The copies are equal when the names bind the same type.
+func TestMatrix_SchemaForCopiesSpellReferences(t *testing.T) {
+	n := SchemaNode{Type: "fixed", Name: "N", Namespace: "a", Size: 4}
+	other := SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 4}
+	type abRec struct {
+		A tagAliasA
+		B tagAliasB
+		C tagAliasC
+	}
+	type baRec struct {
+		B tagAliasB
+		A tagAliasA
+		C tagAliasC
+	}
+	for _, x := range []string{"N", "a.N", "b.N"} {
+		for _, y := range []string{"N", "a.N", "b.N"} {
+			var fields []SchemaField
+			for i, ref := range []string{x, y} {
+				fields = append(fields, SchemaField{Name: fmt.Sprint("f", i), Type: SchemaNode{Type: "record", Name: "T", Namespace: "a", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: ref}}}}})
+			}
+			opts := []SchemaOpt{
+				CustomType{GoType: reflect.TypeFor[tagAliasA](), Schema: &n},
+				CustomType{GoType: reflect.TypeFor[tagAliasB](), Schema: &SchemaNode{Type: "record", Name: "Two", Fields: fields}},
+				CustomType{GoType: reflect.TypeFor[tagAliasC](), Schema: &other},
+			}
+			equal := (x == "b.N") == (y == "b.N")
+			for _, typ := range []reflect.Type{reflect.TypeFor[abRec](), reflect.TypeFor[baRec]()} {
+				if _, err := schemaFor(typ, opts...); (err == nil) != equal || !equal && !strings.Contains(err.Error(), "definition") {
+					t.Errorf("%v with copies that name %s and %s: got error %v, want the copies to be equal: %v", typ, x, y, err, equal)
+				}
+			}
+		}
+	}
 }
 
 type (

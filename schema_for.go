@@ -186,7 +186,14 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("avro: marshaling inferred schema: %w", err)
 	}
-	return Parse(string(b), opts...)
+	parsed, err := Parse(string(b), opts...)
+	if err == nil && writesNaN(b) {
+		err = checkNaNs(s, parsed.node)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parsed, nil
 }
 
 // inferredNode returns the inferred schema tree v as the SchemaNode that a
@@ -236,15 +243,42 @@ func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, erro
 	return tree, d.err
 }
 
-// asParsed returns the schema tree v as a parse reads it: marshaled, and
-// decoded again.
+// asParsed returns the schema tree v as a parse reads it, marshaled and decoded
+// again, except that each nanText stays one.
 func asParsed(v any) (any, error) {
 	b, err := marshalSchemaTree(v)
 	if err != nil {
 		return nil, err
 	}
-	v, _, err = decodeSchemaAny(string(b))
-	return v, err
+	parsed, _, err := decodeSchemaAny(string(b))
+	if writesNaN(b) {
+		parsed = keepNaNs(v, parsed)
+	}
+	return parsed, err
+}
+
+// keepNaNs returns parsed, the JSON of v decoded, with a nanText where v has one.
+func keepNaNs(v, parsed any) any {
+	switch v := v.(type) {
+	case nanText:
+		return v
+	case map[string]any:
+		p, _ := parsed.(map[string]any)
+		for k := range p {
+			p[k] = keepNaNs(v[k], p[k])
+		}
+	case []any:
+		p, _ := parsed.([]any)
+		for i := range p {
+			p[i] = keepNaNs(v[i], p[i])
+		}
+	case []map[string]any:
+		p, _ := parsed.([]any)
+		for i := range p {
+			p[i] = keepNaNs(v[i], p[i])
+		}
+	}
+	return parsed
 }
 
 // pinCustomSchemaScope pins the namespace scope of a CustomType.Schema
