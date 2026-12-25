@@ -54,7 +54,7 @@ type CustomType struct {
 	// In a union, GoType also picks the branch: we write a value of this type in
 	// the branch this custom type matches. If the built-in types of another
 	// branch include GoType, such as a [time.Time] for a timestamp, or another
-	// custom type has the same GoType, we write the first of them in the union.
+	// custom type has the same GoType, we write the first such branch.
 	// A type that no package declares, such as string or []byte, does not pick
 	// a branch.
 	//
@@ -132,6 +132,10 @@ type CustomType struct {
 	// type you want. Into an any, your result replaces the value the any
 	// has, a pointer included. Return [ErrSkipCustomType] to fall
 	// through. Any other non-nil error is fatal.
+	//
+	// A CustomType with neither LogicalType nor AvroType does not replace the
+	// built-in logical types, so we call it with what an any gets: a
+	// [time.Time] for a timestamp-millis, and an int64 for a plain long.
 	//
 	// When all matching decoders skip at a node, we decode the value as if no
 	// CustomType matched, except into an any. If one that matched sets

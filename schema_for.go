@@ -133,7 +133,8 @@ func WithName(name string) SchemaOpt { return withName(name) }
 //   - avro:",default=value" sets the field's default value (must be last
 //     option; scalars only)
 //   - avro:",timestamp-millis" overrides the logical type (also:
-//     timestamp-micros, timestamp-nanos, date, time-millis, time-micros)
+//     timestamp-micros, timestamp-nanos, the same three with a local- prefix,
+//     date, time-millis, time-micros)
 //   - avro:",decimal(precision,scale)" sets the decimal logical type
 //   - avro:",uuid" sets the uuid logical type
 //

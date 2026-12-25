@@ -111,9 +111,10 @@
 // silently on both encode and decode, and a finite value out of range becomes
 // +/-Inf on the wire. An int, long, bytes, or string schema never loses
 // precision silently: decoding into a Go type that cannot hold the value
-// exactly, such as a long above 2^53 into a float64, is an error. If you need
-// large integers to round-trip exactly, keep the reader schema long and decode
-// into an int64.
+// exactly, such as a long above 2^53 into a float64, is an error. The exception
+// is a decimal, which rounds into a float32 or a float64. If you need large
+// integers to round-trip exactly, keep the reader schema long and decode into
+// an int64.
 //
 // # Struct tags
 //
@@ -138,7 +139,8 @@
 //	avro:",uuid"                // UUID logical type
 //
 // The logical types you can override with are timestamp-millis,
-// timestamp-micros, timestamp-nanos, date, time-millis, and time-micros.
+// timestamp-micros, timestamp-nanos, the same three with a local- prefix, date,
+// time-millis, and time-micros.
 //
 // The alias tag adds an alias to the field itself. The type-alias tag adds an
 // alias to the named type (record, enum, or fixed) that the field references;
@@ -178,10 +180,12 @@
 // replaces our built-in logical type deserializer: your Decode callback
 // receives raw Avro-native values, not enriched types like [time.Time]. A
 // [CustomType] with nil Decode suppresses the built-in handler with zero
-// overhead, producing raw values directly. Use [NewCustomType] for
-// type-safe primitive conversions, or the [CustomType] struct directly for
-// complex cases (records, fixed types, property-based dispatch). You
-// register custom types per-schema via [SchemaOpt].
+// overhead, producing raw values directly. A [CustomType] that names no
+// logical or Avro type leaves the built-in logical types in place, and its
+// callback receives their values. Use [NewCustomType] for type-safe primitive
+// conversions, or the [CustomType] struct directly for complex cases (records,
+// fixed types, property-based dispatch). You register custom types per-schema
+// via [SchemaOpt].
 //
 // # Parsing options
 //

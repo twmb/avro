@@ -28,6 +28,9 @@ import (
 // precision/scale mismatch, for example), and such a pair would otherwise
 // silently rescale the decoded value.
 //
+// We do not convert between units of time: a long that the writer wrote as
+// timestamp-millis is a count of microseconds to a timestamp-micros reader.
+//
 // Note that the argument order is (writer, reader), matching the
 // source-then-destination convention and Java's GenericDatumReader. The Avro
 // spec text and hamba/avro put reader first.
