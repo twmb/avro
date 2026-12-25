@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // parseSchemaTree decodes a schema JSON string into the aschema parse tree in
@@ -552,40 +553,30 @@ func strayKeyBinds(typ, key string) bool {
 // the matching structural field, anything else stays a Props entry, and the
 // accept/reject boundary for binding kinds is untouched (their arms still
 // propagate the error).
-func strayBodyShapeOK(key string, v any) bool {
+//
+// The bodies of items, values, and fields can nest. A caller that asks again
+// about a body inside one passes a memo, which spares each body a decode per
+// enclosing level; see strayShapeMemo.
+func strayBodyShapeOK(memo strayShapeMemo, key string, v any) bool {
 	switch key {
 	case "name", "namespace":
 		_, ok := v.(string)
 		return ok
 	case "symbols", "aliases":
 		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for _, e := range arr {
-			if _, ok := e.(string); !ok {
-				return false
-			}
-		}
-		return true
+		return ok && !slices.ContainsFunc(arr, func(e any) bool { _, ok := e.(string); return !ok })
 	case "size":
 		_, err := decodeLaxInt(key, v)
 		return err == nil
 	case "items", "values":
 		var s aschema
-		return aschemaFromAny(v, &s, nil) == nil
+		return aschemaFromAny(v, &s, memo) == nil
 	case "fields":
 		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for i := range arr {
+		return ok && !slices.ContainsFunc(arr, func(e any) bool {
 			var f afield
-			if afieldFromAny(arr[i], &f, nil) != nil {
-				return false
-			}
-		}
-		return true
+			return afieldFromAny(e, &f, memo) != nil
+		})
 	}
 	return false
 }
@@ -605,34 +596,6 @@ type strayShapeMemo map[uintptr]bool
 // whether the error is nil), so we never report its text.
 var errStrayShapeCached = errors.New("avro: stray shape (cached invalid)")
 
-// strayBodyShapeOKMemo is strayBodyShapeOK with per-subtree memoization for
-// the recursive keys (items/values/fields), whose bodies can nest and so
-// drive the O(depth^2). A miss runs the ordinary decode threaded with the
-// memo (recording this body and every subtree it walks); a later query of
-// an already-walked subtree short-circuits at aobjectFromMap. The
-// non-recursive keys carry no compounding cost and take the plain check.
-func strayBodyShapeOKMemo(memo strayShapeMemo, key string, v any) bool {
-	switch key {
-	case "items", "values":
-		var s aschema
-		return aschemaFromAny(v, &s, memo) == nil
-	case "fields":
-		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for i := range arr {
-			var f afield
-			if afieldFromAny(arr[i], &f, memo) != nil {
-				return false
-			}
-		}
-		return true
-	default:
-		return strayBodyShapeOK(key, v)
-	}
-}
-
 // strayPresence returns the presence bit for a stray-routed key whose body
 // parses as the key's shape, else 0. It is the verdict for a key nothing
 // decoded before routing: a wrapped reference's props, which the cache
@@ -641,7 +604,7 @@ func strayBodyShapeOKMemo(memo strayShapeMemo, key string, v any) bool {
 // nothing.
 func strayPresence(k string, v any) presenceSet {
 	bit, stray := strayKeyBit(k)
-	if !stray || !strayBodyShapeOK(k, v) {
+	if !stray || !strayBodyShapeOK(nil, k, v) {
 		return 0
 	}
 	return bit

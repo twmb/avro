@@ -4398,13 +4398,10 @@ func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace st
 		}
 	}
 	st := reflect.StructOf(fields)
-	seen := make(map[reflect.Type]seenForm)
 	o := schemaOpts{namespace: namespace, standIns: newStandIns()}
-	s, err := inferRecord(st, name, o, seen, customs, make(appliedTypeAliases), nil)
-	if err != nil {
-		return nil, err
-	}
-	s, err = dedupNamedTypes(s, o.standIns)
+	s, err := dedupNamedTypes(o.standIns, func() (any, error) {
+		return inferRecord(st, name, o, make(map[reflect.Type]seenForm), customs, make(appliedTypeAliases), nil)
+	})
 	if err != nil {
 		return nil, err
 	}

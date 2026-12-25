@@ -60,7 +60,8 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 		})
 	}
 	// The checks after Schema run only on a tree that converts, and a
-	// mutation can find a bug only while the generator still makes it.
+	// mutation can find a bug only while the generator still makes it. The race
+	// detector's 200 cases are too few to have every mutation.
 	t.Logf("%d of %d trees convert; cases per mutation: %v", converted, cases, shapes)
 	if converted < int(cases)/5 {
 		t.Errorf("only %d of %d trees convert; the round-trip checks barely run", converted, cases)
@@ -69,7 +70,7 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 		t.Errorf("only %d of %d renamed trees convert; the twin check barely runs", twins, cases)
 	}
 	for _, k := range genShapeKinds {
-		if shapes[k] < int(cases)/200 {
+		if shapes[k] < int(cases)/500 {
 			t.Errorf("only %d of %d cases have %q", shapes[k], cases, k)
 		}
 	}
@@ -1588,7 +1589,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	local, names, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
 	errHas := func(err error, s string) bool { return err != nil && strings.Contains(err.Error(), s) }
 	lifts := slices.ContainsFunc(far, func(m *SchemaNode) bool {
-		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { _, ok := fieldLiftBranch(&f); return ok })
+		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { return fieldLiftNode(f.Props, &f.Type, (*SchemaNode).typeName) != nil })
 	})
 	tolerated := lifts && errHas(ferr, "two different definitions") || ferr == nil && errHas(perr, "nests deeper than the supported limit")
 	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(byFullname(names)) == len(byFullname(local)) || ferr == nil && perr == nil) {
@@ -1619,10 +1620,8 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	lifted := map[*SchemaNode]bool{}
 	for _, m := range reach {
 		for i := range m.Fields {
-			if branch, ok := fieldLiftBranch(&m.Fields[i]); ok && branch < 0 {
-				lifted[&m.Fields[i].Type] = true
-			} else if ok {
-				lifted[&m.Fields[i].Type.Branches[branch]] = true
+			if at := fieldLiftNode(m.Fields[i].Props, &m.Fields[i].Type, (*SchemaNode).typeName); at != nil {
+				lifted[at] = true
 			}
 		}
 	}

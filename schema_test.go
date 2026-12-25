@@ -2139,7 +2139,7 @@ func TestRegression_SchemaNodeSchemaDeepAcyclicBounded(t *testing.T) {
 
 // The value channel (a Props value or a SchemaField.Default) is a separate
 // recursion from the structural node walk. Each value is handed to
-// jsonSerializableValue (needsJSONFixup/applyJSONFixup) and then to
+// jsonSerializableValue (jsonFixup) and then to
 // json.Marshal at Schema(), none of which bounds depth. So a value nested
 // deeply enough overflows the goroutine stack uncatchably; recover cannot
 // catch a stack overflow. That holds even when the node tree itself is one
@@ -3883,7 +3883,7 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			return SchemaNode{Type: "fixed", Name: name, Namespace: ns, Size: size}
 		}
 		record := func(name, ns string, fields ...SchemaNode) *SchemaNode {
-			r := &SchemaNode{Type: "record", Name: name, Namespace: ns, Doc: nullMark + name}
+			r := &SchemaNode{Type: "record", Name: name, Namespace: ns, Doc: "\x00null:" + name}
 			for i, f := range fields {
 				r.Fields = append(r.Fields, SchemaField{Name: fmt.Sprintf("f%d", i), Type: f})
 			}
@@ -3917,9 +3917,6 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 				return record("Q", "q", SchemaNode{Type: n, Props: map[string]any{"p": "v"}})
 			}, []string{"f0"}},
 			{"N-in-null-namespace-in-q", func(n string) *SchemaNode { return record("Q", "q", *record("M", "", SchemaNode{Type: n})) }, []string{"f0", "f0"}},
-			{"null-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: nullMark + n} }, nil},
-			{"name-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: nameMark + n} }, nil},
-			{"dot-marked-N", func(n string) *SchemaNode { return &SchemaNode{Type: dotMark + n} }, nil},
 		}
 		// at returns the node that the path of fields names from the top record.
 		at := func(s *Schema, path ...string) *schemaNode {
@@ -12027,7 +12024,7 @@ var budgetedWalks = []budgetedWalk{
 	{fn: "put", file: "schema_for.go", class: schemaDAG,
 		factors:       "nodes of the tree nodeFromJSON built",
 		binds:         "structural: nodeFromJSON builds a tree from decoded JSON, so each node has one parent and no cycle, and the decoder's own limits bound the JSON",
-		reachingPaths: "one: dedupNamedTypes, once per SchemaFor"},
+		reachingPaths: "one: dedupNamedTypes, up to twice per SchemaFor"},
 }
 
 // graphCostMarker is a source pattern that marks a walk carrying graph-cost

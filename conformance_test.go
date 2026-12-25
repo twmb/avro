@@ -13984,9 +13984,9 @@ func TestMatrix_SchemaMetadataExponentOverflowNormalizesToInf(t *testing.T) {
 		}
 	})
 	t.Run("SchemaNode.Schema() round-trips NaN inside array element default", func(t *testing.T) {
-		// Container values are walked recursively by needsJSONFixup /
-		// applyJSONFixup: a NaN nested inside a []any must be converted
-		// just like a top-level NaN.
+		// Container values are walked recursively by jsonFixup: a NaN
+		// nested inside a []any must be converted just like a top-level
+		// NaN.
 		s1, err := avro.Parse(`{
 			"type":"record","name":"R",
 			"fields":[{"name":"f","type":{"type":"array","items":"double"},"default":["NaN",1.5,"Infinity"]}]
@@ -14014,8 +14014,8 @@ func TestMatrix_SchemaMetadataExponentOverflowNormalizesToInf(t *testing.T) {
 		}
 	})
 	t.Run("SchemaNode.Schema() round-trips NaN inside nested record default", func(t *testing.T) {
-		// Container values are walked recursively by needsJSONFixup /
-		// applyJSONFixup: NaN inside a map[string]any must be converted.
+		// Container values are walked recursively by jsonFixup: NaN
+		// inside a map[string]any must be converted.
 		s1, err := avro.Parse(`{
 			"type":"record","name":"R",
 			"fields":[{"name":"f","type":{

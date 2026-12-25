@@ -203,15 +203,15 @@ var censusRegistry = []censusQuestion{
 			"rule for the two where they do not",
 		answerers: []censusAnswerer{
 			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit, through mapKeyName", file: "schema_node.go"},
-			{repr: "caller `any` tree, fixup walk", site: "applyJSONFixupKind, through mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, fixup walk", site: "jsonFixup, through mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, which maps to rewrite", site: "canonicalStringKeyMap", file: "schema_node.go",
+				repr: "caller `any` tree, which maps to rewrite", site: "jsonFixup, on the key kind", file: "schema_node.go",
 				note: "different-by-design: this predicate asks a NARROWER question, 'is this a map we rewrite into map[string]any', which is true only for the string KIND. A non-string-kind key's name comes from its MarshalText or integer formatting under both encoding/json implementations, so those maps stay marshal-opaque and are never rewritten; mapKeyName still charges their keys.",
 			},
 		},
 		tells: []censusTell{
 			{pattern: `.Key().Kind()`, files: []string{
-				"schema_node.go", // canonicalStringKeyMap
+				"schema_node.go", // jsonFixup
 				// Not answerers of this question: these decide the Go type of
 				// an Avro map's keys for encode/decode/resolve/SchemaFor.
 				// There the key form is Avro's own string wire, not a JSON
@@ -243,7 +243,7 @@ var censusRegistry = []censusQuestion{
 				note: "RESTATES the authority rather than delegating, which this census otherwise treats as the bug. Permitted only because delegation is impossible for MEASUREMENT: asking the emitter how long its output is means producing that output, which is the allocation the budget exists to prevent. The licence is conditional on the executed differential over the authority's COMPLETE domain — every one of the 256 single-byte values, the multi-byte runes, invalid UTF-8, the HTML trio and the two-character escapes — derived from marshalSchemaTree, the package's own emitter, so a future SetEscapeHTML(false) moves the expectation and reds this until the restatement follows. Escaping below utf8.RuneSelf is byte-LOCAL, so per-byte totality is a proof over that part of the domain, not a sample of it.",
 			},
 			{
-				repr: "caller `any` tree, fixup detection", site: "treeValueMarshalOpaque / needsJSONFixupKind", file: "schema_node.go",
+				repr: "caller `any` tree, fixup detection", site: "jsonFixup", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's JSON form is SELF-DEFINED (so the fixups must leave it alone), not how many bytes it costs. Same authority, different projection of it — a value can be opaque and cheap, or transparent and huge.",
 			},
 			{
@@ -523,17 +523,14 @@ var censusRegistry = []censusQuestion{
 		id:       "Q16",
 		question: "Does this node carry anything beyond its Type — i.e. is it structurally empty?",
 		authority: "nodeCarriesOnlyType (schema_node.go), DERIVED from SchemaNode's field set rather than " +
-			"written as a list. Two sites ask it — the primitive arm and the name-reference arm of toJSONWalk " +
-			"— and each previously held its OWN incomplete copy of the list, which is how a stray Symbols, " +
-			"Size or Aliases was silently dropped by the rebuild while a stray Name was caught by one copy only. " +
+			"written as a list. toJSONWalk asks it once, for a primitive and for a name reference. " +
 			"The MEMBERS are classified rather than merely counted (bareEmissionFieldRules): Branches and " +
 			"EnumDefault exempt (no emitted form — Branches has no JSON key outside a union, EnumDefault has no " +
 			"carrier without HasEnumDefault); HasEnumDefault, Precision and Scale block but do not come back on " +
 			"their own field (precision/scale ride to Props per #71, \"default\" is dropped by the reserved-name " +
 			"routing the attribute-placement census pins); the remaining 11 block and round-trip on their own field",
 		answerers: []censusAnswerer{
-			{repr: "metadata render, primitive arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
-			{repr: "metadata render, name-reference arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
+			{repr: "metadata render, primitive or name reference", site: "nodeCarriesOnlyType", file: "schema_node.go"},
 			{
 				repr: "reference expansion, is this a bare reference", site: "nodeCarriesOnlyType", file: "schema_node.go",
 				note: "ExpandReferences asks the same question to decide what may be replaced by a definition. A reference carrying anything of its own must NOT be — Schema would collapse the expanded copy back to a reference and lose it — which is exactly this predicate's question, not a looser one.",
@@ -967,7 +964,7 @@ var censusOutstanding = []struct {
 }{
 	{
 		question:   "Does this BODY parse as the key's schema SHAPE?",
-		revealedBy: "strayBodyShapeOK / strayBodyShapeOKMemo — REJECTED as a Q4 tell because it answers the shape question that FEEDS routing, not reservedness itself; 20 hits across schema_parse.go, schema_node.go and schema_walk.go, and #63(b)'s capture-implies-verdict clause says the metadata captures must run the parser's own decodes, which is an agreement question of its own",
+		revealedBy: "strayBodyShapeOK — REJECTED as a Q4 tell because it answers the shape question that FEEDS routing, not reservedness itself; 20 hits across schema_parse.go, schema_node.go and schema_walk.go, and #63(b)'s capture-implies-verdict clause says the metadata captures must run the parser's own decodes, which is an agreement question of its own",
 	},
 	{
 		question:   "Which union BRANCH NAME does this Go value dispatch to?",
@@ -1571,8 +1568,8 @@ func chargedBytes(t *testing.T, v any) int {
 	t.Helper()
 	b := newWalkBudget()
 	before := b.bytes
-	if r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, &b); r != valueWalkOK {
-		t.Fatalf("walk did not complete over %T (code %d) — the corpus cell must fit the budget", v, r)
+	if r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, &b); r != nil {
+		t.Fatalf("walk did not complete over %T (%v) — the corpus cell must fit the budget", v, r)
 	}
 	return before - b.bytes
 }
@@ -2059,8 +2056,8 @@ func TestCensus_Q9_EscapedLenScanIsBoundedByTheLimit(t *testing.T) {
 	// same verdict, since the scan abandons it rather than measuring it.
 	huge := strings.Repeat("\x01", 32<<20) // 32 MiB of 6x-escaping content
 	b := newWalkBudget()
-	if r := valueWalkLimit(reflect.ValueOf(huge), maxSchemaJSONDepth, &b); r != valueWalkTooLarge {
-		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got code %d", r)
+	if r := valueWalkLimit(reflect.ValueOf(huge), maxSchemaJSONDepth, &b); r != errValueTooLarge {
+		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got %v", r)
 	}
 }
 
