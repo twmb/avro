@@ -17111,17 +17111,31 @@ func TestMatrix_RecordFieldNameAliasUniqueness(t *testing.T) {
 			}
 		})
 	}
-	// Sibling boundary: unique names + unique aliases still parse, so the
-	// uniqueness predicate isn't over-rejecting.
-	t.Run("unique_names_and_aliases_still_parse", func(t *testing.T) {
-		schema := `{"type":"record","name":"R","fields":[
-			{"name":"a","type":"int","default":0,"aliases":["x","y"]},
-			{"name":"b","type":"int","default":0,"aliases":["z","w"]}
-		]}`
-		if _, err := avro.Parse(schema); err != nil {
-			t.Errorf("unique alias set rejected: %v", err)
-		}
-	})
+	// Names and aliases that no two fields share parse, and a writer field
+	// under each of them resolves to the field.
+	writer := avro.MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"int"}]}`)
+	for _, aliases := range []string{`["x","y"]`, `["x","x"]`, `["a","x"]`} {
+		t.Run("one_field_"+aliases, func(t *testing.T) {
+			reader, err := avro.Parse(`{"type":"record","name":"R","fields":[
+				{"name":"a","type":"int","aliases":` + aliases + `},
+				{"name":"b","type":"int","default":0,"aliases":["z","w"]}
+			]}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := avro.Resolve(writer, reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got any
+			if _, err := s.Decode([]byte{14}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := map[string]any{"a": int32(7), "b": int32(0)}; !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	}
 }
 
 // TestMatrix_ErrorTypeCanonicalNormalizesToRecord pins that the Parsing

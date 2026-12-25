@@ -3339,7 +3339,8 @@ func (b *builder) buildRecord(o *aobject) error {
 	// record, per the spec, so a later name shadowing a prior alias or a
 	// later alias shadowing a prior name both reject. Checking only the
 	// alias side would let [{name:"a",aliases:["x"]},{name:"x"}] parse and
-	// route differently from Java's applyAliases.
+	// route differently from Java's applyAliases. A field can repeat its own
+	// name or alias, since each still routes to that field.
 	nd.fieldIdx = make(map[string]int, len(nd.fields))
 	for i, f := range nd.fields {
 		if _, exists := nd.fieldIdx[f.name]; exists {
@@ -3347,7 +3348,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		}
 		nd.fieldIdx[f.name] = i
 		for _, a := range f.aliases {
-			if _, exists := nd.fieldIdx[a]; exists {
+			if j, exists := nd.fieldIdx[a]; exists && j != i {
 				return fmt.Errorf("record field alias %q collides with another field name or alias", truncForError(a))
 			}
 			nd.fieldIdx[a] = i
