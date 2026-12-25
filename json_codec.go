@@ -11,8 +11,6 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
-
-	"github.com/twmb/avro/internal/optmark"
 )
 
 // Opt configures encoding and decoding. Each option's doc says which functions
@@ -153,19 +151,6 @@ func (linkedinFloats) opt() {}
 // regardless.
 func LinkedinFloats() Opt { return linkedinFloats{} }
 
-// wireForm sets jsonDecoder.wire, for decodeJSONResolved only.
-type wireForm struct{}
-
-func (wireForm) opt() {}
-
-// wireBytes is what DecodeJSON under wireForm decodes a decimal's bytes to in
-// an any. Encode writes a wireBytes without the decimal size check:
-// decodeJSONResolved only carries it to the resolving Decode, which checks the
-// reader's decimal.
-type wireBytes []byte
-
-var wireBytesType = reflect.TypeFor[wireBytes]()
-
 type optConfig struct {
 	tagged      bool
 	tagLogical  bool
@@ -173,7 +158,6 @@ type optConfig struct {
 	skipUnknown bool
 	rejectKeys  bool
 	alias       bool
-	wire        bool
 	// inDefault is above zero while the JSON encoder writes a field's
 	// default; appendAvroJSONUnion reads it. Every encode builds its own
 	// optConfig, so only that encode's goroutine writes it.
@@ -200,8 +184,6 @@ func parseOpts(opts []Opt) optConfig {
 			cfg.rejectKeys = true
 		case aliasInput:
 			cfg.alias = true
-		case wireForm:
-			cfg.wire = true
 		}
 	}
 	return cfg
@@ -249,7 +231,8 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 //
 // A bare number for a decimal decodes to its exact value, even if the schema
 // cannot carry it, such as 1.255 for a scale of 2. Note that [Schema.Encode]
-// never rounds, so it refuses that value.
+// never rounds, so it refuses that value. A []byte gets the bytes that Encode
+// writes for the number.
 //
 // We accept every input format: tagged and bare unions, the Java and goavro
 // NaN/Infinity conventions, and the linkedin/goavro union branch naming
@@ -271,15 +254,18 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 // producer using the writer schema would emit it. We apply full
 // writer-to-reader resolution: promotion, enum-symbol remapping to the reader
 // default, field add and drop, and aliases, matching Java's ResolvingDecoder
-// over a JsonDecoder. Note that this path decodes the writer's JSON and then
-// resolves through a binary decode, so it is slower than a plain DecodeJSON.
+// over a JsonDecoder.
 func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return errNonPointerTarget
 	}
-	if s.resolveWriter != nil {
-		return s.decodeJSONResolved(src, rv, opts...)
+	node := s.node
+	if s.resolveJSON != nil {
+		var err error
+		if node, err = s.resolveJSON(); err != nil {
+			return err
+		}
 	}
 	cfg := parseOpts(opts)
 	sl := slabPool.Get().(*slab)
@@ -296,12 +282,11 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 		scanner:    jsonScanner{data: src},
 		slab:       sl,
 		rejectKeys: cfg.rejectKeys,
-		wire:       cfg.wire,
 	}
 	// A nil pointer that v points at, and that the decode allocates before
 	// its value fails, stays nil.
 	fresh := nilPointerOnPath(rv.Elem())
-	err := ctx.decodeValue(rv.Elem(), s.node)
+	err := ctx.decodeValue(rv.Elem(), node)
 	if err != nil && fresh.IsValid() {
 		fresh.SetZero()
 	}
@@ -316,75 +301,6 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	}
 	sl.put()
 	return err
-}
-
-// decodeJSONResolved composes already-validated paths: we decode the JSON with
-// the writer schema, re-encode that to writer binary, then run the resolving
-// binary decode. Java does the same, wrapping a JsonDecoder built with the
-// writer schema in a ResolvingDecoder. Resolution is not throughput-critical,
-// so reusing the binary resolver keeps the code small and correct by
-// construction.
-func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) error {
-	w := s.resolveWriter
-	if s.resolveWriterRaw != nil {
-		raw, err := s.resolveWriterRaw()
-		if err != nil {
-			return err
-		}
-		w = raw
-	}
-	// The custom-free writer view: this is a wire-shape transform, so the
-	// intermediate must hold raw Avro-native values; the reader's customs
-	// and your opts apply only in the final resolving s.Decode. TaggedUnions
-	// on the intermediate keeps the branch envelope, the only carrier of the
-	// writer's branch choice: bare, the re-encode would re-derive the branch
-	// by first match and rewrite branch identity whenever a later branch's
-	// value also satisfies an earlier one.
-	//
-	// wireForm keeps each logical type's binary form in the intermediate,
-	// which w.Encode writes back unchanged. A decimal decoded to a *big.Rat
-	// would be encoded again in its shortest form, and Encode rejects one
-	// past its precision, which Decode accepts.
-	//
-	// src is in the writer's shape, so RejectUnknownKeys judges its keys
-	// against the writer's records.
-	interOpts := []Opt{TaggedUnions(), wireForm{}}
-	if parseOpts(opts).rejectKeys {
-		interOpts = append(interOpts, RejectUnknownKeys())
-	}
-	var inter any
-	if err := w.DecodeJSON(src, &inter, interOpts...); err != nil {
-		return err
-	}
-	wb, err := w.Encode(inter)
-	if err != nil {
-		return &causeError{"avro: re-encoding resolved JSON intermediate", err}
-	}
-	_, err = s.Decode(wb, rv.Interface(), dropAliasingOpts(opts)...)
-	return err
-}
-
-// dropAliasingOpts returns opts without any that would make decoded values
-// reference the decode input. The buffer this hands Decode is a re-encoded
-// intermediate, not your src, so honoring one here would point the result at
-// memory you never gave and DecodeJSON never promised. We return opts
-// untouched when there is nothing to drop, so the common call allocates
-// nothing.
-func dropAliasingOpts(opts []Opt) []Opt {
-	for i, o := range opts {
-		if _, ok := o.(optmark.AliasesInput); !ok {
-			continue
-		}
-		kept := make([]Opt, i, len(opts)-1)
-		copy(kept, opts[:i])
-		for _, o := range opts[i+1:] {
-			if _, ok := o.(optmark.AliasesInput); !ok {
-				kept = append(kept, o)
-			}
-		}
-		return kept
-	}
-	return opts
 }
 
 // kindNests reports whether a node of this kind counts a level against
@@ -1158,15 +1074,7 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}
 				} else {
-					// A nil is the zero any, as in the binary map arm, so
-					// both wires read it, and refuse it, the same way.
-					var rv reflect.Value
-					if value != nil {
-						rv = reflect.ValueOf(value)
-					} else {
-						rv = reflect.Zero(anyType)
-					}
-					buf, err = appendAvroJSON(buf, rv, f.node, cfg, custom, depth+1)
+					buf, err = appendAvroJSON(buf, reflect.ValueOf(value), f.node, cfg, custom, depth+1)
 					if err != nil {
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}

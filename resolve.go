@@ -46,6 +46,28 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	if writer == reader || canonEqual(reader.c, writer.c) && !writer.danglingText && !reader.danglingText {
 		return reader, nil
 	}
+	s, err := resolveSchemas(writer, reader)
+	if err != nil {
+		return nil, err
+	}
+	// We build this on first use, since a binary decode never needs it.
+	s.resolveJSON = sync.OnceValues(func() (*schemaNode, error) {
+		ctx := &resolveCtx{
+			seen:     make(map[nodePair]*schemaNode),
+			json:     make(map[nodePair]*schemaNode),
+			custom:   reader.custom,
+			skippers: &recordSkippers{walk: writer.zeroByteSkip != nil},
+		}
+		return ctx.jsonNode(reader.node, writer.node)
+	})
+	// s.soe needs no assignment: the header is a function of the canonical
+	// form, which is the reader's, so s hashes the reader's header on first
+	// use. DecodeSingleObject decodes a message with that header through
+	// s.resolveReader, and a message with the writer's header through s.
+	return s, nil
+}
+
+func resolveSchemas(writer, reader *Schema) (*Schema, error) {
 	ctx := &resolveCtx{
 		seen:     make(map[nodePair]*schemaNode),
 		custom:   reader.custom,
@@ -55,43 +77,18 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Schema{
-		ser:          reader.ser,
-		deser:        resolved.deser,
-		c:            reader.c,
-		node:         reader.node,
-		full:         reader.full,
-		custom:       reader.custom,
-		customBaked:  reader.customBaked,
-		zeroByteSkip: reader.zeroByteSkip,
-	}
-	s.danglingText = reader.danglingText
-	s.resolveWriter = writer
-	s.resolveReader = reader
-	// decodeJSONResolved turns writer-shaped JSON into writer binary before
-	// the resolving decode. A writer carrying its own CustomType decoders
-	// would run them during that transform and then fail to re-encode the
-	// Go-domain value, so we re-parse the writer custom-free for that round
-	// trip; the reader's custom types still apply in the final decode. We key
-	// on customBaked rather than len(writer.custom): a cache-parsed writer
-	// whose customs match only inherited subtrees has an empty overlay while
-	// the inherited ser/deser still carry the conversions. We parse it on
-	// first use, since a SchemaCache writer's text may not parse on its own,
-	// and a binary decode never needs the view.
-	if writer.customBaked {
-		s.resolveWriterRaw = sync.OnceValues(func() (*Schema, error) {
-			raw, err := Parse(writer.full, internalReparseNames)
-			if err != nil {
-				return nil, &causeError{"avro: building custom-free writer view for resolved JSON decode", err}
-			}
-			return raw, nil
-		})
-	}
-	// s.soe needs no assignment: the header is a function of the canonical
-	// form, which is the reader's, so s hashes the reader's header on first
-	// use. DecodeSingleObject decodes a message with that header through
-	// s.resolveReader, and a message with the writer's header through s.
-	return s, nil
+	return &Schema{
+		ser:           reader.ser,
+		deser:         resolved.deser,
+		c:             reader.c,
+		node:          reader.node,
+		full:          reader.full,
+		custom:        reader.custom,
+		zeroByteSkip:  reader.zeroByteSkip,
+		danglingText:  reader.danglingText,
+		resolveWriter: writer,
+		resolveReader: reader,
+	}, nil
 }
 
 type resolvedRecord struct {
@@ -142,6 +139,7 @@ type defaultOp struct {
 
 type resolveCtx struct {
 	seen   map[nodePair]*schemaNode
+	json   map[nodePair]*schemaNode // what jsonNode returns for a record or an enum
 	custom map[*schemaNode]*customWiring
 	// skippers has the record skippers of the dropped writer fields this
 	// resolution compiles, and of the ones [SkipUnknown] compiles later.
@@ -172,17 +170,14 @@ func maybeWrapResolvedNode(r *schemaNode, ctx *resolveCtx) *schemaNode {
 	return nd
 }
 
-// applyCustomToNode wraps nd.deser + nd.decodeJSON with the custom decoders
-// registered against r, and is a no-op when no CT is registered. The
-// resolveArray/resolveMap/resolveEnum/promote sites in doResolve all share
-// it, so all four agree on the wrap pair.
+// applyCustomToNode wraps nd.deser with the custom decoders registered against
+// r, and is a no-op when no CT is registered.
 func (ctx *resolveCtx) applyCustomToNode(nd, r *schemaNode) {
 	w := ctx.custom[r]
 	if w == nil || len(w.decoders) == 0 {
 		return
 	}
 	nd.deser = wrapDeserWithCustomDecoders(nd.deser, w.decoders, w.sn)
-	nd.decodeJSON = wrapDecodeJSONWithCustomDecoders(w.decoders, w.sn, w.suppressLogical)
 }
 
 // resolveNode resolves a (reader, writer) schema pair, handling cycles from
@@ -233,7 +228,6 @@ func doResolve(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schemaNode
 	if r.kind == "union" && w.kind == "union" {
 		return resolveUnionUnion(r, w, path, ctx)
 	}
-
 	if r.kind == w.kind {
 		switch r.kind {
 		case "record":
@@ -377,8 +371,7 @@ func resolveRecord(r, w *schemaNode, path *schemaPath, ctx *resolveCtx) (*schema
 	// Re-apply a record-level CustomType to the resolved node, as every
 	// other resolve arm does. Without it, any real evolution (which bypasses
 	// the canonical-equality fast path) would return the raw map[string]any
-	// instead of the callback's value. The resolved DecodeJSON funnels
-	// through this same deser.
+	// instead of the callback's value.
 	ctx.applyCustomToNode(nd, r)
 	return nd, nil
 }

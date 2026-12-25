@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"math/rand/v2"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3061,9 +3062,6 @@ func TestGenerative_BareScale(t *testing.T) {
 			continue
 		}
 		finer++
-		if want := "avro json: " + err.Error(); (&bareFinerError{lit, scale}).Error() != want {
-			t.Fatalf("%s: got %v, want %s", lit, &bareFinerError{lit, scale}, want)
-		}
 	}
 	if fits < 1000 || finer < 1000 {
 		t.Errorf("%d numbers fit and %d are finer than the scale; the check barely ran", fits, finer)
@@ -3122,5 +3120,330 @@ func TestDecodeJSONSkippedFieldCustomType(t *testing.T) {
 		if err := s.DecodeJSON([]byte(`{"x":`+c.val+`,"k":7}`), &p, SkipUnknown()); (err == nil) != c.ok || c.ok && p.K != 7 {
 			t.Errorf("skipping %s for a %s: got %v, %v, want ok = %v", c.val, c.typ, p, err, c.ok)
 		}
+	}
+}
+
+// TestGenerative_UnionObjectForm decodes JSON objects whose first key names a
+// branch into targets that have values. The object is the tagged form if it
+// closes after its first value, and otherwise it is the first record of the
+// union. Either way it decodes as the schema of that branch alone decodes it.
+func TestGenerative_UnionObjectForm(t *testing.T) {
+	a := `{"type":"record","name":"A","fields":[{"name":"x","type":"int","default":5}]}`
+	fields := `"fields":[{"name":"A","type":{"type":"map","values":"int"},"default":{}},{"name":"B","type":"int","default":6},{"name":"long","type":"int","default":7},{"name":"map","type":{"type":"map","values":"int"},"default":{}},{"name":"R","type":{"type":"map","values":"int"},"default":{}}]}`
+	record := MustParse(`{"type":"record","name":"R",` + fields)
+	unions := []struct {
+		s        *Schema
+		branches []string
+	}{
+		{MustParse(`[{"type":"record","name":"R",` + fields + `,` + a + `,"long",{"type":"map","values":"int"}]`), []string{"R", "A", "long", "map"}},
+		{MustParse(`[{"type":"record","name":"R",` + fields + `,"long"]`), []string{"R", "long"}},
+	}
+	alone := map[string]*Schema{"R": record, "A": MustParse(a), "long": MustParse(`"long"`), "map": MustParse(`{"type":"map","values":"int"}`)}
+	type target struct {
+		A, R map[string]any
+		B    int
+		X    int `avro:"x"`
+		Long int `avro:"long"`
+		Map  any `avro:"map"`
+	}
+	targets := map[string]func() any{
+		"any":    func() any { return new(any) },
+		"map":    func() any { return &map[string]any{"x": 77, "A": map[string]any{"old": 1}, "q": 1} },
+		"anymap": func() any { v := any(map[string]any{"x": 77, "A": map[string]any{"old": 1}, "q": 1}); return &v },
+		"struct": func() any { return &target{A: map[string]any{"old": 1}, B: 77, X: 77, Long: 77} },
+	}
+	spaces := []string{"", " ", "\n\t"}
+	values := map[string][]string{
+		"A":    {`{}`, `{"x":1}`, `{"x":1,"y":2}`, ` { "}\"{" : 3 } `},
+		"map":  {`{}`, `{"x":1}`, `{"A":1,"B":2}`},
+		"R":    {`{}`, `{"B":2}`, `{"long":1,"B":2}`},
+		"long": {`3`}, "B": {`4`},
+	}
+	var tagged, bare int
+	for seed := range uint64(4000) {
+		r := rand.New(rand.NewPCG(seed, 3))
+		union := unions[seed%2]
+		keys := []string{"A", "long", "map", "B", "R"}
+		r.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
+		i := slices.Index(keys, union.branches[r.IntN(len(union.branches))])
+		keys[0], keys[i] = keys[i], keys[0]
+		keys = keys[:1+r.IntN(5)]
+		space := func() string { return spaces[r.IntN(len(spaces))] }
+		doc, first := "", ""
+		for i, k := range keys {
+			v := values[k][r.IntN(len(values[k]))]
+			if i == 0 {
+				first = v
+			} else {
+				doc += space() + ","
+			}
+			doc += space() + `"` + k + `"` + space() + ":" + space() + v
+		}
+		doc = "{" + doc + space() + "}"
+		s, text := record, doc
+		if len(keys) == 1 {
+			s, text = alone[keys[0]], first
+		}
+		for name, mk := range targets {
+			got, want := mk(), mk()
+			if name != "struct" && (seed%2 == 0 || name == "anymap" && len(keys) == 1 && keys[0] == "long") {
+				// A union of several maps and records replaces a map that you
+				// have, and any union replaces one in an any with a long.
+				want = map[string]func() any{"any": targets["any"], "map": func() any { return new(map[string]any) }, "anymap": targets["any"]}[name]()
+			}
+			err, wantErr := union.s.DecodeJSON([]byte(doc), got, SkipUnknown()), s.DecodeJSON([]byte(text), want, SkipUnknown())
+			if (err != nil) != (wantErr != nil) {
+				t.Fatalf("%s into %s: got error %v, want %v", doc, name, err, wantErr)
+			}
+			if err != nil {
+				continue
+			}
+			if len(keys) == 1 {
+				tagged++
+			} else {
+				bare++
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s into %s: got %+v, want %+v", doc, name, reflect.ValueOf(got).Elem(), reflect.ValueOf(want).Elem())
+			}
+		}
+	}
+	if tagged < 1000 || bare < 1000 {
+		t.Errorf("%d objects were the tagged form and %d were not", tagged, bare)
+	}
+}
+
+// TestGenerative_ResolvedDecodeJSONMatchesPlain checks that DecodeJSON gives
+// the same value on a schema from Resolve as on the reader alone, for JSON that
+// the writer's binary can and cannot carry, wherever a decimal is in the schema
+// and whatever CustomType the reader has. A reader without the decimal gets the
+// bytes, or an error for a number that has none.
+func TestGenerative_ResolvedDecodeJSONMatchesPlain(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	number := func() string {
+		s := strings.Repeat("-", rng.IntN(2)) + strconv.Itoa(rng.IntN(300))
+		if rng.IntN(3) == 0 && !strings.HasSuffix(s, "0") {
+			s += strings.Repeat("7", rng.IntN(12))
+		}
+		if n := rng.IntN(5); n > 0 {
+			s += "." + fmt.Sprintf("%0*d", n, rng.IntN(10)*[]int{1, 10}[rng.IntN(2)])
+		}
+		if rng.IntN(4) == 0 {
+			s += "e" + strconv.Itoa(rng.IntN(9)-4)
+		}
+		return s
+	}
+	const dec = `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`
+	kinds := []struct{ name, decimal, raw, tag, def string }{
+		{"decimal", dec, `{"type":"bytes"}`, "bytes", `"\u0000\u0007"`},
+		{"fixed", `{"type":"fixed","name":"F","size":3,"logicalType":"decimal","precision":6,"scale":2}`, `{"type":"fixed","name":"F","size":3}`, "F", `"\u0000\u0001\u0002"`},
+		{"big-decimal", `{"type":"bytes","logicalType":"big-decimal"}`, `{"type":"bytes"}`, "bytes", `"\u0002\u0007\u0002"`},
+	}
+	// Each shape has the type at @, and its JSON has a number at N. A bare
+	// string in a union is the string branch's where the decimal refuses it.
+	shapes := []struct{ name, schema, json string }{
+		{"field", `@`, `N`},
+		{"array", `{"type":"array","items":@}`, `[N,N]`},
+		{"map", `{"type":"map","values":@}`, `{"k":N}`},
+		{"nullable", `["null",@]`, `N`},
+		{"tagged", `["null","double",@]`, `{"B":N}`},
+		{"before-double", `["null",@,"double"]`, `N`},
+		{"record", `{"type":"record","name":"In","fields":[{"name":"x","type":@},{"name":"y","type":"int"}]}`, `{"x":N,"y":5}`},
+		{"before-string", `[@,"string"]`, `"N"`},
+		{"time-before-double", `[{"type":"long","logicalType":"time-micros"},"double",@]`, `9e18`},
+	}
+	customs := []struct {
+		name string
+		opts []SchemaOpt
+	}{
+		{"none", nil},
+		{"skips", []SchemaOpt{CustomType{Decode: func(any, *SchemaNode) (any, error) { return nil, ErrSkipCustomType }}}},
+		{"takes", []SchemaOpt{CustomType{Decode: func(v any, _ *SchemaNode) (any, error) {
+			if r, ok := v.(*big.Rat); ok {
+				return "number " + r.String(), nil
+			}
+			return nil, ErrSkipCustomType
+		}}}},
+		{"replaces", []SchemaOpt{CustomType{LogicalType: "decimal", Decode: func(v any, _ *SchemaNode) (any, error) { return fmt.Sprintf("bytes %x", v), nil }}}},
+	}
+	const added = `,{"name":"new","type":"int","default":1}`
+	resolve := func(w, r *Schema) *Schema {
+		s, err := Resolve(w, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	carried, refused := 0, 0
+	for _, k := range kinds {
+		for _, sh := range shapes {
+			schema := func(typ, more string) string {
+				return `{"type":"record","name":"R","fields":[{"name":"v","type":` + strings.Replace(sh.schema, "@", typ, 1) + `},{"name":"d","type":` + strings.Replace(k.decimal, `"F"`, `"G"`, 1) + `,"default":` + k.def + `}` + more + `,{"name":"end","type":"int"}]}`
+			}
+			w := MustParse(schema(k.decimal, ""))
+			type reader struct {
+				name            string
+				alone, resolved *Schema
+			}
+			var readers []reader
+			for _, c := range customs {
+				r := MustParse(schema(k.decimal, added), c.opts...)
+				readers = append(readers, reader{c.name, r, resolve(w, r)})
+				if k.name == "fixed" {
+					// The reader refers to a decimal that an earlier parse of the
+					// cache defined, which must have had the same CustomType.
+					var cache SchemaCache
+					if _, err := cache.Parse(k.decimal, c.opts...); err != nil {
+						t.Fatal(err)
+					}
+					r, err := cache.Parse(schema(`"F"`, added), c.opts...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					readers = append(readers, reader{"cached " + c.name, r, resolve(w, r)})
+				}
+			}
+			raw := resolve(w, MustParse(schema(k.raw, added)))
+			dropped := resolve(w, MustParse(`{"type":"record","name":"R","fields":[{"name":"end","type":"int"}]}`))
+			for range 100 {
+				lit := number()
+				doc := []byte(`{"v":` + strings.ReplaceAll(strings.ReplaceAll(sh.json, "B", k.tag), "N", lit) + `,"end":9}`)
+				for _, r := range readers {
+					var want, got any
+					err := r.alone.DecodeJSON(doc, &want)
+					if strings.Contains(r.name, "replaces") && (err != nil || strings.Contains(sh.name, "before-")) {
+						// Alone, this reader refuses a number for the decimal, or takes a
+						// later branch. The writer, which has no CustomType, does not.
+						continue
+					}
+					if gerr := r.resolved.DecodeJSON(doc, &got); (err == nil) != (gerr == nil) || err == nil && !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s, CustomType %s, %s: resolved gives %v, %v; the reader gives %v, %v", k.decimal, r.name, doc, got, gerr, want, err)
+					}
+					if r.name == "none" && err != nil && sh.json != `"N"` {
+						t.Fatalf("%s %s: %v", k.decimal, doc, err)
+					}
+				}
+				var end map[string]any
+				if err := dropped.DecodeJSON(doc, &end); err != nil && sh.json != `"N"` || err == nil && end["end"] != int32(9) {
+					t.Fatalf("%s %s: a reader without the field gives %v, %v", k.decimal, doc, end, err)
+				}
+				if k.name == "big-decimal" || strings.Contains(sh.name, "before-") {
+					continue // a big-decimal has bytes for each number, and a union another branch
+				}
+				r, _ := new(big.Rat).SetString(lit)
+				unscaled := r.Mul(r, big.NewRat(100, 1))
+				fits := unscaled.IsInt()
+				if fits && k.name == "fixed" {
+					n := unscaled.Num().Int64()
+					fits = unscaled.Num().IsInt64() && -1<<23 <= n && n < 1<<23
+				}
+				var b any
+				if err := raw.DecodeJSON(doc, &b); (err == nil) != fits {
+					t.Fatalf("%s %s: a reader without the decimal gives %v, %v; the number has bytes: %v", k.decimal, doc, b, err, fits)
+				}
+				if sh.name == "field" {
+					// The decimal itself gives a []byte the same bytes.
+					var alone []byte
+					err := MustParse(k.decimal).DecodeJSON([]byte(lit), &alone)
+					if (err == nil) != fits || fits && !bytes.Equal(alone, b.(map[string]any)["v"].([]byte)) {
+						t.Fatalf("%s %s into a []byte: %x, %v, want %v", k.decimal, lit, alone, err, b)
+					}
+				}
+				if fits {
+					carried++
+				} else {
+					refused++
+				}
+			}
+		}
+	}
+	if carried < 200 || refused < 200 {
+		t.Errorf("%d numbers have bytes and %d do not; the check barely ran", carried, refused)
+	}
+
+	// A number may have more digits than a decimal's bytes can.
+	for _, k := range kinds {
+		w := MustParse(k.decimal)
+		r := resolve(w, MustParse(`["null",`+k.decimal+`]`))
+		for _, lit := range []string{strings.Repeat("7", 80_000), "0." + strings.Repeat("7", decimalScaleLimit)} {
+			var want, got any
+			if err := w.DecodeJSON([]byte(lit), &want); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.DecodeJSON([]byte(lit), &got); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: resolved refuses or changes a number of %d digits: %v", k.name, len(lit), err)
+			}
+		}
+	}
+
+	// A resolved decode costs about what the reader costs alone, whatever the
+	// scale of the schema and the power of ten of the number. In a union, it
+	// first finds the branch that the writer wrote, and so parses the number
+	// twice. We allow more than twice, since under the race detector sync.Pool
+	// drops a part of what it is given.
+	for _, scale := range []int{0, 2, decimalScaleLimit - 1} {
+		for _, branches := range []string{`%s`, `"null",%s,"double"`} {
+			typ := fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, decimalScaleLimit, scale)
+			branches := fmt.Sprintf(branches, typ)
+			// The reader has another branch, so that Resolve has work to do.
+			w := MustParse(`{"type":"array","items":[` + branches + `]}`)
+			alone := MustParse(`{"type":"array","items":["string",` + branches + `]}`)
+			resolved := resolve(w, alone)
+			for _, lit := range []string{"7", "1e-300", "1e300", "0.25", fmt.Sprintf("1e-%d", decimalScaleLimit), fmt.Sprintf("1e%d", decimalScaleLimit)} {
+				doc := []byte("[" + strings.Repeat(lit+",", 200) + "1]")
+				cost := func(s *Schema) uint64 {
+					var before, after runtime.MemStats
+					for range 2 { // the first decode also resolves the schemas
+						runtime.ReadMemStats(&before)
+						if err := s.DecodeJSON(doc, new(any)); err != nil {
+							t.Fatal(err)
+						}
+						runtime.ReadMemStats(&after)
+					}
+					return after.TotalAlloc - before.TotalAlloc
+				}
+				if a, r := cost(alone), cost(resolved); r > 3*a+200<<10 {
+					t.Errorf("%s of [%s]: a resolved decode allocates %d bytes, and the reader alone %d", lit, branches, r, a)
+				}
+			}
+		}
+	}
+
+	// Fields that the JSON lacks, and that share a type, resolve the type once.
+	first := func(n int) float64 {
+		record := func(typ string) *Schema {
+			big, fields := make([]string, n), make([]string, n)
+			for i := range n {
+				big[i] = fmt.Sprintf(`{"name":"x%d","type":"%s"}`, i, typ)
+				fields[i] = fmt.Sprintf(`{"name":"f%d","type":["null","Big"],"default":null}`, i)
+			}
+			fields[0] = `{"name":"f0","type":["null",{"type":"record","name":"Big","fields":[` + strings.Join(big, ",") + `]}],"default":null}`
+			return MustParse(`{"type":"record","name":"R","fields":[` + strings.Join(fields, ",") + `]}`)
+		}
+		w, r := record("int"), record("long")
+		return testing.AllocsPerRun(5, func() {
+			var v any
+			if err := resolve(w, r).DecodeJSON([]byte(`{}`), &v); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if a, b := first(20), first(80); b > 5*a {
+		t.Errorf("the first DecodeJSON of {} makes %v allocations for 20 fields, and %v for 80", a, b)
+	}
+
+	// A writer whose defaults are near the limit of Parse resolves.
+	var fields strings.Builder
+	for i := range 25 {
+		fmt.Fprintf(&fields, `,{"name":"d%d","type":%s,"default":""}`, i, dec)
+	}
+	typ := `{"type":"record","name":"L17","fields":[` + fields.String()[1:] + `]}`
+	for i := 16; i >= 0; i-- {
+		typ = fmt.Sprintf(`{"type":"record","name":"L%d","fields":[{"name":"a","type":%s,"default":{}},{"name":"b","type":"L%d","default":{}}]}`, i, typ, i+1)
+	}
+	w := MustParse(`{"type":"record","name":"R","fields":[{"name":"v","type":` + typ + `},{"name":"end","type":"int"}]}`)
+	var end map[string]any
+	if err := resolve(w, MustParse(`{"type":"record","name":"R","fields":[{"name":"end","type":"int"}]}`)).DecodeJSON([]byte(`{"v":{},"end":9}`), &end); err != nil || end["end"] != int32(9) {
+		t.Errorf("a writer with large defaults: %v, %v", end, err)
 	}
 }

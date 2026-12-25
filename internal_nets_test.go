@@ -141,6 +141,7 @@ var censusRegistry = []censusQuestion{
 				"json_codec.go",
 				"json_decode.go",
 				"resolve.go",
+				"resolve_json.go",
 				"schema_for.go", // both inside isNullBranchTree
 				"schema.go",     // both inside isNullBranch
 				// Not an answerer of this question: jsonNullBody (Q18) matches
@@ -4540,20 +4541,17 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
-	// Short numbers finer than the largest scale, for a schema from Resolve,
-	// which refuses them, in a union that takes them as doubles: the digits show
-	// that each fails the decimal, so we compute no power of ten before we try
-	// the double.
-	finerUnion := func(more string) *Schema {
-		return MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"%s]}`, decimalScaleLimit, decimalScaleLimit-1, more))
-	}
-	finer, err := Resolve(finerUnion(""), finerUnion(`,"string"`))
+	// Short numbers finer than the largest scale, in a union that a reader from
+	// Resolve does not have: we find each branch without a power of ten.
+	finer, err := Resolve(
+		MustParse(fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}}]}`, decimalScaleLimit, decimalScaleLimit-1)),
+		MustParse(`{"type":"record","name":"R","fields":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
 		var v any
-		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
+		return finer.DecodeJSON([]byte(`{"x":[`+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 200_000)+"1]}"), &v)
 	})
 	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
 	scales := []byte(`{"x":[1`)

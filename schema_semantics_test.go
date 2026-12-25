@@ -16296,12 +16296,11 @@ func TestRegression_FlatFixedNameRefDefaultCoerced(t *testing.T) {
 
 // ---------- lax_internal_reparse_test.go ----------
 
-// Internal re-parse surfaces vs user lax names. Two sites re-parse
-// library-produced schema text: Resolve's custom-free writer view and
-// SchemaCache.Parse's rebuild from the spliced JSON. WithLaxNames(nil) does not
-// subsume any user validator, being stricter for empty name components. That is
-// the only class lax(nil) rejects that a user fn can accept. The original parse
-// already validated those names, so both sites use internalReparseNames.
+// Internal re-parses vs user lax names. SchemaCache.Parse re-parses the JSON
+// it splices together. WithLaxNames(nil) does not subsume any user validator,
+// being stricter for empty name components. That is the only class lax(nil)
+// rejects that a user fn can accept. The original parse already validated those
+// names, so the re-parse uses internalReparseNames.
 
 // ctLong is a decode-side domain type so the custom wiring in these tests
 // is observable, not just registered.
@@ -17817,11 +17816,11 @@ func TestMatrix_EmptyNameTaggedUnion(t *testing.T) {
 		})
 	}
 
-	// Resolved DecodeJSON keeps the empty-named branch's identity through
-	// the tagged intermediate. The writer names the enum branch whose value
-	// "B" would also satisfy the string branch, and the reader's enum drops
-	// "B" for its declared default. A routing flip is then observable both as
-	// branch identity and as the resolved value.
+	// Resolved DecodeJSON keeps the empty-named branch's identity. The writer
+	// names the enum branch whose value "B" would also satisfy the string
+	// branch, and the reader's enum drops "B" for its declared default. A
+	// routing flip is then observable both as branch identity and as the
+	// resolved value.
 	t.Run("resolved-routing", func(t *testing.T) {
 		w, err := avro.Parse(`["null",{"type":"enum","name":"","namespace":"ok","symbols":["A","B"]},"string"]`, avro.WithLaxNames(acceptAll))
 		if err != nil {

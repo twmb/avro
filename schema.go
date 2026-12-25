@@ -52,9 +52,8 @@ type Schema struct {
 	soe       [10]byte
 
 	// resolveWriter is the writer schema, set by Resolve when the writer and
-	// reader differ. DecodeJSON uses it to apply writer-to-reader resolution
-	// to writer-shaped JSON, and DecodeSingleObject uses it to accept a
-	// message with the writer's fingerprint. nil means not resolved.
+	// reader differ. DecodeSingleObject uses it to accept a message with the
+	// writer's fingerprint. nil means not resolved.
 	resolveWriter *Schema
 
 	// resolveReader is the reader schema, set by Resolve with resolveWriter.
@@ -64,25 +63,14 @@ type Schema struct {
 	// reader's fingerprint through it.
 	resolveReader *Schema
 
-	// resolveWriterRaw is a custom-free view of the writer, used only by
-	// decodeJSONResolved to round-trip writer JSON into writer binary. That
-	// intermediate must hold raw Avro-native values: a writer CustomType's
-	// Decode would produce Go-domain values the re-encode cannot invert.
-	// nil when the writer has no custom types, and decodeJSONResolved then
-	// uses resolveWriter.
-	resolveWriterRaw func() (*Schema, error)
+	// resolveJSON returns the node that DecodeJSON decodes the writer's JSON
+	// with on a schema from Resolve. It is nil on any other schema.
+	resolveJSON func() (*schemaNode, error)
 
 	// Per-schema custom type overlay. Keyed by *schemaNode so we do not
 	// mutate the shared node: different schemas parsed with different
 	// custom types get different overlays.
 	custom map[*schemaNode]*customWiring
-
-	// customBaked reports custom-conversion effects reachable through this
-	// schema's node tree even when the custom overlay above is empty: a
-	// reference to a SchemaCache-inherited named type whose defining parse
-	// wired custom types carries them inside the inherited ser/deser.
-	// Resolve builds its custom-free writer view whenever either is set.
-	customBaked bool
 
 	// slabFree marks a schema whose compiled deser never needs the per-call
 	// slab: a scalar leaf kind with no custom-decoder wiring. Decode then
@@ -179,6 +167,10 @@ type schemaNode struct {
 	hasMinBytes bool
 	noMinBytes  bool
 
+	// resolved is set on a branch of a writer's union in a node of
+	// Schema.resolveJSON.
+	resolved *resolvedBranch
+
 	// tags is a union's name-to-branch lookup and symbolIdx is an enum's
 	// symbol-to-ordinal lookup. Both live here, beside fieldIdx, rather than on
 	// the serializer, because a per-value question has to be answerable from
@@ -230,6 +222,9 @@ type fieldNode struct {
 	node       *schemaNode
 	defaultVal any
 	hasDefault bool
+	// dropped is set in a node of Schema.resolveJSON on a writer's field that
+	// the reader lacks. We check its JSON and keep no value.
+	dropped bool
 }
 
 type parseOptLax struct{ fn func(string) error }
@@ -273,11 +268,11 @@ func JavaNaming(name string) error {
 }
 
 // internalReparseNames is the name validator for our own re-parses of schema
-// text we produced: Resolve's custom-free writer view and SchemaCache's
-// self-contained splice. The original parse already validated the names
-// under your validator, so we accept everything; WithLaxNames(nil) rejected
-// empty name components your fn may have accepted. Names pass through
-// verbatim, so the canonical and wire bytes match a standalone parse.
+// text we produced, SchemaCache's self-contained splice. The original parse
+// already validated the names under your validator, so we accept everything;
+// WithLaxNames(nil) rejected empty name components your fn may have accepted.
+// Names pass through verbatim, so the canonical and wire bytes match a
+// standalone parse.
 var internalReparseNames = WithLaxNames(func(string) error { return nil })
 
 // MustParse is like [Parse] but panics on error.
@@ -379,15 +374,14 @@ func parse(schema string, b *builder) (*Schema, error) {
 	// `number`, at parse, uses `seen` and `spaces`, so we drop them.
 	b.unionNames.seen, b.unionNames.spaces = nil, nil
 	s := &Schema{
-		ser:         b.ser,
-		deser:       b.deser,
-		c:           b.canon,
-		node:        b.node,
-		full:        schema,
-		custom:      b.custom,
-		customBaked: len(b.custom) > 0 || b.sawInheritedCustom,
+		ser:    b.ser,
+		deser:  b.deser,
+		c:      b.canon,
+		node:   b.node,
+		full:   schema,
+		custom: b.custom,
 	}
-	s.slabFree = slabFreeKinds[b.node.kind] && !s.customBaked
+	s.slabFree = slabFreeKinds[b.node.kind] && len(b.custom) == 0 && !b.sawInheritedCustom
 	// An array of zero-byte items is one this parse built, or one in a type of
 	// an earlier parse that a SchemaCache shares, so we walk only where there
 	// can be one.
@@ -1082,7 +1076,7 @@ type builder struct {
 	// SchemaCache-inherited named type stamped hadCustomType by its
 	// defining parse: that type's subtree carries baked custom effects
 	// this parse's own overlay (b.custom) knows nothing about. Feeds
-	// Schema.customBaked.
+	// Schema.slabFree.
 	sawInheritedCustom bool
 	// customMatch memoizes custom-match subtree verdicts per node for this
 	// parse: a zero customMatchAt is proven match-free, another names the

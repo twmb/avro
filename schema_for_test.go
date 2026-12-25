@@ -6673,7 +6673,6 @@ var embedIndexSites = map[string]int{
 	"unsafe.go:deserRecordFast":                     1, // binary: the only binary decode route (struct records always compile)
 	"json_decode.go:jsonDecoder.decodeRecordStruct": 2, // JSON: present-key arm + default-fill arm
 	"resolve.go:resolvedRecord.deserStruct":         2, // resolved: writer-op arm + reader-default arm
-	"json_decode.go:jsonDecoder.undoTagged":         1, // JSON: zeroes the fields a tagged union form wrote before the bare form decodes
 	// encode (fieldByIndexZero: reads a nil embed as zero)
 	"ser.go:serRecord.ser":               1, // binary, non-addressable (reflect path)
 	"ser.go:serRecord.value":             1, // both encoders, before they try the branches of a union
@@ -7058,9 +7057,9 @@ func TestMatrix_NilEmbedPointerRouteAgreement(t *testing.T) {
 		"JSON, key absent (default fill)", "json_decode.go:jsonDecoder.decodeRecordStruct", 5,
 		func(dst any) error { return withDefault.DecodeJSON([]byte(`{"c":3}`), dst) },
 	}, {
-		// The tagged form decodes and its object does not close, so the
-		// fields it wrote are zeroed and the bare form decodes the object.
-		"JSON, a tagged union form that does not close", "json_decode.go:jsonDecoder.undoTagged", 7,
+		// The object starts as a tagged form does and has more keys, so it is
+		// the bare form.
+		"JSON, an object that is no tagged form", "json_decode.go:jsonDecoder.decodeRecordStruct", 7,
 		func(dst any) error { return unionOfR.DecodeJSON([]byte(`{"R":{"a":1,"c":2},"a":7,"c":3}`), dst) },
 	}, {
 		"resolved, writer op", "resolve.go:resolvedRecord.deserStruct", 7,

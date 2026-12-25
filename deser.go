@@ -1396,8 +1396,7 @@ var maxDecimalPrecision = maxDecimalDigits(maxDecimalUnscaledBytes)
 // the big.Int materialization it would drive. Every decimal decode and encode
 // path on both wire formats asks it or checkDecimalUnscaledSize, so encode
 // rejects exactly the payloads decode rejects and a wire we produce is a wire
-// we can read. Encode does not check a wireBytes, which only decodeJSONResolved
-// builds.
+// we can read.
 func checkDecimalUnscaledLen(b []byte) error {
 	return checkDecimalUnscaledSize(decimalSignificantLen(b))
 }
@@ -1491,8 +1490,19 @@ func int64ExponentErr(s string) error {
 // rejected. You must propagate that err, or hostile numeric-looking input
 // re-encodes as raw bytes.
 func boundedRatFromString(s string) (*big.Rat, bool, error) {
+	s, ok, err := boundedNumber(s)
+	if !ok {
+		return nil, false, err
+	}
+	r, ok := new(big.Rat).SetString(s)
+	return r, ok, nil
+}
+
+// boundedNumber checks s as boundedRatFromString does, without computing a
+// power of ten, and returns the same number for big.Rat.SetString.
+func boundedNumber(s string) (string, bool, error) {
 	if len(s) > maxRatInputLen {
-		return nil, false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
+		return "", false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
 	}
 	if !isJSONNumber(s) {
 		// Numeric-looking but JSON-invalid input ("0x10", "+5", ".5") errors
@@ -1502,26 +1512,22 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 		if len(s) > 0 {
 			c := s[0]
 			if c == '-' || c == '+' || c == '.' || (c >= '0' && c <= '9') {
-				return nil, false, fmt.Errorf("invalid JSON number %q", truncForError(s))
+				return "", false, fmt.Errorf("invalid JSON number %q", truncForError(s))
 			}
 		}
-		return nil, false, nil
+		return "", false, nil
 	}
 	body, netExp, err := numberExponent(s)
 	if err != nil {
-		return nil, false, err
+		return "", false, err
 	}
 	if digits, exp := cancelZeros(body, netExp); exp != netExp {
 		s, netExp = digits+"e"+strconv.FormatInt(exp, 10), exp
 	}
 	if netExp > decimalScaleLimit || netExp < -decimalScaleLimit {
-		return nil, false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
+		return "", false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
 	}
-	r, ok := new(big.Rat).SetString(s)
-	if !ok {
-		return nil, false, nil
-	}
-	return r, true, nil
+	return s, true, nil
 }
 
 // cancelZeros returns digits and exp, as numberExponent does, with the zeros

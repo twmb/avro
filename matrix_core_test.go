@@ -9014,8 +9014,7 @@ func TestMatrix_NilShapesAcrossUnions(t *testing.T) {
 // The library has one wire parser and many parallel schema consumers
 // ("walkers"): String()'s re-parse, Canonical() and fingerprints, the Root()
 // metadata tree and its Schema() rebuild, and the SchemaCache self-containment
-// walkers. The rest are schema resolution (including the custom-free writer
-// view built for resolved JSON decoding), resolved DecodeJSON,
+// walkers. The rest are schema resolution, resolved DecodeJSON,
 // CheckCompatibility, and single-object encoding. Every schema feature the wire
 // parser understands must mean the same thing to every walker. Historically
 // each feature x walker intersection that no test crossed drifted
@@ -10137,10 +10136,9 @@ var featureWalkerDrivers = []struct {
 		},
 	},
 	{
-		// Custom types through resolution: a custom-baked writer forces
-		// Resolve to build the custom-free writer view (an internal
-		// re-parse of the feature spelling) for resolved JSON decoding.
-		// A custom-carrying reader applies its decoders through the
+		// Custom types through resolution: a resolved JSON decode reads a
+		// writer's JSON without the writer's custom types. A
+		// custom-carrying reader applies its decoders through the
 		// resolved decode. Both must treat the spellings identically. The
 		// decode transform is value-changing (×10) so a skipped custom
 		// cannot masquerade as a fired one.
@@ -10158,8 +10156,7 @@ var featureWalkerDrivers = []struct {
 			sTC := fwParse(t, row.twin, row, xform)
 			mod := fwParse(t, row.resolveAgainst, row)
 
-			// Custom-baked writer: the custom-free view re-parses the
-			// feature spelling internally.
+			// Custom-baked writer, whose customs must not fire.
 			jsonWire, err := sFC.EncodeJSON(row.sample)
 			if err != nil {
 				t.Fatalf("feature EncodeJSON: %v", err)
@@ -10180,7 +10177,7 @@ var featureWalkerDrivers = []struct {
 				t.Fatalf("resolved(custom-twin-writer) DecodeJSON: %v", err)
 			}
 			if !reflect.DeepEqual(gotF, gotT) {
-				t.Errorf("custom-free writer view decode diverges:\n feature=%#v\n twin   =%#v", gotF, gotT)
+				t.Errorf("custom writer decode diverges:\n feature=%#v\n twin   =%#v", gotF, gotT)
 			}
 
 			// Custom-carrying reader: reader customs fire through the
@@ -13454,9 +13451,9 @@ func TestMatrix_ResolvedJSONUnionInputForms(t *testing.T) {
 // A map branch whose content is a single-entry object with a branch-named key
 // is not a union envelope; schema position decides. At the union node, a
 // single-key object naming a branch is the envelope. One level down, inside
-// the map branch, the same shape is plain map content. The intermediate
-// round-trip must keep the two levels apart: {"map":{"int":3}} is the map
-// branch holding entry "int" -> 3, never the int branch holding 3.
+// the map branch, the same shape is plain map content. The decode must keep
+// the two levels apart: {"map":{"int":3}} is the map branch with the entry
+// "int" -> 3, never the int branch with 3.
 func TestMatrix_ResolvedJSONUnionEnvelopeShapedMapValue(t *testing.T) {
 	writer := avro.MustParse(`{"type":"record","name":"Top","fields":[{"name":"u","type":["int",{"type":"map","values":"int"}]}]}`)
 	reader := avro.MustParse(`{"type":"record","name":"Top","fields":[{"name":"u","type":["int",{"type":"map","values":"int"}]},{"name":"pad","type":"int","default":0}]}`)
@@ -13488,13 +13485,11 @@ func TestMatrix_ResolvedJSONUnionEnvelopeShapedMapValue(t *testing.T) {
 	}
 }
 
-// A resolved DecodeJSON must keep both properties at once. The writer view
-// used for the JSON->binary round-trip is custom-free, since a Decode-only
-// custom on the writer would otherwise produce a Go-domain intermediate the
-// re-encode cannot invert. That raw view must still preserve tagged union
-// branch identity. The reader's custom Decode fires only in the final
-// resolving decode. We pin it with a domain type distinguishable from every
-// built-in decode result, so a pass cannot come from plain coercion.
+// A resolved DecodeJSON must keep three properties together. A Decode-only
+// custom on the writer does not run, a tagged union keeps its branch, and the
+// reader's custom Decode fires. We pin the last with a domain type
+// distinguishable from every built-in decode result, so a pass cannot come from
+// plain coercion.
 func TestMatrix_ResolvedJSONTaggedUnionWriterDecodeOnlyCustom(t *testing.T) {
 	type domainTS struct{ ms int64 }
 	ct := avro.CustomType{

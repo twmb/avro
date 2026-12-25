@@ -12012,7 +12012,8 @@ func TestParity_ResolveMatrix(t *testing.T) {
 // and that a resolved schema passed back to Resolve as either argument, or
 // decoding a single-object message, decodes as the reader it was built from.
 // Some pairs take an incompatible step, and those check only that the two
-// verdicts agree.
+// verdicts agree. Each value's JSON is also changed at random, which gives
+// documents that the writer decodes and that it refuses.
 func TestGenerative_ResolvePairs(t *testing.T) {
 	t.Parallel()
 	seeds := 3000
@@ -12030,6 +12031,7 @@ func TestGenerative_ResolvePairs(t *testing.T) {
 	for name, c := range map[string]int{
 		"compatible pairs": n.pairs, "incompatible pairs": n.broken, "values": n.values,
 		"recursive pairs": n.recursive, "pairs with a union": n.unions, "extracted fields": n.extracted,
+		"documents of other JSON": n.others, "documents with a value that Go cannot have, times 10": 10 * n.goless,
 	} {
 		if c < seeds/20 {
 			t.Errorf("only %d %s over %d seeds", c, name, seeds)
@@ -12038,7 +12040,7 @@ func TestGenerative_ResolvePairs(t *testing.T) {
 }
 
 type rpCounts struct {
-	failures, pairs, broken, values, recursive, unions, extracted int
+	failures, pairs, broken, values, recursive, unions, extracted, others, goless int
 }
 
 // rpType is a schema the generator builds and renders to JSON.
@@ -12101,7 +12103,7 @@ func (t *rpType) json(defined map[*rpType]bool) string {
 	case "enum", "fixed", "record":
 	default:
 		if t.logical != "" {
-			return `{"type":` + rpQuote(t.kind) + `,"logicalType":` + rpQuote(t.logical) + `}`
+			return `{"type":` + rpQuote(t.kind) + `,"precision":9,"scale":2,"logicalType":` + rpQuote(t.logical) + `}`
 		}
 		return rpQuote(t.kind)
 	}
@@ -12147,10 +12149,29 @@ func (g *rpGen) name(prefix string) string { g.seq++; return fmt.Sprint(prefix, 
 
 var rpPrims = []string{"null", "boolean", "int", "long", "float", "double", "bytes", "string"}
 
+var rpLogicals = map[string][]string{
+	"int":    {"date", "time-millis"},
+	"long":   {"timestamp-millis", "time-micros"},
+	"bytes":  {"decimal"},
+	"string": {"uuid"},
+}
+
+// rpNoLogicals make a schema read and write each logical type as its Avro type.
+var rpNoLogicals = func() (opts []avro.SchemaOpt) {
+	for _, ls := range rpLogicals {
+		for _, l := range ls {
+			opts = append(opts, avro.CustomType{LogicalType: l})
+		}
+	}
+	return opts
+}()
+
 func (g *rpGen) leaf() *rpType {
 	t := &rpType{kind: rpPrims[g.r.Intn(len(rpPrims))]}
 	if g.r.Intn(6) == 0 {
-		t.logical = map[string]string{"int": "date", "long": "timestamp-millis"}[t.kind]
+		if ls := rpLogicals[t.kind]; ls != nil {
+			t.logical = ls[g.r.Intn(len(ls))]
+		}
 	}
 	return t
 }
@@ -12579,6 +12600,47 @@ func (m *rpMut) defaultField() rpField {
 	return rpField{name: name, t: fx, defJSON: `"ab"`, defVal: []byte("ab")}
 }
 
+// otherJSON returns doc with some keys removed, some one-key objects replaced
+// by their value, and some values replaced.
+func (g *rpGen) otherJSON(doc []byte) []byte {
+	d := json.NewDecoder(bytes.NewReader(doc))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		panic(err)
+	}
+	others := []any{nil, true, json.Number("7"), json.Number("-1.5"), json.Number("5e9"), "", "NaN", "S1", []any{}, map[string]any{}}
+	var change func(v any) any
+	change = func(v any) any {
+		if g.r.Intn(40) == 0 {
+			return others[g.r.Intn(len(others))]
+		}
+		switch v := v.(type) {
+		case json.Number:
+			if g.r.Intn(8) == 0 {
+				return []json.Number{"9223372036854775807", "-9223372036854775808"}[g.r.Intn(2)]
+			}
+		case []any:
+			for i := range v {
+				v[i] = change(v[i])
+			}
+		case map[string]any:
+			for _, k := range slices.Sorted(maps.Keys(v)) {
+				if len(v) == 1 && g.r.Intn(4) == 0 {
+					return change(v[k])
+				}
+				if g.r.Intn(12) == 0 {
+					delete(v, k)
+					continue
+				}
+				v[k] = change(v[k])
+			}
+		}
+		return v
+	}
+	return []byte(rpQuote(change(v)))
+}
+
 func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 	t.Helper()
 	g := &rpGen{r: rand.New(rand.NewSource(seed))}
@@ -12623,6 +12685,22 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 		return
 	}
 	n.pairs++
+	wraw := avro.MustParse(wJSON, rpNoLogicals...)
+	custom := func(decode func(any, *avro.SchemaNode) (any, error)) *avro.Schema {
+		rc := avro.MustParse(rJSON, avro.CustomType{Decode: decode})
+		s, err := avro.Resolve(ws, rc)
+		if err != nil {
+			panic(err)
+		}
+		return s
+	}
+	resSkips := custom(func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType })
+	resTakes := custom(func(v any, n *avro.SchemaNode) (any, error) {
+		if n.Type == "null" {
+			return nil, avro.ErrSkipCustomType
+		}
+		return fmt.Sprintf("%s %v", n.Type, v), nil
+	})
 	if strings.Contains(wJSON, `"name":"self`) {
 		n.recursive++
 	}
@@ -12796,6 +12874,56 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 				err2 := res.DecodeJSON(wj, gj, opts...)
 				if fmt.Sprint(err1) != fmt.Sprint(err2) || !reflect.DeepEqual(gb, gj) {
 					fail("into a %T (%d opts), the resolved DecodeJSON gives %#v (%v), Decode %#v (%v)\nJSON: %s", gj, len(opts), gj, err2, gb, err1, wj)
+					return
+				}
+			}
+		}
+
+		// JSON that the writer may not write: without a field, without a union's
+		// tag, or with another value. The resolved DecodeJSON gives what Decode
+		// gives for the writer's bytes of the same document, and refuses what has
+		// no bytes, whatever CustomType the reader has.
+		for range 4 {
+			doc := g.otherJSON(wj)
+			bytesOf := func(s *avro.Schema) (b []byte, readErr, writeErr error) {
+				var v any
+				if readErr = s.DecodeJSON(doc, &v, avro.TaggedUnions()); readErr == nil {
+					b, writeErr = s.AppendEncode(nil, v, avro.TaggedUnions())
+				}
+				return b, readErr, writeErr
+			}
+			// Without the logical types, a long that overflows a time.Duration
+			// has bytes, and a bare number for a decimal has none.
+			db, werr, _ := bytesOf(wraw)
+			switch viaGo, readErr, writeErr := bytesOf(ws); {
+			case writeErr != nil:
+				continue // a target can have a decimal that the writer cannot write
+			case werr != nil:
+				db, werr = viaGo, readErr
+			case readErr != nil:
+				n.goless++
+			case !bytes.Equal(db, viaGo):
+				continue // a *big.Rat lost a decimal's zeros, or a decimal took an int
+			}
+			if werr == nil {
+				n.others++
+			}
+			for i, s := range []*avro.Schema{res, resSkips, resTakes} {
+				var gb, gj any
+				jerr := s.DecodeJSON(doc, &gj)
+				if werr != nil && jerr != nil {
+					continue
+				}
+				_, berr := s.Decode(db, &gb)
+				if werr == nil && jerr != nil && berr != nil {
+					continue
+				}
+				same := reflect.DeepEqual(gb, gj)
+				if text := fmt.Sprint(gb); strings.Contains(text, "NaN") { // which is not equal to itself
+					same = text == fmt.Sprint(gj)
+				}
+				if werr != nil || jerr != nil || berr != nil || !same {
+					fail("reader %d: the resolved DecodeJSON gives %#v (%v), Decode %#v (%v), and the writer's error is %v\nJSON: %s", i, gj, jerr, gb, berr, werr, doc)
 					return
 				}
 			}
@@ -23495,8 +23623,13 @@ func TestMatrix_ResolvedDecodeJSONMatchesBinary(t *testing.T) {
 		const f2 = `{"type":"fixed","name":"F2","size":2,"logicalType":"decimal","precision":4,"scale":0}`
 		res := avrotest.MustResolve(t, avro.MustParse(f2), avro.MustParse(`["null",`+f2+`]`))
 		var got any
-		if err := res.DecodeJSON([]byte(`99999`), &got); err == nil || !strings.Contains(err.Error(), "exceeds fixed size 2") {
-			t.Errorf("a bare number wider than the writer's fixed: %v", err)
+		if err := res.DecodeJSON([]byte(`99999`), &got); err != nil || !reflect.DeepEqual(got, big.NewRat(99999, 1)) {
+			t.Errorf("a bare number wider than the writer's fixed: %v, %v", got, err)
+		}
+		// A reader without the decimal wants bytes, which the number has none of.
+		raw := avrotest.MustResolve(t, avro.MustParse(f2), avro.MustParse(`["null",{"type":"fixed","name":"F2","size":2}]`))
+		if err := raw.DecodeJSON([]byte(`99999`), &got); err == nil || !strings.Contains(err.Error(), "exceeds fixed size 2") {
+			t.Errorf("a bare number wider than the writer's fixed, for a reader without the decimal: %v", err)
 		}
 		if err := res.DecodeJSON([]byte(`9999`), &got); err != nil {
 			t.Errorf("a bare number exactly as wide as the writer's fixed: %v", err)
@@ -23641,12 +23774,9 @@ func unionEnvelopeKey(t *testing.T, out any) string {
 
 // A resolved schema's DecodeJSON must match its binary Decode, the oracle. That
 // holds even when the writer carries a CustomType whose Decode its own Encode
-// cannot reproduce. decodeJSONResolved transforms writer-JSON into
-// writer-binary before the resolving decode. We run that transform against a
-// custom-free view of the writer. Decoding writer-JSON through the writer's own
-// custom Decode produces a Go-domain value the re-encode cannot invert. The
-// invertible-custom cells take the identical path and round-trip either way, so
-// they are the control rather than the probe.
+// cannot reproduce: the writer's CustomType has no part in reading its JSON.
+// The invertible-custom cells round-trip either way, so they are the control
+// rather than the probe.
 func TestMatrix_ResolvedDecodeJSONWriterCustomDecodeRawRoundTrip(t *testing.T) {
 	type domainTS struct{ ms int64 }
 	type domainDec struct{ raw string }
@@ -23759,9 +23889,8 @@ func TestMatrix_ResolvedDecodeJSONWriterCustomDecodeRawRoundTrip(t *testing.T) {
 	}
 
 	// Control: an invertible custom (Decode + Encode) takes the identical
-	// resolved-JSON path and must round-trip. We route that round-trip through
-	// a custom-free writer view regardless of the custom's invertibility. The
-	// writer encodes the domain value here, so the custom Encode fires.
+	// resolved-JSON path and must round-trip. The writer encodes the domain
+	// value here, so the custom Encode fires.
 	t.Run("invertible-control/timestamp-millis/reorder", func(t *testing.T) {
 		ct := avro.CustomType{
 			LogicalType: "timestamp-millis", AvroType: "long", GoType: tsType,

@@ -544,7 +544,7 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 }
 
 // fieldByIndexZero is the counterpart of fieldByIndex that leaves a nil
-// embedded pointer nil, for the encoders and for undoTagged. We walk index
+// embedded pointer nil, for the encoders. We walk index
 // from v and return the target field's zero value when the path crosses a nil
 // embedded pointer, rather than panicking. So a nil embedded *struct encodes
 // its promoted fields as zero, symmetric with fieldByIndex allocating them on

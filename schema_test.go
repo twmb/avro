@@ -8656,6 +8656,8 @@ var wireFieldAssignments = map[string]string{
 	// The only post-construction writes to a schemaNode's wire fields, both
 	// on nodes resolveNode allocated moments earlier and has not published.
 	"applyCustomToNode: nd.deser": "schemaNode: freshly allocated resolved node, not a registered one",
+	"jsonRecord: nd.serRecord":    "schemaNode: a copy of the reader's record, which nothing else has",
+	"jsonRecord: nd.deserRecord":  "schemaNode: a copy of the reader's record, which nothing else has",
 	"resolveNode: n.deser":        "schemaNode: cycle placeholder's trampoline, overwritten wholesale on unwind",
 }
 
@@ -8953,12 +8955,6 @@ func TestSOEFieldIsReadOnlyThroughAccessor(t *testing.T) {
 //
 // We compute the expected set from the schemas themselves rather than writing
 // it down, so no cell can agree with a hardcoded byte string that has rotted.
-//
-// One repoint it cannot see, stated rather than implied. The custom-free
-// writer view is a re-parse of the writer's own text, so it has the same
-// canonical form and the same fingerprint. Asking it instead would decide
-// every cell here identically, which is also why that repoint would change no
-// behavior.
 func TestMatrix_ResolvedSingleObjectWriterAcceptance(t *testing.T) {
 	const readerJSON = `{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`
 	writerJSON := map[string]string{
@@ -12235,6 +12231,10 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "distinct (reader,writer) pairs x (children + per-container min-bytes)",
 		binds:         "ctx.seen pair memo (pairs); a container reads its writer element's stored minimum",
 		reachingPaths: "one: ctx created in Resolve, threaded through the whole resolution"},
+	{fn: "jsonNode", file: "resolve_json.go", class: schemaDAG,
+		factors:       "distinct (reader,writer) pairs x children",
+		binds:         "ctx.json memo of the record and enum pairs, the only nodes that several references share",
+		reachingPaths: "one: Schema.resolveJSON, which runs once for each resolved schema"},
 	{fn: "refuses", file: "ser.go", class: schemaDAG,
 		factors:       "distinct (schema node, value that nests, recordKeys) triples x (keys + fields)",
 		binds:         "the seen memo of bareCheck, so each value is looked at once per node and recordKeys; the maxDepth cap bounds the stack. MEASURED BY TestRegression_BareUnionJSONNoExponentialBacktrack, whose encoders do not return at depth 200 without it",
@@ -12318,8 +12318,8 @@ var budgetedWalks = []budgetedWalk{
 		binds:         "value-guided recursion + the depth>=maxDepth cap",
 		reachingPaths: "one: per EncodeJSON/AppendEncodeJSON call, following the value"},
 	{fn: "decodeUnionObject", file: "json_decode.go", class: valueTree,
-		factors:       "one more decode of the union object, after a decode under it set lookAhead; with lookAhead set, a skip of each container value at every union object above it, input size x depth",
-		binds:         "lookAhead is set before the call decodes the object again, and only a decode with lookAhead unset sets restart, so a call decodes its object again at most once",
+		factors:       "input size: objectEnds reads each part of the document once, and each value is decoded as one container branch",
+		binds:         "the form of the object is known before its value is decoded, and a container branch that fails ends the decode",
 		reachingPaths: "one: per union object in the JSON input, following the input"},
 	{fn: "valueWalkLimit", file: "schema_node.go", class: valueTree,
 		factors:       "value nodes x depth",

@@ -9848,38 +9848,29 @@ func TestAliasInputIsNotASchemaOpt(t *testing.T) {
 	}
 }
 
-// TestInvariant_ResolvedJSONDropsAliasingOpts reads decodeJSONResolved from
-// source. The composed resolved-JSON path decodes from a re-encoded
-// intermediate it allocates itself, so forwarding an aliasing option there
-// points the caller's values at a buffer they never handed over and pins it for
-// as long as one field is held. Nothing observable distinguishes it (the
-// intermediate is per-call and unreachable), so a source guard is the only
-// thing that can hold the forward honest.
-func TestInvariant_ResolvedJSONDropsAliasingOpts(t *testing.T) {
-	const decl = "func (s *Schema) decodeJSONResolved("
-	src := readFile(t, "json_codec.go")
-	i := strings.Index(src, decl)
-	if i < 0 {
-		t.Fatalf("%s not found in json_codec.go — this guard reads it from source, so a rename must update the guard, not silence it", decl)
+// TestResolvedDecodeJSONCopiesUnderAliasInput: DecodeJSON ignores AliasInput
+// on a resolved schema too, so nothing it returns changes with the input.
+func TestResolvedDecodeJSONCopiesUnderAliasInput(t *testing.T) {
+	rec := func(b, s string) *Schema {
+		return MustParse(`{"type":"record","name":"R","fields":[{"name":"b","type":"` + b + `"},{"name":"s","type":"` + s + `"}]}`)
 	}
-	body := src[i:]
-	if e := strings.Index(body, "\n}\n"); e >= 0 {
-		body = body[:e+2]
-	}
-	call := strings.Index(body, "s.Decode(")
-	if call < 0 {
-		t.Fatalf("decodeJSONResolved no longer calls s.Decode:\n\n%s", body)
-	}
-	line := body[call:]
-	if e := strings.IndexByte(line, '\n'); e >= 0 {
-		line = line[:e]
-	}
-	in := []Opt{TaggedUnions(), AliasInput(), SkipUnknown(), AliasInput()}
-	if got := dropAliasingOpts(in); !reflect.DeepEqual(got, []Opt{TaggedUnions(), SkipUnknown()}) || len(in) != 4 {
-		t.Errorf("dropAliasingOpts(%v) = %v, want [TaggedUnions SkipUnknown], and the input as it was", in, got)
-	}
-	if !strings.Contains(line, "dropAliasingOpts(opts)") {
-		t.Errorf("decodeJSONResolved forwards the caller's options raw:\n    %s\nThe buffer it decodes is an intermediate this function allocated, not the caller's src.", strings.TrimSpace(line))
+	for _, types := range [][2]string{{"bytes", "string"}, {"string", "bytes"}} {
+		s, err := Resolve(rec("bytes", "string"), rec(types[0], types[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := []byte(`{"b":"abcdef","s":"ghijkl"}`)
+		var got any
+		if err := s.DecodeJSON(src, &got, AliasInput()); err != nil {
+			t.Fatal(err)
+		}
+		before := fmt.Sprintf("%q", got)
+		for i := range src {
+			src[i] = 'X'
+		}
+		if after := fmt.Sprintf("%q", got); after != before {
+			t.Errorf("%v: the value changed with the input from %s to %s", types, before, after)
+		}
 	}
 }
 
@@ -9893,6 +9884,8 @@ func TestInvariant_ResolvedJSONDropsAliasingOpts(t *testing.T) {
 // Keyed "enclosing func: callee: arg0", the spelling
 // TestInvariant_ForeignBufferDecodeSitesAreRowed derives.
 var foreignBufferDecodeSites = map[string]string{
+	"jsonLeaf: resolved.deser: b": "the binary of one JSON value, which leafBinary allocates; DecodeJSON never sets the alias flag",
+
 	"deser: (&deserFixed{…}).deser: append(b[:0:0], b...)": "a fresh copy of just this value's payload, made so the delegate's remainder is the copy's tail rather than the caller's; nothing else can reach it, so aliasing it is aliasing per-call garbage the value itself keeps alive",
 
 	"applyFieldDefault: node.deserRecord.fields[idx].fn: enc": "the schema's pre-encoded default; DecodeJSON never sets the alias flag, so this path copies out of it regardless",

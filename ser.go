@@ -3153,8 +3153,8 @@ func rejectNonNumericStructuredString(v reflect.Value, avroType, logical string)
 // cannot read is left alone, so the decoder fails on the framing itself.
 func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
 	// The base serializer names its own error for a value that is not a byte
-	// carrier. We do not check a wireBytes; see its doc.
-	if k := v.Kind(); k != reflect.Slice && k != reflect.Array || v.Type() == wireBytesType {
+	// carrier.
+	if k := v.Kind(); k != reflect.Slice && k != reflect.Array {
 		return nil
 	}
 	if v.Type().Elem().Kind() != reflect.Uint8 {
