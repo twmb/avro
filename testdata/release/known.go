@@ -29,4 +29,7 @@ var known = []explained{
 	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON \S+\|\S+ <- (10000000000000000000e-1|0e999999999|1e16385): `), "10000000000000000000e-1 and 0e999999999 are whole numbers that an int, a long, or a decimal refused, and a decimal refuses 1e16385"},
 	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON \S*decimal\S* => \S*(bytes|string|uuid)\S* <- "((\\u0000)+})?": another &any:(\[\]uint8|string)$`), "a decimal keeps its bytes through Resolve, rather than the fewest bytes for its number"},
 	{"v1.11.0", regexp.MustCompile(`^CHANGES Decode(JSON)? \S*decimal\S* custom <- .*: another &(any:&)?string$`), "where every CustomType skips a decimal, a string gets the decimal's number rather than the decimal's bytes"},
+	{"v1.11.0", regexp.MustCompile(`^REFUSES Encode(JSON)? \S*recursive\S*( custom)? <- map\[string\]interface \{\}: .*, was a record of nulls$`), "a tagged value that its branch refuses is an error, rather than a record of nulls"},
+	{"v1.11.0", regexp.MustCompile(`^REFUSES DecodeJSON \S*recursive\S*( custom)? <- \{"(null|boolean|int|long|float|double|string|bytes|array|map|[A-Z]\w*)(\.[\w-]+)?":.*, was a record of nulls$`), "a tagged value that its branch refuses is an error, rather than a record of nulls"},
+	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? (null\|)?recursive\|map( custom)? <- map\[string\]interface \{\}: (recursive|L) => map, was a record of nulls$`), "a map whose one key names a branch that refuses its value is a map, rather than a record of nulls"},
 }

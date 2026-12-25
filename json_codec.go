@@ -399,7 +399,7 @@ func kindNests(kind string) bool {
 // the schema tree together, writing JSON directly with no intermediate binary
 // encoding step.
 func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
-	if depth >= maxDepth && kindNests(node.kind) {
+	if tooDeep(depth) && kindNests(node.kind) {
 		return nil, errTooDeep
 	}
 	if !v.IsValid() {
@@ -1276,43 +1276,8 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	if cfg.inDefault > 0 {
 		return appendJSONDefaultUnion(buf, v, node, cfg, depth)
 	}
-
-	// We peel pointer and interface layers for the tagged-map detection below,
-	// mirroring binary serUnion.tryUnwrapTagged. v itself stays un-peeled. The
-	// try-each loop then hands the original value to branch encoders, so a
-	// branch's custom encoder with a pointer GoType matches at the pointer
-	// level. isNilValue and unionTypeNameForValue peel internally on their own,
-	// so only the tagged-map check needs a peeled view here.
-	tv := v
-	for ptrs := 0; followsIndirect(tv, &ptrs); {
-		if tv.Kind() != reflect.Pointer && tv.Kind() != reflect.Interface {
-			break
-		}
-		if tv.IsNil() {
-			break
-		}
-		tv = tv.Elem()
-	}
-
-	// We accept tagged union maps, {"typeName": value}, matching the Avro JSON
-	// convention and what binary Encode does.
-	if tv.Kind() == reflect.Map && tv.Len() == 1 {
-		iter := tv.MapRange()
-		iter.Next()
-		key := iter.Key()
-		if key.Kind() == reflect.String {
-			if branch := findUnionBranch(node, key.String()); branch != nil {
-				out, err := appendUnionBranch(buf, iter.Value(), node, branch, cfg, custom, depth)
-				if err == nil {
-					return out, nil
-				}
-				if errors.Is(err, errTooDeep) {
-					return nil, err
-				}
-				// The branch the key names refused the value, so we go on
-				// as Encode does.
-			}
-		}
+	encode := func(i int, v reflect.Value, depth int) ([]byte, error) {
+		return appendUnionBranch(buf, v, node, node.branches[i], cfg, custom, depth)
 	}
 
 	// Nil-first dispatch: a nil-equivalent v takes the null branch whatever
@@ -1324,50 +1289,47 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 		}
 	}
 
-	// The branches that v's Go type is for, as in serUnion.ser.
-	if first, then, only := node.tags.prefer(v); first != nil || then != nil {
-		var lastErr error
-		for _, branches := range [...][]int{first, then} {
-			for _, idx := range branches {
-				out, err := appendUnionBranch(buf, v, node, node.branches[idx], cfg, custom, depth)
-				if err == nil || errors.Is(err, errTooDeep) {
-					return out, err
-				}
-				lastErr = branchErr(lastErr, err)
+	// The branches that v's Go type is for, and then pick or each branch, as
+	// in serUnion.ser.
+	var lastErr error
+	first, then, only := node.tags.prefer(v)
+	for _, branches := range [...][]int{first, then} {
+		for _, idx := range branches {
+			if kindNests(node.branches[idx].kind) {
+				continue
 			}
-		}
-		if only {
-			return nil, unionNoMatch(v, lastErr)
+			out, err := encode(idx, v, depth)
+			if err == nil {
+				return out, nil
+			}
+			lastErr = branchErr(lastErr, err)
 		}
 	}
-
-	// We try each branch, mirroring serUnion.ser; v is non-nil here, since
-	// the nil-first dispatch ran. Null handling is arity-dependent so a
-	// wildcard custom encode hook fires the same number of times on both
-	// paths: the binary 2-branch fast path never trials null for a non-nil
-	// value, so we skip it too, while the N>=3 try-each does trial it. We
-	// keep an error as branchErr does, so the final message says why a
-	// branch refused v.
-	var lastErr error
-	for i, branch := range node.branches {
-		if len(node.branches) == 2 && branch.kind == "null" {
-			continue
+	if only {
+		return nil, unionNoMatch(v, lastErr)
+	}
+	lastErr = nil
+	if p, ok := nested(v); ok {
+		out, err := node.tags.write(buf, v, p, first, depth, encode)
+		if out != nil || errors.Is(err, errTooDeep) {
+			return out, err
 		}
-		if err := node.tags.misfit(i, v, depth); err != nil {
+		lastErr = err
+	} else {
+		// Null handling is arity-dependent so a wildcard custom encode hook
+		// fires the same number of times on both paths: the binary 2-branch
+		// fast path never trials null for a non-nil value, so we skip it too,
+		// while the N>=3 try-each does trial it.
+		for i, branch := range node.branches {
+			if len(node.branches) == 2 && branch.kind == "null" {
+				continue
+			}
+			out, err := encode(i, v, depth)
+			if err == nil || errors.Is(err, errTooDeep) || errors.Is(err, errUndecided) {
+				return out, err
+			}
 			lastErr = branchErr(lastErr, err)
-			continue
 		}
-		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
-		if err == nil {
-			return out, nil
-		}
-		// We propagate too-deep without trying further branches. The trial
-		// loop would otherwise mask the recursion limit error behind a
-		// misleading "no branch matched".
-		if errors.Is(err, errTooDeep) {
-			return nil, err
-		}
-		lastErr = branchErr(lastErr, err)
 	}
 	// No-match identity mirrors the binary dispatch split: a 2-branch null
 	// union returns the value branch's own error unwrapped, as

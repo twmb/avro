@@ -1706,6 +1706,8 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 	// We keep the tagged interpretation's decode error so the final message
 	// names the real reason when the bare fallback also fails.
 	var taggedErr error
+	var tagKey string // a first key that names a branch
+	tagPos := -1      // where its value starts
 
 	// Try tagged union: {"branchName": value}.
 	ctx.scanner.pos++ // consume '{'
@@ -1721,6 +1723,9 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 				colonErr := ctx.scanner.expect(':')
 				fits := colonErr == nil && jsonTokenMatchesBranch(ctx.scanner.peek(), branch)
 				container := unionBranchRecurses(branch.kind)
+				if colonErr == nil {
+					tagKey, tagPos = key, ctx.scanner.pos
+				}
 				bare := ctx.lookAhead && fits && container && !ctx.closesAfterValue()
 				if colonErr == nil && (!container || fits && !bare) {
 					// The value goes where the union rules put it, as in
@@ -1799,6 +1804,12 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 	}
 
 	// The tagged interpretation failed: backtrack and try bare.
+	if tagPos >= 0 && ctx.onlyTagged(node, tagKey, tagPos) {
+		if taggedErr == nil {
+			taggedErr = fmt.Errorf("avro json: no union branch matched at offset %d", savedPos)
+		}
+		return taggedErr
+	}
 	ctx.scanner.pos, ctx.slab.zeroByteItems = savedPos, savedItems
 	if err := ctx.decodeUnionBare(v, node, '{'); err != nil {
 		// An object whose one key names a branch is that branch's tagged
@@ -1811,6 +1822,21 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 		return err
 	}
 	return nil
+}
+
+// onlyTagged reports whether the object with key, whose value is at pos,
+// has no other key and is no bare value of the union: its bare form would be
+// a record without a field of that name, which would drop the value.
+func (ctx *jsonDecoder) onlyTagged(union *schemaNode, key string, pos int) bool {
+	i := slices.IndexFunc(union.branches, func(b *schemaNode) bool { return unionBranchRecurses(b.kind) && b.kind != "array" })
+	if i < 0 || union.branches[i].kind == "map" {
+		return false
+	}
+	if _, ok := union.branches[i].fieldIdx[key]; ok {
+		return false
+	}
+	ctx.scanner.pos = pos
+	return ctx.scanner.skipValue() == nil && ctx.scanner.peek() == '}'
 }
 
 // closesAfterValue reports whether the object closes after the array or object

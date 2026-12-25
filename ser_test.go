@@ -42,6 +42,7 @@ var avroTypeReads = map[string]string{
 	"ifaceFnForPrimitive: meta.avroType":                   "bare *fieldMeta",
 	"tryCompileFieldSer: inner.avroType":                   "bare *fieldMeta",
 	"tryCompileFieldDeser: inner.avroType":                 "bare *fieldMeta",
+	"quick: m.avroType":                                    "bare *fieldMeta, or the one inside a null union",
 	"finalize: m.nd.serRecord.fields[m.idx].meta.avroType": "names the resolved type on the fieldMeta the encode and decode entries share",
 }
 
@@ -427,7 +428,7 @@ func TestSerTaggedUnionNullSecondUnion(t *testing.T) {
 // union encoder peels Pointer/Interface chains before recognizing a
 // tagged-union map, matching the JSON encoder's entry-peel
 // (appendAvroJSON at json_codec.go) and isNilValue's loop (ser.go).
-// serUnion.tryUnwrapTagged must peel every Pointer and Interface layer:
+// unionTags.tagged must peel every Pointer and Interface layer:
 // &m and any(&m) wrapping a tagged-form map must encode identically to m
 // and any(m). We pin the binary encoder at top level, inside arrays of
 // unions, and inside record fields of union type, and the JSON encoder at
@@ -467,7 +468,7 @@ func TestMatrix_TaggedUnionEncodeIndirection(t *testing.T) {
 	t.Run("3-branch top-level", func(t *testing.T) {
 		s := MustParse(`["null","int","string"]`)
 		// 3-branch goes through the generic serUnion.ser path; 2-branch
-		// goes through serNullUnionAt. Both share tryUnwrapTagged, so a
+		// goes through serNullUnionAt. Both share tagged, so a
 		// single fix closes both. We lock both explicitly anyway.
 		bin, err := s.AppendEncode(nil, &m)
 		if err != nil {

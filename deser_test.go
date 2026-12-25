@@ -3223,13 +3223,13 @@ func TestSemanticErrorFormat(t *testing.T) {
 
 	// A union of records keeps the error too, where field s of record A has
 	// a value with UnmarshalText only: with the union at the top, and deep
-	// enough that the encoder checks a map's keys before it encodes a branch.
-	// A struct has no keys to check, and gets the same error at either depth.
+	// enough that the encoder checks a map or a struct before it encodes a
+	// branch.
 	const twoRecords = `[{"type":"record","name":"A","fields":[{"name":"s","type":"string"}]},{"type":"record","name":"B","fields":[{"name":"k","type":"long"}]}]`
 	type recA struct {
 		S rtStructUnmarshal `avro:"s"`
 	}
-	for _, depth := range []int{0, misfitDepth} {
+	for _, depth := range []int{0, 5} {
 		for _, leaf := range []any{map[string]any{"s": rtStructUnmarshal{}}, recA{}} {
 			schema, v := twoRecords, leaf
 			for i := range depth {

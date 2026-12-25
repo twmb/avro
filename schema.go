@@ -2616,9 +2616,10 @@ type unionTags struct {
 	emit   []tagName        // the tag each branch emits under TagLogicalTypes
 	shape  unionShape       // what each branch decodes to in an any
 
-	// records has the branches that are records, where there are several and
-	// no CustomType encodes them; misfit asks them.
-	records []*serRecord
+	// branches and custom are the union's, for pick.
+	branches []*schemaNode
+	custom   map[*schemaNode]*customWiring
+	facts    atomic.Pointer[unionFacts] // set on the first use of write
 
 	// byGo has the branches whose logical type or CustomType a Go type is for.
 	// byCarrier has the bytes and fixed branches for "bytes", and the string
@@ -2798,6 +2799,7 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // builds the union's shape, with the custom types of this parse's overlay.
 func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []tagName) {
 	tags.shape = newUnionShape(branches, custom)
+	tags.branches, tags.custom = branches, custom
 	tags.byGo, tags.byCarrier = nil, nil
 	isNull := func(n *schemaNode) bool { return n != nil && n.kind == "null" }
 	choice := len(branches) > 2 || len(branches) == 2 && !slices.ContainsFunc(branches, isNull)
@@ -2857,21 +2859,6 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 			tags.byCarrier = make(map[string][]int, 2)
 		}
 		tags.byCarrier[c.kind] = order
-	}
-	tags.records = nil
-	var records int
-	for i, n := range branches {
-		if n == nil || n.serRecord == nil || custom[n] != nil && custom[n].encode != nil {
-			continue
-		}
-		if tags.records == nil {
-			tags.records = make([]*serRecord, len(branches))
-		}
-		tags.records[i] = n.serRecord
-		records++
-	}
-	if records < 2 {
-		tags.records = nil
 	}
 	deser.branchNames = append(deser.branchNames[:0], standard...)
 	deser.logicalNames = deser.logicalNames[:0]

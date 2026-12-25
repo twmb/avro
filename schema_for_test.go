@@ -6676,6 +6676,7 @@ var embedIndexSites = map[string]int{
 	"json_decode.go:jsonDecoder.undoTagged":         1, // JSON: zeroes the fields a tagged union form wrote before the bare form decodes
 	// encode (fieldByIndexZero: reads a nil embed as zero)
 	"ser.go:serRecord.ser":               1, // binary, non-addressable (reflect path)
+	"ser.go:serRecord.value":             1, // both encoders, before they try the branches of a union
 	"unsafe.go:serRecordFast":            1, // binary, addressable (compiled slow-field arm)
 	"json_codec.go:appendAvroJSONRecord": 1, // JSON
 }
@@ -7141,6 +7142,15 @@ func TestMatrix_NilEmbedPointerRouteAgreement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encoding the all-zero JSON twin: %v", err)
 	}
+	// deep has the record in a union of records, so that pick looks
+	// at the value first.
+	deep := MustParse(strings.Repeat(`{"type":"array","items":`, 5) + `["null",{"type":"record","name":"Other","fields":[{"name":"a","type":"int"},{"name":"c","type":"string"}]},` + full.String() + `]` + strings.Repeat("}", 5))
+	nest := func(v any) any {
+		for range 5 {
+			v = []any{v}
+		}
+		return v
+	}
 	for _, tg := range targets {
 		nilV := tg.fresh(false)
 		for _, c := range []struct {
@@ -7154,6 +7164,8 @@ func TestMatrix_NilEmbedPointerRouteAgreement(t *testing.T) {
 				func() ([]byte, error) { return full.AppendEncode(nil, reflect.ValueOf(nilV).Elem().Interface()) }, zeroImage},
 			{"JSON", "json_codec.go:appendAvroJSONRecord",
 				func() ([]byte, error) { return full.EncodeJSON(nilV) }, zeroJSON},
+			{"binary, in a union of records", "ser.go:serRecord.value",
+				func() ([]byte, error) { return deep.Encode(nest(nilV)) }, mustEnc(deep, nest(map[string]any{"a": int32(0), "c": int32(0)}))},
 		} {
 			t.Run(fmt.Sprintf("%s/nil embed/encode %s", tg.label, c.label), func(t *testing.T) {
 				if _, ok := embedIndexSites[c.site]; !ok {

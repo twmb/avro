@@ -13060,6 +13060,7 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 		{"nullunion", `["null","int"]`, []any{"s", true, 1.5, []byte{1}}},
 		{"multibranch", `["null","boolean","int"]`, []any{"s", []byte{1}, []any{}, 2.5}},
 	}
+	const optional = `{"type":"record","name":"RJO","fields":[{"name":"o","type":["null","string"],"default":null}]}`
 	positions := []struct {
 		label  string
 		schema func(in string) string
@@ -13071,12 +13072,39 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 		}, func(v any) any { return map[string]any{"f": v} }},
 		{"array-item", func(in string) string { return fmt.Sprintf(`{"type":"array","items":%s}`, in) },
 			func(v any) any { return []any{v} }},
+		// A record that needs no field takes any map that is not tagged, so a
+		// tagged value that fails must not go on to it.
+		{"tagged-beside-optional-record", func(in string) string { return "[" + in + "," + optional + "]" }, nil},
+		{"tagged-in-tagged-map", func(in string) string {
+			return `["null",{"type":"map","values":["null",` + in + "," + optional + "]}]"
+		}, nil},
+		{"tagged-in-optional-record", func(in string) string {
+			return fmt.Sprintf(`["null",{"type":"record","name":"RJT","fields":[{"name":"f","type":["null",%s],"default":null}]}]`, in)
+		}, func(v any) any { return map[string]any{"RJT": map[string]any{"f": v}} }},
 	}
 	for _, c := range cases {
 		for _, pos := range positions {
 			t.Run(c.label+"/"+pos.label, func(t *testing.T) {
+				if strings.HasPrefix(pos.label, "tagged") && (c.schema[0] == '[' || c.label == "null" && pos.label != "tagged-beside-optional-record") {
+					t.Skip("not a branch of this union")
+				}
+				if pos.wrap == nil {
+					n := avro.MustParse(c.schema).Root()
+					pos.wrap = func(v any) any {
+						v = map[string]any{cmp.Or(n.Name, n.Type): v}
+						if pos.label == "tagged-in-tagged-map" {
+							v = map[string]any{"map": map[string]any{"k": v}}
+						}
+						return v
+					}
+				}
 				s := avro.MustParse(pos.schema(c.schema))
+				// A CustomType that skips the value changes nothing.
+				skips := avro.MustParse(pos.schema(c.schema), avro.CustomType{Encode: func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }})
 				for i, bad := range c.bad {
+					if c.label == "map" && i == 0 && strings.HasPrefix(pos.label, "tagged-") && pos.label != "tagged-in-optional-record" {
+						continue // {"map":1} is also a map of int
+					}
 					vin := pos.wrap(bad)
 					_, binErr := s.AppendEncode(nil, vin)
 					_, jsonErr := s.AppendEncodeJSON(nil, vin)
@@ -13087,6 +13115,21 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 					if binErr == nil {
 						t.Errorf("bad[%d] %#v: unexpectedly accepted by both encoders", i, bad)
 					}
+					if _, err := skips.Encode(vin); err == nil {
+						t.Errorf("bad[%d] %#v: accepted with a CustomType that skips it", i, bad)
+					}
+					if _, err := skips.EncodeJSON(vin); err == nil {
+						t.Errorf("bad[%d] %#v: accepted by EncodeJSON with a CustomType that skips it", i, bad)
+					}
+				}
+				// No branch takes an array of an array of a boolean.
+				doc, err := json.Marshal(pos.wrap([]any{[]any{true}}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out any
+				if err := s.DecodeJSON(doc, &out); err == nil {
+					t.Errorf("DecodeJSON(%s) = %v, want an error", doc, out)
 				}
 			})
 		}

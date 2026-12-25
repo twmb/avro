@@ -363,6 +363,7 @@ var censusRegistry = []censusQuestion{
 				"deser.go",
 			}},
 			{pattern: `implementsTextMarshaler`, files: []string{
+				"ser.go", // a map with a text method can be a string in a union
 				"reflect.go",
 				"schema_for.go",
 				"errors.go",
@@ -3999,14 +4000,18 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 	// parameter (ser.go).
 	cyc := map[string]any{"value": int32(1)}
 	cyc["next"] = cyc
-	wantRejectIs(t, "Encode/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncode(nil, cyc)
-		return err
-	})
-	wantRejectIs(t, "EncodeJSON/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncodeJSON(nil, cyc)
-		return err
-	})
+	// Leaf takes the value too, without its next, but comes second.
+	either := MustParse(`[` + recursiveNodeSchema + `,{"type":"record","name":"Leaf","fields":[{"name":"value","type":"int"}]}]`)
+	for name, s := range map[string]*Schema{"cyclic-value": s, "cyclic-value-in-a-union": either} {
+		wantRejectIs(t, "Encode/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncode(nil, cyc)
+			return err
+		})
+		wantRejectIs(t, "EncodeJSON/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncodeJSON(nil, cyc)
+			return err
+		})
+	}
 	// Struct fast-path encode bypasses serRecord.ser; the bound lives on
 	// serRecordFastPtr itself (unsafe.go).
 	type cyclicStructNode struct {

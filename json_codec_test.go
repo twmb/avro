@@ -2,9 +2,11 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"math/rand/v2"
@@ -2405,14 +2407,339 @@ func TestDecodeJSONTaggedUnionTypedInterfaceTarget(t *testing.T) {
 	})
 }
 
+// TestGenerative_UnionEncodersPick encodes random values, valid or not, for
+// random recursive schemas, with and without a CustomType. An untagged value
+// must go to the first branch that encodes it on its own, and Encode and
+// EncodeJSON must agree. Neither can take exponential time where a value repeats
+// a few keys 100 levels deep. TestGenerative_UnionObjectLookAhead has one
+// schema, whose unions are too few for a value to fit two branches.
+func TestGenerative_UnionEncodersPick(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewPCG(3, 4))
+	keys := []string{"a", "b", "N0", "N1", "long", "map", "array", "more"}
+
+	defined := map[int]bool{}
+	var schema func(depth int, inUnion bool) string
+	record := func(i, depth int) string {
+		if defined[i] {
+			return fmt.Sprintf(`"N%d"`, i)
+		}
+		defined[i] = true
+		var fields []string
+		for _, k := range keys[:6] {
+			if k != "a" && r.IntN(3) > 0 {
+				continue
+			}
+			typ, def := schema(depth+1, false), ""
+			if strings.HasPrefix(typ, `["null"`) && r.IntN(2) == 0 {
+				def = `,"default":null`
+			}
+			fields = append(fields, fmt.Sprintf(`{"name":%q,"type":%s%s}`, k, typ, def))
+		}
+		return fmt.Sprintf(`{"type":"record","name":"N%d","fields":[%s]}`, i, strings.Join(fields, ","))
+	}
+	schema = func(depth int, inUnion bool) string {
+		switch k := r.IntN(10); {
+		case depth > 5 || k == 9:
+			return []string{`"long"`, `"string"`}[r.IntN(2)]
+		case k == 8:
+			return `{"type":"array","items":` + schema(depth+1, false) + `}`
+		case k == 7:
+			return `{"type":"map","values":` + schema(depth+1, false) + `}`
+		case k == 6 || inUnion:
+			return record(r.IntN(3), depth)
+		}
+		branches := []string{`"null"`}[:r.IntN(2)]
+		for _, i := range r.Perm(7)[:1+r.IntN(4)] {
+			switch i {
+			case 0, 1, 2:
+				branches = append(branches, record(i, depth))
+			case 3:
+				branches = append(branches, `{"type":"map","values":`+schema(depth+1, false)+`}`)
+			case 4:
+				branches = append(branches, `{"type":"array","items":`+schema(depth+1, false)+`}`)
+			default:
+				branches = append(branches, []string{`"long"`, `"string"`}[i-5])
+			}
+		}
+		return "[" + strings.Join(branches, ",") + "]"
+	}
+
+	type ab struct {
+		A any `avro:"a"`
+		B any `avro:"b"`
+	}
+	var value func(n *schemaNode, depth int) any
+	value = func(n *schemaNode, depth int) any {
+		switch r.IntN(60) {
+		case 0:
+			return true // for no schema
+		case 1:
+			return map[string]any{keys[r.IntN(len(keys))]: value(n, depth+1)}
+		}
+		if depth > 7 {
+			return int64(1)
+		}
+		switch n.kind {
+		case "long":
+			return int64(5)
+		case "string":
+			return "s"
+		case "union":
+			b := n.branches[r.IntN(len(n.branches))]
+			v := value(b, depth)
+			if r.IntN(3) == 0 {
+				return map[string]any{cmp.Or(b.name.short, b.kind): v}
+			}
+			return v
+		case "array":
+			items := []any{}
+			for range r.IntN(3) {
+				items = append(items, value(n.items, depth+1))
+			}
+			return items
+		case "map":
+			m := map[string]any{}
+			for range r.IntN(3) {
+				m[keys[r.IntN(len(keys))]] = value(n.values, depth+1)
+			}
+			return m
+		case "record":
+			var row ArrayRecord
+			m := map[string]any{}
+			for _, f := range n.fields {
+				row = append(row, value(f.node, depth+1))
+				if !f.hasDefault || r.IntN(2) == 0 {
+					m[f.name] = row[len(row)-1]
+				}
+			}
+			switch r.IntN(12) {
+			case 0:
+				return row
+			case 1:
+				return ab{m["a"], m["b"]}
+			case 2:
+				return &ab{m["a"], m["b"]}
+			case 3:
+				m["more"] = int64(1)
+			}
+			return m
+		}
+		return nil
+	}
+
+	var calls int
+	custom := func() []SchemaOpt {
+		does := r.IntN(6)
+		in := map[string]any{keys[r.IntN(3)]: []any{int64(1), "s", map[string]any{"a": "s"}, []any{"s"}}[r.IntN(4)]}
+		return []SchemaOpt{CustomType{AvroType: []string{"record", "map", "array", "null", ""}[r.IntN(5)], Encode: func(v any, _ *SchemaNode) (any, error) {
+			if calls++; calls > 1e6 {
+				panic("exponential time")
+			}
+			m, isMap := v.(map[string]any)
+			a, isSlice := v.([]any)
+			n, isInt := v.(int64)
+			switch {
+			case does == 1 && isMap:
+				m = maps.Clone(m)
+				m["extra"] = int64(1)
+				return m, nil
+			case does == 2 && isMap:
+				return []any{m["a"]}, nil
+			case does == 3 && isSlice && len(a) > 0:
+				return map[string]any{"a": a[0]}, nil
+			case does == 4 && isInt && n == 5:
+				return in, nil
+			case does == 5 && isMap:
+				return (map[string]any)(nil), nil
+			}
+			return nil, ErrSkipCustomType
+		}}}
+	}
+	// typedMap returns m as a map[string]int64 or a map[string]string if its
+	// values allow it.
+	typedMap := func(m map[string]any) (any, bool) {
+		ints, strs := map[string]int64{}, map[string]string{}
+		for k, v := range m {
+			switch v := v.(type) {
+			case int64:
+				ints[k] = v
+			case string:
+				strs[k] = v
+			}
+		}
+		switch {
+		case len(m) == 0:
+		case len(ints) == len(m):
+			return ints, true
+		case len(strs) == len(m):
+			return strs, true
+		}
+		return m, false
+	}
+	// first returns the branch that encodes v on its own, or -1. A non-nil only
+	// says which branches to try. Null is never for a non-nil v in a union of
+	// null and one other branch.
+	first := func(s *Schema, v any, only func(*schemaNode) bool) int {
+		return slices.IndexFunc(s.node.branches, func(n *schemaNode) bool {
+			if only != nil && !only(n) || n.kind == "null" && len(s.node.branches) == 2 {
+				return false
+			}
+			rv, err := reflect.ValueOf(v), error(nil)
+			if w := s.custom[n]; w != nil && w.encode != nil {
+				rv, err = w.encode(rv)
+			}
+			if err == nil {
+				_, err = n.ser(nil, rv, 0)
+			}
+			return err == nil
+		})
+	}
+
+	var wrote, refused, bareTyped int
+	for i := range 5000 {
+		clear(defined)
+		text := schema(0, false)
+		var opts []SchemaOpt
+		if i%2 == 0 {
+			opts = custom()
+		}
+		s, err := Parse(text, opts...)
+		if err != nil {
+			continue // a record that contains itself
+		}
+		for range 4 {
+			v := value(s.node, 0)
+			if v == nil {
+				continue
+			}
+			typed := false
+			if m, ok := v.(map[string]any); ok {
+				v, typed = typedMap(m)
+			}
+			calls = 0
+			bin, err := s.Encode(v)
+			if _, jerr := s.EncodeJSON(v); (err == nil) != (jerr == nil) {
+				t.Fatalf("%#v in %s: Encode gives error %v and EncodeJSON %v", v, text, err, jerr)
+			}
+			if _, key, _, isTagged := s.node.tags.tagged(reflect.ValueOf(v)); s.node.kind == "union" && (!isTagged || typed) {
+				got := -1
+				if err == nil {
+					got = int(bin[0]) / 2
+				}
+				// The branch that v's Go type names comes before the others.
+				want := first(s, v, func(n *schemaNode) bool { return n.kind == unionTypeNameForValue(reflect.ValueOf(v)) })
+				if want < 0 {
+					want = first(s, v, nil)
+				}
+				if isTagged {
+					want = first(s, v, func(n *schemaNode) bool {
+						return n.kind == "map" || n.kind == "record" && slices.Contains(n.serRecord.names, key)
+					})
+					if want < 0 {
+						continue // the tagged form
+					}
+					bareTyped++
+				}
+				if got != want {
+					t.Fatalf("%#v in %s: Encode took branch %d with error %v, want branch %d", v, text, got, err, want)
+				}
+				if got >= 0 {
+					// The unions inside pick as they do with no union around.
+					n, rv := s.node.branches[got], reflect.ValueOf(v)
+					if w := s.custom[n]; w != nil && w.encode != nil {
+						rv, _ = w.encode(rv)
+					}
+					own, _ := n.ser(slices.Clone(bin[:1]), rv, 0)
+					var v1, v2 any
+					_, err1 := s.Decode(bin, &v1, TaggedUnions())
+					_, err2 := s.Decode(own, &v2, TaggedUnions())
+					if err1 != nil || err2 != nil || !reflect.DeepEqual(v1, v2) {
+						t.Fatalf("%#v in %s: Encode wrote %v (%v), and the branch on its own %v (%v)", v, text, v1, err1, v2, err2)
+					}
+				}
+			}
+			if err != nil {
+				refused++
+				continue
+			}
+			wrote++
+			var got any
+			if _, err := s.Decode(bin, &got); err != nil {
+				t.Fatalf("%#v in %s: Decode of what Encode wrote: %v", v, text, err)
+			}
+		}
+
+		// Each level has the level below at one key, and can have others.
+		period := []string{keys[r.IntN(7)], keys[r.IntN(7)], keys[r.IntN(7)]}[:1+r.IntN(3)]
+		more := []map[string]any{{}, {"b": "s"}, {"a": int64(1), "long": int64(2)}}[r.IntN(3)]
+		leaf := []any{int64(1), "s", nil, true, map[string]any{}}[r.IntN(5)]
+		v := leaf
+		for d := range 100 {
+			m := maps.Clone(more)
+			m[period[d%len(period)]] = v
+			v = m
+		}
+		val, ptr := leaf, leaf
+		for range 100 {
+			val, ptr = ab{val, "s"}, &ab{A: ptr}
+		}
+		for _, v := range []any{v, val, ptr} {
+			calls = 0
+			_, err = s.Encode(v)
+			if _, jerr := s.EncodeJSON(v); (err == nil) != (jerr == nil) {
+				t.Fatalf("a %T with %v and %v at each level in %s: Encode gives error %v and EncodeJSON %v", v, period, more, text, err, jerr)
+			}
+		}
+	}
+	if wrote < 1000 || refused < 500 || bareTyped < 20 {
+		t.Errorf("wrote %d values and refused %d; %d typed maps have the name of a branch and are no tagged form", wrote, refused, bareTyped)
+	}
+}
+
+// TestEncodeTypedMapNamingABranch: the key of a map with typed values does not
+// decide its union branch where the map is a value of the union as it is. A
+// map[string]any with the same key is the tagged form.
+func TestEncodeTypedMapNamingABranch(t *testing.T) {
+	const rec = `{"type":"record","name":"R","fields":[{"name":"string","type":"string"}]}`
+	in, tagged := map[string]string{"string": "x"}, map[string]any{"string": "x"}
+	for _, c := range []struct {
+		schema string
+		v      any
+		want   any // decoded into an any
+	}{
+		{`["null",{"type":"map","values":"string"},"string"]`, in, tagged},
+		{`["string",{"type":"map","values":"string"}]`, &in, tagged},
+		{`["null","string",` + rec + `]`, in, tagged},
+		{`["null",{"type":"map","values":"string"},"string"]`, tagged, "x"},
+		{`["null","string"]`, in, "x"},
+		{`["null",{"type":"map","values":"int"},"string"]`, in, "x"},
+		{`["null","string",{"type":"record","name":"R","fields":[{"name":"a","type":"int","default":1}]}]`, in, "x"},
+	} {
+		s := mustParse(t, c.schema)
+		var bin, js any
+		mustDecode(t, s, mustEncode(t, s, c.v), &bin)
+		b, err := s.EncodeJSON(c.v, TaggedUnions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustDecodeJSON(t, s, b, &js)
+		if !reflect.DeepEqual(bin, c.want) || !reflect.DeepEqual(js, c.want) {
+			t.Errorf("%#v in %s: Encode wrote %#v and EncodeJSON %s, want %#v", c.v, c.schema, bin, b, c.want)
+		}
+	}
+}
+
 // TestGenerative_UnionObjectLookAhead decodes random documents for a recursive
 // record whose field names are the branch names of the unions around it, in
 // the bare and tagged forms, with the keys in random order, and with and
 // without a leading element that makes decodeUnionObject look ahead.
 // DecodeJSON must give what Decode gives for the same value, except for a
 // bare one-key object whose key names a branch of its union, which DecodeJSON
-// documents as ambiguous. The hand-written union tests reach few of these
-// shapes, and none at depth.
+// documents as ambiguous. With one value in the tagged form replaced by one
+// that no branch takes, every encoder and decoder must fail, since a record
+// here takes any map as a bare value. The hand-written union tests reach few of
+// these shapes, and none at depth.
 func TestGenerative_UnionObjectLookAhead(t *testing.T) {
 	t.Parallel()
 	const recP = `{"type":"record","name":"P","fields":[
@@ -2510,6 +2837,59 @@ func TestGenerative_UnionObjectLookAhead(t *testing.T) {
 		bare: `{"P":{},"long":5}`,
 	}
 
+	// spoil returns v with its leaf number *n, in the order of the keys,
+	// replaced by bad. It counts *n down, below zero once it is past the leaf.
+	var spoil func(v any, n *int, bad any) any
+	spoil = func(v any, n *int, bad any) any {
+		switch v := v.(type) {
+		case map[string]any:
+			m := make(map[string]any, len(v))
+			for _, k := range slices.Sorted(maps.Keys(v)) {
+				m[k] = spoil(v[k], n, bad)
+			}
+			if len(v) > 0 {
+				return m
+			}
+		case []any:
+			s := make([]any, len(v))
+			for i := range v {
+				s[i] = spoil(v[i], n, bad)
+			}
+			if len(v) > 0 {
+				return s
+			}
+		}
+		if *n--; *n == -1 {
+			return bad
+		}
+		return v
+	}
+	refused := func(i int, tv any, tagged string) {
+		all := math.MaxInt
+		spoil(tv, &all, nil)
+		pick := r.IntN(math.MaxInt - all)
+		n := pick
+		bad := spoil(tv, &n, true)
+		_, berr := top.Encode(bad)
+		_, jerr := top.EncodeJSON(bad)
+		if berr == nil || fmt.Sprint(berr) != fmt.Sprint(jerr) {
+			t.Fatalf("case %d: of %v, Encode gives error %v and EncodeJSON %v", i, bad, berr, jerr)
+		}
+		var js any
+		if err := json.Unmarshal([]byte(tagged), &js); err != nil {
+			t.Fatal(err)
+		}
+		n = pick
+		in, err := json.Marshal(spoil(js, &n, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out any
+		if err := top.DecodeJSON(in, &out); err == nil {
+			t.Fatalf("case %d: DecodeJSON of %s gives %v, want an error", i, in, out)
+		}
+	}
+
 	for i := range 3000 {
 		kind := []string{"P", "array", "long"}[r.IntN(3)]
 		x := gen(4, kind)
@@ -2525,6 +2905,9 @@ func TestGenerative_UnionObjectLookAhead(t *testing.T) {
 			var want any
 			if _, err := top.Decode(mustEncode(t, top, vals), &want); err != nil {
 				t.Fatalf("case %d: Decode: %v", i, err)
+			}
+			if !lead {
+				refused(i, vals, tagged)
 			}
 			for _, js := range []string{tagged, bare} {
 				if js == bare && x.collide {
