@@ -47,14 +47,16 @@ type CustomType struct {
 
 	// GoType adds an encode-time filter: when set, we only call your
 	// Encode function when the value's concrete type matches GoType.
-	// Values of other types pass through to the underlying serializer
-	// unchanged. If nil, we call Encode for all values on matched schema
-	// nodes (those matching LogicalType/AvroType).
+	// The built-in encoder takes values of other types. If nil, we call
+	// Encode for all values on matched schema nodes (those matching
+	// LogicalType/AvroType).
 	//
 	// In a union, GoType also picks the branch: we write a value of this type in
-	// the branch this custom type matches, before any other branch that could
-	// take the value. A type that no package declares, such as string or
-	// []byte, does not pick one.
+	// the branch this custom type matches. If the built-in types of another
+	// branch include GoType, such as a [time.Time] for a timestamp, or another
+	// custom type has the same GoType, we write the first of them in the union.
+	// A type that no package declares, such as string or []byte, does not pick
+	// a branch.
 	//
 	// [SchemaFor] uses GoType to match T and the type of each field, item,
 	// map value, and pointer target in T: where one equals GoType, we emit
@@ -107,7 +109,7 @@ type CustomType struct {
 	// pointer; return the corresponding Avro-native value (e.g. int64
 	// cents). Return [ErrSkipCustomType] to fall through to the next
 	// matching custom type or built-in behavior. Any other non-nil error is
-	// fatal.
+	// fatal. We do not call Encode for a nil pointer, which is a null.
 	//
 	// If nil, we use the built-in logical type encoder, which accepts
 	// both enriched types ([time.Time], [time.Duration]) and raw

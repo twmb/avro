@@ -400,9 +400,9 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	case "string":
 		return appendAvroJSONStringValue(buf, v, node)
 	case "bytes":
-		return appendAvroJSONBytesValue(buf, v, node, custom)
+		return appendAvroJSONBytesValue(buf, v, node)
 	case "fixed":
-		return appendAvroJSONFixed(buf, v, node, custom)
+		return appendAvroJSONFixed(buf, v, node)
 	case "enum":
 		return appendAvroJSONEnum(buf, v, node)
 	case "array":
@@ -527,67 +527,58 @@ func appendAvroJSONStringValue(buf []byte, v reflect.Value, node *schemaNode) ([
 	return appendAvroStringJSON(buf, v)
 }
 
-func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
+func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
 	// Decimal emits the spec form: the two's-complement big-endian
 	// unscaled integer as an Avro JSON byte string, as Java and fastavro
 	// do. No decimalRatFor match falls through to the generic targets
-	// below. We skip the decimal arm exactly when the binary build
-	// replaced the logical serializer with the base one, which is when a
-	// non-wildcard matching CustomType has an Encode (encodeSuppresses);
-	// the runtime proxy custom[node].encode != nil would wrongly skip it
-	// for a wildcard with Encode.
-	noCustomEnc := custom[node] == nil || !custom[node].encodeSuppresses
+	// below.
 	switch node.logical {
 	case "decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "bytes", err)
+		}
+		if ok {
+			b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "bytes", v.Type())
 			if err != nil {
-				return nil, semErrW(v, "bytes", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "bytes", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, b), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serBytesDecimal path) rather than fall through to
-			// the opaque raw-bytes string arm below. []byte keeps the opaque
-			// fall-through; big-decimal (next case) stays opaque-symmetric.
-			if err := rejectNonNumericStructuredString(v, "bytes", "decimal"); err != nil {
 				return nil, err
 			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "decimal"); err != nil {
-				return nil, err
-			}
+			return appendAvroJSONBytes(buf, b), nil
+		}
+		// A non-numeric string carrier is not a valid decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and with
+		// the binary serBytesDecimal path) rather than fall through to
+		// the opaque raw-bytes string arm below. []byte keeps the opaque
+		// fall-through; big-decimal (next case) stays opaque-symmetric.
+		if err := rejectNonNumericStructuredString(v, "bytes", "decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "bytes", "decimal"); err != nil {
+			return nil, err
 		}
 	case "big-decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "bytes", err)
+		}
+		if ok {
+			inner, err := buildBigDecimalPayload(r)
 			if err != nil {
 				return nil, semErrW(v, "bytes", err)
 			}
-			if ok {
-				inner, err := buildBigDecimalPayload(r)
-				if err != nil {
-					return nil, semErrW(v, "bytes", err)
-				}
-				return appendAvroJSONBytes(buf, inner), nil
-			}
-			// A non-numeric string carrier is not a valid big-decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and the
-			// binary serBigDecimal path) rather than fall through to the
-			// opaque raw string arm below. A crafted string whose bytes form
-			// valid framing would otherwise decode to a different value.
-			// []byte keeps the opaque fall-through.
-			if err := rejectNonNumericStructuredString(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
+			return appendAvroJSONBytes(buf, inner), nil
+		}
+		// A non-numeric string carrier is not a valid big-decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and the
+		// binary serBigDecimal path) rather than fall through to the
+		// opaque raw string arm below. A crafted string whose bytes form
+		// valid framing would otherwise decode to a different value.
+		// []byte keeps the opaque fall-through.
+		if err := rejectNonNumericStructuredString(v, "bytes", "big-decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "bytes", "big-decimal"); err != nil {
+			return nil, err
 		}
 	}
 	if v.Kind() == reflect.String {
@@ -614,91 +605,87 @@ func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, cus
 	return nil, semErr(v, "bytes")
 }
 
-func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
+func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
 	// Decimal: the spec form padded and sign-extended to the schema size.
 	// UUID: a hex-dash string parses to 16 bytes, checked before the
 	// generic extraction so a 36-char string is not rejected as size
-	// != 16. We skip every logical arm exactly when the binary fixed
-	// build replaced the logical serializer with serSize, which is when
-	// a non-wildcard matching CustomType has an Encode (encodeSuppresses).
-	if custom[node] == nil || !custom[node].encodeSuppresses {
-		switch node.logical {
-		case "decimal":
-			r, ok, err := decimalRatFor(v)
+	// != 16.
+	switch node.logical {
+	case "decimal":
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "fixed", err)
+		}
+		if ok {
+			b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "fixed", v.Type())
 			if err != nil {
-				return nil, semErrW(v, "fixed", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "fixed", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				padded, err := appendDecimalFixed(nil, b, node.size, v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, padded), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serFixedDecimal path) rather than fall through to
-			// the size-checked opaque raw arm below. []byte keeps the opaque
-			// fall-through.
-			if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
 				return nil, err
 			}
-			if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+			padded, err := appendDecimalFixed(nil, b, node.size, v.Type())
+			if err != nil {
 				return nil, err
 			}
-		case "duration":
-			// Duration.Bytes() always emits 12 bytes, so it is only correct
-			// for the spec-required size-12 fixed. A CustomType-resurrected
-			// wrong-size duration (mirroring the binary fixed build) falls
-			// through to the size-checked raw path below, so JSON encode stays
-			// raw and self-readable.
-			if node.size == 12 && v.Type() == avroDurationType {
-				raw := durationOf(v).Bytes()
-				return appendAvroJSONBytes(buf, raw[:]), nil
-			}
-		case "uuid":
-			// Only emit the 16-byte UUID form for the spec-required size-16
-			// fixed; a CustomType-resurrected wrong-size uuid (mirroring the
-			// binary fixed build) breaks to the size-checked raw path below,
-			// so JSON encode stays raw and self-readable.
-			if node.size != 16 {
-				break
-			}
-			// [16]byte trusts its bytes (uuidBytes-first, matching binary
-			// serFixedUUIDReflect): the raw 16 bytes are the wire form, with
-			// no MarshalText and parseUUID round trip. Without this, a
-			// [16]byte type that also implements TextMarshaler, such as
-			// google/uuid.UUID, diverged from the binary path.
-			if u, ok := uuidBytes(v); ok {
-				return appendAvroJSONBytes(buf, u[:]), nil
-			}
-			// TextMarshaler / AppendText before the reflect.String arm
-			// (parity with serFixedUUIDReflect). MarshalText must produce a
-			// UUID hex-dash string, which parseUUID validates into 16 bytes.
-			n := len(buf)
-			if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
+			return appendAvroJSONBytes(buf, padded), nil
+		}
+		// A non-numeric string carrier is not a valid decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and with
+		// the binary serFixedDecimal path) rather than fall through to
+		// the size-checked opaque raw arm below. []byte keeps the opaque
+		// fall-through.
+		if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+			return nil, err
+		}
+	case "duration":
+		// Duration.Bytes() always emits 12 bytes, so it is only correct
+		// for the spec-required size-12 fixed. A CustomType-resurrected
+		// wrong-size duration (mirroring the binary fixed build) falls
+		// through to the size-checked raw path below, so JSON encode stays
+		// raw and self-readable.
+		if node.size == 12 && v.Type() == avroDurationType {
+			raw := durationOf(v).Bytes()
+			return appendAvroJSONBytes(buf, raw[:]), nil
+		}
+	case "uuid":
+		// Only emit the 16-byte UUID form for the spec-required size-16
+		// fixed; a CustomType-resurrected wrong-size uuid (mirroring the
+		// binary fixed build) breaks to the size-checked raw path below,
+		// so JSON encode stays raw and self-readable.
+		if node.size != 16 {
+			break
+		}
+		// [16]byte trusts its bytes (uuidBytes-first, matching binary
+		// serFixedUUIDReflect): the raw 16 bytes are the wire form, with
+		// no MarshalText and parseUUID round trip. Without this, a
+		// [16]byte type that also implements TextMarshaler, such as
+		// google/uuid.UUID, diverged from the binary path.
+		if u, ok := uuidBytes(v); ok {
+			return appendAvroJSONBytes(buf, u[:]), nil
+		}
+		// TextMarshaler / AppendText before the reflect.String arm
+		// (parity with serFixedUUIDReflect). MarshalText must produce a
+		// UUID hex-dash string, which parseUUID validates into 16 bytes.
+		n := len(buf)
+		if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
+			return nil, err
+		} else if ok {
+			u, err := parseUUIDBytes(out[n:])
+			if err != nil {
 				return nil, err
-			} else if ok {
-				u, err := parseUUIDBytes(out[n:])
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(out[:n], u[:]), nil
 			}
-			if v.Kind() == reflect.String {
-				if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
-					return nil, err
-				}
-				u, err := parseUUID(v.String())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, u[:]), nil
+			return appendAvroJSONBytes(out[:n], u[:]), nil
+		}
+		if v.Kind() == reflect.String {
+			if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
+				return nil, err
 			}
+			u, err := parseUUID(v.String())
+			if err != nil {
+				return nil, err
+			}
+			return appendAvroJSONBytes(buf, u[:]), nil
 		}
 	}
 	var raw []byte

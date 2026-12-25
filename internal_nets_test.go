@@ -2128,7 +2128,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 			runtimeAns := ct.matches(c.nodeKind, c.nodeLog)
 
 			b := &builder{customTypes: []CustomType{ct}}
-			buildAns := b.hasMatchingCustomTypeCond(c.nodeKind, c.nodeLog, false)
+			buildAns := b.hasMatchingCustomType(c.nodeKind, c.nodeLog)
 
 			isWildcard := c.ctAvro == "" && c.ctLogical == ""
 			if isWildcard {
@@ -2141,7 +2141,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 				return
 			}
 			if runtimeAns != buildAns {
-				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomTypeCond=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
+				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomType=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
 					runtimeAns, buildAns)
 			}
 		})

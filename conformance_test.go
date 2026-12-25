@@ -23323,10 +23323,9 @@ func TestMatrix_CustomDecodeNilRawValueBinaryJSONParity(t *testing.T) {
 	}
 }
 
-// A custom decimal/big-decimal encoder (Encode!=nil) suppresses the built-in
-// decimal serializer to base bytes on the binary path. We write a value
-// matching the custom GoType as its raw []byte, and reject a non-matching
-// pass-through such as *big.Rat. JSON encode must agree on both directions.
+// A CustomType for a decimal takes only the values of its GoType, whose Encode
+// gives the raw bytes. We encode another value, such as a *big.Rat, as a schema
+// with no CustomType does, in binary and in JSON.
 func TestRegression_CustomDecimalEncodePassThroughParity(t *testing.T) {
 	type bdec struct{ Raw []byte }
 	for _, logical := range []string{"decimal", "big-decimal"} {
@@ -23349,14 +23348,13 @@ func TestRegression_CustomDecimalEncodePassThroughParity(t *testing.T) {
 			if _, err := s.EncodeJSON(bdec{Raw: []byte{0x21}}); err != nil {
 				t.Fatalf("JSON Encode of matching custom: %v", err)
 			}
-			// Pass-through *big.Rat: rejected on both paths (no decimal arm).
-			_, eb := s.Encode(big.NewRat(33, 100))
-			_, ej := s.EncodeJSON(big.NewRat(33, 100))
-			if eb == nil {
-				t.Errorf("binary must reject *big.Rat pass-through for custom %s", logical)
+			// A *big.Rat is not of the GoType.
+			rat, plain := big.NewRat(33, 100), avro.MustParse(schema)
+			if got, want := avrotest.MustEncode(t, s, rat), avrotest.MustEncode(t, plain, rat); !bytes.Equal(got, want) {
+				t.Errorf("binary of a *big.Rat: %x, want %x", got, want)
 			}
-			if ej == nil {
-				t.Errorf("JSON must reject *big.Rat pass-through for custom %s (binary↔JSON parity)", logical)
+			if got, want := avrotest.MustEncodeJSON(t, s, rat), avrotest.MustEncodeJSON(t, plain, rat); !bytes.Equal(got, want) {
+				t.Errorf("JSON of a *big.Rat: %s, want %s", got, want)
 			}
 		})
 	}
@@ -23366,6 +23364,90 @@ func TestRegression_CustomDecimalEncodePassThroughParity(t *testing.T) {
 	plain := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`)
 	if _, err := plain.EncodeJSON(big.NewRat(33, 100)); err != nil {
 		t.Errorf("non-custom decimal JSON encode of *big.Rat regressed: %v", err)
+	}
+}
+
+// TestGenerative_CustomEncodeSkips encodes a value of each logical type, alone
+// and in unions, with a CustomType whose Encode returns ErrSkipCustomType. The
+// result is the one that the schema gives without the CustomType.
+func TestGenerative_CustomEncodeSkips(t *testing.T) {
+	skip := func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }
+	at := time.Date(2020, 1, 2, 3, 4, 5, 6000000, time.UTC)
+	encoded := 0
+	for _, c := range []struct {
+		kind, logical, attrs string
+		vals                 []any
+	}{
+		{"int", "date", ``, []any{at, int32(3), "2020-01-02"}},
+		{"int", "time-millis", ``, []any{time.Second, int32(3)}},
+		{"long", "time-micros", ``, []any{time.Second, int64(3)}},
+		{"long", "timestamp-millis", ``, []any{at, int64(3), "2020-01-02T03:04:05Z"}},
+		{"long", "timestamp-micros", ``, []any{at, int64(3)}},
+		{"long", "timestamp-nanos", ``, []any{at, int64(3)}},
+		{"long", "local-timestamp-millis", ``, []any{at, int64(3)}},
+		{"bytes", "decimal", `,"precision":9,"scale":2`, []any{big.NewRat(5, 4), 1.25, "1.25", []byte{5}, json.Number("1.25")}},
+		{"bytes", "big-decimal", ``, []any{big.NewRat(5, 4), 1.25, "1.25", []byte{2, 5, 2}}},
+		{"fixed", "decimal", `,"name":"F","size":4,"precision":9,"scale":2`, []any{big.NewRat(5, 4), 1.25, []byte{0, 0, 0, 5}}},
+		{"fixed", "duration", `,"name":"F","size":12`, []any{avro.Duration{Months: 1, Days: 2, Milliseconds: 3}, make([]byte, 12), [12]byte{1}}},
+		{"fixed", "uuid", `,"name":"F","size":16`, []any{"00112233-4455-6677-8899-aabbccddeeff", [16]byte{1}, "sixteen bytes ok"}},
+		{"string", "uuid", ``, []any{[16]byte{1, 2}, "00112233-4455-6677-8899-aabbccddeeff"}},
+	} {
+		typ := fmt.Sprintf(`{"type":%q,"logicalType":%q%s}`, c.kind, c.logical, c.attrs)
+		schemas := []string{typ, `["null",` + typ + `]`, `["null","boolean",` + typ + `]`, `["null",{"type":"array","items":"int"},` + typ + `]`}
+		if c.kind != "string" {
+			schemas = append(schemas, `["string",`+typ+`]`, `[`+typ+`,"string"]`)
+		}
+		for _, schema := range schemas {
+			plain := avro.MustParse(schema)
+			for i, ct := range []avro.CustomType{
+				{AvroType: c.kind, Encode: skip},
+				{LogicalType: c.logical, Encode: skip},
+				{LogicalType: c.logical, AvroType: c.kind, Encode: skip, Decode: skip},
+				{Encode: skip},
+			} {
+				custom := avro.MustParse(schema, ct)
+				for _, v := range c.vals {
+					b, err := custom.Encode(v)
+					if want, werr := plain.Encode(v); !bytes.Equal(b, want) || (err == nil) != (werr == nil) {
+						t.Errorf("CustomType %d, %s, %T %v: Encode gives %x, %v; want %x, %v", i, schema, v, v, b, err, want, werr)
+					}
+					j, jerr := custom.EncodeJSON(v)
+					if want, werr := plain.EncodeJSON(v); !bytes.Equal(j, want) || (jerr == nil) != (werr == nil) {
+						t.Errorf("CustomType %d, %s, %T %v: EncodeJSON gives %s, %v; want %s, %v", i, schema, v, v, j, jerr, want, werr)
+					}
+					if err == nil {
+						encoded++
+					}
+				}
+			}
+		}
+	}
+	if encoded < 500 {
+		t.Errorf("only %d values encode", encoded)
+	}
+
+	// A string that an Encode returns for bytes is the bytes, and not a
+	// decimal's number.
+	str := "12"
+	for _, ret := range []any{str, &str, []byte(str), net.IP(str)} {
+		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`,
+			avro.CustomType{LogicalType: "decimal", Encode: func(any, *avro.SchemaNode) (any, error) { return ret, nil }})
+		if got := avrotest.MustEncode(t, s, 1); string(got) != "\x0412" {
+			t.Errorf("Encode returns the %T 12: got %x, want its bytes", ret, got)
+		}
+		if got := avrotest.MustEncodeJSON(t, s, 1); string(got) != `"12"` {
+			t.Errorf("Encode returns the %T 12: got the JSON %s, want its bytes", ret, got)
+		}
+	}
+	// So is a byte slice of a type that has a text form of its own.
+	ip := net.ParseIP("2001:db8::1")
+	s := avro.MustParse(`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`,
+		avro.CustomType{LogicalType: "uuid", Encode: func(any, *avro.SchemaNode) (any, error) { return ip, nil }})
+	if got := avrotest.MustEncode(t, s, 1); !bytes.Equal(got, ip) {
+		t.Errorf("Encode returns a net.IP for a uuid: got %x, want its bytes", got)
+	}
+	if got, want := avrotest.MustEncodeJSON(t, s, 1), avrotest.MustEncodeJSON(t, s, [16]byte(ip)); !bytes.Equal(got, want) {
+		t.Errorf("Encode returns a net.IP for a uuid: got the JSON %s, want %s", got, want)
 	}
 }
 

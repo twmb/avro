@@ -1685,9 +1685,8 @@ func TestMatrix_CustomResurrectedLogicalInContext(t *testing.T) {
 // The five configs are {absent, passive, encode-only, decode-only, both}. The
 // gtypes round trip covers absent, and matrix_custom_test.go covers passive,
 // both, and count. This layer adds the two they omit, encode-only and
-// decode-only. Those two exercise the asymmetric suppression gates
-// (hasMatchingCustomTypeWithEncode keys on Encode!=nil for the encoder,
-// hasMatchingCustomType on any non-wildcard match for the decoder).
+// decode-only. A match that is not a wildcard makes the decoder give raw
+// values, and leaves the encoder as it is.
 //
 // The oracles are anchored so the fixed/decimal JSON-suppression nuance cannot
 // false-fail: the plain schema's wire and the passive schema's raw decode. A

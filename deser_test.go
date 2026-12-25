@@ -8001,13 +8001,11 @@ func TestDeserFixedArrayItemError(t *testing.T) {
 }
 
 func TestDecodeJSONNullWithNonNilInput(t *testing.T) {
-	// Passing a non-null JSON value with a null schema.
-	// DecodeJSON sees 42 with a null schema.
-	s, _ := Parse(`"null"`)
+	s := mustParse(t, `"null"`)
 	var got any
-	err := s.DecodeJSON([]byte(`42`), &got)
-	// This may error during Encode(nil) or succeed with nil.
-	_ = err
+	if err := s.DecodeJSON([]byte(`42`), &got); err == nil || got != nil {
+		t.Errorf("42 as a null: got %v, %v, want an error", got, err)
+	}
 	// Just verify no panic.
 }
 
@@ -8380,18 +8378,20 @@ func TestCustomTypePointerGoTypeEncodeSkip(t *testing.T) {
 }
 
 func TestCustomTypeNilPointerEncode(t *testing.T) {
-	// Nil pointer value should pass through without panic.
-	s, _ := Parse(`{"type":"string","logicalType":"wrapped"}`, CustomType{
+	// A nil pointer is a null, even where the GoType is a pointer.
+	s := mustParse(t, `{"type":"string","logicalType":"wrapped"}`, CustomType{
 		LogicalType: "wrapped",
 		GoType:      reflect.TypeFor[*testMoney](),
 		Encode: func(v any, _ *SchemaNode) (any, error) {
 			return "converted", nil
 		},
 	})
-	// Encode nil *testMoney via a map with nil value.
-	_, err := s.Encode((*testMoney)(nil))
-	// Should not panic. May error (nil for non-null string) but not panic.
-	_ = err
+	if got, err := s.Encode((*testMoney)(nil)); err == nil || !strings.Contains(err.Error(), "invalid nil") {
+		t.Errorf("a nil *testMoney: got %x, %v, want an error for a nil", got, err)
+	}
+	if got, want := mustEncode(t, s, &testMoney{}), mustEncode(t, mustParse(t, `"string"`), "converted"); !bytes.Equal(got, want) {
+		t.Errorf("a *testMoney: got %x, want %x", got, want)
+	}
 }
 
 type testShape interface{ Area() int64 }

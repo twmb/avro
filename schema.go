@@ -108,13 +108,6 @@ type customWiring struct {
 	// Carried here so resolved nodes (resolve.go) reuse the parse-time
 	// decision without re-running the gate.
 	suppressLogical bool
-	// encodeSuppresses mirrors the binary encoder-suppression decision
-	// (hasMatchingCustomTypeWithEncode): the JSON logical encode arms skip
-	// the built-in coercion iff the binary build replaced the logical
-	// serializer with the base one, which is iff a non-wildcard matching
-	// CustomType has an Encode. The runtime proxy custom[node].encode != nil
-	// would wrongly skip the arm for a wildcard with Encode.
-	encodeSuppresses bool
 	// goTypes is the GoType of each matching CustomType with a Decode: what
 	// a value of the node decodes to besides its Avro-native value. A union
 	// with the node as a branch replaces a value of one of these types when
@@ -1881,13 +1874,15 @@ func buildCustomSN(node *schemaNode) *SchemaNode {
 	return sn
 }
 
-// hasMatchingCustomType reports whether any registered custom type would
-// match a node with the given kind and logical type. We use it to skip the
-// built-in logical-type decoder when a custom type replaces it. The encode
-// side suppresses only when you provided an Encode callback, so it uses
-// hasMatchingCustomTypeWithEncode instead.
+// hasMatchingCustomType reports whether a CustomType with a LogicalType or an
+// AvroType matches a node of this kind and logical type. Such a one replaces
+// the built-in decoder of the logical type, with or without a Decode. It never
+// replaces the encoder, which encodes what an Encode returns or skips, and
+// takes the raw value as well.
 func (b *builder) hasMatchingCustomType(kind, logical string) bool {
-	return b.hasMatchingCustomTypeCond(kind, logical, false)
+	return slices.ContainsFunc(b.customTypes, func(ct CustomType) bool {
+		return (ct.LogicalType != "" || ct.AvroType != "") && ct.matches(kind, logical)
+	})
 }
 
 // logicalDeser returns the decoder of a node whose plain decoder is raw and
@@ -1949,39 +1944,6 @@ func intoAny(v reflect.Value) bool {
 		default:
 			return false
 		}
-	}
-	return false
-}
-
-// hasMatchingCustomTypeWithEncode reports whether any matching CustomType
-// has a non-nil Encode callback. We gate suppression of the built-in logical
-// encoder on it. Per [CustomType.Encode], an Encode==nil CustomType leaves
-// the built-in encoder in place, so registering only Decode keeps the
-// convenient time.Time / *big.Rat / avro.Duration encoder. An Encode!=nil
-// CustomType wraps the base (raw) encoder with your callback.
-func (b *builder) hasMatchingCustomTypeWithEncode(kind, logical string) bool {
-	return b.hasMatchingCustomTypeCond(kind, logical, true)
-}
-
-// hasMatchingCustomTypeCond is the shared body. When requireEncode is true,
-// the predicate additionally requires ct.Encode != nil, for the
-// encoder-suppression gate. When false, it matches any registered
-// CustomType, for the decoder-suppression gate (where Decode==nil still
-// bypasses the built-in per the doc).
-func (b *builder) hasMatchingCustomTypeCond(kind, logical string, requireEncode bool) bool {
-	for _, ct := range b.customTypes {
-		// Wildcards (both empty) should not suppress built-in
-		// handlers: they use ErrSkipCustomType at runtime.
-		if ct.LogicalType == "" && ct.AvroType == "" {
-			continue
-		}
-		if !ct.matches(kind, logical) {
-			continue
-		}
-		if requireEncode && ct.Encode == nil {
-			continue
-		}
-		return true
 	}
 	return false
 }
@@ -2144,6 +2106,22 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	wiring := &customWiring{sn: sn}
 
 	if len(encoders) > 0 {
+		// A string or a byte slice that an Encode returns for bytes or a fixed
+		// is the bytes, where the string that you encode a decimal from is its
+		// number, and a type such as net.IP encodes as its text.
+		native := func(result any) reflect.Value {
+			v := reflect.ValueOf(result)
+			if node.kind == "bytes" || node.kind == "fixed" {
+				switch s, err := indirect(v); {
+				case err != nil:
+				case s.Kind() == reflect.String && s.Type() != jsonNumberType:
+					return reflect.ValueOf([]byte(s.String()))
+				case s.Kind() == reflect.Slice && s.Type().Elem().Kind() == reflect.Uint8:
+					return reflect.ValueOf(s.Bytes())
+				}
+			}
+			return v
+		}
 		customEncode := func(v reflect.Value) (reflect.Value, error) {
 			// A nil that a union tries on this branch has no Go type to
 			// match, and the built-in serializer reports it.
@@ -2181,7 +2159,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 						if result == nil {
 							return reflect.Value{}, fmt.Errorf("avro: custom type encoder returned nil for %v", v.Type())
 						}
-						return reflect.ValueOf(result), nil
+						return native(result), nil
 					}
 				}
 				v = v.Elem()
@@ -2200,7 +2178,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 				if result == nil {
 					return reflect.Value{}, fmt.Errorf("avro: custom type encoder returned nil for %v", v.Type())
 				}
-				return reflect.ValueOf(result), nil
+				return native(result), nil
 			}
 			return v, nil // no encoder matched, pass through
 		}
@@ -2211,11 +2189,6 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	}
 
 	wiring.suppressLogical = suppressLogical
-	// encodeSuppresses mirrors the binary *encoder*-suppression gate
-	// (hasMatchingCustomTypeWithEncode, which excludes wildcards), so the JSON
-	// encode arms suppress the built-in logical coercion iff the binary build
-	// did. See customWiring.encodeSuppresses.
-	wiring.encodeSuppresses = b.hasMatchingCustomTypeWithEncode(node.kind, node.logical)
 
 	if len(decoders) > 0 {
 		wiring.decoders = decoders
@@ -2815,8 +2788,7 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 				continue
 			}
 			types := customGoTypes(n, custom[n])
-			// A CustomType's Encode replaces a branch's built-in one.
-			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) && (custom[n] == nil || !custom[n].encodeSuppresses) {
+			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) {
 				types = append(types, t)
 			}
 			for _, t := range types {
@@ -3092,16 +3064,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		if o.Scale != nil {
 			scale = *o.Scale
 		}
-		// Per-direction suppression, as on the timestamp/uuid path: the
-		// built-in encoder stays unless you provided an Encode, while any
-		// matching CustomType suppresses the built-in decoder. One gate
-		// for both would break encoding *big.Rat with a Decode-only
-		// CustomType.
-		if b.hasMatchingCustomTypeWithEncode(o.Type, o.Logical) {
-			b.ser = ser
-		} else {
-			b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
-		}
+		b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
 		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBytesDecimal{scale: scale}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -3118,11 +3081,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		return nil
 	}
 	if o.Logical == "big-decimal" && o.Type == "bytes" {
-		if b.hasMatchingCustomTypeWithEncode(o.Type, o.Logical) {
-			b.ser = ser
-		} else {
-			b.ser = (&serBigDecimal{}).ser
-		}
+		b.ser = (&serBigDecimal{}).ser
 		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBigDecimal{}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -3629,18 +3588,13 @@ func (b *builder) buildFixed(o *aobject) error {
 	if size < 0 {
 		return fmt.Errorf("invalid fixed size %v", size)
 	}
-	// Per-direction suppression: the built-in encoder stays unless you
-	// provided an Encode, while any matching CustomType suppresses the
-	// built-in decoder. One gate for both would route a Decode-only
-	// CustomType onto raw serSize, which cannot accept *big.Rat.
-	hasEnc := b.hasMatchingCustomTypeWithEncode("fixed", o.Logical)
 	switch o.Logical {
 	case "duration":
 		// serDuration always emits 12 bytes, and the CustomType
 		// resurrection can restore a duration validateLogical dropped
 		// for a wrong size, so a wrong-size fixed keeps the raw serSize,
 		// matching the suppressed decoder.
-		if hasEnc || !logicalUnderlyingAccept["duration"](o) {
+		if !logicalUnderlyingAccept["duration"](o) {
 			b.ser = (&serSize{size}).ser
 		} else {
 			b.ser = serDuration
@@ -3659,11 +3613,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		if o.Scale != nil {
 			scale = *o.Scale
 		}
-		if hasEnc {
-			b.ser = (&serSize{size}).ser
-		} else {
-			b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
-		}
+		b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
 		b.deser = b.logicalDeser("fixed", o.Logical, (&deserFixed{size}).deser, (&deserFixedDecimal{size: size, scale: scale}).deser)
 	case "uuid":
 		// serFixedUUIDReflect always emits 16 bytes, so it is only correct for
@@ -3673,7 +3623,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		// size != 16 fixed, a wire this schema's own deserFixed{size}
 		// reader (and the JSON arm) cannot read. logicalUnderlyingAccept
 		// is the same size predicate validateLogical uses to soft-drop.
-		if hasEnc || !logicalUnderlyingAccept["uuid"](o) {
+		if !logicalUnderlyingAccept["uuid"](o) {
 			b.ser = (&serSize{size}).ser
 		} else {
 			b.ser = serFixedUUIDReflect
