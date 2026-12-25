@@ -76,7 +76,10 @@ type diff struct {
 	example string
 }
 
-const wasNulls = ", was a record of nulls"
+const (
+	wasNulls = ", was a record of nulls"
+	wasBytes = ", was the bytes in a string"
+)
 
 // diffs has the differences of the cases that one goroutine ran.
 type diffs struct {
@@ -89,6 +92,7 @@ var (
 	contents = regexp.MustCompile(`\((?:"(?:[^"\\]|\\.)*"|[^()"]*)\)`)
 	tag      = regexp.MustCompile(`^(?:\{"f":)?\{"([^"]+)":`)
 	strs     = regexp.MustCompile(`\("((?:[^"\\]|\\.)*)"\)`)
+	texts    = regexp.MustCompile(`(?:string|MyStr)\("((?:[^"\\]|\\.)*)"\)`)
 	number   = regexp.MustCompile(`^(?:\{"[\w.]+":)?(-?\d[\d.eE+-]*)\}?$`)
 	// nulls is a value of the schema "recursive" with no field set, in either
 	// encoding, at any position and in any union.
@@ -100,7 +104,9 @@ var (
 // input, and the error or the kind of each result. Where a document is a
 // number and every string that DecodeJSON now gives for it is that number, the
 // key ends in "exact". Where an error or another value replaces a record of nulls,
-// it ends in wasNulls. Accepting more is fine, so we only count that.
+// it ends in wasNulls. Where the schema has a big-decimal and the release gave a
+// string that is no number, or that is in the input as it is, it ends in wasBytes.
+// Accepting more is fine, so we only count that.
 func (d *diffs) check(op, class, input string, old, cur cur.Result, describe func() string) {
 	d.cases++
 	if old == cur {
@@ -144,6 +150,14 @@ func (d *diffs) check(op, class, input string, old, cur cur.Result, describe fun
 		}
 	default:
 		return
+	}
+	// Without an error, only a JSON string can have gone to another branch.
+	moved := strings.HasPrefix(input, `"`) && !strings.HasSuffix(class, " custom")
+	if strings.HasPrefix(op, "Decode") && strings.Contains(class, "big-decimal") && !strings.HasSuffix(key, wasNulls) && (cur.Err != "" || moved) {
+		m, in := texts.FindAllStringSubmatch(old.Out, -1), describe()
+		if len(m) > 0 && !slices.ContainsFunc(m, func(s []string) bool { return number.MatchString(s[1]) && !strings.Contains(in, s[1]) }) {
+			key += wasBytes
+		}
 	}
 	if d.kinds[key] == nil {
 		d.kinds[key] = &diff{example: fmt.Sprintf("%.400s\n\t\told: %.200q %.200s\n\t\tnew: %.200q %.200s", describe(), old.Out, old.Err, cur.Out, cur.Err)}

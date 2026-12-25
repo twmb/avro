@@ -1494,9 +1494,7 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	if len(s) > maxRatInputLen {
 		return nil, false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
 	}
-	if isJSONNumber(s) {
-		s = trimFractionZeros(s)
-	} else {
+	if !isJSONNumber(s) {
 		// Numeric-looking but JSON-invalid input ("0x10", "+5", ".5") errors
 		// so the caller's typed path does not drop into the raw-bytes
 		// fallback. The predicate is broader than JSON's number start: '+'
@@ -1513,8 +1511,10 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	// A zero has no magnitude, and SetString computes no power of ten for it.
-	if (netExp > decimalScaleLimit || netExp < -decimalScaleLimit) && strings.Trim(body, "-0.") != "" {
+	if digits, exp := cancelZeros(body, netExp); exp != netExp {
+		s, netExp = digits+"e"+strconv.FormatInt(exp, 10), exp
+	}
+	if netExp > decimalScaleLimit || netExp < -decimalScaleLimit {
 		return nil, false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
 	}
 	r, ok := new(big.Rat).SetString(s)
@@ -1524,18 +1524,23 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	return r, true, nil
 }
 
-// trimFractionZeros returns s, a JSON number, without the zeros that end its
-// fraction. They do not change the value, and each would count toward the
-// power of ten that SetString computes.
-func trimFractionZeros(s string) string {
-	mant, exp := s, ""
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		mant, exp = s[:i], s[i:]
+// cancelZeros returns digits and exp, as numberExponent does, with the zeros
+// that end digits taken against a negative exp. Both are the same number, but
+// the power of ten that SetString computes is only as large as the number
+// needs.
+func cancelZeros(digits string, exp int64) (string, int64) {
+	if strings.Trim(digits, "-0.") == "" {
+		return "0", 0
 	}
-	if strings.IndexByte(mant, '.') < 0 || mant[len(mant)-1] != '0' {
-		return s
+	if exp >= 0 || digits[len(digits)-1] != '0' && digits[len(digits)-1] != '.' {
+		return digits, exp
 	}
-	return strings.TrimSuffix(strings.TrimRight(mant, "0"), ".") + exp
+	digits = strings.Replace(digits, ".", "", 1)
+	n := len(digits)
+	for exp < 0 && digits[n-1] == '0' {
+		n, exp = n-1, exp+1
+	}
+	return digits[:n], exp
 }
 
 // magnitudeWidestMultiplier is the largest constant factor this package
@@ -3229,8 +3234,13 @@ func setDecimalRat(v reflect.Value, r *big.Rat, scale int, avroType string) (boo
 		if math.IsInf(f, 0) {
 			return true, &SemanticError{GoType: v.Type(), AvroType: "decimal", Err: fmt.Errorf("decimal value %s overflows %s", truncRatForError(r), v.Kind())}
 		}
-		if v.Kind() == reflect.Float32 && finiteFloat32Overflows(f) {
-			return true, &SemanticError{GoType: v.Type(), AvroType: "decimal", Err: fmt.Errorf("value %g overflows float32", f)}
+		if v.Kind() == reflect.Float32 {
+			// Rounding the float64 again can miss the nearest float32.
+			f32, _ := r.Float32()
+			if math.IsInf(float64(f32), 0) {
+				return true, &SemanticError{GoType: v.Type(), AvroType: "decimal", Err: fmt.Errorf("value %g overflows float32", f)}
+			}
+			f = float64(f32)
 		}
 		v.SetFloat(f)
 		return true, nil
@@ -3310,17 +3320,13 @@ func applyBigDecimalPayload(v reflect.Value, payload []byte) (done bool, err err
 		}
 		return false, nil
 	}
-	// A string reads a big-decimal as its digits, so one that is too large is
-	// an error there and not its raw bytes.
-	if v.Kind() != reflect.Slice && v.Kind() != reflect.String && v.Kind() != reflect.Array || v.Kind() == reflect.String && errors.Is(perr, errBigDecimalTooLarge) {
+	// A string has a big-decimal's digits, as Encode requires of one, so it
+	// never gets the raw bytes.
+	if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
 		return true, perr
 	}
 	return false, nil
 }
-
-// errBigDecimalTooLarge is in the error of a big-decimal that is well formed
-// and past a limit of ours.
-var errBigDecimalTooLarge = errors.New("big-decimal is too large")
 
 // parseBigDecimalPayload parses the big-decimal inner payload bytes
 // (length-prefixed unscaled || zigzag scale) into a *big.Rat and a
@@ -3334,7 +3340,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 	uBytes := p[:uLen]
 	p = p[uLen:]
 	if err := checkDecimalUnscaledLen(uBytes); err != nil {
-		return nil, 0, fmt.Errorf("%w: %w", errBigDecimalTooLarge, err)
+		return nil, 0, fmt.Errorf("big-decimal is too large: %w", err)
 	}
 	scale, p, err := readVarlong(p)
 	if err != nil {
@@ -3344,7 +3350,7 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 		return nil, 0, fmt.Errorf("big-decimal: %d trailing bytes after scale", len(p))
 	}
 	if scale > decimalScaleLimit || scale < -decimalScaleLimit {
-		return nil, 0, fmt.Errorf("%w: big-decimal scale %d exceeds %d limit", errBigDecimalTooLarge, scale, decimalScaleLimit)
+		return nil, 0, fmt.Errorf("big-decimal is too large: big-decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
 	}
 	r := scaledRat(bytesToBigInt(uBytes), int(scale))
 	displayScale := max(int(scale), 0)

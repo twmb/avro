@@ -2984,6 +2984,18 @@ func BenchmarkDecodeJSONSkippedField(b *testing.B) {
 // rejects, and that the error for a number finer than a schema's scale says
 // what ratToUnscaled's does.
 func TestGenerative_BareScale(t *testing.T) {
+	// Zeros that an exponent cancels cost nothing, on either side of the point.
+	zeros := strings.Repeat("0", decimalScaleLimit+4000)
+	for _, lit := range []string{
+		"1" + zeros + "e-" + strconv.Itoa(len(zeros)),
+		"1.0" + zeros,
+		"1" + zeros + "." + zeros + "e-" + strconv.Itoa(len(zeros)),
+		"-1" + zeros + "e-" + strconv.Itoa(len(zeros)),
+	} {
+		if r, ok, err := boundedRatFromString(lit); !ok || err != nil || !r.IsInt() || r.Num().CmpAbs(big.NewInt(1)) != 0 {
+			t.Errorf("%.12s... with %d digits is 1 or -1: got %v, %v", lit, len(lit), ok, err)
+		}
+	}
 	rng := rand.New(rand.NewPCG(7, 7))
 	digits := func(n int) string {
 		b := make([]byte, n)
@@ -3006,6 +3018,8 @@ func TestGenerative_BareScale(t *testing.T) {
 			if big && rng.IntN(2) == 0 { // zeros that end the fraction, about the limit
 				lit += strings.Repeat("0", decimalScaleLimit+rng.IntN(60)-30)
 			}
+		} else if big && rng.IntN(2) == 0 { // zeros before the point, about the limit
+			lit += strings.Repeat("0", decimalScaleLimit+rng.IntN(60)-30)
 		}
 		exp, scale := rng.IntN(41)-20, rng.IntN(24)
 		if big {

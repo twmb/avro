@@ -1786,8 +1786,14 @@ func jsonCoerceToFloat64(v reflect.Value, avroType string, bitSize int) (float64
 	case v.CanFloat():
 		return v.Float(), nil
 	case v.CanInt():
+		if bitSize == 32 {
+			return float64(float32(v.Int())), nil
+		}
 		return float64(v.Int()), nil
 	case v.CanUint():
+		if bitSize == 32 {
+			return float64(float32(v.Uint())), nil
+		}
 		return float64(v.Uint()), nil
 	case v.Type() == jsonNumberType:
 		// Route through the shared json.Number to float64 helper, the

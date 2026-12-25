@@ -7672,6 +7672,11 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"float32-overflow", "1e39", 45, 0, 0, false},
 		// Past float64 itself: big.Rat.Float64 returns +Inf, the other guard.
 		{"float64-overflow", "1e310", 400, 0, 0, false},
+		// As a float64 it is midway between two float32s.
+		{"float32-midpoint", "36028799166447617", 20, 0, 0, false},
+		// One less than the first whole number that is no float32: its
+		// float64 is that number.
+		{"float32-largest", "340282356779733661637539395458142568447", 45, 0, 0, false},
 		// Decode checks no precision, on either wire.
 		{"over-precision", "123456", 4, 2, 0, false},
 		// Encode rejects these.
@@ -7816,12 +7821,20 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 							t.Fatalf("VERDICT DIVERGENCE:\n binary=%v\n json  =%v", binErr, jsonErr)
 						}
 						if binErr != nil {
+							if nearest, _ := r.Float32(); tgt.name == "float32" && !math.IsInf(float64(nearest), 0) {
+								t.Errorf("got %v, and the nearest float32 is %v", binErr, nearest)
+							}
 							return
 						}
 						got := reflect.ValueOf(jsonDst).Elem().Interface()
 						want := reflect.ValueOf(binDst).Elem().Interface()
 						if !matEqual(got, want) {
 							t.Fatalf("VALUE DIVERGENCE: json=%#v binary=%#v", got, want)
+						}
+						if f, ok := want.(float32); ok {
+							if nearest, _ := r.Float32(); f != nearest {
+								t.Errorf("got %v, and the nearest float32 is %v", f, nearest)
+							}
 						}
 						// Agreeing is not enough when the two paths agree by
 						// sharing a helper. Strip setDecimalRat's guards and
@@ -14523,7 +14536,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 		v    any
 	}{
 		{"int", 7}, {"int8", int8(7)}, {"int32", int32(7)}, {"int64 big", int64(1) << 40}, {"uint", uint(7)},
-		{"uint8", uint8(7)}, {"uint64 max", uint64(math.MaxUint64)}, {"float32", float32(1.5)}, {"float64", 1.5},
+		{"uint8", uint8(7)}, {"uint64 max", uint64(math.MaxUint64)}, {"int64 float32 midpoint", int64(1<<53 + 1<<29 + 1)}, {"uint64 float32 midpoint", uint64(1<<53 + 1<<29 + 1)}, {"float32", float32(1.5)}, {"float64", 1.5},
 		{"float64 whole", 7.0}, {"float64 NaN", math.NaN()}, {"float64 -Inf", math.Inf(-1)}, {"float64 -0", math.Copysign(0, -1)},
 		{"json.Number int", json.Number("7")}, {"json.Number frac", json.Number("1.25")}, {"json.Number bad", json.Number("x")},
 		{"string A", "A"}, {"string num", "7"}, {"string dec", "1.25"}, {"string uuid", "550e8400-e29b-41d4-a716-446655440000"},

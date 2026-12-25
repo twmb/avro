@@ -8528,14 +8528,125 @@ func TestRegression_DeserUUIDAcceptsByteSliceTarget(t *testing.T) {
 	}
 }
 
+// TestGenerative_LogicalPayloads decodes random payloads of each logical type,
+// most of them invalid or not canonical, into every kind of Go target. JSON and
+// binary give the same value or both give an error. A target that shows the
+// logical value is an error where an any is one, and what it gets encodes back
+// to a payload that an any reads as the same value.
+func TestGenerative_LogicalPayloads(t *testing.T) {
+	type schema struct {
+		text string
+		raw  []reflect.Type // the targets that take the payload as it is
+		max  int64          // the largest number, 0 for a type that has none
+	}
+	const day, lastYear = 86_400_000, 253402300799 // milliseconds, and the end of year 9999 in seconds
+	ints := []reflect.Type{reflect.TypeFor[int64](), reflect.TypeFor[int32](), reflect.TypeFor[json.Number]()}
+	bytesTypes := []reflect.Type{reflect.TypeFor[[]byte](), reflect.TypeFor[[4]byte]()}
+	targets := []reflect.Type{
+		reflect.TypeFor[[]byte](), reflect.TypeFor[[4]byte](), reflect.TypeFor[[12]byte](), reflect.TypeFor[[16]byte](), reflect.TypeFor[string](),
+		reflect.TypeFor[json.Number](), reflect.TypeFor[*big.Rat](), reflect.TypeFor[big.Rat](), reflect.TypeFor[float64](), reflect.TypeFor[float32](),
+		reflect.TypeFor[int64](), reflect.TypeFor[int32](), reflect.TypeFor[time.Time](), reflect.TypeFor[time.Duration](), reflect.TypeFor[avro.Duration](),
+	}
+	lossy := []reflect.Type{reflect.TypeFor[float64](), reflect.TypeFor[float32]()}
+	decoded, refused := 0, 0
+	for _, c := range []schema{
+		{`{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`, bytesTypes, 0},
+		{`{"type":"fixed","name":"F","size":4,"logicalType":"decimal","precision":6,"scale":2}`, []reflect.Type{reflect.TypeFor[[]byte](), reflect.TypeFor[[4]byte]()}, 0},
+		{`{"type":"bytes","logicalType":"big-decimal"}`, bytesTypes, 0},
+		{`{"type":"string","logicalType":"uuid"}`, []reflect.Type{reflect.TypeFor[[]byte](), reflect.TypeFor[string]()}, 0},
+		{`{"type":"fixed","name":"F","size":16,"logicalType":"uuid"}`, []reflect.Type{reflect.TypeFor[[]byte](), reflect.TypeFor[[16]byte]()}, 0},
+		{`{"type":"fixed","name":"F","size":12,"logicalType":"duration"}`, []reflect.Type{reflect.TypeFor[[]byte](), reflect.TypeFor[[12]byte]()}, 0},
+		{`{"type":"int","logicalType":"date"}`, ints, lastYear / 86400},
+		{`{"type":"int","logicalType":"time-millis"}`, ints, day - 1},
+		{`{"type":"long","logicalType":"time-micros"}`, ints, day*1000 - 1},
+		{`{"type":"long","logicalType":"timestamp-millis"}`, ints, lastYear * 1000},
+		{`{"type":"long","logicalType":"timestamp-micros"}`, ints, lastYear * 1000000},
+		{`{"type":"long","logicalType":"timestamp-nanos"}`, ints, math.MaxInt64},
+		{`{"type":"long","logicalType":"local-timestamp-millis"}`, ints, lastYear * 1000},
+	} {
+		s := avro.MustParse(c.text)
+		kind := s.Root().Type
+		plain := avro.MustParse(fmt.Sprintf(`{"type":%q,"name":"F","size":%d}`, kind, s.Root().Size))
+		r := rand.New(rand.NewSource(1))
+		for range 400 {
+			var datum any
+			switch kind {
+			case "int":
+				datum = int32(min(r.Int63()>>r.Intn(63), c.max))
+			case "long":
+				datum = min(r.Int63()>>r.Intn(63), c.max)
+			case "string":
+				b := []byte("00112233-4455-6677-8899-aabbccddeeff")
+				b[r.Intn(len(b))] = "0Fg-"[r.Intn(4)]
+				datum = string(b[:len(b)-r.Intn(2)])
+			default:
+				b := make([]byte, r.Intn(8))
+				if kind == "fixed" {
+					b = make([]byte, s.Root().Size)
+				}
+				for i := range b {
+					// Small bytes are lengths and scales, so some payloads are valid.
+					b[i] = byte(r.Intn(6))
+					if r.Intn(4) == 0 {
+						b[i] = byte(r.Uint32())
+					}
+				}
+				if len(b) > 1 && r.Intn(2) == 0 {
+					b[0] = byte(2 * (len(b) - 2)) // a big-decimal's length
+				}
+				datum = b
+			}
+			bin, js := avrotest.MustEncode(t, plain, datum), avrotest.MustEncodeJSON(t, plain, datum)
+			var val any
+			_, valErr := s.Decode(bin, &val)
+			// Decode takes a decimal with more digits than its precision, and
+			// Encode does not.
+			_, encErr := s.Encode(val)
+			for _, typ := range append([]reflect.Type{reflect.TypeFor[any]()}, targets...) {
+				b, j := reflect.New(typ), reflect.New(typ)
+				_, err := s.Decode(bin, b.Interface())
+				jerr := s.DecodeJSON(js, j.Interface())
+				if (err == nil) != (jerr == nil) || err == nil && fmt.Sprint(b.Elem()) != fmt.Sprint(j.Elem()) {
+					t.Errorf("%s, payload %v into a %v: binary gives %v, %v; JSON gives %v, %v", c.text, datum, typ, b.Elem(), err, j.Elem(), jerr)
+				}
+				if err != nil {
+					refused++
+					continue
+				}
+				decoded++
+				if valErr != nil {
+					if !slices.Contains(c.raw, typ) {
+						t.Errorf("%s, payload %v into a %v gives %v, and is an error for an any: %v", c.text, datum, typ, b.Elem(), valErr)
+					}
+					continue
+				}
+				if slices.Contains(lossy, typ) || encErr != nil && strings.Contains(encErr.Error(), "exceeds schema precision") {
+					continue
+				}
+				back, err := s.Encode(b.Interface())
+				var again any
+				if err == nil {
+					_, err = s.Decode(back, &again)
+				}
+				if err != nil || !strings.EqualFold(fmt.Sprint(again), fmt.Sprint(val)) {
+					t.Errorf("%s, payload %v into a %v gives %v, which encodes back as %v, %v; want %v", c.text, datum, typ, b.Elem(), again, err, val)
+				}
+			}
+		}
+	}
+	if decoded < 10000 || refused < 10000 {
+		t.Errorf("%d decodes gave a value and %d an error, want 10000 of each", decoded, refused)
+	}
+}
+
 // TestRegression_BigDecimalJSONOpaquePassThrough locks JSON parity with
 // deserBigDecimal's opaque-bytes pass-through: serBigDecimal falls
 // through to plain bytes encoding when the input is not rat-coercible,
 // and deserBigDecimal mirrors that on decode. The JSON assignBytes
 // "big-decimal" arm must therefore surface the parse error only for
-// structured targets (rat/number/float), and fall through to setBytesValue
-// for byte-like ones. Returning it eagerly would break the JSON round
-// trip for any raw []byte the binary path accepts.
+// structured targets (rat/number/float/string), and fall through to
+// setBytesValue for byte-like ones. Returning it eagerly would break the JSON
+// round trip for any raw []byte the binary path accepts.
 func TestRegression_BigDecimalJSONOpaquePassThrough(t *testing.T) {
 	s := avro.MustParse(`{"type":"bytes","logicalType":"big-decimal"}`)
 	rawPayload := []byte("hello world, not a payload")
@@ -8562,13 +8673,14 @@ func TestRegression_BigDecimalJSONOpaquePassThrough(t *testing.T) {
 		t.Errorf("json round-trip into []byte: got %q want %q", jsonBack, rawPayload)
 	}
 
-	// JSON decode into string: same pass-through.
+	// A string is the digits on every wire, as Encode requires, so a payload
+	// that has none is an error.
 	var strBack string
-	if err := s.DecodeJSON(jsonWire, &strBack); err != nil {
-		t.Fatalf("json decode into string: %v", err)
+	if err := s.DecodeJSON(jsonWire, &strBack); err == nil {
+		t.Errorf("json decode of an invalid big-decimal into a string: want an error, got %q", strBack)
 	}
-	if strBack != string(rawPayload) {
-		t.Errorf("json round-trip into string: got %q want %q", strBack, rawPayload)
+	if _, err := s.Decode(binWire, &strBack); err == nil {
+		t.Errorf("binary decode of an invalid big-decimal into a string: want an error, got %q", strBack)
 	}
 
 	// A payload that does parse, and is past the largest scale we decode, has

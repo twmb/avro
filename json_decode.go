@@ -881,12 +881,15 @@ func bareScale(lit string) int {
 			frac++
 		}
 	}
-	// boundedRatFromString checks the exponent without the zeros that end
-	// the fraction.
-	if net := exp - frac + min(zeros, frac); !digits || net > decimalScaleLimit || net < -decimalScaleLimit {
+	// As in cancelZeros.
+	net := exp - frac
+	if net < 0 {
+		net = min(0, net+zeros)
+	}
+	if !digits || net > decimalScaleLimit || net < -decimalScaleLimit {
 		return 0
 	}
-	return max(0, frac-zeros-exp)
+	return max(0, -net)
 }
 
 // bareDecimalUnscaled returns the unscaled value of the bare number r at scale.
