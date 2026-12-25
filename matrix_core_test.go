@@ -15350,6 +15350,15 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				x.NilEmbedOuter = new(NilEmbedOuter)
 				return &x, func() bool { return x.NilEmbedOuter != nil && x.NilEmbed == nil }
 			}},
+			// We allocate the outer pointer, and cannot set the inner one.
+			{"embedded struct with an unexported one", rec(long), []byte{2}, []byte(`{"f":1}`), func() (any, func() bool) {
+				type inner struct {
+					F int64 `avro:"f"`
+				}
+				type Outer struct{ *inner }
+				var x struct{ *Outer }
+				return &x, func() bool { return x.Outer == nil }
+			}},
 			// 1000 does not fit the int8 behind each pointer that has a nil
 			// pointer. Only DecodeJSON leaves these nil: Decode would look for
 			// such a pointer at each item.
@@ -15426,6 +15435,18 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				if err := decode(ptr); err == nil || !isNil() {
 					t.Errorf("%s/%s: err %v, pointer nil %v; want an error and nil", c.name, name, err, isNil())
 				}
+			}
+		}
+		// A value that a CustomType or Resolve converts first.
+		custom := avro.MustParse(long, avro.CustomType{AvroType: "long", Decode: func(any, *avro.SchemaNode) (any, error) { return int64(300), nil }})
+		promoted := avrotest.MustResolve(t, avro.MustParse(`"int"`), avro.MustParse(long))
+		for name, s := range map[string]*avro.Schema{"CustomType": custom, "Resolve": promoted} {
+			var p *int8
+			if err := s.DecodeJSON([]byte(`300`), &p); err == nil || p != nil {
+				t.Errorf("%s, JSON: err %v, pointer nil %v; want an error and nil", name, err, p == nil)
+			}
+			if _, err := s.Decode([]byte{0xd8, 4}, &p); err == nil || p != nil {
+				t.Errorf("%s, binary: err %v, pointer nil %v; want an error and nil", name, err, p == nil)
 			}
 		}
 		// A default that DecodeJSON fills, and that the field cannot take,

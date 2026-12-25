@@ -12031,7 +12031,8 @@ func TestGenerative_ResolvePairs(t *testing.T) {
 	for name, c := range map[string]int{
 		"compatible pairs": n.pairs, "incompatible pairs": n.broken, "values": n.values,
 		"recursive pairs": n.recursive, "pairs with a union": n.unions, "extracted fields": n.extracted,
-		"documents of other JSON": n.others, "documents with a value that Go cannot have, times 10": 10 * n.goless,
+		"documents of other JSON": n.others, "documents with a value that Go cannot have": n.goless,
+		"documents where a logical type picks the branch": n.picked,
 	} {
 		if c < seeds/20 {
 			t.Errorf("only %d %s over %d seeds", c, name, seeds)
@@ -12040,7 +12041,7 @@ func TestGenerative_ResolvePairs(t *testing.T) {
 }
 
 type rpCounts struct {
-	failures, pairs, broken, values, recursive, unions, extracted, others, goless int
+	failures, pairs, broken, values, recursive, unions, extracted, others, goless, picked int
 }
 
 // rpType is a schema the generator builds and renders to JSON.
@@ -12152,7 +12153,7 @@ var rpPrims = []string{"null", "boolean", "int", "long", "float", "double", "byt
 var rpLogicals = map[string][]string{
 	"int":    {"date", "time-millis"},
 	"long":   {"timestamp-millis", "time-micros"},
-	"bytes":  {"decimal"},
+	"bytes":  {"decimal", "big-decimal"},
 	"string": {"uuid"},
 }
 
@@ -12206,6 +12207,17 @@ func (g *rpGen) typ(depth int) *rpType {
 		// unambiguous.
 		u := &rpType{kind: "union"}
 		kinds := map[string]bool{}
+		switch g.r.Intn(4) {
+		// The first branch refuses some of what the second one writes, and
+		// both are the same kind of JSON.
+		case 0:
+			u.branches = []*rpType{{kind: "bytes", logical: "big-decimal"}, {kind: "string"}}
+		case 1:
+			u.branches = []*rpType{{kind: "long", logical: "time-micros"}, {kind: "double"}}
+		}
+		for _, b := range u.branches {
+			kinds[b.kind] = true
+		}
 		for n := 1 + g.r.Intn(3); len(u.branches) < n; {
 			b := g.leaf()
 			if g.r.Intn(3) == 0 {
@@ -12264,6 +12276,9 @@ func (g *rpGen) val(t *rpType, depth int) any {
 			b = make([]byte, g.r.Intn(4))
 		}
 		g.r.Read(b)
+		if t.logical == "big-decimal" {
+			b = []byte{2, byte(1 + g.r.Intn(9)), byte(2 * g.r.Intn(4))} // 1 to 9, to a scale up to 3
+		}
 		return b
 	case "string":
 		return strings.Repeat("s", g.r.Intn(4))
@@ -12617,7 +12632,7 @@ func (g *rpGen) otherJSON(doc []byte) []byte {
 		}
 		switch v := v.(type) {
 		case json.Number:
-			if g.r.Intn(8) == 0 {
+			if g.r.Intn(3) == 0 {
 				return []json.Number{"9223372036854775807", "-9223372036854775808"}[g.r.Intn(2)]
 			}
 		case []any:
@@ -12639,6 +12654,176 @@ func (g *rpGen) otherJSON(doc []byte) []byte {
 		return v
 	}
 	return []byte(rpQuote(change(v)))
+}
+
+// errRPNoBytes is for a value that has no bytes, and that a resolved schema can
+// take: a number that a decimal reads and cannot write, or an object that the
+// writer reads as no branch, which a reader without the field skips.
+var errRPNoBytes = errors.New("the writer cannot write the value")
+
+// rpEncoder encodes JSON as a writer's schema says, value by value. A Go value
+// cannot stand in for the whole document: a long can overflow a time.Duration,
+// and a *big.Rat has lost a decimal's zeros.
+type rpEncoder struct {
+	n      *rpCounts
+	leaves map[*rpType][2]*avro.Schema // with the logical type, and without
+}
+
+func (e rpEncoder) doc(t *rpType, doc []byte) ([]byte, error) {
+	d := json.NewDecoder(bytes.NewReader(doc))
+	d.UseNumber()
+	var v any
+	if err := d.Decode(&v); err != nil {
+		panic(err)
+	}
+	return e.value(t, v)
+}
+
+func (e rpEncoder) value(t *rpType, v any) (b []byte, err error) {
+	add := func(t *rpType, v any) {
+		if err == nil {
+			var vb []byte
+			vb, err = e.value(t, v)
+			b = append(b, vb...)
+		}
+	}
+	obj, isObj := v.(map[string]any)
+	arr, isArr := v.([]any)
+	switch t.kind {
+	case "record":
+		for _, f := range t.fields {
+			fv, ok := obj[f.name]
+			// A missing field reads as null where its type is a union of null
+			// and then other types.
+			if !ok && (len(f.t.branches) < 2 || f.t.branches[0].kind != "null") {
+				return nil, fmt.Errorf("no field %q in %v", f.name, v)
+			}
+			add(f.t, fv)
+		}
+		if !isObj {
+			return nil, fmt.Errorf("%v is not an object", v)
+		}
+		return b, err
+	case "map":
+		if !isObj {
+			return nil, fmt.Errorf("%v is not an object", v)
+		}
+		if len(obj) > 0 {
+			b = binary.AppendVarint(b, int64(len(obj)))
+		}
+		for _, k := range slices.Sorted(maps.Keys(obj)) {
+			b = append(binary.AppendVarint(b, int64(len(k))), k...)
+			add(t.items, obj[k])
+		}
+		return append(b, 0), err
+	case "array":
+		if !isArr {
+			return nil, fmt.Errorf("%v is not an array", v)
+		}
+		if len(arr) > 0 {
+			b = binary.AppendVarint(b, int64(len(arr)))
+		}
+		for _, v := range arr {
+			add(t.items, v)
+		}
+		return append(b, 0), err
+	case "union":
+		i, v, err := e.branch(t, v)
+		if err != nil {
+			return nil, err
+		}
+		vb, err := e.value(t.branches[i], v)
+		return append(binary.AppendVarint(nil, int64(i)), vb...), err
+	}
+	// Without the logical type, a decimal takes no bare number.
+	doc := []byte(rpQuote(v))
+	logical, plain := e.leaf(t)
+	var x any
+	if err := plain.DecodeJSON(doc, &x); err == nil {
+		return plain.AppendEncode(nil, x)
+	}
+	if err := logical.DecodeJSON(doc, &x); err != nil {
+		return nil, err
+	}
+	if b, err = logical.AppendEncode(nil, x); err != nil {
+		return nil, errRPNoBytes
+	}
+	return b, nil
+}
+
+func (e rpEncoder) leaf(t *rpType) (logical, plain *avro.Schema) {
+	s, ok := e.leaves[t]
+	if !ok {
+		text := t.json(map[*rpType]bool{})
+		s = [2]*avro.Schema{avro.MustParse(text), avro.MustParse(text, rpNoLogicals...)}
+		e.leaves[t] = s
+	}
+	return s[0], s[1]
+}
+
+// takes reports whether v is a value of t, and for a type that is no container,
+// whether the writer reads it, which a logical type can refuse.
+func (e rpEncoder) takes(t *rpType, v any) (ok, reads bool) {
+	_, err := e.value(t, v)
+	ok = err == nil || errors.Is(err, errRPNoBytes)
+	if !ok || t.kind == "record" || t.kind == "map" || t.kind == "array" {
+		return ok, ok
+	}
+	logical, _ := e.leaf(t)
+	return ok, logical.DecodeJSON([]byte(rpQuote(v)), new(any)) == nil
+}
+
+// branch returns the branch of t that v is of, and v without its tag. That is
+// the first of: the branch that a tag names, where the writer reads the value;
+// the record, map, or array branch for an object or an array, whether or not it
+// takes v; a tag's branch that takes the value as its Avro type; and for any
+// other value, the first branch where the writer reads it, or that takes it.
+func (e rpEncoder) branch(t *rpType, v any) (int, any, error) {
+	obj, isObj := v.(map[string]any)
+	_, isArr := v.([]any)
+	first := -1
+	if len(obj) == 1 {
+		for i, b := range t.branches {
+			if inner, ok := obj[rpTag(b)]; ok {
+				ok, reads := e.takes(b, inner)
+				if reads {
+					return i, inner, nil
+				} else if ok {
+					first = i
+				}
+			}
+		}
+	}
+	for i, b := range t.branches {
+		if isArr && b.kind == "array" || isObj && (b.kind == "map" || b.kind == "record") {
+			if ok, _ := e.takes(b, v); !ok && first >= 0 {
+				return 0, nil, errRPNoBytes
+			}
+			return i, v, nil
+		}
+	}
+	if first >= 0 {
+		return first, obj[rpTag(t.branches[first])], nil
+	}
+	for i, b := range t.branches {
+		if v == nil && b.kind != "null" {
+			continue // never a NaN, as it is for a float outside a union
+		}
+		ok, reads := e.takes(b, v)
+		if ok && first < 0 {
+			first = i
+		}
+		if reads {
+			if first != i {
+				e.n.picked++
+			}
+			return i, v, nil
+		}
+	}
+	if first < 0 {
+		return 0, nil, fmt.Errorf("no branch takes %v", v)
+	}
+	return first, v, nil
 }
 
 func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
@@ -12685,7 +12870,6 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 		return
 	}
 	n.pairs++
-	wraw := avro.MustParse(wJSON, rpNoLogicals...)
 	custom := func(decode func(any, *avro.SchemaNode) (any, error)) *avro.Schema {
 		rc := avro.MustParse(rJSON, avro.CustomType{Decode: decode})
 		s, err := avro.Resolve(ws, rc)
@@ -12693,6 +12877,12 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 			panic(err)
 		}
 		return s
+	}
+	rraw := avro.MustParse(rJSON, rpNoLogicals...)
+	resRaw, err := avro.Resolve(ws, rraw)
+	if err != nil {
+		fail("Resolve to a reader with CustomTypes: %v", err)
+		return
 	}
 	resSkips := custom(func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType })
 	resTakes := custom(func(v any, n *avro.SchemaNode) (any, error) {
@@ -12883,32 +13073,23 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 		// tag, or with another value. The resolved DecodeJSON gives what Decode
 		// gives for the writer's bytes of the same document, and refuses what has
 		// no bytes, whatever CustomType the reader has.
+		enc := rpEncoder{n: n, leaves: make(map[*rpType][2]*avro.Schema)}
 		for range 4 {
 			doc := g.otherJSON(wj)
-			bytesOf := func(s *avro.Schema) (b []byte, readErr, writeErr error) {
-				var v any
-				if readErr = s.DecodeJSON(doc, &v, avro.TaggedUnions()); readErr == nil {
-					b, writeErr = s.AppendEncode(nil, v, avro.TaggedUnions())
-				}
-				return b, readErr, writeErr
+			db, werr := enc.doc(w, doc)
+			if errors.Is(werr, errRPNoBytes) {
+				continue
 			}
-			// Without the logical types, a long that overflows a time.Duration
-			// has bytes, and a bare number for a decimal has none.
-			db, werr, _ := bytesOf(wraw)
-			switch viaGo, readErr, writeErr := bytesOf(ws); {
-			case writeErr != nil:
-				continue // a target can have a decimal that the writer cannot write
-			case werr != nil:
-				db, werr = viaGo, readErr
-			case readErr != nil:
+			if werr == nil && ws.DecodeJSON(doc, new(any)) != nil {
 				n.goless++
-			case !bytes.Equal(db, viaGo):
-				continue // a *big.Rat lost a decimal's zeros, or a decimal took an int
 			}
 			if werr == nil {
 				n.others++
 			}
-			for i, s := range []*avro.Schema{res, resSkips, resTakes} {
+			for i, s := range []*avro.Schema{res, resRaw, resSkips, resTakes} {
+				if s == rraw {
+					continue // Resolve gave the reader back, which reads its own JSON
+				}
 				var gb, gj any
 				jerr := s.DecodeJSON(doc, &gj)
 				if werr != nil && jerr != nil {

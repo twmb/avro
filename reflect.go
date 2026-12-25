@@ -529,7 +529,10 @@ func fieldByIndex(v reflect.Value, index []int) (field, fresh reflect.Value, err
 				// allocate it. We error cleanly rather than panic in Set.
 				// encoding/json cannot write through one either.
 				if !v.CanSet() {
-					return reflect.Value{}, fresh, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
+					if fresh.IsValid() {
+						fresh.SetZero()
+					}
+					return reflect.Value{}, reflect.Value{}, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
 				}
 				v.Set(reflect.New(v.Type().Elem()))
 				if !fresh.IsValid() {

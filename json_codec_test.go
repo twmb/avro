@@ -3213,6 +3213,95 @@ func TestGenerative_UnionObjectForm(t *testing.T) {
 	}
 }
 
+// TestGenerative_ResolvedUnionObjects decodes JSON objects in a writer's union
+// of a scalar and a map or a record, where the object's key can name the scalar.
+// The reader takes the scalar as a type that refuses some of its values.
+// DecodeJSON on the schema from Resolve gives what Decode gives for the binary
+// that the writer makes of the same JSON, whatever CustomType the writer has.
+// TestGenerative_ResolvePairs has no union where both of these can read a value.
+func TestGenerative_ResolvedUnionObjects(t *testing.T) {
+	refuse := CustomType{AvroType: "int", Decode: func(any, *SchemaNode) (any, error) { return nil, errors.New("the writer's Decode ran") }}
+	equal, failed := 0, 0
+	for _, c := range []struct {
+		tag     string
+		writer  string
+		readers []string
+		values  []string
+	}{
+		{"string", `"string"`, []string{`"string"`, `"bytes"`, `{"type":"bytes","logicalType":"big-decimal"}`}, []string{`"A"`, `""`, `"\u0002\u0005\u0002"`, `5`}},
+		{"bytes", `"bytes"`, []string{`"string"`, `{"type":"bytes","logicalType":"big-decimal"}`}, []string{`"A"`, `"\u0002\u0005\u0002"`, `5`}},
+		{"bytes", `{"type":"bytes","logicalType":"big-decimal"}`, []string{`"bytes"`, `"string"`}, []string{`"A"`, `"\u0002\u0005\u0002"`}},
+		{"long", `"long"`, []string{`"long"`, `"double"`, `{"type":"long","logicalType":"time-micros"}`}, []string{`5`, `9223372036854775807`, `"A"`}},
+		{"long", `{"type":"long","logicalType":"time-micros"}`, []string{`"long"`, `"double"`}, []string{`5`, `9223372036854775807`}},
+	} {
+		for _, container := range []struct{ typ, tag string }{
+			{`{"type":"map","values":"string"}`, "map"},
+			{`{"type":"map","values":"long"}`, "map"},
+			{`{"type":"map","values":{"type":"map","values":"int"}}`, "map"},
+			{`{"type":"record","name":"R","logicalType":"foo","fields":[{"name":"` + c.tag + `","type":["string","long","null"],"default":"d"}]}`, "R"},
+			{`{"type":"record","name":"R","logicalType":"foo","fields":[{"name":"i","type":"int","default":3}]}`, "R"},
+		} {
+			for _, reader := range c.readers {
+				for _, u := range []string{`[S,C]`, `[C,S]`, `[{"type":"map","values":{"type":"map","values":"int"}},{"type":"record","name":"R","logicalType":"foo","fields":[{"name":"i","type":"int"}]},S]`} {
+					schema := func(scalar, add string) string {
+						u := strings.NewReplacer("S", scalar, "C", container.typ).Replace(u)
+						return `{"type":"record","name":"T","fields":[{"name":"u","type":` + u + `}` + add + `]}`
+					}
+					w, r := schema(c.writer, ""), MustParse(schema(reader, `,{"name":"new","type":"int","default":1}`))
+					plain := MustParse(w)
+					var docs []string
+					for _, v := range c.values {
+						docs = append(docs, `{"`+c.tag+`":`+v+`}`, `{"`+c.tag+`":`+v+`,"k":`+v+`}`, `{"k":`+v+`}`, `{"`+container.tag+`":{"`+c.tag+`":`+v+`}}`, v)
+					}
+					docs = append(docs, `{"R":{"i":5}}`, `{"map":{"R":{"i":5}}}`, `{"R":{}}`, `{}`)
+					for _, opts := range [][]SchemaOpt{nil, {CustomType{LogicalType: "foo"}, refuse}} {
+						res, err := Resolve(MustParse(w, opts...), r)
+						if err != nil {
+							t.Fatal(err)
+						}
+						for _, d := range docs {
+							doc := []byte(`{"u":` + d + `}`)
+							var v, got, want any
+							if err := plain.DecodeJSON(doc, &v, TaggedUnions()); err != nil {
+								continue
+							}
+							b, err := plain.Encode(v)
+							if err != nil {
+								t.Fatalf("%s: %s: %v", w, doc, err)
+							}
+							_, werr := res.Decode(b, &want, TaggedUnions())
+							gerr := res.DecodeJSON(doc, &got, TaggedUnions())
+							if (gerr == nil) != (werr == nil) || gerr == nil && !reflect.DeepEqual(got, want) {
+								t.Errorf("%s read as %s, %d writer CustomTypes, %s: DecodeJSON gives %v, %v; Decode gives %v, %v", w, reader, len(opts), doc, got, gerr, want, werr)
+							}
+							if gerr == nil {
+								equal++
+							} else {
+								failed++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if equal < 1000 || failed < 50 {
+		t.Errorf("%d documents decode and %d are errors; the check barely ran", equal, failed)
+	}
+
+	// A record with a logical type of the writer's CustomType is decoded once,
+	// so its zero-byte items count once.
+	const rec = `["null",{"type":"map","values":"int"},{"type":"record","name":"R","logicalType":"foo","fields":[{"name":"z","type":{"type":"array","items":"null"}},{"name":"i","type":"int","default":0}]}]`
+	res, err := Resolve(MustParse(rec, CustomType{LogicalType: "foo"}), MustParse(strings.Replace(rec, `"i","type":"int"`, `"i","type":"long"`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v any
+	if err := res.DecodeJSON([]byte(`{"R":{"z":[null`+strings.Repeat(",null", 600_000)+`]}}`), &v); err != nil {
+		t.Errorf("600,001 nulls in a record of the writer's CustomType: %v", err)
+	}
+}
+
 // TestGenerative_ResolvedDecodeJSONMatchesPlain checks that DecodeJSON gives
 // the same value on a schema from Resolve as on the reader alone, for JSON that
 // the writer's binary can and cannot carry, wherever a decimal is in the schema

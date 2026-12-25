@@ -187,10 +187,18 @@ func (ctx *jsonDecoder) decodeValue(v reflect.Value, node *schemaNode) error {
 		ctx.slab.depth++
 		defer func() { ctx.slab.depth-- }()
 	}
+	// A nil pointer that we allocate, and whose value fails, stays nil.
+	fresh := nilPointerOnPath(v)
+	var err error
 	if node.decodeJSON != nil && !ctx.dropping {
-		return node.decodeJSON(ctx, v, node)
+		err = node.decodeJSON(ctx, v, node)
+	} else {
+		err = ctx.decodeKind(v, node)
 	}
-	return ctx.decodeKind(v, node)
+	if err != nil && fresh.IsValid() {
+		fresh.SetZero()
+	}
+	return err
 }
 
 // decodeKind is decodeValue minus the depth guard and the custom-decoder
@@ -213,17 +221,7 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 		return ctx.decodeNull(v)
 	}
 
-	// A nil pointer that we allocate, and whose value fails, stays nil.
-	fresh := nilPointerOnPath(v)
-	err := ctx.decodeAt(indirectAlloc(v), node, raw)
-	if err != nil && fresh.IsValid() {
-		fresh.SetZero()
-	}
-	return err
-}
-
-// decodeAt is decodeKind for a v that indirectAlloc returned.
-func (ctx *jsonDecoder) decodeAt(v reflect.Value, node *schemaNode, raw bool) error {
+	v = indirectAlloc(v)
 	toAny := v.Kind() == reflect.Interface
 
 	// A map or slice that an any has is a typed target, as in the binary
@@ -1688,7 +1686,7 @@ func (ctx *jsonDecoder) decodeUnionObject(v reflect.Value, node *schemaNode) err
 				if colonErr == nil {
 					tagKey, tagPos = key, ctx.scanner.pos
 				}
-				if colonErr == nil && (fits || !container) && ctx.closesAfterValue() {
+				if colonErr == nil && (fits || !container) && (container || !fits || !ctx.writtenBare(node, branch, key)) && ctx.closesAfterValue() {
 					err := ctx.decodeBranchInto(v, node, branch)
 					if err == nil {
 						return ctx.scanner.expect('}')
@@ -1842,16 +1840,20 @@ func (e *objectEnds) read(data []byte, pos int) {
 
 // isTaggedForm reports whether the object whose value starts at pos is the
 // tagged form of branch: the value decodes as branch on its own, into a new any
-// and without custom types, and the object closes after it. EncodeJSON never
-// writes such an object for a map: it encodes a one-key map whose key names a
-// branch, and whose value encodes as that branch, as that branch. A union
-// decode that failed on such an object failed on the target or a custom type,
-// as Decode fails for that value. We call it only after a failed decode.
+// and without custom types, and the object closes after it. A union decode that
+// failed on such an object failed on the target, a custom type, or the reader's
+// branch, as Decode fails for that value. We call it only after a failed decode.
 func (ctx *jsonDecoder) isTaggedForm(branch *schemaNode, pos int) bool {
 	savedPos, bypass := ctx.scanner.pos, ctx.slab.bypassCustom
 	ctx.scanner.pos, ctx.slab.bypassCustom = pos, true
 	var x any
-	err := ctx.decodeValue(reflect.ValueOf(&x).Elem(), branch)
+	v := reflect.ValueOf(&x).Elem()
+	var err error
+	if branch.resolved != nil {
+		err = ctx.decodeKind(v, branch) // as the writer reads it
+	} else {
+		err = ctx.decodeValue(v, branch)
+	}
 	closes := err == nil && ctx.scanner.peek() == '}'
 	ctx.scanner.pos, ctx.slab.bypassCustom = savedPos, bypass
 	return closes
@@ -1904,6 +1906,9 @@ func derefNoAlloc(v reflect.Value) reflect.Value {
 }
 
 func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byte) error {
+	if branch := ctx.writerBranch(node, p); branch != nil {
+		return ctx.decodeBranchInto(v, node, branch)
+	}
 	// Match by JSON token type against branch kinds. We keep a branch's decode
 	// error as branchErr does, so the final message names the concrete reason.
 	// oneErr is the error of the last branch that the value can be.
@@ -1955,6 +1960,54 @@ func (ctx *jsonDecoder) decodeUnionBare(v reflect.Value, node *schemaNode, p byt
 		return &causeError{fmt.Sprintf("avro json: no union branch matched at offset %d", ctx.scanner.pos), lastErr}
 	}
 	return fmt.Errorf("avro json: no union branch matched at offset %d", ctx.scanner.pos)
+}
+
+// writerBranch returns the branch of a writer's union that the bare JSON value
+// at the scanner, which starts with p, is a value of, by the writer's own logical
+// types. A branch here decodes by the reader's, which can accept what the writer
+// writes as a later branch. It returns nil for a union that is not a writer's,
+// and where the token leaves no choice.
+func (ctx *jsonDecoder) writerBranch(union *schemaNode, p byte) *schemaNode {
+	var n int
+	for _, branch := range union.branches {
+		if branch.resolved != nil && jsonTokenMatchesBranch(p, branch) {
+			n++
+		}
+	}
+	if n < 2 || p == '{' || p == '[' {
+		return nil
+	}
+	for _, branch := range union.branches {
+		if !jsonTokenMatchesBranch(p, branch) {
+			continue
+		}
+		if ctx.writes(branch) {
+			return branch
+		}
+	}
+	return nil
+}
+
+// writtenBare reports whether the object of the value at the scanner, whose key
+// names branch, a scalar, is a map or a record of a writer's union: the branch's
+// logical type refuses the value, which the reader can take.
+func (ctx *jsonDecoder) writtenBare(union, branch *schemaNode, key string) bool {
+	if branch.resolved == nil || branch.logical == "" || ctx.writes(branch) || !slices.ContainsFunc(union.branches, func(b *schemaNode) bool { return b.kind == "map" || b.kind == "record" }) {
+		return false
+	}
+	pos := ctx.scanner.pos
+	defer func() { ctx.scanner.pos = pos }()
+	return !ctx.onlyTagged(union, key, pos)
+}
+
+// writes reports whether the JSON value at the scanner is a value of branch, a
+// scalar branch of a writer's union, by the writer's own logical type.
+func (ctx *jsonDecoder) writes(branch *schemaNode) bool {
+	pos := ctx.scanner.pos
+	var x any
+	err := ctx.decodeKind(reflect.ValueOf(&x).Elem(), branch)
+	ctx.scanner.pos = pos
+	return err == nil
 }
 
 // unionBranchesFor returns how many branches of the union, other than null, the
