@@ -213,7 +213,17 @@ func (ctx *jsonDecoder) decodeKind(v reflect.Value, node *schemaNode) error {
 		return ctx.decodeNull(v)
 	}
 
-	v = indirectAlloc(v)
+	// A nil pointer that we allocate, and whose value fails, stays nil.
+	fresh := nilPointerOnPath(v)
+	err := ctx.decodeAt(indirectAlloc(v), node, raw)
+	if err != nil && fresh.IsValid() {
+		fresh.SetZero()
+	}
+	return err
+}
+
+// decodeAt is decodeKind for a v that indirectAlloc returned.
+func (ctx *jsonDecoder) decodeAt(v reflect.Value, node *schemaNode, raw bool) error {
 	toAny := v.Kind() == reflect.Interface
 
 	// A map or slice that an any has is a typed target, as in the binary
@@ -916,13 +926,7 @@ func (ctx *jsonDecoder) decodeArray(v reflect.Value, node *schemaNode, toAny boo
 				if err := ctx.chargeZeroByteItem(node); err != nil {
 					return err
 				}
-				// A nil pointer element whose item fails stays nil.
-				ev := v.Index(idx)
-				fresh := nilPointerOnPath(ev)
-				if err := ctx.decodeValue(ev, node.items); err != nil {
-					if fresh.IsValid() {
-						fresh.SetZero()
-					}
+				if err := ctx.decodeValue(v.Index(idx), node.items); err != nil {
 					return err
 				}
 				idx++
@@ -1550,12 +1554,11 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 				}
 				return nil
 			}
-			fv, err := fieldByIndex(v, mapping.indices[idx])
+			fv, fresh, err := fieldByIndex(v, mapping.indices[idx])
 			if err != nil {
 				return recordFieldError(v.Type(), f.name, err)
 			}
 			// A nil pointer field whose value fails stays nil.
-			fresh := nilPointerOnPath(fv)
 			if err := ctx.decodeValue(fv, f.node); err != nil {
 				if fresh.IsValid() {
 					fresh.SetZero()
@@ -1569,11 +1572,10 @@ func (ctx *jsonDecoder) decodeRecordStruct(v reflect.Value, node *schemaNode) er
 			if mapping.unmapped(idx) {
 				return nil // no struct field to fill
 			}
-			fv, err := fieldByIndex(v, mapping.indices[idx])
+			fv, fresh, err := fieldByIndex(v, mapping.indices[idx])
 			if err != nil {
 				return defaultFieldError(v.Type(), f.name, err)
 			}
-			fresh := nilPointerOnPath(fv)
 			if err := ctx.applyFieldDefault(fv, node, idx); err != nil {
 				if fresh.IsValid() {
 					fresh.SetZero()

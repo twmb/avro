@@ -618,12 +618,11 @@ func (rr *resolvedRecord) deserStruct(src []byte, v reflect.Value, t reflect.Typ
 			}
 			continue
 		}
-		fv, ferr := fieldByIndex(v, mapping.indices[op.readerIdx])
+		fv, fresh, ferr := fieldByIndex(v, mapping.indices[op.readerIdx])
 		if ferr != nil {
 			return nil, recordFieldError(t, rr.readerNames[op.readerIdx], ferr)
 		}
 		// A nil pointer field whose value fails stays nil.
-		fresh := nilPointerOnPath(fv)
 		if src, err = op.read(src, fv, sl); err != nil {
 			if fresh.IsValid() {
 				fresh.SetZero()
@@ -637,11 +636,10 @@ func (rr *resolvedRecord) deserStruct(src []byte, v reflect.Value, t reflect.Typ
 		if mapping.unmapped(d.readerIdx) {
 			continue
 		}
-		fv, ferr := fieldByIndex(v, mapping.indices[d.readerIdx])
+		fv, fresh, ferr := fieldByIndex(v, mapping.indices[d.readerIdx])
 		if ferr != nil {
 			return nil, recordFieldError(t, rr.readerNames[d.readerIdx], ferr)
 		}
-		fresh := nilPointerOnPath(fv)
 		if _, err = d.deser(d.encodedDefault, fv, sl); err != nil {
 			if fresh.IsValid() {
 				fresh.SetZero()

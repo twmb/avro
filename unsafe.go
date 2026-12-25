@@ -216,12 +216,11 @@ func deserRecordFast(src []byte, fast *fastRecordDeser, v reflect.Value, sl *sla
 		} else if f.deser != nil {
 			src, err = f.deser(src, unsafe.Add(base, f.offset), sl)
 		} else {
-			fv, ferr := fieldByIndex(v, f.slowIdx)
+			fv, fresh, ferr := fieldByIndex(v, f.slowIdx)
 			if ferr != nil {
 				return nil, recordFieldError(fast.typ, f.name, ferr)
 			}
 			// A nil pointer field whose value fails stays nil.
-			fresh := nilPointerOnPath(fv)
 			if src, err = f.slowFn(src, fv, sl); err != nil && fresh.IsValid() {
 				fresh.SetZero()
 			}

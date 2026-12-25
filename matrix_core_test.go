@@ -15212,6 +15212,15 @@ var reuseWires = []reuseWire{
 		}},
 }
 
+// NilEmbed and NilEmbedOuter are embedded by pointer, which needs an exported
+// type.
+type (
+	NilEmbed struct {
+		F int64 `avro:"f"`
+	}
+	NilEmbedOuter struct{ *NilEmbed }
+)
+
 // Typed-container reuse: slices shrink and grow to exactly the decoded
 // length. Map targets accumulate per the documented retain semantics, and
 // pointer chains are reused rather than reallocated where pinned.
@@ -15332,6 +15341,53 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				var x any = pp
 				return &x, func() bool { return *pp == nil }
 			}},
+			{"embedded struct", rec(long), []byte{0x80}, []byte(`{"f":"x"}`), func() (any, func() bool) {
+				var x struct{ *NilEmbed }
+				return &x, func() bool { return x.NilEmbed == nil }
+			}},
+			{"embedded struct, last pointer", rec(long), []byte{0x80}, []byte(`{"f":"x"}`), func() (any, func() bool) {
+				var x struct{ *NilEmbedOuter }
+				x.NilEmbedOuter = new(NilEmbedOuter)
+				return &x, func() bool { return x.NilEmbedOuter != nil && x.NilEmbed == nil }
+			}},
+			// 1000 does not fit the int8 behind each pointer that has a nil
+			// pointer. Only DecodeJSON leaves these nil: Decode would look for
+			// such a pointer at each item.
+			{"slice of pointers to a pointer", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := []**int8{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"any in a slice", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+				pp := new(*int8)
+				var x any = []any{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"any in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]any{"k": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"pointer in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]**int8{"k": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"record in a map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]any{"f": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"record in a typed map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]**int8{"f": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"ArrayRecord", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := avro.ArrayRecord{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
 			// A value of the wrong type fails after the pointer would be
 			// allocated.
 			{"top, wrong type", `"boolean"`, []byte{1}, []byte(`true`), func() (any, func() bool) {
@@ -15363,6 +15419,9 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				"binary": func(v any) error { _, err := s.Decode(c.bin, v); return err },
 				"json":   func(v any) error { return s.DecodeJSON(c.js, v) },
 			} {
+				if name == "binary" && c.bin == nil {
+					continue
+				}
 				ptr, isNil := c.target()
 				if err := decode(ptr); err == nil || !isNil() {
 					t.Errorf("%s/%s: err %v, pointer nil %v; want an error and nil", c.name, name, err, isNil())

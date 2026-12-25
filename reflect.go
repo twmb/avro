@@ -517,8 +517,10 @@ func mapKeyAs(mapType reflect.Type, key reflect.Value) reflect.Value {
 }
 
 // fieldByIndex is reflect.Value.FieldByIndex, except we allocate nil embedded
-// pointer structs along the path. Decoding needs that.
-func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
+// pointer structs along the path. Decoding needs that. fresh is the first nil
+// pointer that we allocate, or that indirectAlloc would allocate at the field:
+// a decode whose value fails sets it back to nil.
+func fieldByIndex(v reflect.Value, index []int) (field, fresh reflect.Value, err error) {
 	for _, i := range index {
 		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -527,9 +529,12 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 				// allocate it. We error cleanly rather than panic in Set.
 				// encoding/json cannot write through one either.
 				if !v.CanSet() {
-					return reflect.Value{}, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
+					return reflect.Value{}, fresh, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
 				}
 				v.Set(reflect.New(v.Type().Elem()))
+				if !fresh.IsValid() {
+					fresh = v
+				}
 			}
 			v = v.Elem()
 		}
@@ -540,7 +545,10 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 	if !v.CanSet() && v.CanAddr() {
 		v = reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
 	}
-	return v, nil
+	if !fresh.IsValid() {
+		fresh = nilPointerOnPath(v)
+	}
+	return v, fresh, nil
 }
 
 // fieldByIndexZero is the counterpart of fieldByIndex that leaves a nil
