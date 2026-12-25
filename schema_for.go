@@ -47,6 +47,9 @@ type treeNames struct {
 	around string // the namespace around the CustomType's Schema we write
 	again  bool   // whether a CustomType's Schema has a node that needs names
 
+	// refProps is whether a definition has a refProp.
+	refProps bool
+
 	applied appliedTypeAliases // the type-alias values of each type
 
 	home string // the namespace that null-namespace types take; see deduper.home
@@ -199,11 +202,11 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 
 // inferredNode returns the inferred schema tree v as the SchemaNode that a
 // parse of it has.
-func inferredNode(v any, err error) (SchemaNode, error) {
+func (s *treeNames) inferredNode(v any, err error) (SchemaNode, error) {
 	if err != nil {
 		return SchemaNode{}, err
 	}
-	if v, err = asParsed(v); err != nil {
+	if v, err = asParsed(v, s.refProps); err != nil {
 		return SchemaNode{}, fmt.Errorf("avro: marshaling inferred schema: %w", err)
 	}
 	return nodeFromJSON(v, "", make(strayShapeMemo), nil), nil
@@ -214,12 +217,12 @@ func inferredNode(v any, err error) (SchemaNode, error) {
 // so infer may define one type on many fields. It returns an error for two
 // different definitions of one name.
 func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, error) {
-	n, err := inferredNode(infer())
+	n, err := treeNames.inferredNode(infer())
 	if err == nil && treeNames.again {
 		b := newWalkBudget()
 		treeNames.names = new(nameTable[*SchemaNode])
 		collectLocalNames(&n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
-		n, err = inferredNode(infer())
+		n, err = treeNames.inferredNode(infer())
 	}
 	if err != nil {
 		return nil, err
@@ -244,14 +247,15 @@ func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, erro
 }
 
 // asParsed returns the schema tree v as a parse reads it, marshaled and decoded
-// again, except that each nanText stays one.
-func asParsed(v any) (any, error) {
+// again, except that each nanText and refProp stays one. refProps is whether v
+// can have a refProp.
+func asParsed(v any, refProps bool) (any, error) {
 	b, err := marshalSchemaTree(v)
 	if err != nil {
 		return nil, err
 	}
 	parsed, _, err := decodeSchemaAny(string(b))
-	if writesNaN(b) {
+	if refProps || writesNaN(b) {
 		parsed = keepNaNs(v, parsed)
 	}
 	return parsed, err
@@ -262,6 +266,8 @@ func keepNaNs(v, parsed any) any {
 	switch v := v.(type) {
 	case nanText:
 		return v
+	case refProp:
+		return refProp{keepNaNs(v.v, parsed)}
 	case map[string]any:
 		p, _ := parsed.(map[string]any)
 		for k := range p {
@@ -335,7 +341,7 @@ func renderCustomSchemaTree(n *SchemaNode, treeNames *treeNames) (any, error) {
 			}
 		}
 	}
-	tree, err := asParsed(tree)
+	tree, err := asParsed(tree, treeNames.refProps)
 	if err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", err}
 	}

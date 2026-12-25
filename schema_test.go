@@ -4009,6 +4009,62 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			}
 		}
 	})
+	// CustomTypes whose Schemas share types.
+	t.Run("CustomTypes-that-share-a-type", func(t *testing.T) {
+		type a struct{ X chan int }
+		type b struct{ X chan int }
+		type two struct {
+			A a
+			B b
+		}
+		m := MustParse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"record","name":"M","fields":[]}},{"name":"r","type":{"type":"M","w":1}}]}`).Root()
+		for _, c := range []struct {
+			name string
+			opt  string
+			a, b *SchemaNode
+			want string // the fields
+		}{
+			// The property w is of the reference, not of the definition.
+			{"reference-with-props-first", "T", &m.Fields[1].Type, &m.Fields[0].Type,
+				`[{"name":"A","type":{"fields":[],"name":"M","type":"record","w":1}},{"name":"B","type":"M"}]`},
+			{"definition-first", "T", &m.Fields[0].Type, &m.Fields[1].Type,
+				`[{"name":"A","type":{"fields":[],"name":"M","type":"record"}},{"name":"B","type":{"type":"M","w":1}}]`},
+			// The definition has w once the reference has gone through Schema.
+			{"reference-with-props-parsed-again", "T", &m.Fields[1].Type, MustParse(`{"type":"record","name":"M","fields":[],"w":1}`).Root(),
+				`[{"name":"A","type":{"fields":[],"name":"M","type":"record","w":1}},{"name":"B","type":"M"}]`},
+		} {
+			opts := []SchemaOpt{WithName(c.opt), CustomType{GoType: reflect.TypeFor[a](), Schema: c.a}, CustomType{GoType: reflect.TypeFor[b](), Schema: c.b}}
+			s, err := SchemaFor[two](opts...)
+			if want := `{"fields":` + c.want + `,"name":"` + c.opt + `","type":"record"}`; err != nil || s.String() != want {
+				t.Errorf("%s: got %v, %v, want %s", c.name, s, err, want)
+			}
+		}
+		// A property of a reference converts by its JSON, whatever its Go type.
+		type own string
+		for _, k := range []string{"namespace", "aliases", "symbols", "size", "fields", "items", "values"} {
+			for _, v := range []struct{ own, plain any }{
+				{own("int"), "int"},
+				{[]string{"int"}, []any{"int"}},
+				{[]own{}, []any{}},
+				{map[string]string{"type": "int"}, map[string]any{"type": "int"}},
+				{json.RawMessage(`{"type":"M"}`), map[string]any{"type": "M"}},
+				{json.RawMessage(`[{"name":"f","type":"int"}]`), []any{map[string]any{"name": "f", "type": "int"}}},
+				{json.RawMessage("5"), 5},
+				{math.NaN(), "NaN"},
+			} {
+				convert := func(v any) (*Schema, error) {
+					ref := m.Fields[1].Type
+					ref.Props = map[string]any{k: v}
+					return SchemaFor[two](WithName("T"), CustomType{GoType: reflect.TypeFor[a](), Schema: &ref}, CustomType{GoType: reflect.TypeFor[b](), Schema: &ref})
+				}
+				got, err := convert(v.own)
+				want, plainErr := convert(v.plain)
+				if err != nil || plainErr != nil || got.String() != want.String() {
+					t.Errorf("%s of %T %v: got %v, %v, and with %T %v, %v", k, v.own, v.own, got, err, v.plain, want, plainErr)
+				}
+			}
+		}
+	})
 	// A dotted WithName moves N to x.N, so a copy of N inside n, which has an
 	// n.N of its own, names x.N.
 	t.Run("moved-by-WithName", func(t *testing.T) {

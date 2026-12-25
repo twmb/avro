@@ -1017,6 +1017,9 @@ func liftedLogical(fm map[string]any, def any) string {
 // can have through Items and Values pointers or through a Fields or Branches
 // slice that holds its own owner.
 type deduper struct {
+	// ownProps has a snapshot read each refProp as a property of its definition.
+	ownProps bool
+
 	defined *nameTable[*SchemaNode] // the first definition of each name
 	err     error                   // first conflict or cycle encountered
 	ns      *namespaces             // the namespaces the walk marshals from Props
@@ -2044,7 +2047,7 @@ func boundedProp(d *deduper, depth int, b *walkBudget, k string, v any) (pv any,
 // than a spurious conflict, since asymmetric truncation could make identical
 // bodies compare unequal.
 func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) any {
-	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns}
+	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns, ownProps: d.ownProps}
 	out := r.n.toJSONWalk(make(map[*SchemaNode]int), snap, "", 0, b, false)
 	if snap.err != nil {
 		d.fail(snap.err)
@@ -2073,19 +2076,29 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		d.checked[r.n] = true
 		nested = &d.repeats
 	}
-	curJ := r.toJSONShared(d, b, nested)
-	prevJ := curJ
-	if prev != r.n {
-		prevJ = repeat{n: prev}.toJSONShared(d, b, nil)
+	differ := func(nested *[]repeat) bool {
+		curJ := r.toJSONShared(d, b, nested)
+		prevJ := curJ
+		if prev != r.n {
+			prevJ = repeat{n: prev}.toJSONShared(d, b, nil)
+		}
+		cur, _ := json.Marshal(d.withoutSetLogical(r.n, curJ, b))
+		prevB, _ := json.Marshal(d.withoutSetLogical(prev, prevJ, b))
+		return string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ)
 	}
-	cur, _ := json.Marshal(d.withoutSetLogical(r.n, curJ, b))
-	prevB, _ := json.Marshal(d.withoutSetLogical(prev, prevJ, b))
+	conflict := differ(nested)
+	if conflict && d.inferred {
+		// A copy that has gone through Schema has the property as its own.
+		d.ownProps = true
+		conflict = differ(nil)
+		d.ownProps = false
+	}
 	switch {
 	case b.nodes <= 0:
 		d.fail(errSchemaTreeNodes())
 	case b.bytes < 0:
 		d.fail(errSchemaTreeBytes())
-	case string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ):
+	case conflict:
 		err := conflictError(d.ns.fullnameOf(prev))
 		if s := d.treeNames; s == nil {
 			d.fail(err)
@@ -2352,7 +2365,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		if d.nested != nil {
 			*d.nested = append(*d.nested, repeat{n, lift, d.in})
 		}
-		return d.ns.fullnameOf(n)
+		return d.refWithProps(d.ns.fullnameOf(n), n)
 	}
 	named, cycle := visited[n]
 	if cycle {
@@ -2404,7 +2417,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			if d.err == nil {
 				d.compareRepeat(prev, repeat{n: n, lift: lift}, b)
 			}
-			return d.nameRef(nk, enclosingNS)
+			return d.refWithProps(d.nameRef(nk, enclosingNS), n)
 		}
 	}
 
@@ -2453,8 +2466,19 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 							continue
 						}
 						pv, ok := boundedProp(d, depth, b, k, v)
-						if !ok || schemaReservedKeyForObject(k, pv, defTyp, defLogical, strayPresence(k, pv)) {
+						// The JSON that we write decides, not the Go type: a string
+						// type of your own under "items" is a schema too.
+						read := pv
+						if _, stray := strayKeyBit(k); ok && stray {
+							if j, err := marshalSchemaTree(pv); err == nil {
+								read, _, _ = decodeSchemaAny(string(j))
+							}
+						}
+						if !ok || schemaReservedKeyForObject(k, read, defTyp, defLogical, strayPresence(k, read)) {
 							continue
+						}
+						if d.treeNames != nil {
+							pv, d.treeNames.refProps = refProp{pv}, true
 						}
 						m2[k] = pv
 					}
@@ -2749,10 +2773,46 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		if _, wrote := m[k]; wrote || k == "namespace" && isNamedKind(n.Type) && !d.inferred && (n.Namespace != "" || d.snapshot && d.ns.propsString(n)) {
 			continue
 		}
+		if r, ok := v.(refProp); ok {
+			if d.snapshot && !d.ownProps {
+				continue // not of the definition
+			}
+			v = r.v
+		}
 		if pv, ok := boundedProp(d, depth, b, k, v); ok {
 			m[k] = pv
 		}
 	}
+	return m
+}
+
+// refProp is a property that a definition has only because we wrote the
+// definition in place of a reference with the property. SchemaFor compares two
+// definitions without it, and writes it on the reference where the definition
+// is a repeat.
+type refProp struct{ v any }
+
+func (r refProp) MarshalJSON() ([]byte, error) { return json.Marshal(r.v) }
+
+// refWithProps returns the reference ref to the type that n defines, with each
+// refProp of n.
+func (d *deduper) refWithProps(ref string, n *SchemaNode) any {
+	var m map[string]any
+	for k, v := range n.Props {
+		if r, ok := v.(refProp); ok && !d.ownProps {
+			if m == nil {
+				m = make(map[string]any)
+			}
+			m[k] = r.v
+		}
+	}
+	if m == nil {
+		return ref
+	}
+	if !d.snapshot && isComplexKind(ref) {
+		ref = "." + ref // {"type":"array","w":1} is an array, with no items
+	}
+	m["type"] = ref
 	return m
 }
 
@@ -3599,7 +3659,8 @@ func nodeFromJSONObject(m map[string]any, parentNS string, memo strayShapeMemo, 
 	// reserved key whose value is the wrong JSON type set nothing above, and
 	// stays in Props, so that Schema writes it back for a parse to reject.
 	for k, v := range m {
-		set := true
+		_, set := v.(refProp)
+		set = !set
 		switch k {
 		case "logicalType", "precision", "scale":
 			set = false
