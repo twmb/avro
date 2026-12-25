@@ -542,7 +542,11 @@ func (g *schemaGen) named(dst *SchemaNode, kind, ns string, depth int) {
 			f := &dst.Fields[i]
 			f.Name = "f" + strconv.Itoa(i)
 			g.fill(&f.Type, child, depth+1)
-			g.fieldExtras(f)
+			if f.Type.Precision != 0 && g.r.IntN(2) == 0 {
+				g.lift(f)
+			} else {
+				g.fieldExtras(f)
+			}
 		}
 	case "enum":
 		dst.Symbols = []string{"A", "B", "C"}[:g.r.IntN(4)]
@@ -558,6 +562,12 @@ func (g *schemaGen) named(dst *SchemaNode, kind, ns string, depth int) {
 			dst.Size, dst.LogicalType = 12, "duration"
 		case 2:
 			dst.Size, dst.LogicalType = 16, "uuid"
+		}
+	}
+	if dst.LogicalType == "" && g.r.IntN(6) == 0 {
+		dst.Precision, dst.Scale = g.r.IntN(3), g.r.IntN(3)
+		if kind != "fixed" { // which a parse drops, as any that misfits
+			dst.LogicalType = []string{"decimal", "date", ""}[g.r.IntN(3)]
 		}
 	}
 }
@@ -1247,6 +1257,18 @@ var genBaseShapes = []struct {
 			{Name: "int-items", Type: SchemaNode{Type: "int", Items: x}},
 			{Name: "rec", Type: SchemaNode{Type: "record", Name: "R", Fields: fs}},
 			{Name: "int-fields", Type: SchemaNode{Type: "int", Fields: fs}},
+		}}
+	}},
+	{"field lift onto an enum that sets a decimal's parameters", func() *SchemaNode {
+		return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{
+			{Name: "a", Type: SchemaNode{Type: "enum", Name: "E", LogicalType: "decimal", Precision: 1, Scale: 1, Symbols: []string{"A"}}, Props: map[string]any{"logicalType": "date"}},
+			{Name: "b", Type: SchemaNode{Type: "E"}},
+		}}
+	}},
+	{"field lift onto a fixed that sets a scale", func() *SchemaNode {
+		return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{
+			{Name: "a", Type: SchemaNode{Type: "fixed", Name: "F", Size: 8, Scale: 1}, Props: map[string]any{"logicalType": "decimal", "precision": 2}},
+			{Name: "b", Type: SchemaNode{Type: "F"}},
 		}}
 	}},
 	{"field lift beside a reference, from Root", func() *SchemaNode {

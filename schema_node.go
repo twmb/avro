@@ -964,7 +964,8 @@ func liftOnNode(fm map[string]any, n *SchemaNode) (logical string, precision, sc
 		return "", 0, 0, false
 	}
 	logical, precision, scale = reportedLogical(o)
-	return logical, precision, scale, true
+	// What the type sets stays, on a type that is no decimal as well.
+	return logical, cmp.Or(n.Precision, precision), cmp.Or(n.Scale, scale), true
 }
 
 // fieldLiftNode returns the node that the logicalType of a record field with
@@ -2094,8 +2095,8 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		if prev != r.n {
 			prevJ = repeat{n: prev}.toJSONShared(d, b, nil)
 		}
-		cur, _ := json.Marshal(d.withoutSetLogical(r.n, curJ, b))
-		prevB, _ := json.Marshal(d.withoutSetLogical(prev, prevJ, b))
+		cur, _ := json.Marshal(withoutLogical(r.n, r.lift, curJ))
+		prevB, _ := json.Marshal(withoutLogical(prev, prevLift, prevJ))
 		return string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ)
 	}
 	conflict := differ(nested)
@@ -2150,46 +2151,36 @@ func sameStorage(a, b *SchemaNode) bool {
 	return true
 }
 
-// withoutSetLogical returns j, the snapshot of n, without its logicalType key,
-// and the precision and scale keys a decimal consumes, where n's Props does
-// not hold the key. compareRepeat compares those through liftedLogical, since
-// a field's lift can give one copy the logical type that another copy sets,
-// as ExpandReferences' copy of a lifted definition does. A precision or scale
-// that no decimal consumes stays, since liftedLogical does not compare it.
-// Where Props does hold the key and a field of n won over it, the copy has the
-// value in Props, unless json cannot write that value. Then the copy has the
-// field's value, which is what Schema writes.
-func (d *deduper) withoutSetLogical(n *SchemaNode, j any, b *walkBudget) any {
+// withoutLogical returns j, the snapshot of n, which the field with attributes
+// lift holds, without the logicalType that n's LogicalType sets, and without the
+// precision and scale that a decimal takes. compareRepeat compares those through
+// liftedLogical, since a field's lift can give one copy the logical type that
+// another copy sets, as ExpandReferences' copy of a lifted definition does. A
+// logicalType in Props stays, and makes n another definition than a copy
+// without it. So does a precision or scale that no decimal takes, since
+// liftedLogical does not compare it.
+func withoutLogical(n *SchemaNode, lift map[string]any, j any) any {
 	m, ok := j.(map[string]any)
 	if !ok {
 		return j
 	}
 	typ, _ := m["type"].(string)
 	logical, _ := m["logicalType"].(string)
-	var out map[string]any
-	for _, k := range [...]string{"logicalType", "precision", "scale"} {
-		if _, set := m[k]; !set || k != "logicalType" && !decimalConsumesPrecisionScale(typ, logical) {
-			continue
-		}
-		written, ok := n.Props[k]
-		if !ok || logicalFieldWins(n, k) {
-			if out == nil {
-				out = maps.Clone(m)
-			}
-			delete(out, k)
-			if ok {
-				// A scratch deduper takes the value's error, since we never
-				// write a value that a field wins over.
-				var scratch deduper
-				out[k] = boundedSerializableValue(&scratch, 0, b, written)
-				if scratch.err != nil {
-					out[k] = m[k]
-				}
-			}
-		}
+	if _, t, ok := fieldLogicalLift(lift, j); ok {
+		logical = t.Logical
 	}
-	if out == nil {
-		return j
+	out := maps.Clone(m)
+	if written, ok := n.Props["logicalType"]; !ok {
+		delete(out, "logicalType")
+	} else if n.LogicalType != "" {
+		out["logicalType"] = written
+	}
+	if decimalConsumesPrecisionScale(typ, logical) {
+		for _, k := range [...]string{"precision", "scale"} {
+			if _, err := intPtrFrom(m, k); err == nil {
+				delete(out, k)
+			}
+		}
 	}
 	return out
 }

@@ -1945,6 +1945,49 @@ func TestSchemaNodeDedupConflictingNameErrors(t *testing.T) {
 	rows = append(rows, row{"null-logicalType-lifted", []SchemaField{
 		{Name: "a", Type: decimalX(nullD)}, {Name: "r", Type: SchemaNode{Type: "a.D"}},
 	}, false})
+	// Two copies of a decimal are one definition where the numbers match and
+	// their Props have the same logicalType, or none. Each copy has its precision
+	// and scale in its fields, in its Props, or in its fields over another value
+	// in its Props. Its logical type is in its fields (0), in its Props (1), from
+	// the field around it (2), or in its fields over a null in its Props (3).
+	decimalSpelled := func(precision, scale, spelling int) SchemaField {
+		f := SchemaField{Type: SchemaNode{Type: "fixed", Name: "D", Size: 8, Props: map[string]any{}}}
+		n := &f.Type
+		switch spelling % 4 {
+		case 0:
+			n.LogicalType = "decimal"
+		case 1:
+			n.Props["logicalType"] = "decimal"
+		case 2:
+			f.Props = map[string]any{"logicalType": "decimal"}
+		case 3:
+			n.LogicalType, n.Props["logicalType"] = "decimal", nil
+		}
+		for i, to := range []struct {
+			k     string
+			field *int
+			v     int
+		}{{"precision", &n.Precision, precision}, {"scale", &n.Scale, scale}} {
+			switch spelling / []int{4, 12}[i] % 3 {
+			case 0:
+				*to.field = to.v
+			case 1:
+				n.Props[to.k] = to.v
+			case 2:
+				*to.field, n.Props[to.k] = to.v, 3
+			}
+		}
+		return f
+	}
+	for i := range 36 {
+		for j := range 36 {
+			other := [][2]int{{4, 2}, {5, 2}, {4, 1}}[(i+j)%3]
+			a, b := decimalSpelled(4, 2, i), decimalSpelled(other[0], other[1], j)
+			a.Name, b.Name = "a", "b"
+			sameProps := i%4 == j%4 || i%2 == 0 && j%2 == 0 // 0 and 2 have none
+			rows = append(rows, row{fmt.Sprintf("decimals-spelled-%d-%d-%v-lifted-then-set", i, j, other), []SchemaField{a, b}, other != [2]int{4, 2} || !sameProps})
+		}
+	}
 	// A definition in a Root tree changed to an int: each reference to it is
 	// that int, in both copies of X.
 	retyped := MustParse(`{"type":"record","name":"R","fields":[{"name":"e","type":{"type":"enum","name":"E","symbols":["A"]}},{"name":"r","type":"E"}]}`).Root()
