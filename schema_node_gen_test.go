@@ -1,6 +1,7 @@
 package avro
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -2619,4 +2620,146 @@ func genDiff(a, b string) string {
 		}
 	}
 	return fmt.Sprintf("%d lines before, %d after", len(al), len(bl))
+}
+
+type (
+	tagAliasA   struct{ V int }
+	tagAliasB   struct{ V int }
+	tagAliasC   struct{ V int }
+	tagAliasRec struct {
+		A tagAliasA
+		B *tagAliasB
+	}
+)
+
+// aliasLeaf returns the named type that a type-alias on a field of type n
+// applies to, or nil. Where a union below has two named types, the first is the
+// one that the Schema defines.
+func aliasLeaf(n *schemaNode) *schemaNode {
+	for ; n != nil && !isNamedKind(n.kind); n = cmp.Or(n.items, n.values) {
+		if i := slices.IndexFunc(n.branches, func(b *schemaNode) bool { return aliasLeaf(b) != nil }); i >= 0 {
+			return aliasLeaf(n.branches[i])
+		}
+	}
+	return n
+}
+
+// TestGenerative_SchemaForTypeAliases builds a struct of random fields whose
+// types have random CustomType Schemas, many of them named N, and puts
+// type-alias tags on the fields. The schema without the tags says what each
+// field names, and so whether SchemaFor takes the tags, and on what type.
+func TestGenerative_SchemaForTypeAliases(t *testing.T) {
+	fixed := func(name, ns string) *SchemaNode {
+		return &SchemaNode{Type: "fixed", Name: name, Namespace: ns, Size: 4}
+	}
+	rec := func(name, ns string, types ...*SchemaNode) *SchemaNode {
+		n := &SchemaNode{Type: "record", Name: name, Namespace: ns}
+		for i, typ := range types {
+			n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("a", i), Type: *typ})
+		}
+		return n
+	}
+	ref := func(name string) *SchemaNode { return &SchemaNode{Type: name} }
+	schemas := []*SchemaNode{
+		fixed("N", ""), fixed("N", "x"), fixed("N", "q"), fixed("union", ""), rec("N", ""), rec("N", "x", ref("N")),
+		rec("R", "", fixed("N", "")), rec("R", "q", fixed("N", "")), rec("R", "q", ref(".N")), rec("R", "x", fixed("N", "q"), ref("q.N")),
+		ref("N"), ref(".N"), ref("x.N"), ref("q.N"), ref("union"), ref("int"), ref("q.R"),
+		{Type: "N", Props: map[string]any{"p": 1}}, {Type: ".N", Props: map[string]any{"p": 1}}, {Type: "union", Props: map[string]any{"p": 1}},
+		{Type: "array", Items: ref(".N")}, {Type: "map", Values: fixed("N", "")}, {Type: "union", Branches: []SchemaNode{*ref("null"), *fixed("N", "")}},
+		{Type: "union", Branches: []SchemaNode{*fixed("N", "x"), *ref(".N")}},
+	}
+	optSets := [][]SchemaOpt{{WithName("Y")}, {WithName("x.Y")}, {WithName("Y"), WithNamespace("x")}, {WithName("q.Y"), WithNamespace("x")}, {WithName("N"), WithNamespace("x")}}
+	types := []reflect.Type{reflect.TypeFor[tagAliasA](), reflect.TypeFor[tagAliasB](), reflect.TypeFor[tagAliasC](), reflect.TypeFor[tagAliasRec]()}
+
+	var took, refused int
+	for seed := range uint64(10000) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		opts := slices.Clone(optSets[r.IntN(len(optSets))])
+		defines := map[reflect.Type]bool{types[3]: true}
+		for _, typ := range types[:3] {
+			schema := schemas[r.IntN(len(schemas))]
+			opts = append(opts, CustomType{GoType: typ, Schema: schema})
+			n := cmp.Or(schema.Items, schema.Values, schema)
+			defines[typ] = n.Name != "" || slices.ContainsFunc(n.Branches, func(b SchemaNode) bool { return b.Name != "" })
+		}
+		var plain, tagged []reflect.StructField
+		var fieldDefines []bool
+		tags := make([]string, 2+r.IntN(3))
+		for i := range tags {
+			typ := types[r.IntN(len(types))]
+			fieldDefines = append(fieldDefines, defines[typ])
+			switch r.IntN(8) {
+			case 0:
+				typ = reflect.PointerTo(typ)
+			case 1:
+				typ = reflect.SliceOf(typ)
+			case 2:
+				typ = reflect.MapOf(reflect.TypeFor[string](), typ)
+			}
+			f := reflect.StructField{Name: fmt.Sprint("F", i), Type: typ}
+			plain = append(plain, f)
+			if tags[i] = []string{"", "z", "z", "y"}[r.IntN(4)]; tags[i] != "" {
+				f.Tag = reflect.StructTag(`avro:",type-alias=` + tags[i] + `"`)
+			}
+			tagged = append(tagged, f)
+		}
+		want, wantErr := schemaFor(reflect.StructOf(plain), opts...)
+		got, err := schemaFor(reflect.StructOf(tagged), opts...)
+		desc := fmt.Sprintf("seed %d, tags %q", seed, tags)
+		if wantErr != nil {
+			if err == nil {
+				t.Errorf("%s: got %s, and without the tags %v", desc, got, wantErr)
+			}
+			continue
+		}
+
+		// The field that defines a type must have the alias. A later field has
+		// the same alias or none, and an earlier one has none.
+		ok, aliases := true, make(map[*schemaNode]string)
+		visit := func(n *schemaNode, tag string, defines bool) {
+			leaf := aliasLeaf(n)
+			first, seen := aliases[leaf]
+			switch {
+			case leaf == nil || !seen && !defines:
+				ok = ok && tag == ""
+			case !seen:
+				aliases[leaf] = tag
+			default:
+				ok = ok && (tag == "" || tag == first)
+			}
+		}
+		for i, tag := range tags {
+			n := want.node.fields[i].node
+			if leaf := aliasLeaf(n); leaf != nil && leaf.name.short == "tagAliasRec" {
+				visit(leaf.fields[0].node, "", defines[types[0]])
+				visit(leaf.fields[1].node, "", defines[types[1]])
+			}
+			visit(n, tag, fieldDefines[i])
+		}
+		if !ok {
+			refused++
+			if err == nil {
+				t.Errorf("%s: got %s, want an error for %s", desc, got, want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: got error %v for %s", desc, err, want)
+			continue
+		}
+		took++
+		if s := strings.NewReplacer(`"aliases":["z"],`, "", `"aliases":["y"],`, "").Replace(got.String()); s != want.String() {
+			t.Errorf("%s: got %s, want the types of %s", desc, got, want)
+			continue
+		}
+		for i := range tags {
+			leaf, gotLeaf := aliasLeaf(want.node.fields[i].node), aliasLeaf(got.node.fields[i].node)
+			if leaf != nil && strings.Join(gotLeaf.bareAliases, " ") != aliases[leaf] {
+				t.Errorf("%s: field %d names a type with aliases %q, want %q, in %s", desc, i, gotLeaf.bareAliases, aliases[leaf], got)
+			}
+		}
+	}
+	if took < 1000 || refused < 1000 {
+		t.Errorf("took the tags of %d and refused those of %d", took, refused)
+	}
 }

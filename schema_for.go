@@ -34,22 +34,19 @@ type schemaOpts struct {
 	// fixedNamespace reads it to pick a fixed's namespace.
 	inRecord bool
 
-	// standIns is what the CustomType Schemas read of the whole tree.
-	standIns *standIns
+	// treeNames is what the CustomType Schemas read of the whole tree.
+	treeNames *treeNames
 }
 
-// standIns is what SchemaFor learns from inferring the whole tree, for the
+// treeNames is what SchemaFor learns from inferring the whole tree, for the
 // CustomType Schemas in it. Another CustomType can define a type that a Schema
-// names, so where names could matter, SchemaFor infers the tree again once it
+// names, so where a node needs names, SchemaFor infers the tree again once it
 // knows them.
-type standIns struct {
-	// nodes are the union nodes with Props and no Branches, which name a type
-	// where another CustomType defines one, and otherwise drop their Props, as
-	// Schema does. renderCustomSchemaTree writes each as an object with the key
-	// key, whose value indexes nodes, and dedupNamedTypes puts it back.
-	key   string
-	nodes []*SchemaNode
-	union bool // whether a CustomType's Schema has a union node that may name a type
+type treeNames struct {
+	around string // the namespace around the CustomType's Schema we write
+	again  bool   // whether a CustomType's Schema has a node that needs names
+
+	applied appliedTypeAliases // the type-alias values of each type
 
 	home string // the namespace that null-namespace types take; see deduper.home
 
@@ -66,31 +63,11 @@ type standIns struct {
 	conflict error
 }
 
-func newStandIns() *standIns {
-	s := new(standIns)
-	s.key = fmt.Sprintf("\x00avro stand-in %p", s) // no caller's key can be this one
-	return s
-}
-
-// put replaces each stand-in in n's tree, which nodeFromJSON built, with the
-// node it stands for.
-func (s *standIns) put(n *SchemaNode) {
-	if i, ok := n.Props[s.key].(json.Number); ok && len(n.Props) == 1 {
-		if j, err := i.Int64(); err == nil && j >= 0 && j < int64(len(s.nodes)) {
-			*n = *s.nodes[j]
-			return
-		}
-	}
-	for i, c := 1, n.child(0); c != nil; i, c = i+1, n.child(i) {
-		s.put(c)
-	}
-}
-
 // defines reports whether the whole tree defines the type that ref, in
 // namespace ns of a CustomType's Schema, names. A type that moved to home is in
-// the null namespace there.
-func (s *standIns) defines(ref, ns string) bool {
-	return s.names.lookup(ref, ns) != nil || s.home != "" && s.names.get(nameKey{s.home, ref}) != nil
+// the null namespace there. It reports false in the first inference.
+func (s *treeNames) defines(ref, ns string) bool {
+	return s.names != nil && (s.names.lookup(ref, ns) != nil || s.home != "" && s.names.get(nameKey{s.home, ref}) != nil)
 }
 
 type withNamespace string
@@ -192,14 +169,15 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	if t.Kind() == reflect.Pointer && !slices.ContainsFunc(customTypes, func(ct CustomType) bool { return ct.GoType == t }) {
 		t, ptrChain = t.Elem(), 1
 	}
-	o.standIns = newStandIns()
+	o.treeNames = new(treeNames)
 	o.top = true
-	s, err := dedupNamedTypes(o.standIns, func() (any, error) {
+	s, err := dedupNamedTypes(o.treeNames, func() (any, error) {
 		// applied is threaded globally alongside seen: type-alias dedup keys
 		// on a named type's fullname, and seen guarantees one definition per
 		// type across the whole inference, so a per-record map made identical
 		// aliases on a shared type spuriously reject from a second record.
-		return inferType(t, "", [2]int{}, o, make(map[reflect.Type]seenForm), customTypes, make(appliedTypeAliases), nil, 0, ptrChain)
+		o.treeNames.applied = make(appliedTypeAliases)
+		return inferType(t, "", [2]int{}, o, make(map[reflect.Type]seenForm), customTypes, o.treeNames.applied, nil, 0, ptrChain)
 	})
 	if err != nil {
 		return nil, err
@@ -211,18 +189,16 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	return Parse(string(b), opts...)
 }
 
-// node returns the inferred schema tree v as the SchemaNode that a parse of it
-// has, with the nodes that s stands for in place.
-func (s *standIns) node(v any, err error) (SchemaNode, error) {
+// inferredNode returns the inferred schema tree v as the SchemaNode that a
+// parse of it has.
+func inferredNode(v any, err error) (SchemaNode, error) {
 	if err != nil {
 		return SchemaNode{}, err
 	}
 	if v, err = asParsed(v); err != nil {
 		return SchemaNode{}, fmt.Errorf("avro: marshaling inferred schema: %w", err)
 	}
-	n := nodeFromJSON(v, "", make(strayShapeMemo), nil)
-	s.put(&n)
-	return n, nil
+	return nodeFromJSON(v, "", make(strayShapeMemo), nil), nil
 }
 
 // dedupNamedTypes returns the schema tree that infer returns, with each named
@@ -230,22 +206,26 @@ func (s *standIns) node(v any, err error) (SchemaNode, error) {
 // so infer may define one type on many fields. It returns an error for two
 // different definitions of one name, and for a reference to a null-namespace
 // type that a parse would bind to another type.
-func dedupNamedTypes(standIns *standIns, infer func() (any, error)) (any, error) {
-	n, err := standIns.node(infer())
-	if err == nil && (standIns.home != "" || standIns.union) {
+func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, error) {
+	n, err := inferredNode(infer())
+	if err == nil && treeNames.again {
 		b := newWalkBudget()
-		standIns.names = new(nameTable[*SchemaNode])
-		collectLocalNames(&n, &namespaces{b: &b}, standIns.names.set, nil, 0, nil)
-		standIns.nodes = nil
-		n, err = standIns.node(infer())
+		treeNames.names = new(nameTable[*SchemaNode])
+		collectLocalNames(&n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
+		n, err = inferredNode(infer())
 	}
 	if err != nil {
 		return nil, err
 	}
 	d, budget := &deduper{inferred: true}, newWalkBudget()
+	collectLocalNames(&n, &namespaces{b: &budget}, func(k nameKey, def *SchemaNode) {
+		if a := treeNames.applied[k.fullname()]; len(a) > 0 && def.Props["aliases"] == nil {
+			def.Aliases = append(slices.Clip(def.Aliases), a...)
+		}
+	}, nil, 0, nil)
 	tree := n.toJSONDedup(d, &budget)
 	if d.err == nil {
-		d.err = standIns.conflict
+		d.err = treeNames.conflict
 	}
 	if conflict, ok := d.err.(conflictError); ok {
 		return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
@@ -304,20 +284,20 @@ func pinCustomSchemaScope(v any) {
 // composition walkers write into the tree they are given, and a caller-typed
 // map would pass every walker type switch untouched while Parse binds its
 // marshal as structure.
-func renderCustomSchemaTree(n *SchemaNode, standIns *standIns) (any, error) {
-	d := &deduper{qualify: true, standIns: standIns, home: standIns.home}
+func renderCustomSchemaTree(n *SchemaNode, treeNames *treeNames) (any, error) {
+	d := &deduper{qualify: true, treeNames: treeNames, home: treeNames.home}
 	b := newWalkBudget()
 	tree := n.toJSONDedup(d, &b)
 	if d.err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", d.err}
 	}
 	if d.home != "" {
-		if standIns.kept == nil {
-			standIns.kept = make(map[string]bool)
+		if treeNames.kept == nil {
+			treeNames.kept = make(map[string]bool)
 		}
 		for k := range d.allNames.all() {
 			if k.ns == d.home {
-				standIns.kept[k.short] = true
+				treeNames.kept[k.short] = true
 			}
 		}
 	}
@@ -635,15 +615,31 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 	}
 	def, full := typeAliasTarget(schema, o.inherited)
 	prev, ok := applied[full]
+	if !ok && def == nil {
+		// A CustomType's Schema can name the type by its short name, or by ".N"
+		// for a null-namespace N.
+		short, dot := strings.CutPrefix(full, ".")
+		names := []string{avroFullName(o.inherited, short), short}
+		if dot {
+			names = names[1:]
+		}
+		for _, name := range names {
+			if prev, ok = applied[name]; ok {
+				full = name
+				break
+			}
+		}
+	}
 	switch {
+	case o.treeNames.again && o.treeNames.names == nil:
+		// A reference may not have its final name yet. The second inference
+		// applies the aliases, or returns the error.
 	case len(f.typeAlias) == 0:
 		// An avro.Duration, a CustomType's Schema, or a Go type sharing an
 		// earlier type's name defines its type again on every field. Each
 		// copy takes the aliases an earlier field gave the type, so the
 		// copies compare equal.
-		if def != nil && len(prev) > 0 {
-			appendTypeAliasValues(def, prev)
-		} else if def != nil && !ok {
+		if def != nil && !ok {
 			applied[full] = nil
 		}
 	case def == nil && full == "":
@@ -658,7 +654,6 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 	case ok && !slices.Equal(prev, f.typeAlias):
 		return nil, fmt.Errorf("type-alias on field %q conflicts with type-alias already applied to type %q on an earlier field", f.name, full)
 	case def != nil:
-		appendTypeAliasValues(def, f.typeAlias)
 		applied[full] = f.typeAlias
 	}
 	fieldDef["type"] = schema
@@ -760,6 +755,7 @@ func typeAliasTarget(schema any, inherited string) (def map[string]any, full str
 		case typ == "map":
 			return typeAliasTarget(s["values"], inherited)
 		}
+		return typeAliasTarget(s["type"], inherited) // a reference with attributes
 	case []any: // union
 		for _, branch := range s {
 			bdef, bfull := typeAliasTarget(branch, inherited)
@@ -780,27 +776,6 @@ func typeAliasTarget(schema any, inherited string) (def map[string]any, full str
 		}
 	}
 	return nil, ""
-}
-
-// appendTypeAliasValues merges the tag's aliases into the type's "aliases"
-// attribute. The existing value is []string or []any on every route, since
-// the render boundary canonicalizes every caller-typed array into a fresh
-// copy, so the appends never write into a caller-owned array. A
-// marshal-opaque value is left for Parse to read from its marshal.
-func appendTypeAliasValues(s map[string]any, aliases []string) {
-	switch existing := s["aliases"].(type) {
-	case nil:
-		if _, ok := s["aliases"]; !ok {
-			s["aliases"] = slices.Clone(aliases)
-		}
-	case []string:
-		s["aliases"] = append(existing, aliases...)
-	case []any:
-		for _, a := range aliases {
-			existing = append(existing, a)
-		}
-		s["aliases"] = existing
-	}
 }
 
 // baseTypeForLogical returns the underlying Avro type that a time logical type
@@ -857,9 +832,10 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 			}
 			if ct.Schema != nil {
 				if o.namespace == "" {
-					o.standIns.home = o.inherited
+					o.treeNames.home = o.inherited
 				}
-				tree, err := renderCustomSchemaTree(ct.Schema, o.standIns)
+				o.treeNames.around = o.inherited
+				tree, err := renderCustomSchemaTree(ct.Schema, o.treeNames)
 				// Under a dotted WithName, the null-namespace types inherit the
 				// name's namespace. With WithNamespace, they stay as they are.
 				if o.namespace != "" {

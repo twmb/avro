@@ -3931,7 +3931,7 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			return n
 		}
 		for _, d := range defs {
-			names := []string{"N", "union"} // union takes the path of a stand-in
+			names := []string{"N", "union"} // a node with the type union may instead be an empty union
 			if d.ct == nil {
 				names = []string{"unionNamedDef"}
 			}
@@ -12021,10 +12021,6 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "aschema text nodes, bounded by depth",
 		binds:         "the parsed aschema is a TREE (each occurrence is its own text); depth>=maxDepth caps recursion",
 		reachingPaths: "one: per Parse; nested builders share depth but each occurrence is its own text"},
-	{fn: "put", file: "schema_for.go", class: schemaDAG,
-		factors:       "nodes of the tree nodeFromJSON built",
-		binds:         "structural: nodeFromJSON builds a tree from decoded JSON, so each node has one parent and no cycle, and the decoder's own limits bound the JSON",
-		reachingPaths: "one: dedupNamedTypes, up to twice per SchemaFor"},
 }
 
 // graphCostMarker is a source pattern that marks a walk carrying graph-cost

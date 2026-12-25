@@ -1099,8 +1099,8 @@ type deduper struct {
 	// checkNullRefs, as its fullname and the namespace around it.
 	nullRefs [][2]string
 
-	// standIns is set where SchemaFor renders a CustomType's Schema.
-	standIns *standIns
+	// treeNames is set where SchemaFor renders a CustomType's Schema.
+	treeNames *treeNames
 
 	// nullErrs holds every null-namespace error the walk meets, so that
 	// toJSONDedup defers them all before it walks again.
@@ -2013,7 +2013,7 @@ func boundedProp(d *deduper, depth int, b *walkBudget, k string, v any) (pv any,
 // than a spurious conflict, since asymmetric truncation could make identical
 // bodies compare unequal.
 func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) any {
-	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, standIns: d.standIns, ns: d.ns}
+	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns}
 	out := r.n.toJSONWalk(make(map[*SchemaNode]int), snap, "", 0, b, false)
 	if snap.err != nil {
 		d.fail(snap.err)
@@ -2056,7 +2056,7 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 		d.fail(errSchemaTreeBytes())
 	case string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ):
 		err := conflictError(d.ns.fullnameOf(prev))
-		if s := d.standIns; s == nil || s.names == nil {
+		if s := d.treeNames; s == nil || s.names == nil {
 			d.fail(err)
 		} else if s.conflict == nil {
 			// The first inference found the two equal.
@@ -2163,19 +2163,18 @@ func (d *deduper) homeRef(ref, ns string) string {
 		return ref
 	}
 	short, dot := strings.CutPrefix(ref, ".") // ".N" names the null-namespace N from any namespace
-	if d.standIns.names == nil {
-		if dot && !strings.Contains(short, ".") {
-			// A type-alias on a field that is only such a reference is an
-			// error, which has the reference in this form.
-			return "\x00.null:" + short
-		}
+	if strings.Contains(short, ".") || !dot && d.staying == 0 {
 		return ref
 	}
-	if strings.Contains(short, ".") || !dot && (d.staying == 0 ||
-		d.allNames.get(nameKey{"", ref}) == nil && d.standIns.names.get(nameKey{ns, ref}) != nil) {
+	names := d.treeNames.names
+	if names == nil {
+		d.treeNames.again = true
 		return ref
 	}
-	if d.standIns.names.get(nameKey{d.home, short}) == nil || d.standIns.kept[short] {
+	if !dot && d.allNames.get(nameKey{"", ref}) == nil && names.get(nameKey{ns, ref}) != nil {
+		return ref
+	}
+	if names.get(nameKey{d.home, short}) == nil || d.treeNames.kept[short] {
 		return ref
 	}
 	return nameKey{d.home, short}.fullname()
@@ -2502,21 +2501,21 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	// since the object {"type":"array"} declares an array with no items. A
 	// reference to a type named "union" with a doc or props skips the union
 	// arm below and renders as its object. A CustomType's Schema can name a
-	// type that another CustomType defines, so SchemaFor writes such a node
-	// as a reference, and dedupNamedTypes decides what it is.
+	// type that another CustomType defines, so for SchemaFor such a node is a
+	// reference, except that a "union" node with Props is one only once the
+	// second inference knows that the whole tree defines the name.
 	kindRef := false
 	if !stray && reusedKindName(n.Type) && kindRefShape(n) {
 		ok := d.allNames.lookup(n.Type, enclosingNS) != nil
 		kindRef = ok || stampedRef || d.qualify
-		if !ok && !stampedRef && d.standIns != nil && n.Type == "union" {
-			d.standIns.union = true
-			if d.snapshot {
-				kindRef = d.standIns.names != nil && d.standIns.defines(n.Type, enclosingNS)
-			} else if len(n.Props) > 0 {
-				c := *n
-				c.Type = d.homeRef(n.Type, enclosingNS)
-				d.standIns.nodes = append(d.standIns.nodes, &c)
-				return map[string]any{d.standIns.key: len(d.standIns.nodes) - 1}
+		if !ok && !stampedRef && d.treeNames != nil && n.Type == "union" {
+			d.treeNames.again = true
+			if d.snapshot || len(n.Props) > 0 {
+				ns := enclosingNS
+				if !d.snapshot && d.open == nil {
+					ns = d.treeNames.around
+				}
+				kindRef = d.treeNames.defines(n.Type, ns)
 			}
 		}
 	}

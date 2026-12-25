@@ -101,6 +101,79 @@ func TestSchemaForTypeAliasErrors(t *testing.T) {
 			t.Fatalf("got %v, want %s", err, want)
 		}
 	})
+
+	// The error has the reference as the CustomType's Schema writes it.
+	t.Run("escaped reference under a dotted WithName", func(t *testing.T) {
+		type R struct {
+			F customValue `avro:"f,type-alias=old_f"`
+		}
+		_, err := SchemaFor[R](WithName("x.Y"), CustomType{GoType: reflect.TypeFor[customValue](), Schema: &SchemaNode{Type: ".N"}})
+		if err == nil || !strings.Contains(err.Error(), `the field references type ".N";`) {
+			t.Fatalf("got %v, want an error that names .N", err)
+		}
+	})
+
+	// A reference matches the aliases of the type it names, however a
+	// CustomType's Schema writes it and wherever the type's namespace is.
+	t.Run("reference to a CustomType's type", func(t *testing.T) {
+		type def struct{ V int }
+		type ref struct{ V int }
+		type same struct {
+			F def `avro:"f,type-alias=z"`
+			G ref `avro:"g,type-alias=z"`
+		}
+		type differ struct {
+			F def `avro:"f,type-alias=z"`
+			G ref `avro:"g,type-alias=y"`
+		}
+		for _, c := range []struct {
+			opt          SchemaOpt
+			ns, name, to string // the definition's names, and the reference
+		}{
+			{WithName("Y"), "", "N", "N"},
+			{WithName("Y"), "", "N", ".N"},
+			{WithName("Y"), "", "union", "union"},
+			{WithName("x.Y"), "", "N", "N"},
+			{WithName("x.Y"), "", "N", ".N"},
+			{WithName("x.Y"), "", "union", "union"},
+			{WithName("x.Y"), "x", "N", "x.N"},
+			{WithName("x.Y"), "q", "N", "q.N"},
+			{WithNamespace("x"), "", "N", "N"},
+			{WithNamespace("x"), "", "union", "union"},
+			{WithNamespace("x"), "x", "N", "x.N"},
+		} {
+			for _, props := range []map[string]any{nil, {"p": 1}} {
+				opts := []SchemaOpt{c.opt,
+					CustomType{GoType: reflect.TypeFor[def](), Schema: &SchemaNode{Type: "fixed", Name: c.name, Namespace: c.ns, Size: 4}},
+					CustomType{GoType: reflect.TypeFor[ref](), Schema: &SchemaNode{Type: c.to, Props: props}},
+				}
+				s, err := SchemaFor[same](opts...)
+				if err != nil {
+					t.Errorf("%v, %q in %q, props %v: %v", c.opt, c.to, c.ns, props, err)
+				} else if f := s.node.fields; f[0].node != f[1].node || !slices.Equal(s.Root().Fields[0].Type.Aliases, []string{"z"}) {
+					t.Errorf("%v, %q in %q, props %v: got %s", c.opt, c.to, c.ns, props, s)
+				}
+				if _, err := SchemaFor[differ](opts...); err == nil || !strings.Contains(err.Error(), "conflicts with type-alias") {
+					t.Errorf("%v, %q in %q, props %v: got %v, want a conflict", c.opt, c.to, c.ns, props, err)
+				}
+			}
+		}
+
+		// The null-namespace N stays inside q.R, so ".N" is not x.N.
+		type in struct{ V int }
+		n := SchemaNode{Type: "fixed", Name: "N", Size: 2}
+		s, err := SchemaFor[struct {
+			E in
+			F def `avro:"f,type-alias=z"`
+			G ref `avro:"g,type-alias=z"`
+		}](WithName("x.Y"),
+			CustomType{GoType: reflect.TypeFor[in](), Schema: &SchemaNode{Type: "record", Name: "R", Namespace: "q", Fields: []SchemaField{{Name: "n", Type: n}}}},
+			CustomType{GoType: reflect.TypeFor[def](), Schema: &SchemaNode{Type: "fixed", Name: "N", Namespace: "x", Size: 4}},
+			CustomType{GoType: reflect.TypeFor[ref](), Schema: &SchemaNode{Type: ".N"}})
+		if err == nil || !strings.Contains(err.Error(), `the field references type ".N";`) {
+			t.Errorf("got %v, %v, want an error that names .N", s, err)
+		}
+	})
 }
 
 // InlineScalarAlias is a named non-struct type used by
@@ -4398,9 +4471,10 @@ func schemaForScopeCell(t *testing.T, fields []reflect.StructField, namespace st
 		}
 	}
 	st := reflect.StructOf(fields)
-	o := schemaOpts{namespace: namespace, standIns: newStandIns()}
-	s, err := dedupNamedTypes(o.standIns, func() (any, error) {
-		return inferRecord(st, name, o, make(map[reflect.Type]seenForm), customs, make(appliedTypeAliases), nil)
+	o := schemaOpts{namespace: namespace, treeNames: new(treeNames)}
+	s, err := dedupNamedTypes(o.treeNames, func() (any, error) {
+		o.treeNames.applied = make(appliedTypeAliases)
+		return inferRecord(st, name, o, make(map[reflect.Type]seenForm), customs, o.treeNames.applied, nil)
 	})
 	if err != nil {
 		return nil, err
