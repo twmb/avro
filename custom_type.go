@@ -80,14 +80,13 @@ type CustomType struct {
 	// We preserve every fullname the schema declares: a namespaced type
 	// keeps its namespace, and a null-namespace type embedded under
 	// [WithNamespace] keeps its null namespace (the emitted definition
-	// carries a "namespace":"" escape). Note that a null-namespace type
-	// used on two or more fields under WithNamespace is an error, because
-	// Avro has no way to reference the null namespace from inside another
-	// namespace. So is a reference by short name to a null-namespace type
-	// inside a namespace where a parse binds that name to the namespace's
-	// own type. Under a dotted [WithName] without WithNamespace, a
-	// null-namespace type takes the namespace of that name instead, as the
-	// record's other types do.
+	// carries a "namespace":"" escape). Under a dotted [WithName] without
+	// WithNamespace, a null-namespace type takes the namespace of that name
+	// instead, as the record's other types do. A short name that the schema
+	// does not define itself names the type that [Parse] reads there: of the
+	// types defined before it, and then of all types, one in the namespace
+	// around the name, or else one in the null namespace, which can be one
+	// that took the namespace of a dotted WithName.
 	//
 	// We work on a private copy, so SchemaFor never mutates your
 	// SchemaNode or anything reachable from it. A schema over the

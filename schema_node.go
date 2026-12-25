@@ -203,9 +203,9 @@ type SchemaField struct {
 // sharing a short name across namespaces are distinct, and both emit
 // definitions.
 //
-// We return an error for a reference to a type in the null namespace where a
-// parse would bind its short name to a type in the namespace around the
-// reference. Avro has no other way to name the null-namespace type there.
+// Where a parse would bind the short name of a null-namespace type N to a type
+// in the namespace around the reference, we write the reference as ".N". [Parse]
+// and Java 1.11 read a leading dot, and Java 1.12 and fastavro do not.
 //
 // A node extracted from a [Schema.Root] tree may reference definitions living
 // elsewhere in the enclosing schema: an earlier field, a prior [SchemaCache]
@@ -1031,7 +1031,7 @@ type deduper struct {
 	// localNames holds every named type defined anywhere in the tree, by
 	// name, collected up front (collectLocalNames). The refTarget splice
 	// consults it so a reference whose definition is present, before or after
-	// the reference and forward references included, stays as-written and
+	// the reference and forward references included, stays a reference and
 	// binds locally on re-parse. Only a reference to a name the tree nowhere
 	// defines splices the stamped target in.
 	localNames *nameTable[*SchemaNode]
@@ -1059,11 +1059,8 @@ type deduper struct {
 	// tree inside another.
 	qualify bool
 
-	// inferred marks a tree that SchemaFor infers. SchemaFor writes every
-	// reference to a namespaced type by its fullname, so a short name inside a
-	// namespace names the null-namespace type. The walk returns an error where
-	// a parse would bind that name to the namespace's own type, and, as
-	// SchemaFor always has, where the tree repeats a null-namespace type there.
+	// inferred marks the whole tree that SchemaFor infers, where the walk
+	// chooses the spelling of each reference.
 	inferred bool
 
 	// snapshot marks the walk behind toJSONShared. It reads localNames, so a
@@ -1097,32 +1094,14 @@ type deduper struct {
 	spliced map[*SchemaNode]bool
 
 	// home is the namespace that SchemaFor writes the tree in, when the tree's
-	// null-namespace types take it. moved holds those that do, and staying
-	// counts the definitions around the walk that do not: one in a namespace,
-	// and any null-namespace type inside one. homeRef reads it.
+	// null-namespace types take it. staying counts the definitions around the
+	// walk that do not: one in a namespace, and any null-namespace type inside
+	// one. homeRef reads it.
 	home    string
-	moved   map[string]bool
 	staying int
-
-	// nullRefs holds each reference that noteNullRef leaves for
-	// checkNullRefs, as its fullname and the namespace around it.
-	nullRefs [][2]string
 
 	// treeNames is set where SchemaFor renders a CustomType's Schema.
 	treeNames *treeNames
-
-	// nullErrs holds every null-namespace error the walk meets, so that
-	// toJSONDedup defers them all before it walks again.
-	nullErrs []nullRefError
-
-	// deferred holds each null-namespace name from outside the tree whose
-	// definition the walk writes where the definition occurs, and not at the
-	// first stamped reference to it. The value is the error that writing it
-	// at the first reference gave.
-	deferred map[string]error
-	// behind holds the stamped definition of each reference that the walk
-	// writes before the definition that deferred leaves for later.
-	behind []repeat
 }
 
 // repeat is a definition of a fullname that the walk writes as a reference,
@@ -1181,9 +1160,7 @@ func (d *deduper) inItself(r repeat, def *SchemaNode) bool {
 // Every node outside a stray body converts back to a usable [*Schema] via
 // [SchemaNode.Schema], name-reference nodes included: the tree carries the
 // schema's named-type definitions, so any subtree you extract is
-// self-contained. The exception is a subtree that needs a reference to a
-// null-namespace type inside a namespace where that short name binds the
-// namespace's own type, which Schema refuses.
+// self-contained.
 //
 // Root re-parses the JSON on each call. Cache the result if you access it
 // repeatedly (e.g. in a per-message loop).
@@ -1225,51 +1202,18 @@ func (n *SchemaNode) toJSONDedup(d *deduper, b *walkBudget) any {
 	for {
 		d.defined, d.visited = new(nameTable[*SchemaNode]), make(map[*SchemaNode]int)
 		tree := n.toJSONWalk(d.visited, d, "", 0, b, false)
-		for _, r := range d.behind {
-			if d.defined.get(d.ns.nameOf(r.n)) != nil {
-				d.repeats = append(d.repeats, r)
-			}
-		}
 		again := d.checkRepeats(b)
-		orphans, deferred := d.orphans, maps.Clone(d.deferred)
-		if !again {
-			d.checkNullRefs()
-			for _, fn := range slices.Sorted(maps.Keys(d.deferred)) {
-				if d.defined.get(splitName(fn)) == nil {
-					d.fail(d.deferred[fn])
-				}
-			}
-			if d.err == nil || b.sortMapKeys {
-				return tree
-			}
-			// A stamp's definition written at its first reference can leave a
-			// later reference to it with no spelling, where the definition it
-			// came from is inside another namespace's type. Then we walk again
-			// and write it where it occurs, behind a forward reference. If we
-			// already do, we write the definition that shadows it where that
-			// occurs. We defer every such name a walk meets before we walk
-			// again, and each walk charges the same budget.
-			if errors.As(d.err, new(nullRefError)) {
-				for _, e := range d.nullErrs {
-					for _, fn := range []string{e.fn, e.shadow} {
-						if d.localNames.get(splitName(fn)) == nil && deferred[fn] == nil {
-							if deferred == nil {
-								deferred = make(map[string]error)
-							}
-							deferred[fn] = e
-							break
-						}
-					}
-				}
-			}
-			if len(deferred) == len(d.deferred) {
-				*b = saved
-				b.sortMapKeys = true
-			}
-			orphans = nil
+		if !again && (d.err == nil || b.sortMapKeys) {
+			return tree
 		}
+		orphans := d.orphans
 		*d = fresh
-		d.orphans, d.deferred = orphans, deferred
+		if again {
+			d.orphans = orphans
+		} else {
+			*b = saved
+			b.sortMapKeys = true
+		}
 	}
 }
 
@@ -2225,22 +2169,22 @@ func (d *deduper) withoutSetLogical(n *SchemaNode, j any, b *walkBudget) any {
 	return out
 }
 
-// noteNullRef checks a reference to fn written as ref inside namespace ns, when
-// fn is in the null namespace and ref is a short name. Avro has no way to name
-// the null namespace from inside another. A parse binds ref to ns's own type of
-// that name if the walk wrote one before the reference, and we return an error
-// for that reference. A reference written before fn's definition binds once the
-// parse has read every definition, so checkNullRefs checks it after the walk.
-func (d *deduper) noteNullRef(fn, ref, ns string) {
-	if ns == "" || strings.Contains(fn, ".") || strings.Contains(ref, ".") {
-		return
+// nameRef returns how we write a reference to the type named k inside namespace
+// ns. A parse looks up a short name among the types defined before it, and then
+// among all types, and each time takes ns's own type before the null-namespace
+// one. Where N would bind ns's own type, we write ".N", which Parse reads as the
+// null-namespace N. A CustomType's Schema always takes ".N", since the namespace
+// that SchemaFor puts it in can have its own N, and the walk of the whole tree
+// then writes the short name where it can.
+func (d *deduper) nameRef(k nameKey, ns string) string {
+	if k.ns != "" {
+		return k.fullname()
 	}
-	shadowed := d.defined.get(nameKey{ns, fn}) != nil
-	if shadowed && d.home == "" {
-		d.failNullRef(fn, ns)
-	} else if shadowed || d.defined.get(nameKey{"", fn}) == nil {
-		d.nullRefs = append(d.nullRefs, [2]string{fn, ns})
+	own := nameKey{ns, k.short}
+	if d.qualify || ns != "" && (d.defined.get(own) != nil || d.defined.get(k) == nil && d.allNames.get(own) != nil) {
+		return d.homeRef("."+k.short, ns)
 	}
+	return d.homeRef(k.short, ns)
 }
 
 // homeRef returns how we write the reference ref in namespace ns where the
@@ -2270,37 +2214,11 @@ func (d *deduper) homeRef(ref, ns string) string {
 	return nameKey{d.home, short}.fullname()
 }
 
-// checkNullRefs sets d.err for the first reference on d.nullRefs whose short
-// name binds a type in the namespace around the reference.
-func (d *deduper) checkNullRefs() {
-	for _, r := range d.nullRefs {
-		// The fullname of a type that moved names it anywhere.
-		if !d.moved[r[0]] && d.defined.get(nameKey{r[1], r[0]}) != nil {
-			d.failNullRef(r[0], r[1])
-		}
-	}
-}
-
 // conflictError is the fullname of two definitions that differ.
 type conflictError string
 
 func (fn conflictError) Error() string {
 	return fmt.Sprintf("avro: conflicting definitions for named type %q", truncForError(string(fn)))
-}
-
-// nullRefError is a reference to the null-namespace type fn inside namespace
-// ns, where its short name binds shadow.
-type nullRefError struct{ fn, ns, shadow string }
-
-func (e nullRefError) Error() string {
-	return fmt.Sprintf("avro: the null-namespace type %q recurs inside namespace %q, where a reference to it binds %q; give the type a namespace so a dotted reference can name it",
-		truncForError(e.fn), truncForError(e.ns), truncForError(e.shadow))
-}
-
-func (d *deduper) failNullRef(fn, ns string) {
-	err := nullRefError{fn, ns, nameKey{ns, fn}.fullname()}
-	d.nullErrs = append(d.nullErrs, err)
-	d.fail(err)
 }
 
 // bindRef returns the name that a reference written as ref binds in namespace
@@ -2444,9 +2362,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		// type again emits its reference. With none, the cycle is unnamed,
 		// which is an error.
 		if isName {
-			fn := d.ns.fullnameOf(n)
-			d.noteNullRef(fn, fn, enclosingNS)
-			return d.homeRef(fn, enclosingNS)
+			return d.nameRef(nk, enclosingNS)
 		}
 		if named == d.named {
 			if d.err == nil {
@@ -2473,7 +2389,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	// Dedup: an already-emitted named type becomes a name reference, and a
 	// redefinition with a different body is a conflict. We key by fullname,
 	// as the spec defines name equality. Where the fullname we emit would bind
-	// another type at this position, noteNullRef records an error.
+	// another type at this position, nameRef writes another spelling.
 	if !d.snapshot && isName {
 		if prev := d.defined.get(nk); prev != nil {
 			// We compare only a distinct node, or a lift: a named type
@@ -2488,27 +2404,14 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			if d.err == nil {
 				d.compareRepeat(prev, repeat{n: n, lift: lift}, b)
 			}
-			fn := d.ns.fullnameOf(n) // the reference we write
-			d.noteNullRef(fn, fn, enclosingNS)
-			if d.inferred && enclosingNS != "" && !strings.Contains(fn, ".") {
-				d.fail(fmt.Errorf("avro: SchemaFor: the null-namespace type %q recurs inside namespace %q, "+
-					"where no reference can denote it (a bare name binds in the enclosing namespace, and "+
-					"references have no \"namespace\":\"\" escape); give the type a namespace so a dotted "+
-					"reference can name it, or build without WithNamespace", truncForError(fn), truncForError(enclosingNS)))
-			}
-			return d.homeRef(fn, enclosingNS)
+			return d.nameRef(nk, enclosingNS)
 		}
 	}
 
 	// The namespace scope inside this node: a named type opens its own.
 	childNS := d.ns.scopeIn(n, enclosingNS)
 	if d.home != "" && isNamedKind(n.Type) && !stray {
-		if d.staying == 0 && childNS == "" && !strings.Contains(n.Name, ".") {
-			if d.moved == nil {
-				d.moved = make(map[string]bool)
-			}
-			d.moved[n.Name] = true
-		} else {
+		if d.staying > 0 || childNS != "" || strings.Contains(n.Name, ".") {
 			d.staying++
 			defer func() { d.staying-- }()
 		}
@@ -2517,10 +2420,11 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	// A reference to a name this tree does not define emits the stamped
 	// definition at its first occurrence through this same recursion, so an
 	// extracted subtree is self-contained. Gated on !stray, and a snapshot
-	// splices no named type. A reference the tree defines locally stays as
-	// written when the written name binds the stamped target at this position.
+	// splices no named type. A reference the tree defines locally stays a
+	// reference.
 	refType := n.Type
 	stampedRef := false // the stamp, not the written name, binds n here
+	var bound nameKey   // the type n names, where we choose the spelling
 	if !stray && d.ns.stampedRef(n) {
 		// The stamp's target has a name, or stampedRef would refuse it.
 		tk := d.ns.nameOf(n.refTarget)
@@ -2531,7 +2435,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			// A target that names no type, as where you changed the Type of a
 			// definition in a Root tree, is never registered, so each
 			// reference emits it, in a snapshot too.
-			if d.defined.get(tk) == nil && d.deferred[fn] == nil && (!d.snapshot || !isNamedKind(n.refTarget.Type)) {
+			if d.defined.get(tk) == nil && (!d.snapshot || !isNamedKind(n.refTarget.Type)) {
 				// A fresh visited map: a recursive definition reaches back
 				// through the extraction point, which the shared map would
 				// misread as an unnamed cycle. The revisit is finite because
@@ -2568,8 +2472,6 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 				*d.nested = append(*d.nested, repeat{n: n.refTarget, in: d.in})
 			} else if prev := d.defined.get(tk); prev != nil && d.err == nil {
 				d.compareRepeat(prev, repeat{n: n.refTarget}, b)
-			} else if d.deferred[fn] != nil {
-				d.behind = append(d.behind, repeat{n: n.refTarget})
 			}
 			refType, stampedRef = fn, true
 		} else if k, ok := d.bindRef(n.Type, enclosingNS); !ok || !d.allNames.same(k, tk) {
@@ -2580,8 +2482,8 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			// had where it was written, as in Java and fastavro.
 			refType, stampedRef = d.ns.fullnameOf(n.refTarget), true
 		}
-		if tk.ns == "" { // a null-namespace fullname is its short name
-			d.noteNullRef(tk.short, refType, enclosingNS)
+		if stampedRef || tk.ns == "" {
+			bound = tk
 		}
 	}
 
@@ -2623,18 +2525,18 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			return d.orphans.get(k).toJSONWalk(make(map[*SchemaNode]int), d, enclosingNS, depth, b, false)
 		}
 	}
-	// A reference to a namespaced type in a tree for SchemaFor takes the
-	// fullname it binds here, which binds the same wherever SchemaFor puts
-	// the tree.
-	if d.qualify && !stampedRef && isRef {
-		if k, ok := d.bindRef(n.Type, enclosingNS); ok && k.ns != "" {
-			refType = k.fullname()
+	// In a tree for SchemaFor, we choose the spelling of each reference, so it
+	// binds the same wherever SchemaFor puts the tree. A short name binds as a
+	// parse of the whole tree binds it.
+	if isRef && bound == (nameKey{}) && (d.qualify || d.inferred) {
+		bound, _ = d.bindRef(n.Type, enclosingNS)
+	}
+	if bound != (nameKey{}) && !d.snapshot {
+		refType = d.nameRef(bound, enclosingNS)
+		if !bare && isComplexKind(refType) {
+			refType = "." + refType // {"type":"array","w":1} is an array, with no items
 		}
-	}
-	if d.inferred && !d.snapshot && isRef && d.allNames.has(n.Type) {
-		d.noteNullRef(n.Type, n.Type, enclosingNS)
-	}
-	if isRef {
+	} else if isRef {
 		refType = d.homeRef(refType, enclosingNS)
 	}
 	// A snapshot writes a reference as the fullname it binds, so a reference

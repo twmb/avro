@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"reflect"
 	"slices"
@@ -211,8 +212,7 @@ func inferredNode(v any, err error) (SchemaNode, error) {
 // dedupNamedTypes returns the schema tree that infer returns, with each named
 // type defined once and repeated by name, as SchemaNode.Schema converts a tree,
 // so infer may define one type on many fields. It returns an error for two
-// different definitions of one name, and for a reference to a null-namespace
-// type that a parse would bind to another type.
+// different definitions of one name.
 func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, error) {
 	n, err := inferredNode(infer())
 	if err == nil && treeNames.again {
@@ -649,16 +649,18 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 	}
 	def, full := typeAliasTarget(schema, o.inherited)
 	prev, ok := applied[full]
-	if !ok && def == nil {
-		// A CustomType's Schema can name the type by its short name, or by ".N"
-		// for a null-namespace N.
+	if def == nil && len(f.typeAlias) > 0 {
+		// A CustomType's Schema can name the type by its short name, which binds
+		// the namespace around the field first, or by ".N" for a null-namespace N.
 		short, dot := strings.CutPrefix(full, ".")
 		names := []string{avroFullName(o.inherited, short), short}
 		if dot {
 			names = names[1:]
 		}
 		for _, name := range names {
-			if prev, ok = applied[name]; ok {
+			prev, ok = applied[name]
+			// A record around this field has no entry yet.
+			if ok || slices.ContainsFunc(slices.Collect(maps.Values(seen)), func(sf seenForm) bool { return sf.name == name }) {
 				full = name
 				break
 			}

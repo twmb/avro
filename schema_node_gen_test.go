@@ -318,8 +318,7 @@ func genHasKindKey(f *SchemaField) bool {
 // names a kind, in one, and to a plain name in the other. What a type is named
 // changes nothing else, so every walker must treat the two alike, and where
 // Schema converts the tree, SchemaFor must convert it under each option, except
-// for the null-namespace references that Avro has no spelling for, and a tree
-// at the depth limit, which SchemaFor puts in a record.
+// for a tree at the depth limit, which SchemaFor puts in a record.
 //
 // Four trees are left out, whose meaning the rename changes: one with a bare
 // node of Type odd, which becomes a reference, one with a reference to N that
@@ -385,7 +384,7 @@ func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails
 				return nil, false
 			}
 			ok = terr == nil
-		} else if ok && terr != nil && !strings.Contains(terr.Error(), "null-namespace type") && !strings.Contains(terr.Error(), "nests deeper") {
+		} else if ok && terr != nil && !strings.Contains(terr.Error(), "nests deeper") {
 			fails = append(fails, genFailure{"option-parity", c.name, "Schema converts the tree: " + terr.Error()})
 		}
 		if got, want := genCanon(s, err), strings.ReplaceAll(genCanon(ts, terr), plain, odd); got != want {
@@ -1669,8 +1668,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	// SchemaFor with a CustomType before n's that defines each short name of
 	// n's where n does not: in the null namespace for a namespaced type, and
 	// in each of n's namespaces for a null-namespace type. n's types stay as
-	// the parse built them on their own, or SchemaFor refuses with the
-	// null-namespace error.
+	// the parse built them on their own.
 	if shadows := genShadowsFor(n); shadows != nil {
 		var cs *Schema
 		var cerr error
@@ -1683,9 +1681,9 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		switch {
 		case cerr != nil && strings.Contains(cerr.Error(), "nests deeper"):
 			// customPair nests n a level deeper than n alone.
-		case cerr != nil && !strings.Contains(cerr.Error(), "null-namespace type"):
+		case cerr != nil:
 			fail("parity", "SchemaFor", "beside %s: %v", genTrunc(genOutcome(shadows.Schema())), cerr)
-		case cerr == nil && !sameCompiledTypes(cs.node.fields[1].node, s.node, sameLogical, map[[2]*schemaNode]bool{}):
+		case !sameCompiledTypes(cs.node.fields[1].node, s.node, sameLogical, map[[2]*schemaNode]bool{}):
 			fail("binding", "SchemaFor", "beside %s, n's types change:\n  %s", genTrunc(genOutcome(shadows.Schema())), genTrunc(genOutcome(cs, nil)))
 		}
 	}
@@ -1711,11 +1709,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		if !guard(walker+".Schema", func() { xs, xerr = x.Schema() }) {
 			return false
 		}
-		// A node may hold a type in the null namespace again inside a
-		// namespace where a parse binds that short name to the namespace's
-		// own type, and no reference can name the null-namespace type.
-		nullNS := xerr != nil && strings.Contains(xerr.Error(), "null-namespace type")
-		if xerr != nil && !nullNS || xerr == nil && want != "" && string(xs.Canonical()) != want {
+		if xerr != nil || want != "" && string(xs.Canonical()) != want {
 			fail("round-trip", walker, "Schema: %s\n  %s.Schema: %s", genTrunc(out), walker, genTrunc(genOutcome(xs, xerr)))
 		}
 		if xerr == nil && w != nil {
@@ -3072,5 +3066,171 @@ func TestGenerative_SchemaForTypeAliases(t *testing.T) {
 	}
 	if took < 1000 || refused < 1000 {
 		t.Errorf("took the tags of %d and refused those of %d", took, refused)
+	}
+}
+
+// placeGraph is a graph of named types with short names that repeat across
+// namespaces. Type i is a fixed of size i+1, or a record whose first field is
+// named k<i> and whose others are unions of null and a type.
+type placeGraph []placeType
+
+type placeType struct {
+	name nameKey
+	refs []int // the types of a record's fields, or nil for a fixed
+}
+
+// id returns the type that n is, or that it refers to in a Root tree.
+func (placeGraph) id(n *SchemaNode) int {
+	if n.refTarget != nil {
+		n = n.refTarget
+	}
+	if n.Type == "fixed" {
+		return n.Size - 1
+	}
+	id, _ := strconv.Atoi(n.Fields[0].Name[1:])
+	return id
+}
+
+// render writes type root, asking define at each place of a type not defined
+// yet whether to define it there, and at each reference to a null-namespace type
+// whether to write its name alone.
+func (g placeGraph) render(root int, define func() bool) string {
+	defined := make(map[int]bool)
+	var at func(id int) string
+	at = func(id int) string {
+		t := g[id]
+		if defined[id] || len(defined) > 0 && !define() {
+			if t.name.ns == "" && !define() {
+				return fmt.Sprintf(`{"type":".%s","w":1}`, t.name.short)
+			}
+			return strconv.Quote(t.name.fullname())
+		}
+		defined[id] = true
+		if t.refs == nil {
+			return fmt.Sprintf(`{"type":"fixed","name":%q,"namespace":%q,"size":%d}`, t.name.short, t.name.ns, id+1)
+		}
+		s := fmt.Sprintf(`{"type":"record","name":%q,"namespace":%q,"fields":[{"name":"k%d","type":"int"}`, t.name.short, t.name.ns, id)
+		for i, to := range t.refs {
+			s += fmt.Sprintf(`,{"name":"f%d","type":["null",%s]}`, i, at(to))
+		}
+		return s + "]}"
+	}
+	return at(root)
+}
+
+// binds reports whether each reference in s binds the type that g has there.
+func (g placeGraph) binds(s *Schema, root int) bool {
+	seen := make(map[int]bool)
+	var at func(n *SchemaNode, id int) bool
+	at = func(n *SchemaNode, id int) bool {
+		if g.id(n) != id {
+			return false
+		}
+		if n.refTarget != nil {
+			n = n.refTarget
+		}
+		if seen[id] || g[id].refs == nil {
+			return true
+		}
+		seen[id] = true
+		for i, to := range g[id].refs {
+			if !at(&n.Fields[i+1].Type.Branches[1], to) {
+				return false
+			}
+		}
+		return true
+	}
+	return at(s.Root(), root)
+}
+
+// placeNodes appends types that refer to one another to g, and returns the nodes
+// that define or name them in the Root tree of a schema with all of them. It
+// returns none where the text binds a name to another type.
+func placeNodes(r *rand.Rand, g placeGraph) (placeGraph, []*SchemaNode) {
+	first := len(g)
+	shorts := []string{"N", "M", "P"}
+	if r.IntN(4) == 0 {
+		shorts = []string{"N", "array", "fixed"}
+	}
+	used := make(map[nameKey]bool)
+	for range 3 + r.IntN(5) {
+		k := nameKey{[]string{"", "b", "c"}[r.IntN(3)], shorts[r.IntN(3)]}
+		if used[k] {
+			continue
+		}
+		used[k] = true
+		t := placeType{name: k}
+		if len(g) == first || r.IntN(4) > 0 {
+			t.refs = make([]int, 1+r.IntN(3))
+		}
+		g = append(g, t)
+	}
+	for _, t := range g[first:] {
+		for i := range t.refs {
+			t.refs[i] = first + r.IntN(len(g)-first)
+		}
+	}
+	var nodes []*SchemaNode
+	s, err := Parse(g.render(first, func() bool { return r.IntN(3) != 0 }))
+	if err == nil && g.binds(s, first) {
+		for _, n := range genReach(s.Root()) {
+			if n.refTarget != nil || n.Type == "record" || n.Type == "fixed" {
+				nodes = append(nodes, n)
+			}
+		}
+	}
+	return g, nodes
+}
+
+// TestGenerative_SchemaNodeSharedShortNames converts parts of Root trees whose
+// types share short names between the null namespace and others. Schema gives a
+// schema where each reference binds its type.
+func TestGenerative_SchemaNodeSharedShortNames(t *testing.T) {
+	seeds := 20000
+	if testing.Short() || raceEnabled {
+		seeds = 2000
+	}
+	nullable := func(n *SchemaNode) SchemaNode {
+		return SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, *n}}
+	}
+	converted, dotted := 0, 0
+	for seed := range seeds {
+		r := rand.New(rand.NewPCG(uint64(seed), 7))
+		g, nodes := placeNodes(r, placeGraph{{name: nameKey{"", "T"}}})
+		if nodes == nil {
+			continue
+		}
+		// Each part alone, and then two or three under a new record.
+		for i := range len(nodes) + 4 {
+			g, root, n := g, 0, (*SchemaNode)(nil)
+			if i < len(nodes) {
+				n = nodes[i]
+				root = g.id(n)
+			} else {
+				root = len(g)
+				top := placeType{name: nameKey{[]string{"", "b", "z"}[r.IntN(3)], "Top"}}
+				n = &SchemaNode{Type: "record", Name: "Top", Namespace: top.name.ns, Fields: []SchemaField{{Name: fmt.Sprint("k", root), Type: SchemaNode{Type: "int"}}}}
+				for j := range 2 + r.IntN(2) {
+					part := nodes[r.IntN(len(nodes))]
+					top.refs = append(top.refs, g.id(part))
+					n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("f", j), Type: nullable(part)})
+				}
+				g = append(slices.Clone(g), top)
+			}
+			got, err := n.Schema()
+			if err != nil {
+				t.Fatalf("seed %d, part %d of %v: %v", seed, i, g, err)
+			}
+			if !g.binds(got, root) {
+				t.Fatalf("seed %d, part %d of %v: a reference binds another type in %s", seed, i, g, got)
+			}
+			converted++
+			if strings.Contains(got.String(), `".`) {
+				dotted++
+			}
+		}
+	}
+	if converted < seeds || dotted < seeds/20 {
+		t.Errorf("%d parts convert, %d of them with a leading dot", converted, dotted)
 	}
 }
