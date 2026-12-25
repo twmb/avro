@@ -47,16 +47,38 @@ type treeNames struct {
 	around string // the namespace around the CustomType's Schema we write
 	again  bool   // whether a CustomType's Schema has a node that needs names
 
+	// compare is whether an N moves in one place and stays in another, whose
+	// definitions findSame compares.
+	compare bool
+
 	// refProps is whether a definition has a refProp.
 	refProps bool
 
 	applied appliedTypeAliases // the type-alias values of each type
 
+	// defined has each type that a CustomType's Schema defines, of the Schemas
+	// that this inference has written. inferField reads it for a type that no
+	// field has at its top.
+	defined map[string]bool
+
 	home string // the namespace that null-namespace types take; see deduper.home
 
 	// kept has the short names that a CustomType's Schema defines in home
-	// itself. homeRef reads it, since no null-namespace type moves to these.
+	// itself. homeRef reads it: home.N is not a null-namespace N that moved,
+	// unless moved has N too.
 	kept map[string]bool
+
+	// moved has the short names of the null-namespace types that move to home,
+	// and stay of those that do not.
+	moved, stay map[string]bool
+
+	// same maps an N that moved and the null-namespace N to each other, unless
+	// an N that stays has another definition. Definitions that refer to either
+	// one are equal.
+	same map[nameKey]nameKey
+
+	// stays has deduper.stays for each CustomType's Schema that we wrote.
+	stays map[*SchemaNode]map[string]bool
 
 	// names has the types that the first inference defined, or is nil while we
 	// run it.
@@ -180,7 +202,7 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 		// on a named type's fullname, and seen guarantees one definition per
 		// type across the whole inference, so a per-record map made identical
 		// aliases on a shared type spuriously reject from a second record.
-		o.treeNames.applied = make(appliedTypeAliases)
+		o.treeNames.applied, o.treeNames.defined = make(appliedTypeAliases), nil
 		return inferType(t, "", [2]int{}, o, make(map[reflect.Type]seenForm), customTypes, o.treeNames.applied, nil, 0, ptrChain)
 	})
 	if err != nil {
@@ -218,16 +240,25 @@ func (s *treeNames) inferredNode(v any, err error) (SchemaNode, error) {
 // different definitions of one name.
 func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, error) {
 	n, err := treeNames.inferredNode(infer())
-	if err == nil && treeNames.again {
+	if err == nil && (treeNames.again || treeNames.compare) {
 		b := newWalkBudget()
-		treeNames.names = new(nameTable[*SchemaNode])
-		collectLocalNames(&n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
-		n, err = treeNames.inferredNode(infer())
+		collect := func() {
+			treeNames.names = new(nameTable[*SchemaNode])
+			collectLocalNames(&n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
+		}
+		if collect(); treeNames.again {
+			if n, err = treeNames.inferredNode(infer()); err == nil {
+				collect()
+			}
+		}
+		if err == nil {
+			treeNames.findSame(&b)
+		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	d, budget := &deduper{inferred: true}, newWalkBudget()
+	d, budget := &deduper{inferred: true, same: treeNames.same}, newWalkBudget()
 	collectLocalNames(&n, &namespaces{b: &budget}, func(k nameKey, def *SchemaNode) {
 		if a := treeNames.applied[k.fullname()]; len(a) > 0 && def.Props["aliases"] == nil {
 			def.Aliases = append(slices.Clip(def.Aliases), a...)
@@ -244,6 +275,55 @@ func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, erro
 			"names are distinct", truncForError(string(conflict)))
 	}
 	return tree, d.err
+}
+
+// findSame sets s.same from s.names, the types of the whole tree. Definitions
+// that refer to other types that moved are equal only if those are.
+func (s *treeNames) findSame(b *walkBudget) {
+	s.same = make(map[nameKey]nameKey)
+	for short := range s.moved {
+		if home, null := (nameKey{s.home, short}), (nameKey{"", short}); s.names.get(home) != nil {
+			s.same[home], s.same[null] = null, home
+		}
+	}
+	var differ []nameKey
+	users := make(map[nameKey][]nameKey) // of a null-namespace type, those whose definitions are equal if it is
+	for home, null := range s.same {
+		moved, stays := s.names.get(home), s.names.get(null)
+		if null.ns != "" || stays == nil {
+			continue
+		}
+		text := func(n *SchemaNode) (string, []nameKey) {
+			var wrote []nameKey
+			d := &deduper{allNames: s.names, ns: &namespaces{b: b}, same: s.same, wrote: &wrote}
+			j, _ := json.Marshal(repeat{n: n}.toJSONShared(d, b, nil))
+			if d.err != nil {
+				return "", nil
+			}
+			return string(j), wrote
+		}
+		x, xs := text(moved)
+		y, ys := text(stays)
+		// An array with no items reads as a type named array, but names no type.
+		if x == "" || x != y || len(xs) != len(ys) {
+			differ = append(differ, null)
+			continue
+		}
+		for i := range xs {
+			if xs[i] != ys[i] {
+				k := nameKey{"", xs[i].short}
+				users[k] = append(users[k], null)
+			}
+		}
+	}
+	for ; len(differ) > 0; differ = differ[1:] {
+		null := differ[0]
+		if home, ok := s.same[null]; ok {
+			delete(s.same, home)
+			delete(s.same, null)
+			differ = append(differ, users[null]...)
+		}
+	}
 }
 
 // asParsed returns the schema tree v as a parse reads it, marshaled and decoded
@@ -325,25 +405,47 @@ func pinCustomSchemaScope(v any) {
 // map would pass every walker type switch untouched while Parse binds its
 // marshal as structure.
 func renderCustomSchemaTree(n *SchemaNode, treeNames *treeNames) (any, error) {
-	d := &deduper{qualify: true, treeNames: treeNames, home: treeNames.home}
-	b := newWalkBudget()
-	tree := n.toJSONDedup(d, &b)
+	write := func(stays map[string]bool) (*deduper, any) {
+		d, b := &deduper{qualify: true, treeNames: treeNames, home: treeNames.home, stays: stays}, newWalkBudget()
+		return d, n.toJSONDedup(d, &b)
+	}
+	d, tree := write(treeNames.stays[n])
+	if d.early && d.err == nil {
+		d, tree = write(d.stays)
+		treeNames.again = treeNames.again || d.early
+	}
 	if d.err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", d.err}
-	}
-	if d.home != "" {
-		if treeNames.kept == nil {
-			treeNames.kept = make(map[string]bool)
-		}
-		for k := range d.allNames.all() {
-			if k.ns == d.home {
-				treeNames.kept[k.short] = true
-			}
-		}
 	}
 	tree, err := asParsed(tree, treeNames.refProps)
 	if err != nil {
 		return nil, &causeError{"avro: SchemaFor: CustomType.Schema", err}
+	}
+	if treeNames.defined == nil {
+		treeNames.defined = make(map[string]bool)
+	}
+	if d.home != "" && treeNames.stays == nil {
+		treeNames.kept, treeNames.moved, treeNames.stay = make(map[string]bool), make(map[string]bool), make(map[string]bool)
+		treeNames.stays = make(map[*SchemaNode]map[string]bool)
+	}
+	for k := range d.allNames.all() {
+		switch {
+		case d.home == "":
+		case k.ns == d.home:
+			treeNames.kept[k.short] = true
+		case k.ns == "" && d.stays[k.short]:
+			treeNames.stay[k.short] = true
+		case k.ns == "":
+			treeNames.moved[k.short] = true
+			k.ns = d.home
+		}
+		if treeNames.moved[k.short] && treeNames.stay[k.short] {
+			treeNames.compare = true
+		}
+		treeNames.defined[k.fullname()] = true
+	}
+	if d.home != "" {
+		treeNames.stays[n] = d.stays
 	}
 	return tree, nil
 }
@@ -665,6 +767,9 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 		}
 		for _, name := range names {
 			prev, ok = applied[name]
+			if !ok && o.treeNames.defined[name] {
+				break // the reference names a type that has no entry
+			}
 			// A record around this field has no entry yet.
 			if ok || slices.ContainsFunc(slices.Collect(maps.Values(seen)), func(sf seenForm) bool { return sf.name == name }) {
 				full = name

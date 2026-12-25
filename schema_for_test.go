@@ -173,6 +173,18 @@ func TestSchemaForTypeAliasErrors(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), `the field references type ".N";`) {
 			t.Errorf("got %v, %v, want an error that names .N", s, err)
 		}
+		// "N" names the x.N inside q.R, which takes no type-alias from G.
+		s, err = SchemaFor[struct {
+			F def `avro:"f,type-alias=z"`
+			E in
+			G ref `avro:"g,type-alias=z"`
+		}](WithName("Y"), WithNamespace("x"),
+			CustomType{GoType: reflect.TypeFor[def](), Schema: &n},
+			CustomType{GoType: reflect.TypeFor[in](), Schema: &SchemaNode{Type: "record", Name: "R", Namespace: "q", Fields: []SchemaField{{Name: "n", Type: SchemaNode{Type: "fixed", Name: "N", Namespace: "x", Size: 4}}}}},
+			CustomType{GoType: reflect.TypeFor[ref](), Schema: &SchemaNode{Type: "N"}})
+		if err == nil || !strings.Contains(err.Error(), `type-alias on field "g" has no effect`) {
+			t.Errorf("got %v, %v, want an error for the type-alias of g", s, err)
+		}
 	})
 }
 

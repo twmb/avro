@@ -85,8 +85,8 @@ type CustomType struct {
 	// instead, as the record's other types do. A short name that the schema
 	// does not define itself names the type that [Parse] reads there: of the
 	// types defined before it, and then of all types, one in the namespace
-	// around the name, or else one in the null namespace, which can be one
-	// that took the namespace of a dotted WithName.
+	// around the name, or else one in the null namespace. If there is neither,
+	// it names a type that took the namespace of a dotted WithName.
 	//
 	// We work on a private copy, so SchemaFor never mutates your
 	// SchemaNode or anything reachable from it. A schema over the

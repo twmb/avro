@@ -3977,7 +3977,8 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 		}
 	})
 	// The reference in the second field names the N of size 1 that the first
-	// field defines, not the N of the third: b.N, which a parse reads later.
+	// field defines, not the N of the third: b.N, which a parse reads later, or
+	// an N that moves to x.N.
 	t.Run("N-of-an-earlier-CustomType", func(t *testing.T) {
 		type first struct{ X chan int }
 		type third struct{ X chan int }
@@ -3986,16 +3987,25 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 			B unionNamedRef `avro:",type-alias=old"`
 			C third
 		}
+		type U struct {
+			A first
+			B unionNamedRef
+			C third
+		}
 		fixed := func(ns string, size int) SchemaNode {
 			return SchemaNode{Type: "fixed", Name: "N", Namespace: ns, Size: size}
 		}
-		n1, bn := fixed("", 1), fixed("b", 2)
+		record := func(ns string, f SchemaNode) *SchemaNode {
+			return &SchemaNode{Type: "record", Name: "R" + ns, Namespace: ns, Fields: []SchemaField{{Name: "f", Type: f}}}
+		}
+		n1, bn, n2 := fixed("", 1), fixed("b", 2), fixed("", 2)
 		for _, c := range []struct {
 			run     func(...SchemaOpt) (*Schema, error)
 			opt     SchemaOpt
 			a, b, c *SchemaNode
 		}{
 			{SchemaFor[T], WithNamespace("b"), &n1, &SchemaNode{Type: "N"}, &bn},
+			{SchemaFor[U], WithName("x.Y"), record("p", n1), record("q", SchemaNode{Type: ".N"}), &n2},
 		} {
 			s, err := c.run(c.opt, CustomType{GoType: reflect.TypeFor[first](), Schema: c.a},
 				CustomType{GoType: reflect.TypeFor[unionNamedRef](), Schema: c.b}, CustomType{GoType: reflect.TypeFor[third](), Schema: c.c})
@@ -4004,6 +4014,9 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 				continue
 			}
 			n := s.node.fields[1].node
+			if n.kind == "record" {
+				n = n.fields[0].node
+			}
 			if n.size != 1 {
 				t.Errorf("%v: the reference names an N of size %d in %s", c.opt, n.size, s)
 			}
@@ -4013,31 +4026,111 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 	t.Run("CustomTypes-that-share-a-type", func(t *testing.T) {
 		type a struct{ X chan int }
 		type b struct{ X chan int }
+		type c struct{ X chan int }
 		type two struct {
 			A a
 			B b
 		}
+		type three struct {
+			A a
+			B b
+			C c
+		}
+		type threeAlias struct {
+			A a `avro:",type-alias=old"`
+			B b
+			C c
+		}
 		m := MustParse(`{"type":"record","name":"R","fields":[{"name":"m","type":{"type":"record","name":"M","fields":[]}},{"name":"r","type":{"type":"M","w":1}}]}`).Root()
+		top := MustParse(`{"type":"record","name":"b.Top","fields":[{"name":"n","type":{"type":"record","name":"N","namespace":"","fields":[
+			{"name":"p","type":{"type":"record","name":"q.P","fields":[{"name":"r","type":["null","N"]}]}}]}}]}`).Root()
+		fixed := func(ns string) *SchemaNode { return &SchemaNode{Type: "fixed", Name: "N", Namespace: ns, Size: 1} }
+		record := func(ns, name string, types ...SchemaNode) *SchemaNode {
+			n := &SchemaNode{Type: "record", Name: name, Namespace: ns}
+			for i, typ := range types {
+				n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("f", i), Type: typ})
+			}
+			return n
+		}
+		enum := func(symbols ...string) SchemaNode { return SchemaNode{Type: "enum", Name: "M", Symbols: symbols} }
+		refM := *record("", "N", SchemaNode{Type: "M"})
+		customC := reflect.TypeFor[c]()
 		for _, c := range []struct {
-			name string
-			opt  string
-			a, b *SchemaNode
-			want string // the fields
+			name    string
+			run     func(...SchemaOpt) (*Schema, error)
+			opt     string
+			a, b, c *SchemaNode
+			want    string // the fields
 		}{
 			// The property w is of the reference, not of the definition.
-			{"reference-with-props-first", "T", &m.Fields[1].Type, &m.Fields[0].Type,
+			{"reference-with-props-first", SchemaFor[two], "T", &m.Fields[1].Type, &m.Fields[0].Type, nil,
 				`[{"name":"A","type":{"fields":[],"name":"M","type":"record","w":1}},{"name":"B","type":"M"}]`},
-			{"definition-first", "T", &m.Fields[0].Type, &m.Fields[1].Type,
+			{"definition-first", SchemaFor[two], "T", &m.Fields[0].Type, &m.Fields[1].Type, nil,
 				`[{"name":"A","type":{"fields":[],"name":"M","type":"record"}},{"name":"B","type":{"type":"M","w":1}}]`},
+			// N stays in b.Top and moves in the second Schema, with equal
+			// definitions, so q.P has one definition.
+			{"N-that-moves-and-stays", SchemaFor[two], "x.Y", top, &top.Fields[0].Type, nil,
+				`[{"name":"A","type":{"fields":[{"name":"n","type":{"fields":[{"name":"p","type":{"fields":[{"name":"r","type":["null","N"]}],"name":"q.P","type":"record"}}],"name":"N","namespace":"","type":"record"}}],"name":"b.Top","type":"record"}},{"name":"B","type":{"fields":[{"name":"p","type":"q.P"}],"name":"N","type":"record"}}]`},
+			// The second Schema defines x.N itself.
+			{"reference-to-N-that-moves", SchemaFor[three], "x.Y", fixed(""), fixed("x"),
+				&SchemaNode{Type: "record", Name: "R", Namespace: "q", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: ".N"}}}},
+				`[{"name":"A","type":{"name":"N","size":1,"type":"fixed"}},{"name":"B","type":"x.N"},{"name":"C","type":{"fields":[{"name":"f","type":"x.N"}],"name":"R","namespace":"q","type":"record"}}]`},
 			// The definition has w once the reference has gone through Schema.
-			{"reference-with-props-parsed-again", "T", &m.Fields[1].Type, MustParse(`{"type":"record","name":"M","fields":[],"w":1}`).Root(),
+			{"reference-with-props-parsed-again", SchemaFor[two], "T", &m.Fields[1].Type, MustParse(`{"type":"record","name":"M","fields":[],"w":1}`).Root(), nil,
 				`[{"name":"A","type":{"fields":[],"name":"M","type":"record","w":1}},{"name":"B","type":"M"}]`},
+			// Both N refer to M alike, but to two enums.
+			{"N-with-another-M", SchemaFor[two], "x.Y", record("", "R", enum("A", "B"), refM), record("b", "Top", enum("B", "A"), refM, SchemaNode{Type: "N"}), nil,
+				`[{"name":"A","type":{"fields":[{"name":"f0","type":{"name":"M","symbols":["A","B"],"type":"enum"}},{"name":"f1","type":{"fields":[{"name":"f0","type":"x.M"}],"name":"N","type":"record"}}],"name":"R","type":"record"}},{"name":"B","type":{"fields":[{"name":"f0","type":{"name":"M","namespace":"","symbols":["B","A"],"type":"enum"}},{"name":"f1","type":{"fields":[{"name":"f0","type":"M"}],"name":"N","namespace":"","type":"record"}},{"name":"f2","type":"N"}],"name":"Top","namespace":"b","type":"record"}}]`},
+			// The first b.P refers to the N that moves, and only the second, which
+			// we do not write, defines N.
+			{"N-only-in-a-repeat", SchemaFor[three], "x.Y", fixed(""), record("b", "P", SchemaNode{Type: ".N"}), record("b", "P", *fixed("")),
+				`[{"name":"A","type":{"name":"N","size":1,"type":"fixed"}},{"name":"B","type":{"fields":[{"name":"f0","type":{"name":"N","namespace":"","size":1,"type":"fixed"}}],"name":"P","namespace":"b","type":"record"}},{"name":"C","type":"b.P"}]`},
+			{"N-only-in-a-repeat-with-alias", SchemaFor[threeAlias], "x.Y", fixed(""), record("b", "P", SchemaNode{Type: ".N"}), record("b", "P", *fixed("")),
+				`[{"name":"A","type":{"aliases":["old"],"name":"N","size":1,"type":"fixed"}},{"name":"B","type":{"fields":[{"name":"f0","type":{"name":"N","namespace":"","size":1,"type":"fixed"}}],"name":"P","namespace":"b","type":"record"}},{"name":"C","type":"b.P"}]`},
+			// N stays in b.P, and x.N is defined last. The reference to x.N names
+			// the equal N, since Java 1.11 reads no type that is defined later.
+			{"N-that-moves-last", SchemaFor[three], "x.Y", record("b", "P", *fixed("")), &SchemaNode{Type: "x.N"}, fixed(""),
+				`[{"name":"A","type":{"fields":[{"name":"f0","type":{"name":"N","namespace":"","size":1,"type":"fixed"}}],"name":"P","namespace":"b","type":"record"}},{"name":"B","type":"N"},{"name":"C","type":{"name":"N","size":1,"type":"fixed"}}]`},
+			// The two b.P are equal, though N stays in one and moves in the other.
+			{"two-P-with-N", SchemaFor[two], "b.Y", record("b", "P", *fixed("")), record("", "P", *fixed("")), nil,
+				`[{"name":"A","type":{"fields":[{"name":"f0","type":{"name":"N","namespace":"","size":1,"type":"fixed"}}],"name":"P","namespace":"b","type":"record"}},{"name":"B","type":"b.P"}]`},
 		} {
 			opts := []SchemaOpt{WithName(c.opt), CustomType{GoType: reflect.TypeFor[a](), Schema: c.a}, CustomType{GoType: reflect.TypeFor[b](), Schema: c.b}}
-			s, err := SchemaFor[two](opts...)
+			if c.c != nil {
+				opts = append(opts, CustomType{GoType: customC, Schema: c.c})
+			}
+			s, err := c.run(opts...)
 			if want := `{"fields":` + c.want + `,"name":"` + c.opt + `","type":"record"}`; err != nil || s.String() != want {
 				t.Errorf("%s: got %v, %v, want %s", c.name, s, err, want)
 			}
+		}
+		// A dotted WithName infers the schema once where each CustomType refers
+		// only to its own types, defined before the reference or after it.
+		allocs := func(name string, s [2]*SchemaNode) float64 {
+			return testing.AllocsPerRun(20, func() {
+				if _, err := SchemaFor[two](WithName(name), CustomType{GoType: reflect.TypeFor[a](), Schema: s[0]}, CustomType{GoType: reflect.TypeFor[b](), Schema: s[1]}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+		after := record("", "R", *fixed(""), *record("", "M", SchemaNode{Type: "N"}), SchemaNode{Type: "M"})
+		before := record("", "R", SchemaNode{Type: "M"}, *record("", "M", *fixed("")))
+		for _, s := range [][2]*SchemaNode{
+			{after, after},
+			{before, before},
+			{record("b", "P", *fixed("")), record("", "R", *fixed(""))}, // N stays in b.P, and moves in R
+		} {
+			if plain, dotted := allocs("Y", s), allocs("x.Y", s); dotted > plain*1.25 {
+				t.Errorf("SchemaFor of %v and %v makes %v allocations with a dotted WithName, and %v without", s[0].Fields, s[1].Fields, dotted, plain)
+			}
+		}
+		// An array with no items is an error, also where a type is named array.
+		w := map[string]any{"w": 1}
+		if s, err := SchemaFor[three](WithName("x.Y"),
+			CustomType{GoType: reflect.TypeFor[a](), Schema: &SchemaNode{Type: "fixed", Name: "array", Size: 1}},
+			CustomType{GoType: reflect.TypeFor[b](), Schema: record("", "M", SchemaNode{Type: "x.array", Props: w})},
+			CustomType{GoType: customC, Schema: record("b", "Top", *record("", "M", SchemaNode{Type: "array", Props: w}), SchemaNode{Type: ".M"}, SchemaNode{Type: "fixed", Name: "array", Size: 1})}); err == nil {
+			t.Errorf("array with no items: got %s", s)
 		}
 		// A property of a reference converts by its JSON, whatever its Go type.
 		type own string

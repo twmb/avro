@@ -1017,6 +1017,9 @@ func liftedLogical(fm map[string]any, def any) string {
 // can have through Items and Values pointers or through a Fields or Branches
 // slice that holds its own owner.
 type deduper struct {
+	same  map[nameKey]nameKey // treeNames.same; a snapshot writes both as N
+	wrote *[]nameKey          // if set, each name that a snapshot writes; see findSame
+
 	// ownProps has a snapshot read each refProp as a property of its definition.
 	ownProps bool
 
@@ -1102,6 +1105,15 @@ type deduper struct {
 	// one. homeRef reads it.
 	home    string
 	staying int
+
+	// stays has the short name of each null-namespace type that we wrote, and
+	// whether it keeps the null namespace rather than take home. homeRef reads
+	// it. In the second inference it is complete from the start.
+	stays map[string]bool
+
+	// early is whether we wrote a reference to a null-namespace type before the
+	// type, and so before we knew if it stays.
+	early bool
 
 	// treeNames is set where SchemaFor renders a CustomType's Schema.
 	treeNames *treeNames
@@ -2047,7 +2059,7 @@ func boundedProp(d *deduper, depth int, b *walkBudget, k string, v any) (pv any,
 // than a spurious conflict, since asymmetric truncation could make identical
 // bodies compare unequal.
 func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) any {
-	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns, ownProps: d.ownProps}
+	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns, same: d.same, wrote: d.wrote, ownProps: d.ownProps}
 	out := r.n.toJSONWalk(make(map[*SchemaNode]int), snap, "", 0, b, false)
 	if snap.err != nil {
 		d.fail(snap.err)
@@ -2201,9 +2213,10 @@ func (d *deduper) nameRef(k nameKey, ns string) string {
 }
 
 // homeRef returns how we write the reference ref in namespace ns where the
-// tree's null-namespace types move to d.home. A null-namespace type N moved if
-// the whole tree defines home.N and no CustomType's Schema defines home.N
-// itself, and then a reference to N names home.N. Outside every definition that
+// tree's null-namespace types move to d.home. A reference to a type N that moved
+// names home.N. If this tree does not define N, N moved if the whole tree
+// defines home.N and no N, and the home.N is one that moved: moved has N, or no
+// CustomType's Schema defines home.N itself. Outside every definition that
 // stays, a short name needs no change, since it is in home too.
 func (d *deduper) homeRef(ref, ns string) string {
 	if d.home == "" {
@@ -2213,16 +2226,24 @@ func (d *deduper) homeRef(ref, ns string) string {
 	if strings.Contains(short, ".") || !dot && d.staying == 0 {
 		return ref
 	}
-	names := d.treeNames.names
-	if names == nil {
-		d.treeNames.again = true
+	stays, ours := d.stays[short]
+	if stays {
 		return ref
 	}
-	if !dot && d.allNames.get(nameKey{"", ref}) == nil && names.get(nameKey{ns, ref}) != nil {
-		return ref
-	}
-	if names.get(nameKey{d.home, short}) == nil || d.treeNames.kept[short] {
-		return ref
+	if !ours {
+		names := d.treeNames.names
+		if names == nil {
+			if d.allNames.get(nameKey{"", short}) != nil {
+				d.early = true
+			} else {
+				d.treeNames.again = true // another CustomType can define N
+			}
+			return ref
+		}
+		if !dot && names.get(nameKey{ns, short}) != nil || names.get(nameKey{"", short}) != nil ||
+			names.get(nameKey{d.home, short}) == nil || d.treeNames.kept[short] && !d.treeNames.moved[short] {
+			return ref
+		}
 	}
 	return nameKey{d.home, short}.fullname()
 }
@@ -2263,6 +2284,9 @@ func (d *deduper) checkRepeats(b *walkBudget) (again bool) {
 		d.repeats = d.repeats[:len(d.repeats)-1]
 		k := d.ns.nameOf(r.n)
 		prev := d.defined.get(k)
+		if prev == nil && d.orphans.get(k) != nil {
+			prev = d.defined.get(d.same[k]) // no reference wrote the orphan
+		}
 		// A type inside its own definition is a reference to it, and a field's
 		// logicalType does nothing beside a reference.
 		cycle := (r.lift != nil || d.lifts[prev] != nil) && d.inItself(r, prev)
@@ -2365,7 +2389,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		if d.nested != nil {
 			*d.nested = append(*d.nested, repeat{n, lift, d.in})
 		}
-		return d.refWithProps(d.ns.fullnameOf(n), n)
+		return d.refWithProps(d.snapshotName(nk), n)
 	}
 	named, cycle := visited[n]
 	if cycle {
@@ -2556,6 +2580,9 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		bound, _ = d.bindRef(n.Type, enclosingNS)
 	}
 	if bound != (nameKey{}) && !d.snapshot {
+		if same := d.same[bound]; d.defined.get(bound) == nil && d.defined.get(same) != nil {
+			bound = same // Java reads no reference to a type that is defined later
+		}
 		refType = d.nameRef(bound, enclosingNS)
 		if !bare && isComplexKind(refType) {
 			refType = "." + refType // {"type":"array","w":1} is an array, with no items
@@ -2576,8 +2603,8 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			k, _, ok = s.names.lookupKey(n.Type, enclosingNS) // another CustomType's type
 		}
 		if ok {
-			typ = k.fullname()
-			if d.shadowed && typ != n.Type && d.allNames.has(n.Type) && !d.ns.stampedRef(n) {
+			typ = d.snapshotName(k)
+			if d.shadowed && k.fullname() != n.Type && d.allNames.has(n.Type) && !d.ns.stampedRef(n) {
 				typ = map[string]any{"ref": n.Type, "in": enclosingNS}
 			}
 		}
@@ -2605,6 +2632,12 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		// register nothing; the wire parser binds neither.
 		if nk != (nameKey{}) {
 			d.defined.set(nk, n)
+			if d.home != "" && nk.ns == "" && d.treeNames.names == nil {
+				if d.stays == nil {
+					d.stays = make(map[string]bool)
+				}
+				d.stays[nk.short] = d.staying > 0
+			}
 			if d.open != nil {
 				if d.within == nil {
 					d.within = make(map[*SchemaNode]*SchemaNode)
@@ -2631,7 +2664,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		m["name"] = n.Name
 	}
 	if d.snapshot && isName {
-		m["name"] = d.ns.fullnameOf(n) // however the copy spells its namespace
+		m["name"] = d.snapshotName(nk) // however the copy spells its namespace
 	} else if isNamedKind(n.Type) && !strings.Contains(n.Name, ".") {
 		// Namespace relative to the enclosing scope, mirroring Java's
 		// Name.writeName: omitted when equal (re-parse inherits it),
@@ -2793,6 +2826,17 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 type refProp struct{ v any }
 
 func (r refProp) MarshalJSON() ([]byte, error) { return json.Marshal(r.v) }
+
+// snapshotName returns the name of k in a snapshot.
+func (d *deduper) snapshotName(k nameKey) string {
+	if d.wrote != nil {
+		*d.wrote = append(*d.wrote, k)
+	}
+	if null, ok := d.same[k]; ok && null.ns == "" {
+		k = null
+	}
+	return k.fullname()
+}
 
 // refWithProps returns the reference ref to the type that n defines, with each
 // refProp of n.

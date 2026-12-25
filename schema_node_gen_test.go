@@ -3077,6 +3077,10 @@ type placeGraph []placeType
 type placeType struct {
 	name nameKey
 	refs []int // the types of a record's fields, or nil for a fixed
+
+	// label is what the definition has of its own. Two types with one label
+	// differ only where the types that they refer to do.
+	label int
 }
 
 // id returns the type that n is, or that it refers to in a Root tree.
@@ -3092,24 +3096,24 @@ func (placeGraph) id(n *SchemaNode) int {
 }
 
 // render writes type root, asking define at each place of a type not defined
-// yet whether to define it there, and at each reference to a null-namespace type
-// whether to write its name alone.
-func (g placeGraph) render(root int, define func() bool) string {
+// yet whether to define it there, and wrap at each reference to a null-namespace
+// type whether to give the reference a property of its own.
+func (g placeGraph) render(root int, define, wrap func() bool) string {
 	defined := make(map[int]bool)
 	var at func(id int) string
 	at = func(id int) string {
 		t := g[id]
 		if defined[id] || len(defined) > 0 && !define() {
-			if t.name.ns == "" && !define() {
+			if t.name.ns == "" && wrap() {
 				return fmt.Sprintf(`{"type":".%s","w":1}`, t.name.short)
 			}
 			return strconv.Quote(t.name.fullname())
 		}
 		defined[id] = true
 		if t.refs == nil {
-			return fmt.Sprintf(`{"type":"fixed","name":%q,"namespace":%q,"size":%d}`, t.name.short, t.name.ns, id+1)
+			return fmt.Sprintf(`{"type":"fixed","name":%q,"namespace":%q,"size":%d}`, t.name.short, t.name.ns, t.label+1)
 		}
-		s := fmt.Sprintf(`{"type":"record","name":%q,"namespace":%q,"fields":[{"name":"k%d","type":"int"}`, t.name.short, t.name.ns, id)
+		s := fmt.Sprintf(`{"type":"record","name":%q,"namespace":%q,"fields":[{"name":"k%d","type":"int"}`, t.name.short, t.name.ns, t.label)
 		for i, to := range t.refs {
 			s += fmt.Sprintf(`,{"name":"f%d","type":["null",%s]}`, i, at(to))
 		}
@@ -3120,19 +3124,23 @@ func (g placeGraph) render(root int, define func() bool) string {
 
 // binds reports whether each reference in s binds the type that g has there.
 func (g placeGraph) binds(s *Schema, root int) bool {
-	seen := make(map[int]bool)
+	type pair struct {
+		n  *SchemaNode
+		id int
+	}
+	seen := make(map[pair]bool)
 	var at func(n *SchemaNode, id int) bool
 	at = func(n *SchemaNode, id int) bool {
-		if g.id(n) != id {
+		if g.id(n) != g[id].label {
 			return false
 		}
 		if n.refTarget != nil {
 			n = n.refTarget
 		}
-		if seen[id] || g[id].refs == nil {
+		if seen[pair{n, id}] || g[id].refs == nil {
 			return true
 		}
-		seen[id] = true
+		seen[pair{n, id}] = true
 		for i, to := range g[id].refs {
 			if !at(&n.Fields[i+1].Type.Branches[1], to) {
 				return false
@@ -3143,10 +3151,25 @@ func (g placeGraph) binds(s *Schema, root int) bool {
 	return at(s.Root(), root)
 }
 
-// placeNodes appends types that refer to one another to g, and returns the nodes
-// that define or name them in the Root tree of a schema with all of them. It
-// returns none where the text binds a name to another type.
-func placeNodes(r *rand.Rand, g placeGraph) (placeGraph, []*SchemaNode) {
+// equal reports whether types i and j have equal definitions, all the way down.
+func (g placeGraph) equal(i, j int) bool {
+	seen := make(map[[2]int]bool)
+	var at func(i, j int) bool
+	at = func(i, j int) bool {
+		if i == j || seen[[2]int{i, j}] {
+			return true
+		}
+		seen[[2]int{i, j}] = true
+		if g[i].name != g[j].name || g[i].label != g[j].label {
+			return false
+		}
+		return slices.EqualFunc(g[i].refs, g[j].refs, at)
+	}
+	return at(i, j)
+}
+
+// randomTree appends types that refer to one another to g.
+func randomTree(r *rand.Rand, g placeGraph) placeGraph {
 	first := len(g)
 	shorts := []string{"N", "M", "P"}
 	if r.IntN(4) == 0 {
@@ -3159,19 +3182,59 @@ func placeNodes(r *rand.Rand, g placeGraph) (placeGraph, []*SchemaNode) {
 			continue
 		}
 		used[k] = true
-		t := placeType{name: k}
+		t := placeType{name: k, label: len(g)}
 		if len(g) == first || r.IntN(4) > 0 {
 			t.refs = make([]int, 1+r.IntN(3))
 		}
 		g = append(g, t)
 	}
+	// In half of the trees a null-namespace type refers only to others, so that
+	// it can move without a type of a namespace.
+	var null []int
+	for i := first; i < len(g); i++ {
+		if g[i].name.ns == "" {
+			null = append(null, i)
+		}
+	}
+	alone := r.IntN(2) == 0
 	for _, t := range g[first:] {
 		for i := range t.refs {
 			t.refs[i] = first + r.IntN(len(g)-first)
+			if alone && t.name.ns == "" {
+				t.refs[i] = null[r.IntN(len(null))]
+			}
 		}
 	}
+	return g
+}
+
+// placeNodes appends types that refer to one another to g, and returns the nodes
+// that define or name them in the Root tree of a schema with all of them. It
+// returns none where the text binds a name to another type.
+func placeNodes(r *rand.Rand, g placeGraph, wrap bool) (placeGraph, []*SchemaNode) {
+	first := len(g)
+	if first > 1 && !wrap && r.IntN(4) > 0 {
+		// A copy of the tree before, with one type changed: it can have another
+		// label, or refer to another type. The definitions of a copy with wrap
+		// would differ in the properties of their references too.
+		n := first - 1
+		for _, t := range g[1:first] {
+			t.refs = slices.Clone(t.refs)
+			for i := range t.refs {
+				t.refs[i] += n
+			}
+			g = append(g, t)
+		}
+		if t := &g[first+r.IntN(n)]; t.refs == nil || r.IntN(2) == 0 {
+			t.label = len(g)
+		} else {
+			t.refs[r.IntN(len(t.refs))] = first + r.IntN(n)
+		}
+	} else {
+		g = randomTree(r, g)
+	}
 	var nodes []*SchemaNode
-	s, err := Parse(g.render(first, func() bool { return r.IntN(3) != 0 }))
+	s, err := Parse(g.render(first, func() bool { return r.IntN(3) != 0 }, func() bool { return wrap && r.IntN(3) == 0 }))
 	if err == nil && g.binds(s, first) {
 		for _, n := range genReach(s.Root()) {
 			if n.refTarget != nil || n.Type == "record" || n.Type == "fixed" {
@@ -3182,21 +3245,74 @@ func placeNodes(r *rand.Rand, g placeGraph) (placeGraph, []*SchemaNode) {
 	return g, nodes
 }
 
+// join appends a record type of the name k to g, whose fields are two or three
+// of nodes, and returns the node that defines it. The tree of nodes begins at
+// type from.
+func (g placeGraph) join(r *rand.Rand, k nameKey, nodes []*SchemaNode, from int) (placeGraph, *SchemaNode) {
+	t := placeType{name: k, label: len(g)}
+	n := &SchemaNode{Type: "record", Name: k.short, Namespace: k.ns, Fields: []SchemaField{{Name: fmt.Sprint("k", t.label), Type: SchemaNode{Type: "int"}}}}
+	for i := range 2 + r.IntN(2) {
+		part := nodes[r.IntN(len(nodes))]
+		t.refs = append(t.refs, g.index(part, from))
+		n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("f", i), Type: nullable(part)})
+	}
+	return append(slices.Clip(g), t), n
+}
+
+// index returns the type that n is, of the tree that begins at type from.
+func (g placeGraph) index(n *SchemaNode, from int) int {
+	label := g.id(n)
+	return from + slices.IndexFunc(g[from:], func(t placeType) bool { return t.label == label })
+}
+
+func nullable(n *SchemaNode) SchemaNode {
+	return SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, *n}}
+}
+
+// clash reports whether two types that type 0 reaches can have one name, where
+// type 0 has the name top and a null-namespace type can move to home.
+func (g placeGraph) clash(top nameKey, home string) bool {
+	names, seen := map[nameKey]int{top: 0}, map[int]bool{0: true}
+	for todo := []int{0}; len(todo) > 0; todo = todo[1:] {
+		for _, id := range g[todo[0]].refs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			todo = append(todo, id)
+			k := g[id].name
+			for _, k := range []nameKey{k, {cmp.Or(k.ns, home), k.short}} {
+				if other, ok := names[k]; ok && !g.equal(other, id) {
+					return true
+				}
+				names[k] = id
+			}
+		}
+	}
+	return false
+}
+
 // TestGenerative_SchemaNodeSharedShortNames converts parts of Root trees whose
 // types share short names between the null namespace and others. Schema gives a
-// schema where each reference binds its type.
+// schema where each reference binds its type, and so does SchemaFor for parts of
+// two trees, unless two types get one name.
 func TestGenerative_SchemaNodeSharedShortNames(t *testing.T) {
 	seeds := 20000
 	if testing.Short() || raceEnabled {
 		seeds = 2000
 	}
-	nullable := func(n *SchemaNode) SchemaNode {
-		return SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, *n}}
+	type a struct{ X chan int }
+	type b struct{ X chan int }
+	type T struct {
+		K int32 `avro:"k0"`
+		A a     `avro:"f0"`
+		B b     `avro:"f1"`
 	}
-	converted, dotted := 0, 0
+	converted, dotted, inferred := 0, 0, 0
 	for seed := range seeds {
 		r := rand.New(rand.NewPCG(uint64(seed), 7))
-		g, nodes := placeNodes(r, placeGraph{{name: nameKey{"", "T"}}})
+		wrap := r.IntN(2) == 0
+		g, nodes := placeNodes(r, placeGraph{{name: nameKey{"", "T"}}}, wrap)
 		if nodes == nil {
 			continue
 		}
@@ -3208,14 +3324,7 @@ func TestGenerative_SchemaNodeSharedShortNames(t *testing.T) {
 				root = g.id(n)
 			} else {
 				root = len(g)
-				top := placeType{name: nameKey{[]string{"", "b", "z"}[r.IntN(3)], "Top"}}
-				n = &SchemaNode{Type: "record", Name: "Top", Namespace: top.name.ns, Fields: []SchemaField{{Name: fmt.Sprint("k", root), Type: SchemaNode{Type: "int"}}}}
-				for j := range 2 + r.IntN(2) {
-					part := nodes[r.IntN(len(nodes))]
-					top.refs = append(top.refs, g.id(part))
-					n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("f", j), Type: nullable(part)})
-				}
-				g = append(slices.Clone(g), top)
+				g, n = g.join(r, nameKey{[]string{"", "b", "z"}[r.IntN(3)], "Top"}, nodes, 1)
 			}
 			got, err := n.Schema()
 			if err != nil {
@@ -3229,8 +3338,55 @@ func TestGenerative_SchemaNodeSharedShortNames(t *testing.T) {
 				dotted++
 			}
 		}
+		// Two parts of one tree or of two, each as the Schema of a CustomType.
+		others, from := nodes, 1
+		if r.IntN(3) > 0 {
+			from = len(g)
+			if g, others = placeNodes(r, g, wrap); others == nil {
+				continue
+			}
+		}
+		// In half of the pairs, the first is a record of types that move, and the
+		// second is a record in a namespace, where they stay.
+		x, y := nodes[r.IntN(len(nodes))], others[r.IntN(len(others))]
+		g[0].refs = []int{g.index(x, 1), g.index(y, from)}
+		if r.IntN(2) == 0 {
+			null := slices.DeleteFunc(slices.Clone(nodes), func(n *SchemaNode) bool { return g[g.index(n, 1)].name.ns != "" })
+			if len(null) == 0 {
+				null = nodes
+			}
+			g[0].refs = []int{len(g), len(g) + 1}
+			g, x = g.join(r, nameKey{"", "X"}, null, 1)
+			g, y = g.join(r, nameKey{"z", "Y"}, others, from)
+		}
+		nx, ny := nullable(x), nullable(y)
+		for _, c := range []struct {
+			top  nameKey
+			home string // the namespace that a null-namespace type can move to
+			opts []SchemaOpt
+		}{
+			{nameKey{"", "N"}, "", []SchemaOpt{WithName("N")}},
+			{nameKey{"b", "T"}, "", []SchemaOpt{WithNamespace("b")}},
+			{nameKey{"b", "T"}, "b", []SchemaOpt{WithName("b.T")}},
+			{nameKey{"x", "N"}, "x", []SchemaOpt{WithName("x.N")}},
+			{nameKey{"x", "T"}, "x", []SchemaOpt{WithName("x.T")}},
+			{nameKey{"x", "N"}, "", []SchemaOpt{WithName("x.N"), WithNamespace("b")}},
+		} {
+			opts := c.opts
+			got, err := SchemaFor[T](append(opts, CustomType{GoType: reflect.TypeFor[a](), Schema: &nx}, CustomType{GoType: reflect.TypeFor[b](), Schema: &ny})...)
+			if err != nil {
+				if !strings.Contains(err.Error(), "two different definitions") || !g.clash(c.top, c.home) {
+					t.Fatalf("seed %d, SchemaFor with %v of %v: %v", seed, opts, g, err)
+				}
+				continue
+			}
+			if !g.binds(got, 0) {
+				t.Fatalf("seed %d, SchemaFor with %v of %v: a reference binds another type in %s", seed, opts, g, got)
+			}
+			inferred++
+		}
 	}
-	if converted < seeds || dotted < seeds/20 {
-		t.Errorf("%d parts convert, %d of them with a leading dot", converted, dotted)
+	if converted < seeds || dotted < seeds/20 || inferred < seeds/2 {
+		t.Errorf("%d parts convert, %d of them with a leading dot, and SchemaFor takes %d", converted, dotted, inferred)
 	}
 }
