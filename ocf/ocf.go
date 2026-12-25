@@ -488,6 +488,12 @@ type Writer struct {
 // reuse a released codec.
 var errClosed = errors.New("ocf: operation on a closed OCF")
 
+// These are set while we run code of yours that can panic, and stay if it does.
+var (
+	errWriterPanicked = errors.New("ocf: writing: the io.Writer panicked")
+	errReaderPanicked = errors.New("ocf: reading block: the io.Reader or the codec panicked")
+)
+
 const defaultBlockBytes = 64 << 10 // 64 KiB
 
 func (w *Writer) shouldFlush() bool {
@@ -810,10 +816,13 @@ func (w *Writer) flush() error {
 	start := blockHeaderMax - len(h)
 	copy(block[start:], h)
 	block = append(block, w.sync[:]...)
+	// The error stays if the io.Writer panics, as after any failed write.
+	w.err = errWriterPanicked
 	if err := writeFull(w.w, block[start:]); err != nil {
 		w.err = fmt.Errorf("ocf: writing block: %w", err)
 		return w.err
 	}
+	w.err = nil
 	w.dataHint = n
 	w.buf = w.buf[:0]
 	w.count = 0
@@ -843,7 +852,7 @@ func (w *Writer) Reset(dst io.Writer) error {
 	w.w = dst
 	w.buf = w.buf[:0]
 	w.count = 0
-	w.err = nil
+	w.err = errWriterPanicked
 	// The two steps below run *after* the sink has been repointed to dst. A
 	// failure here leaves the Writer half-reset (new sink, no header written),
 	// so we poison it: otherwise a caller that ignores the returned error and
@@ -855,15 +864,16 @@ func (w *Writer) Reset(dst io.Writer) error {
 			return w.err
 		}
 	}
-	if err := w.writeHeader(); err != nil {
-		w.err = err
-		return w.err
-	}
-	return nil
+	w.err = w.writeHeader()
+	return w.err
 }
 
 // NewAppendWriter opens an existing OCF for appending. We read the header to
 // recover the schema, codec, and sync marker, then seek to the end.
+//
+// We return an error if the file does not end with its sync marker, such as
+// after a write that stopped partway through a block. A reader could not read
+// past that point to the blocks that you append.
 //
 // We honor [WithBlockCount] and [WithBlockBytes]. [WithCodec] supplies an
 // implementation for a non-built-in codec, matched by name against the
@@ -910,6 +920,17 @@ func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (ret *Writer, er
 		return nil, err
 	}
 
+	// A header ends with the marker too, so the file has at least one.
+	var last [len(sync)]byte
+	if _, err := rws.Seek(-int64(len(last)), io.SeekEnd); err != nil {
+		return nil, fmt.Errorf("ocf: seeking to the last sync marker: %w", err)
+	}
+	if _, err := io.ReadFull(src, last[:]); err != nil {
+		return nil, fmt.Errorf("ocf: reading the last sync marker: %w", err)
+	}
+	if last != sync {
+		return nil, errors.New("ocf: cannot append: the file does not end with its sync marker, so its last block is incomplete or damaged")
+	}
 	if _, err := rws.Seek(0, io.SeekEnd); err != nil {
 		return nil, fmt.Errorf("ocf: seeking to end of file: %w", err)
 	}
@@ -1255,9 +1276,9 @@ func NewReader(r io.Reader, opts ...ReaderOpt) (ret *Reader, err error) {
 // a datum leaves the datum unconsumed: the next Decode decodes the same datum,
 // so you can retry it with another v. A Reader cannot skip a datum, so a datum
 // that fails for every v fails every later Decode, and so does a block that
-// fails to decompress or claims more records than fit in it. To read past it,
-// give a new Reader the file's header followed by the blocks after the failing
-// one.
+// fails to decompress, claims more records than fit in it, or has bytes left
+// after its last datum. To read past it, give a new Reader the file's header
+// followed by the blocks after the failing one.
 func (rd *Reader) Decode(v any) error {
 	if rd.closed {
 		return errClosed
@@ -1279,7 +1300,8 @@ func (rd *Reader) Decode(v any) error {
 	rd.block = rest
 	rd.remain--
 	if rd.remain == 0 && len(rd.block) != 0 {
-		return fmt.Errorf("ocf: %d trailing bytes in block", len(rd.block))
+		rd.err = fmt.Errorf("ocf: %d trailing bytes in block", len(rd.block))
+		return rd.err
 	}
 	return nil
 }
@@ -1316,6 +1338,9 @@ func (rd *Reader) readBlock() error {
 		} else if err != nil {
 			return fmt.Errorf("ocf: reading block count: %w", noEOF(err))
 		}
+		// The error stays if the io.Reader or the codec panics, so that no later
+		// Decode reads on from the middle of the block or skips the block.
+		rd.err = errReaderPanicked
 		count, compressed, err := rd.readFrame()
 		if err != nil {
 			rd.err = err
@@ -1327,6 +1352,7 @@ func (rd *Reader) readBlock() error {
 		// writes one. The skipped payload is consumed off the wire, bounded
 		// like any block, but never handed to the codec.
 		if count == 0 {
+			rd.err = nil
 			continue
 		}
 		// The codec's bounded path refuses an over-cap block, before
@@ -1351,6 +1377,7 @@ func (rd *Reader) readBlock() error {
 			rd.err = fmt.Errorf("ocf: block claims %d records, more than the %d that fit in a %d-byte block", count, most, len(block))
 			return rd.err
 		}
+		rd.err = nil
 		rd.block = block
 		rd.remain = count
 		return nil

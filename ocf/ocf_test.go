@@ -575,16 +575,16 @@ func TestTrailingBytesInBlock(t *testing.T) {
 	block = append(block, itemData...)
 	block = append(block, sync...)
 
-	data := append(hdr, block...)
+	// A good block follows, which no later Decode reads.
+	good := append([]byte{2, 2, 6}, sync...)
+	data := slices.Concat(hdr, block, good)
 
 	r := mustNewReader(t, bytes.NewReader(data))
 	var v int32
-	err := r.Decode(&v)
-	if err == nil {
-		t.Fatal("expected trailing bytes error")
-	}
-	if !strings.Contains(err.Error(), "trailing bytes") {
-		t.Fatalf("unexpected error: %v", err)
+	for range 3 {
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+			t.Fatalf("got error %v, want one about trailing bytes from every Decode", err)
+		}
 	}
 }
 
@@ -1301,6 +1301,52 @@ func TestAppendWriter(t *testing.T) {
 	want := []int32{0, 1, 2, 3, 4, 5}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// TestAppendWriterCutFile cuts a file at each byte after its header. An append
+// to what is left reads back whole where the cut is between two blocks. Any
+// other cut is an error, and the file stays as it was.
+func TestAppendWriterCutFile(t *testing.T) {
+	var buf bytes.Buffer
+	w := mustNewWriter(t, &buf, avro.MustParse(`"int"`), WithBlockCount(2))
+	ends := map[int]int{buf.Len(): 0} // file length after each block, to its count of items
+	header := buf.Len()
+	for i := range 6 {
+		v := int32(i)
+		if err := w.Encode(&v); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			ends[buf.Len()] = i + 1
+		}
+	}
+	mustClose(t, w)
+	if len(ends) != 4 {
+		t.Fatalf("the file has block ends %v, want 4", ends)
+	}
+	for cut := header; cut <= buf.Len(); cut++ {
+		f := newMemFile(buf.Bytes()[:cut])
+		aw, err := NewAppendWriter(f)
+		n, whole := ends[cut]
+		if whole != (err == nil) {
+			t.Fatalf("cut to %d bytes, the end of a block: %v, got error %v", cut, whole, err)
+		}
+		if !whole {
+			if !bytes.Equal(f.data, buf.Bytes()[:cut]) {
+				t.Fatalf("cut to %d bytes: the failed append changed the file", cut)
+			}
+			continue
+		}
+		v := int32(99)
+		if err := aw.Encode(&v); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, aw)
+		got := drainAll[int32](t, mustNewReader(t, bytes.NewReader(f.data)))
+		if want := append([]int32{0, 1, 2, 3, 4, 5}[:n:n], 99); !slices.Equal(got, want) {
+			t.Fatalf("cut to %d bytes, then an append: got %v, want %v", cut, got, want)
+		}
 	}
 }
 
@@ -3497,6 +3543,8 @@ func (e *contractCodec) Decompress(src []byte) ([]byte, error) {
 		return src[:1], nil
 	case "pad":
 		return append(append([]byte(nil), src...), make([]byte, 1024)...), nil
+	case "panic":
+		panic("dec boom")
 	case "error":
 		return []byte("usable"), errors.New("dec boom")
 	}
@@ -3655,6 +3703,101 @@ func TestMatrix_CodecDecompressReturnShapes(t *testing.T) {
 			t.Fatalf("post-error Decode = %v, want the Decompress error again", err)
 		}
 	})
+	t.Run("panic-does-not-skip", func(t *testing.T) {
+		r := mustNewReader(t, bytes.NewReader(file), WithCodec(&contractCodec{decMode: "panic"}))
+		var v map[string]any
+		func() {
+			defer func() { _ = recover() }()
+			t.Errorf("Decode returned %v, want the codec's panic", r.Decode(&v))
+		}()
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("Decode after the panic = %v, want an error about the block", err)
+		}
+	})
+}
+
+// panicWriter panics in one Write, after n bytes of it.
+type panicWriter struct {
+	bytes.Buffer
+	n int // less than 0 for never
+}
+
+func (w *panicWriter) Write(p []byte) (int, error) {
+	if w.n >= 0 {
+		w.Buffer.Write(p[:min(w.n, len(p))])
+		w.n = -1
+		panic("sink")
+	}
+	return w.Buffer.Write(p)
+}
+
+// panicReader panics once, when at bytes of r are read.
+type panicReader struct {
+	r  *bytes.Reader
+	at int64
+}
+
+func (r *panicReader) Read(p []byte) (int, error) {
+	if at := r.r.Size() - int64(r.r.Len()); at == r.at {
+		r.at = -1
+		panic("source")
+	} else if r.at > at {
+		p = p[:min(int64(len(p)), r.at-at)]
+	}
+	return r.r.Read(p)
+}
+
+// TestPanicInYourIO has an io.Writer and an io.Reader panic, which you recover,
+// at each byte of a block or a header. What was read or written of the block is
+// lost, so each later call returns an error. A codec's panic is in
+// TestRegression_CodecContractViolations.
+func TestPanicInYourIO(t *testing.T) {
+	recovered := func(f func()) (panicked bool) {
+		defer func() { panicked = recover() != nil }()
+		f()
+		return
+	}
+	var sink bytes.Buffer
+	s := avro.MustParse(`"string"`)
+	w := mustNewWriter(t, &sink, s)
+	header := sink.Len()
+	for range 2 {
+		if err := errors.Join(w.Encode("a value"), w.Flush()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := sink.Bytes()
+	block := (len(file) - header) / 2
+
+	for _, reset := range []bool{false, true} {
+		for n := range map[bool]int{false: block, true: header}[reset] + 1 {
+			sink := &panicWriter{n: -1}
+			w := mustNewWriter(t, sink, s)
+			to := sink
+			call := func() { _ = errors.Join(w.Encode("a value"), w.Flush()) }
+			if reset {
+				to = new(panicWriter)
+				call = func() { _ = w.Reset(to) }
+			}
+			if to.n = n; !recovered(call) {
+				t.Fatalf("reset %v, byte %d: no panic", reset, n)
+			}
+			if e1, e2, e3 := w.Encode("b"), w.Flush(), w.Close(); e1 == nil || e2 == nil || e3 == nil {
+				t.Errorf("reset %v, a panic after %d bytes: then Encode gives %v, Flush %v, Close %v; want errors", reset, n, e1, e2, e3)
+			}
+		}
+	}
+
+	for at := header + 1; at < header+block; at++ {
+		r := mustNewReader(t, &panicReader{bytes.NewReader(file), int64(at)})
+		var v string
+		if !recovered(func() { _ = r.Decode(&v) }) {
+			t.Fatalf("byte %d: no panic", at)
+		}
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Errorf("a panic at byte %d: then Decode gives %q, %v; want an error", at, v, err)
+		}
+	}
 }
 
 // invalidCountReader returns Read counts outside [0, len(p)] with a nil error:
