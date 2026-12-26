@@ -52,9 +52,8 @@ type Schema struct {
 	soe       [10]byte
 
 	// resolveWriter is the writer schema, set by Resolve when the writer and
-	// reader differ. DecodeJSON uses it to apply writer-to-reader resolution
-	// to writer-shaped JSON, and DecodeSingleObject uses it to accept a
-	// message with the writer's fingerprint. nil means not resolved.
+	// reader differ. DecodeSingleObject uses it to accept a message with the
+	// writer's fingerprint. nil means not resolved.
 	resolveWriter *Schema
 
 	// resolveReader is the reader schema, set by Resolve with resolveWriter.
@@ -64,25 +63,14 @@ type Schema struct {
 	// reader's fingerprint through it.
 	resolveReader *Schema
 
-	// resolveWriterRaw is a custom-free view of the writer, used only by
-	// decodeJSONResolved to round-trip writer JSON into writer binary. That
-	// intermediate must hold raw Avro-native values: a writer CustomType's
-	// Decode would produce Go-domain values the re-encode cannot invert.
-	// nil when the writer has no custom types, and decodeJSONResolved then
-	// uses resolveWriter.
-	resolveWriterRaw func() (*Schema, error)
+	// resolveJSON returns the node that DecodeJSON decodes the writer's JSON
+	// with on a schema from Resolve. It is nil on any other schema.
+	resolveJSON func() (*schemaNode, error)
 
 	// Per-schema custom type overlay. Keyed by *schemaNode so we do not
 	// mutate the shared node: different schemas parsed with different
 	// custom types get different overlays.
 	custom map[*schemaNode]*customWiring
-
-	// customBaked reports custom-conversion effects reachable through this
-	// schema's node tree even when the custom overlay above is empty: a
-	// reference to a SchemaCache-inherited named type whose defining parse
-	// wired custom types carries them inside the inherited ser/deser.
-	// Resolve builds its custom-free writer view whenever either is set.
-	customBaked bool
 
 	// slabFree marks a schema whose compiled deser never needs the per-call
 	// slab: a scalar leaf kind with no custom-decoder wiring. Decode then
@@ -120,13 +108,6 @@ type customWiring struct {
 	// Carried here so resolved nodes (resolve.go) reuse the parse-time
 	// decision without re-running the gate.
 	suppressLogical bool
-	// encodeSuppresses mirrors the binary encoder-suppression decision
-	// (hasMatchingCustomTypeWithEncode): the JSON logical encode arms skip
-	// the built-in coercion iff the binary build replaced the logical
-	// serializer with the base one, which is iff a non-wildcard matching
-	// CustomType has an Encode. The runtime proxy custom[node].encode != nil
-	// would wrongly skip the arm for a wildcard with Encode.
-	encodeSuppresses bool
 	// goTypes is the GoType of each matching CustomType with a Decode: what
 	// a value of the node decodes to besides its Avro-native value. A union
 	// with the node as a branch replaces a value of one of these types when
@@ -179,6 +160,10 @@ type schemaNode struct {
 	hasMinBytes bool
 	noMinBytes  bool
 
+	// resolved is set on a branch of a writer's union in a node of
+	// Schema.resolveJSON.
+	resolved *resolvedBranch
+
 	// tags is a union's name-to-branch lookup and symbolIdx is an enum's
 	// symbol-to-ordinal lookup. Both live here, beside fieldIdx, rather than on
 	// the serializer, because a per-value question has to be answerable from
@@ -230,6 +215,9 @@ type fieldNode struct {
 	node       *schemaNode
 	defaultVal any
 	hasDefault bool
+	// dropped is set in a node of Schema.resolveJSON on a writer's field that
+	// the reader lacks. We check its JSON and keep no value.
+	dropped bool
 }
 
 type parseOptLax struct{ fn func(string) error }
@@ -273,11 +261,11 @@ func JavaNaming(name string) error {
 }
 
 // internalReparseNames is the name validator for our own re-parses of schema
-// text we produced: Resolve's custom-free writer view and SchemaCache's
-// self-contained splice. The original parse already validated the names
-// under your validator, so we accept everything; WithLaxNames(nil) rejected
-// empty name components your fn may have accepted. Names pass through
-// verbatim, so the canonical and wire bytes match a standalone parse.
+// text we produced, SchemaCache's self-contained splice. The original parse
+// already validated the names under your validator, so we accept everything;
+// WithLaxNames(nil) rejected empty name components your fn may have accepted.
+// Names pass through verbatim, so the canonical and wire bytes match a
+// standalone parse.
 var internalReparseNames = WithLaxNames(func(string) error { return nil })
 
 // MustParse is like [Parse] but panics on error.
@@ -379,15 +367,14 @@ func parse(schema string, b *builder) (*Schema, error) {
 	// `number`, at parse, uses `seen` and `spaces`, so we drop them.
 	b.unionNames.seen, b.unionNames.spaces = nil, nil
 	s := &Schema{
-		ser:         b.ser,
-		deser:       b.deser,
-		c:           b.canon,
-		node:        b.node,
-		full:        schema,
-		custom:      b.custom,
-		customBaked: len(b.custom) > 0 || b.sawInheritedCustom,
+		ser:    b.ser,
+		deser:  b.deser,
+		c:      b.canon,
+		node:   b.node,
+		full:   schema,
+		custom: b.custom,
 	}
-	s.slabFree = slabFreeKinds[b.node.kind] && !s.customBaked
+	s.slabFree = slabFreeKinds[b.node.kind] && len(b.custom) == 0 && !b.sawInheritedCustom
 	// An array of zero-byte items is one this parse built, or one in a type of
 	// an earlier parse that a SchemaCache shares, so we walk only where there
 	// can be one.
@@ -444,11 +431,17 @@ func hasZeroByteArray(n *schemaNode, seen map[any]bool) bool {
 // bound, so one on a deep node has fewer brackets left.
 const maxSchemaJSONDepth = 4*maxDepth + 3
 
-// checkSchemaNestingDepth is one linear pass counting '{'/'[' nesting against
-// maxSchemaJSONDepth, skipping brackets inside JSON strings (backslash escapes
-// honored). O(len(schema)) and constant space, cheap enough to gate every
-// parse.
 func checkSchemaNestingDepth(schema string) error {
+	if nestsDeeper(schema, maxSchemaJSONDepth) {
+		return fmt.Errorf("avro: schema JSON nests deeper than the supported limit (%d brackets)", maxSchemaJSONDepth)
+	}
+	return nil
+}
+
+// nestsDeeper is one linear pass counting '{'/'[' nesting against limit,
+// skipping brackets inside JSON strings (backslash escapes honored).
+// O(len(schema)) and constant space, cheap enough to gate every parse.
+func nestsDeeper[T string | []byte](schema T, limit int) bool {
 	depth := 0
 	inStr := false
 	esc := false
@@ -470,14 +463,14 @@ func checkSchemaNestingDepth(schema string) error {
 			inStr = true
 		case '{', '[':
 			depth++
-			if depth > maxSchemaJSONDepth {
-				return fmt.Errorf("avro: schema JSON nests deeper than the supported limit (%d brackets)", maxSchemaJSONDepth)
+			if depth > limit {
+				return true
 			}
 		case '}', ']':
 			depth--
 		}
 	}
-	return nil
+	return false
 }
 
 // collectCanonDefs records every named-type definition (the aobject whose body
@@ -1076,7 +1069,7 @@ type builder struct {
 	// SchemaCache-inherited named type stamped hadCustomType by its
 	// defining parse: that type's subtree carries baked custom effects
 	// this parse's own overlay (b.custom) knows nothing about. Feeds
-	// Schema.customBaked.
+	// Schema.slabFree.
 	sawInheritedCustom bool
 	// customMatch memoizes custom-match subtree verdicts per node for this
 	// parse: a zero customMatchAt is proven match-free, another names the
@@ -1881,13 +1874,15 @@ func buildCustomSN(node *schemaNode) *SchemaNode {
 	return sn
 }
 
-// hasMatchingCustomType reports whether any registered custom type would
-// match a node with the given kind and logical type. We use it to skip the
-// built-in logical-type decoder when a custom type replaces it. The encode
-// side suppresses only when you provided an Encode callback, so it uses
-// hasMatchingCustomTypeWithEncode instead.
+// hasMatchingCustomType reports whether a CustomType with a LogicalType or an
+// AvroType matches a node of this kind and logical type. Such a one replaces
+// the built-in decoder of the logical type, with or without a Decode. It never
+// replaces the encoder, which encodes what an Encode returns or skips, and
+// takes the raw value as well.
 func (b *builder) hasMatchingCustomType(kind, logical string) bool {
-	return b.hasMatchingCustomTypeCond(kind, logical, false)
+	return slices.ContainsFunc(b.customTypes, func(ct CustomType) bool {
+		return (ct.LogicalType != "" || ct.AvroType != "") && ct.matches(kind, logical)
+	})
 }
 
 // logicalDeser returns the decoder of a node whose plain decoder is raw and
@@ -1949,39 +1944,6 @@ func intoAny(v reflect.Value) bool {
 		default:
 			return false
 		}
-	}
-	return false
-}
-
-// hasMatchingCustomTypeWithEncode reports whether any matching CustomType
-// has a non-nil Encode callback. We gate suppression of the built-in logical
-// encoder on it. Per [CustomType.Encode], an Encode==nil CustomType leaves
-// the built-in encoder in place, so registering only Decode keeps the
-// convenient time.Time / *big.Rat / avro.Duration encoder. An Encode!=nil
-// CustomType wraps the base (raw) encoder with your callback.
-func (b *builder) hasMatchingCustomTypeWithEncode(kind, logical string) bool {
-	return b.hasMatchingCustomTypeCond(kind, logical, true)
-}
-
-// hasMatchingCustomTypeCond is the shared body. When requireEncode is true,
-// the predicate additionally requires ct.Encode != nil, for the
-// encoder-suppression gate. When false, it matches any registered
-// CustomType, for the decoder-suppression gate (where Decode==nil still
-// bypasses the built-in per the doc).
-func (b *builder) hasMatchingCustomTypeCond(kind, logical string, requireEncode bool) bool {
-	for _, ct := range b.customTypes {
-		// Wildcards (both empty) should not suppress built-in
-		// handlers: they use ErrSkipCustomType at runtime.
-		if ct.LogicalType == "" && ct.AvroType == "" {
-			continue
-		}
-		if !ct.matches(kind, logical) {
-			continue
-		}
-		if requireEncode && ct.Encode == nil {
-			continue
-		}
-		return true
 	}
 	return false
 }
@@ -2144,6 +2106,22 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	wiring := &customWiring{sn: sn}
 
 	if len(encoders) > 0 {
+		// A string or a byte slice that an Encode returns for bytes or a fixed
+		// is the bytes, where the string that you encode a decimal from is its
+		// number, and a type such as net.IP encodes as its text.
+		native := func(result any) reflect.Value {
+			v := reflect.ValueOf(result)
+			if node.kind == "bytes" || node.kind == "fixed" {
+				switch s, err := indirect(v); {
+				case err != nil:
+				case s.Kind() == reflect.String && s.Type() != jsonNumberType:
+					return reflect.ValueOf([]byte(s.String()))
+				case s.Kind() == reflect.Slice && s.Type().Elem().Kind() == reflect.Uint8:
+					return reflect.ValueOf(s.Bytes())
+				}
+			}
+			return v
+		}
 		customEncode := func(v reflect.Value) (reflect.Value, error) {
 			// A nil that a union tries on this branch has no Go type to
 			// match, and the built-in serializer reports it.
@@ -2181,7 +2159,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 						if result == nil {
 							return reflect.Value{}, fmt.Errorf("avro: custom type encoder returned nil for %v", v.Type())
 						}
-						return reflect.ValueOf(result), nil
+						return native(result), nil
 					}
 				}
 				v = v.Elem()
@@ -2200,7 +2178,7 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 				if result == nil {
 					return reflect.Value{}, fmt.Errorf("avro: custom type encoder returned nil for %v", v.Type())
 				}
-				return reflect.ValueOf(result), nil
+				return native(result), nil
 			}
 			return v, nil // no encoder matched, pass through
 		}
@@ -2211,11 +2189,6 @@ func (b *builder) buildCustomWiring(node *schemaNode) *customWiring {
 	}
 
 	wiring.suppressLogical = suppressLogical
-	// encodeSuppresses mirrors the binary *encoder*-suppression gate
-	// (hasMatchingCustomTypeWithEncode, which excludes wildcards), so the JSON
-	// encode arms suppress the built-in logical coercion iff the binary build
-	// did. See customWiring.encodeSuppresses.
-	wiring.encodeSuppresses = b.hasMatchingCustomTypeWithEncode(node.kind, node.logical)
 
 	if len(decoders) > 0 {
 		wiring.decoders = decoders
@@ -2610,9 +2583,10 @@ type unionTags struct {
 	emit   []tagName        // the tag each branch emits under TagLogicalTypes
 	shape  unionShape       // what each branch decodes to in an any
 
-	// records has the branches that are records, where there are several and
-	// no CustomType encodes them; misfit asks them.
-	records []*serRecord
+	// branches and custom are the union's, for pick.
+	branches []*schemaNode
+	custom   map[*schemaNode]*customWiring
+	facts    atomic.Pointer[unionFacts] // set on the first use of write
 
 	// byGo has the branches whose logical type or CustomType a Go type is for.
 	// byCarrier has the bytes and fixed branches for "bytes", and the string
@@ -2792,6 +2766,7 @@ func (t *unionTags) branchByKind(kind string) (int, bool) {
 // builds the union's shape, with the custom types of this parse's overlay.
 func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNode, custom map[*schemaNode]*customWiring, standard, logical []tagName) {
 	tags.shape = newUnionShape(branches, custom)
+	tags.branches, tags.custom = branches, custom
 	tags.byGo, tags.byCarrier = nil, nil
 	isNull := func(n *schemaNode) bool { return n != nil && n.kind == "null" }
 	choice := len(branches) > 2 || len(branches) == 2 && !slices.ContainsFunc(branches, isNull)
@@ -2813,8 +2788,7 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 				continue
 			}
 			types := customGoTypes(n, custom[n])
-			// A CustomType's Encode replaces a branch's built-in one.
-			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) && (custom[n] == nil || !custom[n].encodeSuppresses) {
+			if t := logicalGoType(n); t != nil && !slices.Contains(types, t) {
 				types = append(types, t)
 			}
 			for _, t := range types {
@@ -2851,21 +2825,6 @@ func fillUnionTagTables(tags *unionTags, deser *deserUnion, branches []*schemaNo
 			tags.byCarrier = make(map[string][]int, 2)
 		}
 		tags.byCarrier[c.kind] = order
-	}
-	tags.records = nil
-	var records int
-	for i, n := range branches {
-		if n == nil || n.serRecord == nil || custom[n] != nil && custom[n].encode != nil {
-			continue
-		}
-		if tags.records == nil {
-			tags.records = make([]*serRecord, len(branches))
-		}
-		tags.records[i] = n.serRecord
-		records++
-	}
-	if records < 2 {
-		tags.records = nil
 	}
 	deser.branchNames = append(deser.branchNames[:0], standard...)
 	deser.logicalNames = deser.logicalNames[:0]
@@ -3105,16 +3064,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		if o.Scale != nil {
 			scale = *o.Scale
 		}
-		// Per-direction suppression, as on the timestamp/uuid path: the
-		// built-in encoder stays unless you provided an Encode, while any
-		// matching CustomType suppresses the built-in decoder. One gate
-		// for both would break encoding *big.Rat with a Decode-only
-		// CustomType.
-		if b.hasMatchingCustomTypeWithEncode(o.Type, o.Logical) {
-			b.ser = ser
-		} else {
-			b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
-		}
+		b.ser = (&serBytesDecimal{precision: *o.Precision, scale: scale}).ser
 		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBytesDecimal{scale: scale}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -3131,11 +3081,7 @@ func (b *builder) buildPrimitiveObject(o *aobject, ser serfn) error {
 		return nil
 	}
 	if o.Logical == "big-decimal" && o.Type == "bytes" {
-		if b.hasMatchingCustomTypeWithEncode(o.Type, o.Logical) {
-			b.ser = ser
-		} else {
-			b.ser = (&serBigDecimal{}).ser
-		}
+		b.ser = (&serBigDecimal{}).ser
 		b.deser = b.logicalDeser(o.Type, o.Logical, deserPrimitive[o.Type], (&deserBigDecimal{}).deser)
 		b.canon = aschema{primitive: o.Type}
 		b.meta = fieldMeta{avroType: o.Type, logical: o.Logical}
@@ -3393,7 +3339,8 @@ func (b *builder) buildRecord(o *aobject) error {
 	// record, per the spec, so a later name shadowing a prior alias or a
 	// later alias shadowing a prior name both reject. Checking only the
 	// alias side would let [{name:"a",aliases:["x"]},{name:"x"}] parse and
-	// route differently from Java's applyAliases.
+	// route differently from Java's applyAliases. A field can repeat its own
+	// name or alias, since each still routes to that field.
 	nd.fieldIdx = make(map[string]int, len(nd.fields))
 	for i, f := range nd.fields {
 		if _, exists := nd.fieldIdx[f.name]; exists {
@@ -3401,7 +3348,7 @@ func (b *builder) buildRecord(o *aobject) error {
 		}
 		nd.fieldIdx[f.name] = i
 		for _, a := range f.aliases {
-			if _, exists := nd.fieldIdx[a]; exists {
+			if j, exists := nd.fieldIdx[a]; exists && j != i {
 				return fmt.Errorf("record field alias %q collides with another field name or alias", truncForError(a))
 			}
 			nd.fieldIdx[a] = i
@@ -3642,18 +3589,13 @@ func (b *builder) buildFixed(o *aobject) error {
 	if size < 0 {
 		return fmt.Errorf("invalid fixed size %v", size)
 	}
-	// Per-direction suppression: the built-in encoder stays unless you
-	// provided an Encode, while any matching CustomType suppresses the
-	// built-in decoder. One gate for both would route a Decode-only
-	// CustomType onto raw serSize, which cannot accept *big.Rat.
-	hasEnc := b.hasMatchingCustomTypeWithEncode("fixed", o.Logical)
 	switch o.Logical {
 	case "duration":
 		// serDuration always emits 12 bytes, and the CustomType
 		// resurrection can restore a duration validateLogical dropped
 		// for a wrong size, so a wrong-size fixed keeps the raw serSize,
 		// matching the suppressed decoder.
-		if hasEnc || !logicalUnderlyingAccept["duration"](o) {
+		if !logicalUnderlyingAccept["duration"](o) {
 			b.ser = (&serSize{size}).ser
 		} else {
 			b.ser = serDuration
@@ -3672,11 +3614,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		if o.Scale != nil {
 			scale = *o.Scale
 		}
-		if hasEnc {
-			b.ser = (&serSize{size}).ser
-		} else {
-			b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
-		}
+		b.ser = (&serFixedDecimal{size: size, precision: *o.Precision, scale: scale}).ser
 		b.deser = b.logicalDeser("fixed", o.Logical, (&deserFixed{size}).deser, (&deserFixedDecimal{size: size, scale: scale}).deser)
 	case "uuid":
 		// serFixedUUIDReflect always emits 16 bytes, so it is only correct for
@@ -3686,7 +3624,7 @@ func (b *builder) buildFixed(o *aobject) error {
 		// size != 16 fixed, a wire this schema's own deserFixed{size}
 		// reader (and the JSON arm) cannot read. logicalUnderlyingAccept
 		// is the same size predicate validateLogical uses to soft-drop.
-		if hasEnc || !logicalUnderlyingAccept["uuid"](o) {
+		if !logicalUnderlyingAccept["uuid"](o) {
 			b.ser = (&serSize{size}).ser
 		} else {
 			b.ser = serFixedUUIDReflect

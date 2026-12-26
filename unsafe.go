@@ -216,12 +216,11 @@ func deserRecordFast(src []byte, fast *fastRecordDeser, v reflect.Value, sl *sla
 		} else if f.deser != nil {
 			src, err = f.deser(src, unsafe.Add(base, f.offset), sl)
 		} else {
-			fv, ferr := fieldByIndex(v, f.slowIdx)
+			fv, fresh, ferr := fieldByIndex(v, f.slowIdx)
 			if ferr != nil {
 				return nil, recordFieldError(fast.typ, f.name, ferr)
 			}
 			// A nil pointer field whose value fails stays nil.
-			fresh := nilPointerOnPath(fv)
 			if src, err = f.slowFn(src, fv, sl); err != nil && fresh.IsValid() {
 				fresh.SetZero()
 			}
@@ -236,7 +235,7 @@ func deserRecordFast(src []byte, fast *fastRecordDeser, v reflect.Value, sl *sla
 // serRecordFastPtr serializes a record whose fields all have unsafe ser fns.
 // We need only a raw pointer to the struct base, no reflect.Value.
 func serRecordFastPtr(dst []byte, fast *fastRecordSer, base unsafe.Pointer, depth int) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	var err error
@@ -1429,7 +1428,7 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type, zeroByteItems bool) 
 	}
 	elemSize := elemGoType.Size()
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		if depth >= maxDepth {
+		if tooDeep(depth) {
 			return nil, errTooDeep
 		}
 		bs := *(*[]byte)(p)
@@ -1462,7 +1461,7 @@ func usArrayRecord(rec *serRecord, elemGoType reflect.Type, zeroByteItems bool) 
 
 func usArrayPtrRecord(rec *serRecord, innerType reflect.Type, zeroByteItems bool) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		if depth >= maxDepth {
+		if tooDeep(depth) {
 			return nil, errTooDeep
 		}
 		s := *(*[]unsafe.Pointer)(p)
@@ -1498,7 +1497,7 @@ func usArrayPtrRecord(rec *serRecord, innerType reflect.Type, zeroByteItems bool
 // ["null", Record].
 func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		if depth >= maxDepth {
+		if tooDeep(depth) {
 			return nil, errTooDeep
 		}
 		s := *(*[]unsafe.Pointer)(p)
@@ -1533,7 +1532,7 @@ func usArrayNullUnionRecord(rec *serRecord, innerType reflect.Type, nullByte, va
 // ["null", primitive].
 func usArrayNullUnionPtr(inner userfn, nullByte, valByte byte) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		if depth >= maxDepth {
+		if tooDeep(depth) {
 			return nil, errTooDeep
 		}
 		s := *(*[]unsafe.Pointer)(p)
@@ -1560,7 +1559,7 @@ func usArrayNullUnionPtr(inner userfn, nullByte, valByte byte) userfn {
 // usArrayDirect handles array ser for []T where items are primitives.
 func usArrayDirect(inner userfn, elemSize uintptr) userfn {
 	return func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		if depth >= maxDepth {
+		if tooDeep(depth) {
 			return nil, errTooDeep
 		}
 		bs := *(*[]byte)(p)

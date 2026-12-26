@@ -1685,9 +1685,8 @@ func TestMatrix_CustomResurrectedLogicalInContext(t *testing.T) {
 // The five configs are {absent, passive, encode-only, decode-only, both}. The
 // gtypes round trip covers absent, and matrix_custom_test.go covers passive,
 // both, and count. This layer adds the two they omit, encode-only and
-// decode-only. Those two exercise the asymmetric suppression gates
-// (hasMatchingCustomTypeWithEncode keys on Encode!=nil for the encoder,
-// hasMatchingCustomType on any non-wildcard match for the decoder).
+// decode-only. A match that is not a wildcard makes the decoder give raw
+// values, and leaves the encoder as it is.
 //
 // The oracles are anchored so the fixed/decimal JSON-suppression nuance cannot
 // false-fail: the plain schema's wire and the passive schema's raw decode. A
@@ -7672,6 +7671,11 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 		{"float32-overflow", "1e39", 45, 0, 0, false},
 		// Past float64 itself: big.Rat.Float64 returns +Inf, the other guard.
 		{"float64-overflow", "1e310", 400, 0, 0, false},
+		// As a float64 it is midway between two float32s.
+		{"float32-midpoint", "36028799166447617", 20, 0, 0, false},
+		// One less than the first whole number that is no float32: its
+		// float64 is that number.
+		{"float32-largest", "340282356779733661637539395458142568447", 45, 0, 0, false},
 		// Decode checks no precision, on either wire.
 		{"over-precision", "123456", 4, 2, 0, false},
 		// Encode rejects these.
@@ -7816,12 +7820,20 @@ func TestMatrix_DecimalMagnitudeTargetParity(t *testing.T) {
 							t.Fatalf("VERDICT DIVERGENCE:\n binary=%v\n json  =%v", binErr, jsonErr)
 						}
 						if binErr != nil {
+							if nearest, _ := r.Float32(); tgt.name == "float32" && !math.IsInf(float64(nearest), 0) {
+								t.Errorf("got %v, and the nearest float32 is %v", binErr, nearest)
+							}
 							return
 						}
 						got := reflect.ValueOf(jsonDst).Elem().Interface()
 						want := reflect.ValueOf(binDst).Elem().Interface()
 						if !matEqual(got, want) {
 							t.Fatalf("VALUE DIVERGENCE: json=%#v binary=%#v", got, want)
+						}
+						if f, ok := want.(float32); ok {
+							if nearest, _ := r.Float32(); f != nearest {
+								t.Errorf("got %v, and the nearest float32 is %v", f, nearest)
+							}
 						}
 						// Agreeing is not enough when the two paths agree by
 						// sharing a helper. Strip setDecimalRat's guards and
@@ -9001,8 +9013,7 @@ func TestMatrix_NilShapesAcrossUnions(t *testing.T) {
 // The library has one wire parser and many parallel schema consumers
 // ("walkers"): String()'s re-parse, Canonical() and fingerprints, the Root()
 // metadata tree and its Schema() rebuild, and the SchemaCache self-containment
-// walkers. The rest are schema resolution (including the custom-free writer
-// view built for resolved JSON decoding), resolved DecodeJSON,
+// walkers. The rest are schema resolution, resolved DecodeJSON,
 // CheckCompatibility, and single-object encoding. Every schema feature the wire
 // parser understands must mean the same thing to every walker. Historically
 // each feature x walker intersection that no test crossed drifted
@@ -10124,10 +10135,9 @@ var featureWalkerDrivers = []struct {
 		},
 	},
 	{
-		// Custom types through resolution: a custom-baked writer forces
-		// Resolve to build the custom-free writer view (an internal
-		// re-parse of the feature spelling) for resolved JSON decoding.
-		// A custom-carrying reader applies its decoders through the
+		// Custom types through resolution: a resolved JSON decode reads a
+		// writer's JSON without the writer's custom types. A
+		// custom-carrying reader applies its decoders through the
 		// resolved decode. Both must treat the spellings identically. The
 		// decode transform is value-changing (×10) so a skipped custom
 		// cannot masquerade as a fired one.
@@ -10145,8 +10155,7 @@ var featureWalkerDrivers = []struct {
 			sTC := fwParse(t, row.twin, row, xform)
 			mod := fwParse(t, row.resolveAgainst, row)
 
-			// Custom-baked writer: the custom-free view re-parses the
-			// feature spelling internally.
+			// Custom-baked writer, whose customs must not fire.
 			jsonWire, err := sFC.EncodeJSON(row.sample)
 			if err != nil {
 				t.Fatalf("feature EncodeJSON: %v", err)
@@ -10167,7 +10176,7 @@ var featureWalkerDrivers = []struct {
 				t.Fatalf("resolved(custom-twin-writer) DecodeJSON: %v", err)
 			}
 			if !reflect.DeepEqual(gotF, gotT) {
-				t.Errorf("custom-free writer view decode diverges:\n feature=%#v\n twin   =%#v", gotF, gotT)
+				t.Errorf("custom writer decode diverges:\n feature=%#v\n twin   =%#v", gotF, gotT)
 			}
 
 			// Custom-carrying reader: reader customs fire through the
@@ -13060,6 +13069,7 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 		{"nullunion", `["null","int"]`, []any{"s", true, 1.5, []byte{1}}},
 		{"multibranch", `["null","boolean","int"]`, []any{"s", []byte{1}, []any{}, 2.5}},
 	}
+	const optional = `{"type":"record","name":"RJO","fields":[{"name":"o","type":["null","string"],"default":null}]}`
 	positions := []struct {
 		label  string
 		schema func(in string) string
@@ -13071,12 +13081,39 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 		}, func(v any) any { return map[string]any{"f": v} }},
 		{"array-item", func(in string) string { return fmt.Sprintf(`{"type":"array","items":%s}`, in) },
 			func(v any) any { return []any{v} }},
+		// A record that needs no field takes any map that is not tagged, so a
+		// tagged value that fails must not go on to it.
+		{"tagged-beside-optional-record", func(in string) string { return "[" + in + "," + optional + "]" }, nil},
+		{"tagged-in-tagged-map", func(in string) string {
+			return `["null",{"type":"map","values":["null",` + in + "," + optional + "]}]"
+		}, nil},
+		{"tagged-in-optional-record", func(in string) string {
+			return fmt.Sprintf(`["null",{"type":"record","name":"RJT","fields":[{"name":"f","type":["null",%s],"default":null}]}]`, in)
+		}, func(v any) any { return map[string]any{"RJT": map[string]any{"f": v}} }},
 	}
 	for _, c := range cases {
 		for _, pos := range positions {
 			t.Run(c.label+"/"+pos.label, func(t *testing.T) {
+				if strings.HasPrefix(pos.label, "tagged") && (c.schema[0] == '[' || c.label == "null" && pos.label != "tagged-beside-optional-record") {
+					t.Skip("not a branch of this union")
+				}
+				if pos.wrap == nil {
+					n := avro.MustParse(c.schema).Root()
+					pos.wrap = func(v any) any {
+						v = map[string]any{cmp.Or(n.Name, n.Type): v}
+						if pos.label == "tagged-in-tagged-map" {
+							v = map[string]any{"map": map[string]any{"k": v}}
+						}
+						return v
+					}
+				}
 				s := avro.MustParse(pos.schema(c.schema))
+				// A CustomType that skips the value changes nothing.
+				skips := avro.MustParse(pos.schema(c.schema), avro.CustomType{Encode: func(any, *avro.SchemaNode) (any, error) { return nil, avro.ErrSkipCustomType }})
 				for i, bad := range c.bad {
+					if c.label == "map" && i == 0 && strings.HasPrefix(pos.label, "tagged-") && pos.label != "tagged-in-optional-record" {
+						continue // {"map":1} is also a map of int
+					}
 					vin := pos.wrap(bad)
 					_, binErr := s.AppendEncode(nil, vin)
 					_, jsonErr := s.AppendEncodeJSON(nil, vin)
@@ -13087,6 +13124,21 @@ func TestMatrix_EncodeRejectionParity(t *testing.T) {
 					if binErr == nil {
 						t.Errorf("bad[%d] %#v: unexpectedly accepted by both encoders", i, bad)
 					}
+					if _, err := skips.Encode(vin); err == nil {
+						t.Errorf("bad[%d] %#v: accepted with a CustomType that skips it", i, bad)
+					}
+					if _, err := skips.EncodeJSON(vin); err == nil {
+						t.Errorf("bad[%d] %#v: accepted by EncodeJSON with a CustomType that skips it", i, bad)
+					}
+				}
+				// No branch takes an array of an array of a boolean.
+				doc, err := json.Marshal(pos.wrap([]any{[]any{true}}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out any
+				if err := s.DecodeJSON(doc, &out); err == nil {
+					t.Errorf("DecodeJSON(%s) = %v, want an error", doc, out)
 				}
 			})
 		}
@@ -13398,9 +13450,9 @@ func TestMatrix_ResolvedJSONUnionInputForms(t *testing.T) {
 // A map branch whose content is a single-entry object with a branch-named key
 // is not a union envelope; schema position decides. At the union node, a
 // single-key object naming a branch is the envelope. One level down, inside
-// the map branch, the same shape is plain map content. The intermediate
-// round-trip must keep the two levels apart: {"map":{"int":3}} is the map
-// branch holding entry "int" -> 3, never the int branch holding 3.
+// the map branch, the same shape is plain map content. The decode must keep
+// the two levels apart: {"map":{"int":3}} is the map branch with the entry
+// "int" -> 3, never the int branch with 3.
 func TestMatrix_ResolvedJSONUnionEnvelopeShapedMapValue(t *testing.T) {
 	writer := avro.MustParse(`{"type":"record","name":"Top","fields":[{"name":"u","type":["int",{"type":"map","values":"int"}]}]}`)
 	reader := avro.MustParse(`{"type":"record","name":"Top","fields":[{"name":"u","type":["int",{"type":"map","values":"int"}]},{"name":"pad","type":"int","default":0}]}`)
@@ -13432,13 +13484,11 @@ func TestMatrix_ResolvedJSONUnionEnvelopeShapedMapValue(t *testing.T) {
 	}
 }
 
-// A resolved DecodeJSON must keep both properties at once. The writer view
-// used for the JSON->binary round-trip is custom-free, since a Decode-only
-// custom on the writer would otherwise produce a Go-domain intermediate the
-// re-encode cannot invert. That raw view must still preserve tagged union
-// branch identity. The reader's custom Decode fires only in the final
-// resolving decode. We pin it with a domain type distinguishable from every
-// built-in decode result, so a pass cannot come from plain coercion.
+// A resolved DecodeJSON must keep three properties together. A Decode-only
+// custom on the writer does not run, a tagged union keeps its branch, and the
+// reader's custom Decode fires. We pin the last with a domain type
+// distinguishable from every built-in decode result, so a pass cannot come from
+// plain coercion.
 func TestMatrix_ResolvedJSONTaggedUnionWriterDecodeOnlyCustom(t *testing.T) {
 	type domainTS struct{ ms int64 }
 	ct := avro.CustomType{
@@ -14480,7 +14530,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 		v    any
 	}{
 		{"int", 7}, {"int8", int8(7)}, {"int32", int32(7)}, {"int64 big", int64(1) << 40}, {"uint", uint(7)},
-		{"uint8", uint8(7)}, {"uint64 max", uint64(math.MaxUint64)}, {"float32", float32(1.5)}, {"float64", 1.5},
+		{"uint8", uint8(7)}, {"uint64 max", uint64(math.MaxUint64)}, {"int64 float32 midpoint", int64(1<<53 + 1<<29 + 1)}, {"uint64 float32 midpoint", uint64(1<<53 + 1<<29 + 1)}, {"float32", float32(1.5)}, {"float64", 1.5},
 		{"float64 whole", 7.0}, {"float64 NaN", math.NaN()}, {"float64 -Inf", math.Inf(-1)}, {"float64 -0", math.Copysign(0, -1)},
 		{"json.Number int", json.Number("7")}, {"json.Number frac", json.Number("1.25")}, {"json.Number bad", json.Number("x")},
 		{"string A", "A"}, {"string num", "7"}, {"string dec", "1.25"}, {"string uuid", "550e8400-e29b-41d4-a716-446655440000"},
@@ -15161,6 +15211,15 @@ var reuseWires = []reuseWire{
 		}},
 }
 
+// NilEmbed and NilEmbedOuter are embedded by pointer, which needs an exported
+// type.
+type (
+	NilEmbed struct {
+		F int64 `avro:"f"`
+	}
+	NilEmbedOuter struct{ *NilEmbed }
+)
+
 // Typed-container reuse: slices shrink and grow to exactly the decoded
 // length. Map targets accumulate per the documented retain semantics, and
 // pointer chains are reused rather than reallocated where pinned.
@@ -15281,6 +15340,62 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				var x any = pp
 				return &x, func() bool { return *pp == nil }
 			}},
+			{"embedded struct", rec(long), []byte{0x80}, []byte(`{"f":"x"}`), func() (any, func() bool) {
+				var x struct{ *NilEmbed }
+				return &x, func() bool { return x.NilEmbed == nil }
+			}},
+			{"embedded struct, last pointer", rec(long), []byte{0x80}, []byte(`{"f":"x"}`), func() (any, func() bool) {
+				var x struct{ *NilEmbedOuter }
+				x.NilEmbedOuter = new(NilEmbedOuter)
+				return &x, func() bool { return x.NilEmbedOuter != nil && x.NilEmbed == nil }
+			}},
+			// We allocate the outer pointer, and cannot set the inner one.
+			{"embedded struct with an unexported one", rec(long), []byte{2}, []byte(`{"f":1}`), func() (any, func() bool) {
+				type inner struct {
+					F int64 `avro:"f"`
+				}
+				type Outer struct{ *inner }
+				var x struct{ *Outer }
+				return &x, func() bool { return x.Outer == nil }
+			}},
+			// 1000 does not fit the int8 behind each pointer that has a nil
+			// pointer. Only DecodeJSON leaves these nil: Decode would look for
+			// such a pointer at each item.
+			{"slice of pointers to a pointer", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := []**int8{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"any in a slice", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+				pp := new(*int8)
+				var x any = []any{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"any in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]any{"k": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"pointer in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]**int8{"k": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"record in a map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]any{"f": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"record in a typed map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := map[string]**int8{"f": pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"ArrayRecord", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				x := avro.ArrayRecord{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
 			// A value of the wrong type fails after the pointer would be
 			// allocated.
 			{"top, wrong type", `"boolean"`, []byte{1}, []byte(`true`), func() (any, func() bool) {
@@ -15312,10 +15427,25 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				"binary": func(v any) error { _, err := s.Decode(c.bin, v); return err },
 				"json":   func(v any) error { return s.DecodeJSON(c.js, v) },
 			} {
+				if name == "binary" && c.bin == nil {
+					continue
+				}
 				ptr, isNil := c.target()
 				if err := decode(ptr); err == nil || !isNil() {
 					t.Errorf("%s/%s: err %v, pointer nil %v; want an error and nil", c.name, name, err, isNil())
 				}
+			}
+		}
+		// A value that a CustomType or Resolve converts first.
+		custom := avro.MustParse(long, avro.CustomType{AvroType: "long", Decode: func(any, *avro.SchemaNode) (any, error) { return int64(300), nil }})
+		promoted := avrotest.MustResolve(t, avro.MustParse(`"int"`), avro.MustParse(long))
+		for name, s := range map[string]*avro.Schema{"CustomType": custom, "Resolve": promoted} {
+			var p *int8
+			if err := s.DecodeJSON([]byte(`300`), &p); err == nil || p != nil {
+				t.Errorf("%s, JSON: err %v, pointer nil %v; want an error and nil", name, err, p == nil)
+			}
+			if _, err := s.Decode([]byte{0xd8, 4}, &p); err == nil || p != nil {
+				t.Errorf("%s, binary: err %v, pointer nil %v; want an error and nil", name, err, p == nil)
 			}
 		}
 		// A default that DecodeJSON fills, and that the field cannot take,

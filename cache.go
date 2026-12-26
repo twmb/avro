@@ -38,13 +38,11 @@ func init() {
 // Each returned [*Schema] is fully resolved and independent of the cache. A
 // sub-schema is independent too: a node extracted from [Schema.Root] converts
 // via [SchemaNode.Schema] with every cross-parse reference resolved, so you
-// never need the cache again once Parse returns. The one exception is a schema
-// that repeats a null-namespace type inside a namespace that has already
-// defined its own type of that short name, since the Avro spec gives no name
-// for the null-namespace type there. Its [Schema.String] writes a leading dot
-// before that type's short name, as ".T" for a type T, which [Parse] reads and
-// Java and fastavro do not. SchemaNode.Schema of its Root tree returns an
-// error. Encode, Decode, and Resolve work.
+// never need the cache again once Parse returns. Where a schema repeats a
+// null-namespace type inside a namespace that has already defined its own type
+// of that short name, [Schema.String] writes a leading dot before the short
+// name, as ".T" for a type T. [Parse] and Java 1.11 read a leading dot, and Java
+// 1.12 and fastavro do not.
 //
 // Note that if a type is defined with [WithLaxNames], you must pass
 // WithLaxNames to every later Parse that references that type. A schema
@@ -597,8 +595,8 @@ func sameHeaderLogical(a, b *schemaNode) bool {
 // only its bare short name, which the parser binds enclosing-namespace-first,
 // so it is safe unless an earlier definition of the same short name qualified
 // by the enclosing namespace would capture it. There we write a leading dot,
-// the null-namespace escape that Parse reads. Java's parser does not read a
-// leading dot, but Java has no way to reference a null-namespace type from a
+// the null-namespace escape that Parse reads. Java 1.12 does not read a leading
+// dot, but it has no other way to reference a null-namespace type from a
 // namespace with a type of the same short name.
 func dupDefRef(k nameKey, ns string, seen *nameTable[bool]) (string, bool) {
 	// The "" fullname (a keyless definition with no namespace in scope) has

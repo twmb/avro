@@ -141,8 +141,12 @@ var censusRegistry = []censusQuestion{
 				"json_codec.go",
 				"json_decode.go",
 				"resolve.go",
+				"resolve_json.go",
 				"schema_for.go", // both inside isNullBranchTree
 				"schema.go",     // both inside isNullBranch
+				// Not an answerer of this question: jsonNullBody (Q18) matches
+				// the JSON literal of an attribute's body.
+				"schema_parse.go",
 			}},
 			{pattern: `!= "null"`, files: []string{
 				"json_codec.go",
@@ -203,15 +207,15 @@ var censusRegistry = []censusQuestion{
 			"rule for the two where they do not",
 		answerers: []censusAnswerer{
 			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit, through mapKeyName", file: "schema_node.go"},
-			{repr: "caller `any` tree, fixup walk", site: "applyJSONFixupKind, through mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, fixup walk", site: "jsonFixup, through mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, which maps to rewrite", site: "canonicalStringKeyMap", file: "schema_node.go",
+				repr: "caller `any` tree, which maps to rewrite", site: "jsonFixup, on the key kind", file: "schema_node.go",
 				note: "different-by-design: this predicate asks a NARROWER question, 'is this a map we rewrite into map[string]any', which is true only for the string KIND. A non-string-kind key's name comes from its MarshalText or integer formatting under both encoding/json implementations, so those maps stay marshal-opaque and are never rewritten; mapKeyName still charges their keys.",
 			},
 		},
 		tells: []censusTell{
 			{pattern: `.Key().Kind()`, files: []string{
-				"schema_node.go", // canonicalStringKeyMap
+				"schema_node.go", // jsonFixup
 				// Not answerers of this question: these decide the Go type of
 				// an Avro map's keys for encode/decode/resolve/SchemaFor.
 				// There the key form is Avro's own string wire, not a JSON
@@ -237,13 +241,13 @@ var censusRegistry = []censusQuestion{
 			"answerer set in the package: the schema-tree budget models json.Marshal's recursion, and " +
 			"anything it fails to model is emitted for free",
 		answerers: []censusAnswerer{
-			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit + marshalEmitLen + mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit + takeMarshaled + mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / jsonEscapedLenBytes / asciiEscapedLen / avroCodepointEscapedLen / compactedEmitLen", file: "schema_node.go",
+				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / asciiEscapedLen / avroCodepointEscapedLen", file: "schema_node.go",
 				note: "RESTATES the authority rather than delegating, which this census otherwise treats as the bug. Permitted only because delegation is impossible for MEASUREMENT: asking the emitter how long its output is means producing that output, which is the allocation the budget exists to prevent. The licence is conditional on the executed differential over the authority's COMPLETE domain — every one of the 256 single-byte values, the multi-byte runes, invalid UTF-8, the HTML trio and the two-character escapes — derived from marshalSchemaTree, the package's own emitter, so a future SetEscapeHTML(false) moves the expectation and reds this until the restatement follows. Escaping below utf8.RuneSelf is byte-LOCAL, so per-byte totality is a proof over that part of the domain, not a sample of it.",
 			},
 			{
-				repr: "caller `any` tree, fixup detection", site: "treeValueMarshalOpaque / needsJSONFixupKind", file: "schema_node.go",
+				repr: "caller `any` tree, fixup detection", site: "jsonFixup", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's JSON form is SELF-DEFINED (so the fixups must leave it alone), not how many bytes it costs. Same authority, different projection of it — a value can be opaque and cheap, or transparent and huge.",
 			},
 			{
@@ -360,6 +364,7 @@ var censusRegistry = []censusQuestion{
 				"deser.go",
 			}},
 			{pattern: `implementsTextMarshaler`, files: []string{
+				"ser.go", // a map with a text method can be a string in a union
 				"reflect.go",
 				"schema_for.go",
 				"errors.go",
@@ -523,17 +528,14 @@ var censusRegistry = []censusQuestion{
 		id:       "Q16",
 		question: "Does this node carry anything beyond its Type — i.e. is it structurally empty?",
 		authority: "nodeCarriesOnlyType (schema_node.go), DERIVED from SchemaNode's field set rather than " +
-			"written as a list. Two sites ask it — the primitive arm and the name-reference arm of toJSONWalk " +
-			"— and each previously held its OWN incomplete copy of the list, which is how a stray Symbols, " +
-			"Size or Aliases was silently dropped by the rebuild while a stray Name was caught by one copy only. " +
+			"written as a list. toJSONWalk asks it once, for a primitive and for a name reference. " +
 			"The MEMBERS are classified rather than merely counted (bareEmissionFieldRules): Branches and " +
 			"EnumDefault exempt (no emitted form — Branches has no JSON key outside a union, EnumDefault has no " +
 			"carrier without HasEnumDefault); HasEnumDefault, Precision and Scale block but do not come back on " +
 			"their own field (precision/scale ride to Props per #71, \"default\" is dropped by the reserved-name " +
 			"routing the attribute-placement census pins); the remaining 11 block and round-trip on their own field",
 		answerers: []censusAnswerer{
-			{repr: "metadata render, primitive arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
-			{repr: "metadata render, name-reference arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
+			{repr: "metadata render, primitive or name reference", site: "nodeCarriesOnlyType", file: "schema_node.go"},
 			{
 				repr: "reference expansion, is this a bare reference", site: "nodeCarriesOnlyType", file: "schema_node.go",
 				note: "ExpandReferences asks the same question to decide what may be replaced by a definition. A reference carrying anything of its own must NOT be — Schema would collapse the expanded copy back to a reference and lose it — which is exactly this predicate's question, not a looser one.",
@@ -626,6 +628,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "size, all three surfaces", site: "decodeLaxInt", file: "schema_parse.go"},
 			{repr: "precision/scale, type and field level", site: "intPtrFrom", file: "schema_parse.go"},
+			{repr: "a namespace or a name in Props", site: "marshaledString", file: "schema_node.go"},
 			{
 				repr: "enum-level default", site: "the token-type check before json.Unmarshal", file: "schema.go",
 				note: "different-by-design as a SITE: the default's body is kept as raw JSON, so the question is asked of the raw TOKEN (its first byte must be a quote) rather than of a decoded any. It is registered here because it is the same question and the same hazard — its own ruling records that the pre-fix membership check let the Unmarshal zero flow through — and because it is the shape the two decoded-value answerers were brought into line with.",
@@ -641,6 +644,7 @@ var censusRegistry = []censusQuestion{
 				// decode helpers, and one doc reference from intPtrFrom, whose
 				// comment records what the guard restores.
 				"schema_parse.go",
+				"schema_node.go",
 			}},
 			// Rejected tell: `== nil` is the most common comparison in the
 			// package, answering "is this pointer/error/interface unset" almost
@@ -967,7 +971,7 @@ var censusOutstanding = []struct {
 }{
 	{
 		question:   "Does this BODY parse as the key's schema SHAPE?",
-		revealedBy: "strayBodyShapeOK / strayBodyShapeOKMemo — REJECTED as a Q4 tell because it answers the shape question that FEEDS routing, not reservedness itself; 20 hits across schema_parse.go, schema_node.go and schema_walk.go, and #63(b)'s capture-implies-verdict clause says the metadata captures must run the parser's own decodes, which is an agreement question of its own",
+		revealedBy: "strayBodyShapeOK — REJECTED as a Q4 tell because it answers the shape question that FEEDS routing, not reservedness itself; 20 hits across schema_parse.go, schema_node.go and schema_walk.go, and #63(b)'s capture-implies-verdict clause says the metadata captures must run the parser's own decodes, which is an agreement question of its own",
 	},
 	{
 		question:   "Which union BRANCH NAME does this Go value dispatch to?",
@@ -1571,8 +1575,8 @@ func chargedBytes(t *testing.T, v any) int {
 	t.Helper()
 	b := newWalkBudget()
 	before := b.bytes
-	if r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, &b); r != valueWalkOK {
-		t.Fatalf("walk did not complete over %T (code %d) — the corpus cell must fit the budget", v, r)
+	if r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, &b); r != nil {
+		t.Fatalf("walk did not complete over %T (%v) — the corpus cell must fit the budget", v, r)
 	}
 	return before - b.bytes
 }
@@ -1984,9 +1988,6 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOverEveryByte(t *testing.T) {
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("byte 0x%02x: jsonEscapedLen=%d, emitter wrote %d", v, got, want)
 		}
-		if got := jsonEscapedLenBytes([]byte{byte(v)}, noLimit); got != want {
-			t.Errorf("byte 0x%02x: jsonEscapedLenBytes=%d, emitter wrote %d", v, got, want)
-		}
 	}
 }
 
@@ -2012,9 +2013,6 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOnMultiByte(t *testing.T) {
 		want := emittedContentLen(t, s)
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("%q: jsonEscapedLen=%d, emitter wrote %d", s, got, want)
-		}
-		if got := jsonEscapedLenBytes([]byte(s), noLimit); got != want {
-			t.Errorf("%q: jsonEscapedLenBytes=%d, emitter wrote %d", s, got, want)
 		}
 	}
 }
@@ -2059,8 +2057,8 @@ func TestCensus_Q9_EscapedLenScanIsBoundedByTheLimit(t *testing.T) {
 	// same verdict, since the scan abandons it rather than measuring it.
 	huge := strings.Repeat("\x01", 32<<20) // 32 MiB of 6x-escaping content
 	b := newWalkBudget()
-	if r := valueWalkLimit(reflect.ValueOf(huge), maxSchemaJSONDepth, &b); r != valueWalkTooLarge {
-		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got code %d", r)
+	if r := valueWalkLimit(reflect.ValueOf(huge), maxSchemaJSONDepth, &b); r != errValueTooLarge {
+		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got %v", r)
 	}
 }
 
@@ -2130,7 +2128,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 			runtimeAns := ct.matches(c.nodeKind, c.nodeLog)
 
 			b := &builder{customTypes: []CustomType{ct}}
-			buildAns := b.hasMatchingCustomTypeCond(c.nodeKind, c.nodeLog, false)
+			buildAns := b.hasMatchingCustomType(c.nodeKind, c.nodeLog)
 
 			isWildcard := c.ctAvro == "" && c.ctLogical == ""
 			if isWildcard {
@@ -2143,7 +2141,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 				return
 			}
 			if runtimeAns != buildAns {
-				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomTypeCond=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
+				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomType=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
 					runtimeAns, buildAns)
 			}
 		})
@@ -4003,14 +4001,18 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 	// parameter (ser.go).
 	cyc := map[string]any{"value": int32(1)}
 	cyc["next"] = cyc
-	wantRejectIs(t, "Encode/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncode(nil, cyc)
-		return err
-	})
-	wantRejectIs(t, "EncodeJSON/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncodeJSON(nil, cyc)
-		return err
-	})
+	// Leaf takes the value too, without its next, but comes second.
+	either := MustParse(`[` + recursiveNodeSchema + `,{"type":"record","name":"Leaf","fields":[{"name":"value","type":"int"}]}]`)
+	for name, s := range map[string]*Schema{"cyclic-value": s, "cyclic-value-in-a-union": either} {
+		wantRejectIs(t, "Encode/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncode(nil, cyc)
+			return err
+		})
+		wantRejectIs(t, "EncodeJSON/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncodeJSON(nil, cyc)
+			return err
+		})
+	}
 	// Struct fast-path encode bypasses serRecord.ser; the bound lives on
 	// serRecordFastPtr itself (unsafe.go).
 	type cyclicStructNode struct {
@@ -4539,20 +4541,17 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
-	// Short numbers finer than the largest scale, for a schema from Resolve,
-	// which refuses them, in a union that takes them as doubles: the digits show
-	// that each fails the decimal, so we compute no power of ten before we try
-	// the double.
-	finerUnion := func(more string) *Schema {
-		return MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"%s]}`, decimalScaleLimit, decimalScaleLimit-1, more))
-	}
-	finer, err := Resolve(finerUnion(""), finerUnion(`,"string"`))
+	// Short numbers finer than the largest scale, in a union that a reader from
+	// Resolve does not have: we find each branch without a power of ten.
+	finer, err := Resolve(
+		MustParse(fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}}]}`, decimalScaleLimit, decimalScaleLimit-1)),
+		MustParse(`{"type":"record","name":"R","fields":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
 		var v any
-		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
+		return finer.DecodeJSON([]byte(`{"x":[`+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 200_000)+"1]}"), &v)
 	})
 	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
 	scales := []byte(`{"x":[1`)
@@ -5806,8 +5805,8 @@ var raceRelaxations = []raceRelaxation{
 		why: "TestKeptMemory measures what stays allocated. Under the race detector sync.Pool drops a part of what it is given, so decodes keep more slabs than they do otherwise, and the measure says nothing about us"},
 	{file: "internal_nets_test.go", sites: 5, kind: "authority, one case size, and the bridge to avro_test",
 		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. RaceEnabledForTest gives the answer to package avro_test. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
-	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
-		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
+	{file: "schema_node_gen_test.go", sites: 2, kind: "case count",
+		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated. TestGenerative_SchemaNodeSharedShortNames runs its first 2,000 graphs rather than 20,000, on one goroutine"},
 	{file: "schema_semantics_test.go", sites: 1, kind: "skip",
 		why: "TestMatrix_CapProducerCompliance does not drive maxZeroByteItems under the race detector. Each cell counts a million items on one goroutine, which has no race to find. The 386 job runs the row without the detector"},
 }

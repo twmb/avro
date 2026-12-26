@@ -1,6 +1,7 @@
 package avro
 
 import (
+	"cmp"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"math/big"
 	"math/bits"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +32,20 @@ type serfn func([]byte, reflect.Value, int) ([]byte, error)
 // limit and far above any legitimate Avro depth.
 const maxDepth = 1000
 
+// trying and picked are bits of a value's depth. trying is set inside a branch
+// that unionTags.write tries. A union there that needs a look at everything
+// below it returns errUndecided. picked is set inside the branch that write
+// picks after a try fails. A union there picks as well, and tries nothing.
+const (
+	trying = 1 << 30
+	picked = 1 << 29
+)
+
+var errUndecided = errors.New("avro: undecided union branch")
+
+// tooDeep reports whether depth is past maxDepth.
+func tooDeep(depth int) bool { return depth&^(trying|picked) >= maxDepth }
+
 var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologically deep input)")
 
 // AppendEncode appends the Avro binary encoding of v to dst. See
@@ -48,7 +64,9 @@ var errTooDeep = errors.New("avro: recursion limit exceeded (cyclic or pathologi
 //
 // In a union, we try these branches in order, and write the first that takes v:
 //
-//   - the branch that a tagged union map names
+//   - the branch that a tagged union map names; a map of another Go type, such
+//     as a map[string]string, is first a value of a map branch, or of a record
+//     that has its key
 //   - the null branch, if v is nil
 //   - the branch whose logical type is for v's Go type, such as a decimal for a
 //     [*big.Rat], or whose [CustomType] has v's type as its GoType
@@ -117,63 +135,810 @@ type serUnion struct {
 	tags *unionTags
 }
 
-// tryUnwrapTagged reports whether v is a single-key map whose key names a
-// branch, returning that branch index and the unwrapped value. We route
-// pointer and interface chains through indirect so &m reaches the tagged
-// check, as the JSON encoder's entry peel does; an indirect failure reads
-// as "no match".
-func (s *serUnion) tryUnwrapTagged(v reflect.Value) (int, reflect.Value, bool) {
+// tagged reports whether v is a single-key map whose key names a branch,
+// returning that branch index, the key, and the unwrapped value. We route
+// pointer and interface chains through indirect so &m reaches the tagged check;
+// an indirect failure reads as "no match".
+func (t *unionTags) tagged(v reflect.Value) (i int, key string, inner reflect.Value, ok bool) {
 	v, err := indirect(v)
-	if err != nil {
-		return 0, v, false
+	if err != nil || v.Kind() != reflect.Map || v.Type().Key().Kind() != reflect.String || v.Len() != 1 {
+		return 0, "", v, false
 	}
-	if v.Kind() != reflect.Map || v.Type().Key().Kind() != reflect.String || v.Len() != 1 {
-		return 0, v, false
+	if v.Type() == mapStringAnyType {
+		for k, x := range v.Interface().(map[string]any) {
+			if i, ok = t.branchByName(k); ok && x == nil {
+				return i, k, reflect.Zero(anyType), true
+			}
+			return i, k, reflect.ValueOf(x), ok
+		}
 	}
 	iter := v.MapRange()
 	iter.Next()
-	if idx, ok := s.tags.branchByName(iter.Key().String()); ok {
-		return idx, iter.Value(), true
-	}
-	return 0, v, false
+	key = iter.Key().String()
+	i, ok = t.branchByName(key)
+	return i, key, iter.Value(), ok
 }
 
-// ser encodes a union value. We try a tagged union map first. If that fails, or
-// v is not a tagged map, we try the branches that v's Go type is for, as Java,
-// fastavro, and hamba do; see unionTags.prefer. If v's type is for none, or none
-// takes v, we try every branch in order, which keeps the documented
-// whole-number-float and json.Number-into-int promotions.
-func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if idx, inner, ok := s.tryUnwrapTagged(v); ok {
-		attempt := appendVarint(dst, int32(idx))
-		if result, err := s.fns[idx](attempt, inner, depth); err == nil {
-			return result, nil
-		} else if errors.Is(err, errTooDeep) {
-			return nil, err
+// pick returns the branch that a union writes v as, for a v that nests, with v
+// or the value inside its tagged form. If no branch takes v, i is -1 and err
+// says why, or is nil for a union with no branches.
+//
+// If v's kind, keys, and scalars do not decide, we look at everything inside v,
+// so write first tries the branches that nextBranch returns.
+func (t *unionTags) pick(v reflect.Value, depth int) (i int, inner reflect.Value, err error) {
+	if i, inner, ok := t.pickByShape(v, depth); ok {
+		return i, inner, nil
+	}
+	if depth&trying != 0 {
+		return -1, v, errUndecided
+	}
+	c := bareCheck{custom: t.custom}
+	return c.branch(t, v, wrote{}, depth)
+}
+
+// pickByShape is pick where the kind of v, its keys, and then its scalars leave
+// one branch, which is most values, so that we do not look at all of v.
+func (t *unionTags) pickByShape(v reflect.Value, depth int) (i int, inner reflect.Value, ok bool) {
+	p, err := indirect(v)
+	if err != nil {
+		return 0, v, false
+	}
+	if tag, tagged, isTagged, ok := t.pickTagged(p); isTagged {
+		return tag, tagged, ok
+	}
+	if null, ok := t.branchByKind("null"); ok && len(t.branches) == 2 {
+		return 1 - null, v, true
+	}
+	for _, scalars := range [...]bool{false, true} {
+		i = -1
+		for j, n := range t.branches {
+			if !t.encodes(n) && !shapeFits(n, p, scalars, depth) {
+				continue
+			}
+			if ok = i < 0; !ok {
+				break
+			}
+			i = j
+		}
+		if ok || i < 0 {
+			break
 		}
 	}
+	return i, v, ok
+}
 
+// write writes v, which nests, with encode, as the branch that pick returns. If
+// no branch takes v, out is nil and err is what pick returns. p is the value
+// behind v's pointers, and first is what prefer returns. nextBranch uses the
+// spare capacity of dst.
+//
+// We write a branch that can take v without a look at all of v, and go on to the
+// next if it refuses v. That is safe where the branch has no union to pick from
+// inside. Where it has one, each such try would encode everything inside v
+// again, whose unions would do the same, and so 2^depth times. So we try one
+// such branch and then pick. If a union inside that branch would have to pick,
+// it returns errUndecided, and we pick. The unions inside the branch that we
+// pick then try nothing, or each one would start over for all of those below.
+func (t *unionTags) write(dst []byte, v, p reflect.Value, first []int, depth int, encode func(i int, v reflect.Value, depth int) ([]byte, error)) (out []byte, err error) {
+	isTagged := false
+	if p.Kind() == reflect.Map && (p.Len() == 1 || p.Type() != mapStringAnyType) {
+		var i int
+		var inner reflect.Value
+		var ok bool
+		if i, inner, isTagged, ok = t.pickTagged(p); ok {
+			return encode(i, inner, depth)
+		}
+	}
+	f := t.facts.Load()
+	if f == nil {
+		f = t.newFacts()
+		t.facts.Store(f)
+	}
+	if f.only >= 0 && !isTagged {
+		return encode(f.only, v, depth)
+	}
+	var refused error
+	tried := -1
+	for at := 0; !isTagged && tried < 0 && depth&picked == 0; { // only pick knows if a tagged v is a bare value
+		var i int
+		var flat bool
+		if i, flat, at = t.nextBranch(f.branches, dst, p, first, at, depth); i < 0 {
+			break
+		}
+		d := depth
+		if !flat {
+			d |= trying
+		}
+		if out, err = encode(i, v, d); err == nil {
+			return out, nil
+		}
+		if !flat && depth&trying != 0 {
+			return nil, errUndecided
+		} else if errors.Is(err, errUndecided) || errors.Is(err, errTooDeep) {
+			break
+		} else if !flat {
+			tried, refused = i, err
+		}
+	}
+	if err != nil {
+		depth |= picked
+	}
+	i, inner, err := t.pick(v, depth)
+	switch {
+	case i < 0:
+		return nil, err
+	case i == tried:
+		return nil, refused
+	}
+	return encode(i, inner, depth)
+}
+
+// nextBranch returns the first branch from at on that p, which nests, does not
+// rule out by its kind, by its keys, or by one scalar, or -1 if there is none.
+// first is what prefer returns. flat is whether the branch has no union to pick
+// from inside, and next is the at of the branch after it.
+func (t *unionTags) nextBranch(facts []branchFacts, dst []byte, p reflect.Value, first []int, at, depth int) (i int, flat bool, next int) {
+	for ; at < len(first); at++ {
+		if n := t.branches[first[at]]; kindNests(n.kind) && (t.encodes(n) || shapeFits(n, p, false, depth)) {
+			return first[at], false, at + 1
+		}
+	}
+	var typ *byte // the type of a struct
+	var m map[string]any
+	shape := takesArray
+	switch k, t := p.Kind(), p.Type(); {
+	case t == mapStringAnyType:
+		m, shape = p.Interface().(map[string]any), takesMap
+	case k == reflect.Map:
+		shape = takesMap
+	case k == reflect.Struct:
+		typ, shape = (*byte)((*eface)(unsafe.Pointer(&t)).data), takesRecord
+	case t == arrayRecordType:
+		shape = takesRecord
+	}
+	for ; at < len(first)+len(facts); at++ {
+		i := at - len(first)
+		b := &facts[i]
+		if b.takes&shape == 0 {
+			continue
+		}
+		if n := t.branches[i]; b.leaf {
+			if !shapeFits(n, p, false, depth) {
+				continue
+			}
+		} else if n.serRecord != nil && !b.sure {
+			if m == nil && !b.alone {
+				fits := b.fits.Load()
+				if typ == nil || typ != fits {
+					if n.serRecord.misfits(p, false, depth) {
+						continue
+					} else if typ != nil && fits == nil {
+						b.fits.Store(typ)
+					}
+				}
+			} else if m != nil && b.tell >= 0 {
+				f := &n.serRecord.fields[b.tell]
+				if _, ok := m[f.name]; !ok && !f.hasDefault {
+					continue
+				}
+			}
+			if b.look {
+				if _, err := n.serRecord.scalar(dst[len(dst):], p, b.tell, depth); err != nil {
+					continue
+				}
+			}
+		}
+		return i, b.flat, at + 1
+	}
+	return -1, false, at
+}
+
+// unionFacts is what write and nextBranch know of a union.
+type unionFacts struct {
+	only     int // the other branch of a union of null and one other, or -1
+	branches []branchFacts
+}
+
+// takesMap, takesRecord, and takesArray are bits for the Go values that nest: a
+// map, a struct or an ArrayRecord, and another slice or array.
+const (
+	takesMap = 1 << iota
+	takesRecord
+	takesArray
+)
+
+type branchFacts struct {
+	takes int  // what the branch can take, by its kind
+	sure  bool // a CustomType encodes the branch, and may take any value
+	leaf  bool // the branch does not nest
+	alone bool // the branch is the union's one record, and needs no look
+	// flat is whether the branch has no union to pick from inside.
+	flat bool
+	// tell is the index of the record's field that the fewest other branches
+	// can have, or -1. With look, that is by the field's type too, and so we
+	// look at its value. We do not for a record that has only scalars.
+	tell int
+	look bool
+	// fits is the first struct type that we found to have the record's fields.
+	// Finding it out takes a sync.Map lookup, and most unions meet few types.
+	fits atomic.Pointer[byte]
+}
+
+func (t *unionTags) newFacts() *unionFacts {
+	null, nullable := t.branchByKind("null")
+	if nullable && len(t.branches) == 2 {
+		return &unionFacts{only: 1 - null}
+	}
+	type key struct {
+		field, kind string
+		name        nameKey
+	}
+	// fields calls fn with each field of n that a value must have or, with
+	// typed, each scalar by its type too. A union of many wide records costs
+	// too much to compare in full, so we look at 1024 fields or so. A worse
+	// first try is all that we lose.
+	most := 1 + 1024/(1+len(t.branches))
+	fields := func(n *schemaNode, typed bool, fn func(i int, k key)) {
+		for i := range min(len(n.fields), most) {
+			f := &n.serRecord.fields[i]
+			if !typed && !f.hasDefault {
+				fn(i, key{field: f.name})
+			} else if typed && f.meta.quick() {
+				typ := n.fields[i].node
+				if typ.kind == "union" {
+					null, _ := typ.tags.branchByKind("null")
+					typ = typ.branches[1-null]
+				}
+				fn(i, key{f.name, typ.kind, typ.name})
+			}
+		}
+	}
+	var records, maps int
+	need := make(map[key]int)
+	for _, n := range t.branches {
+		switch n.kind {
+		case "map":
+			maps++
+		case "record":
+			records++
+			fields(n, false, func(_ int, k key) { need[k]++ })
+			fields(n, true, func(_ int, k key) { need[k]++ })
+		}
+	}
+	facts := &unionFacts{only: -1, branches: make([]branchFacts, len(t.branches))}
+	for i, n := range t.branches {
+		b := &facts.branches[i]
+		b.sure, b.flat, b.tell = t.encodes(n), flat(n, make(map[*schemaNode]bool), most), -1
+		switch {
+		case b.sure:
+			b.takes = takesMap | takesRecord | takesArray
+		case nullable && i == null:
+		case n.kind == "array":
+			b.takes = takesArray
+		case n.kind == "map":
+			b.takes = takesMap
+		case n.kind == "record":
+			b.takes = takesMap | takesRecord
+		default:
+			b.takes, b.leaf = takesRecord|takesArray, true
+		}
+		if n.kind != "record" {
+			continue
+		}
+		least := records + maps // a field that every branch can have tells none apart
+		scalars := !slices.ContainsFunc(n.serRecord.fields, func(f serRecordField) bool { return !f.meta.quick() })
+		for _, look := range [...]bool{false, true} {
+			if look && scalars {
+				break // a try costs no more than a look
+			}
+			fields(n, look, func(i int, k key) {
+				if need[k] < least {
+					b.tell, b.look, least = i, look, need[k]
+				}
+			})
+		}
+		b.alone = records == 1 && !b.look
+	}
+	return facts
+}
+
+// pickTagged is pickByShape for a map that can be the tagged form of a value,
+// or a string or a symbol, and otherwise returns false for isTagged.
+func (t *unionTags) pickTagged(p reflect.Value) (i int, inner reflect.Value, isTagged, ok bool) {
+	if p.Kind() == reflect.Map && p.Type() != mapStringAnyType && implementsTextMarshaler(p.Type()) {
+		return 0, p, true, false
+	}
+	i, key, inner, isTagged := t.tagged(p)
+	if !isTagged || len(t.branches) > 16 {
+		return 0, p, isTagged, false // looking at the one branch it names costs less
+	}
+	for _, n := range t.branches {
+		if t.encodes(n) || n.kind == "map" || n.kind == "record" && slices.Contains(n.serRecord.names, key) {
+			return 0, p, true, false // it can be bare too
+		}
+	}
+	return i, inner, true, true
+}
+
+// flat reports whether n has no union inside, at any depth, with two or more
+// branches besides null of which one nests. It returns false for a schema of
+// more than limit nodes.
+func flat(n *schemaNode, seen map[*schemaNode]bool, limit int) bool {
+	if seen[n] {
+		return true
+	}
+	if seen[n] = true; len(seen) > limit {
+		return false
+	}
+	switch n.kind {
+	case "array":
+		return flat(n.items, seen, limit)
+	case "map":
+		return flat(n.values, seen, limit)
+	case "record":
+		for i := range n.fields {
+			if !flat(n.fields[i].node, seen, limit) {
+				return false
+			}
+		}
+	case "union":
+		_, nullable := n.tags.branchByKind("null")
+		for _, b := range n.branches {
+			if kindNests(b.kind) && (len(n.branches) > 2 || !nullable) || !flat(b, seen, limit) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// encodes reports whether a CustomType encodes n.
+func (t *unionTags) encodes(n *schemaNode) bool {
+	w := t.custom[n]
+	return w != nil && w.encode != nil
+}
+
+// shapeFits reports whether n can take p, which nests, going by p's kind, and
+// for a record by the keys that p has and, with scalars, by its scalars.
+func shapeFits(n *schemaNode, p reflect.Value, scalars bool, depth int) bool {
+	if kindNests(n.kind) {
+		return kindFits(n, p) && (n.kind != "record" || !n.serRecord.misfits(p, scalars, depth))
+	}
+	if p.Kind() == reflect.Map {
+		return false
+	}
+	_, err := n.ser(nil, p, depth) // a leaf, whose encoder ends here
+	return err == nil
+}
+
+// kindFits reports whether n, an array, a map, or a record, can take a value of
+// p's type.
+func kindFits(n *schemaNode, p reflect.Value) bool {
+	switch k := p.Kind(); n.kind {
+	case "array":
+		return (k == reflect.Slice || k == reflect.Array) && p.Type() != arrayRecordType
+	case "map":
+		return k == reflect.Map
+	default:
+		return k == reflect.Map || k == reflect.Struct || p.Type() == arrayRecordType
+	}
+}
+
+// valueNests reports whether v is a value that can have values inside it.
+func valueNests(v reflect.Value) bool {
+	_, ok := nested(v)
+	return ok
+}
+
+// nested returns the value behind v's pointers and interfaces, and whether it
+// can have values inside it.
+func nested(v reflect.Value) (p reflect.Value, ok bool) {
+	p, err := indirect(v)
+	if err != nil {
+		return p, false
+	}
+	switch p.Kind() {
+	case reflect.Map:
+		return p, !p.IsNil()
+	case reflect.Struct:
+		return p, true
+	case reflect.Slice:
+		return p, !p.IsNil() && p.Type().Elem().Kind() != reflect.Uint8
+	case reflect.Array:
+		return p, p.Type().Elem().Kind() != reflect.Uint8
+	}
+	return p, false
+}
+
+// bareCheck finds whether a schema's encoder takes a value without encoding
+// the value. We look at each value once per schema: encoding it instead would try
+// the maps inside it as both forms again, which is 2^depth.
+type bareCheck struct {
+	custom map[*schemaNode]*customWiring
+	keys   recordKeys
+	seen   map[bareSeen]error
+}
+
+// recordKeys is which keys of a map a record must have a field for. A record
+// ignores the others as it encodes, so where the map can be the tagged form of
+// a value that the branch refused, we would drop what you wrote.
+type recordKeys uint8
+
+const (
+	noKeys recordKeys = iota
+	someKey
+	everyKey
+)
+
+// keysFor returns the keys that a bare record must have for a one-key map
+// whose key names n, and whose value v is refused by n. The map reads as the
+// tagged form if v is a value of n but for a value inside v.
+func keysFor(n *schemaNode, v reflect.Value) recordKeys {
+	if fitsTag(n, v) {
+		return everyKey
+	}
+	return someKey
+}
+
+type bareSeen struct {
+	n    *schemaNode
+	keys recordKeys
+	v, w valueID
+}
+
+// valueID says where a value is, which is the same each time we get to it. It
+// is zero for a value that has no place, such as nil.
+type valueID struct {
+	t reflect.Type
+	p unsafe.Pointer
+}
+
+func valueIDOf(v reflect.Value) valueID {
+	v, err := indirect(v)
+	switch {
+	case err != nil:
+		return valueID{}
+	case v.Kind() == reflect.Map:
+		return valueID{v.Type(), v.UnsafePointer()}
+	case v.CanAddr():
+		return valueID{v.Type(), v.Addr().UnsafePointer()}
+	case v.CanInterface():
+		// A value in an interface: Interface gives the pointer that the
+		// interface has, rather than one to a copy.
+		x := v.Interface()
+		return valueID{v.Type(), (*eface)(unsafe.Pointer(&x)).data}
+	}
+	return valueID{}
+}
+
+// wrote is what you wrote where a CustomType made the value that we look at,
+// which can have keys that you did not write.
+type wrote struct {
+	made bool
+	v    reflect.Value // invalid if you wrote nothing here
+}
+
+// has reports whether you wrote key k of a map.
+func (w wrote) has(k reflect.Value) bool { return !w.made || w.key(k.String()).v.IsValid() }
+
+// key returns what you wrote at key k of a map.
+func (w wrote) key(k string) wrote {
+	p, err := indirect(w.v)
+	if w.v = (reflect.Value{}); w.made && err == nil && p.Kind() == reflect.Map && p.Type().Key().Kind() == reflect.String {
+		w.v = p.MapIndex(reflect.ValueOf(k).Convert(p.Type().Key()))
+	}
+	return w
+}
+
+// index returns what you wrote at index i of an array.
+func (w wrote) index(i int) wrote {
+	p, err := indirect(w.v)
+	if w.v = (reflect.Value{}); w.made && err == nil && (p.Kind() == reflect.Slice || p.Kind() == reflect.Array) && i < p.Len() {
+		w.v = p.Index(i)
+	}
+	return w
+}
+
+// fitsTag reports whether v can be a value of n but for a value inside it, by
+// the kind of v. A map is a map, or a record with a field for one of its keys.
+func fitsTag(n *schemaNode, v reflect.Value) bool {
+	p, err := indirect(v)
+	if err != nil {
+		return true
+	}
+	switch p.Kind() {
+	case reflect.Struct:
+		return n.kind == "record"
+	case reflect.Slice, reflect.Array:
+		if p.Type() == arrayRecordType {
+			return n.kind == "record"
+		}
+		return n.kind == "array" || p.Type().Elem().Kind() == reflect.Uint8
+	case reflect.Map:
+		if n.kind != "record" || p.Type().Key().Kind() != reflect.String || p.Len() == 0 {
+			return n.kind == "map" || n.kind == "record"
+		}
+		for it := p.MapRange(); it.Next(); {
+			if slices.Contains(n.serRecord.names, it.Key().String()) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// errDropsKey is the error of a record that has no field for a key it must have.
+var errDropsKey = errors.New("a key of the map is not a field of the record")
+
+// branch is pick for a union inside the value too, where c.keys can say that
+// the branch must have the keys of v.
+func (c *bareCheck) branch(t *unionTags, v reflect.Value, w wrote, depth int) (i int, inner reflect.Value, err error) {
+	outer := c.keys
+	defer func() { c.keys = outer }()
+	// take returns branch i, which the union writes v as. The union knows
+	// nothing of the maps around it, nor of what you wrote, so neither changes
+	// which branch it takes, but the branch can still drop a key.
+	take := func(i int, v reflect.Value, w wrote) (int, reflect.Value, error) {
+		if outer > c.keys || w.made {
+			c.keys = max(outer, c.keys)
+			if err := c.refuses(t.branches[i], v, w, depth); err != nil {
+				return -1, v, err
+			}
+		}
+		return i, v, nil
+	}
+	c.keys = noKeys
+	tag, key, tagged, isTagged := t.tagged(v)
+	var tagErr error
+	if isTagged {
+		// We document the tagged form as a map[string]any, so a map whose
+		// values have one type is a map's or a record's value where it can be.
+		if p, _ := indirect(v); p.Type().Elem().Kind() != reflect.Interface {
+			for i, n := range t.branches {
+				if (n.kind == "map" || n.kind == "record" && slices.Contains(n.serRecord.names, key)) && c.refuses(n, v, wrote{}, depth) == nil {
+					return take(i, v, w)
+				}
+			}
+		}
+		if tagErr = c.refuses(t.branches[tag], tagged, wrote{}, depth); tagErr == nil {
+			return take(tag, tagged, w.key(key))
+		}
+		c.keys = keysFor(t.branches[tag], tagged)
+	}
+	null, hasNull := t.branchByKind("null")
+	first, then, _ := t.prefer(v)
+	for _, i := range slices.Concat(first, then) {
+		if c.refuses(t.branches[i], v, wrote{}, depth) == nil {
+			return take(i, v, w)
+		}
+	}
+	for i, n := range t.branches {
+		if hasNull && i == null && len(t.branches) == 2 {
+			continue // v is not nil
+		}
+		e := c.refuses(n, v, wrote{}, depth)
+		if e == nil {
+			return take(i, v, w)
+		}
+		err = branchErr(err, e)
+	}
+	return -1, v, cmp.Or(tagErr, err)
+}
+
+// refuses returns the error that n's encoder gives for v, or an error if v has
+// a map whose keys n's records would drop; see recordKeys. w is what you wrote
+// for v, where v is not that.
+func (c *bareCheck) refuses(n *schemaNode, v reflect.Value, w wrote, depth int) (refused error) {
+	if tooDeep(depth) && kindNests(n.kind) {
+		return nil // n's encoder gives errTooDeep, which no other branch avoids
+	}
+	if c.keys == noKeys {
+		w = wrote{}
+	}
+	if key := (bareSeen{n, c.keys, valueIDOf(v), valueIDOf(w.v)}); key.v.p != nil && valueNests(v) {
+		if refused, ok := c.seen[key]; ok {
+			return refused
+		}
+		if c.seen == nil {
+			c.seen = make(map[bareSeen]error)
+		}
+		c.seen[key] = nil // for a value that contains itself
+		defer func() { c.seen[key] = refused }()
+	}
+	if custom := c.custom[n]; custom != nil && custom.encode != nil {
+		out, err := custom.encode(v)
+		if err != nil {
+			return err
+		}
+		if !w.made && c.keys != noKeys {
+			w = wrote{true, v}
+		}
+		v = out
+	}
+	if !valueNests(v) {
+		_, err := n.ser(nil, v, depth)
+		return err
+	}
+	p, _ := indirect(v)
+	isMap := p.Kind() == reflect.Map && p.Type().Key().Kind() == reflect.String
+	switch {
+	case n.kind == "union":
+		i, _, err := c.branch(n.tags, v, w, depth)
+		if i >= 0 || len(n.branches) == 2 && unionBranchOfKind(n, "null") != nil {
+			return err
+		}
+		return unionNoMatch(v, err)
+	case n.kind == "array" && (p.Kind() == reflect.Slice || p.Kind() == reflect.Array) && p.Type() != arrayRecordType:
+		if err := arrayZeroByteEncodeCompliance(n.zeroByteItems, p.Len()); err != nil {
+			return err
+		}
+		for i := range p.Len() {
+			if err := c.refuses(n.items, p.Index(i), w.index(i), depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	case n.kind == "map" && isMap:
+		for it := p.MapRange(); it.Next(); {
+			k := it.Key().String()
+			if err := validateJSONNumberMapKey(k, p.Type().Key(), "map"); err != nil {
+				return err
+			}
+			if err := c.refuses(n.values, it.Value(), w.key(k), depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	case n.kind == "record" && isMap:
+		known := 0
+		for i := range n.serRecord.fields {
+			f := &n.serRecord.fields[i]
+			if err := validateJSONNumberMapKey(f.name, p.Type().Key(), "record"); err != nil {
+				return err
+			}
+			value := p.MapIndex(mapKeyAs(p.Type(), f.nameVal))
+			switch {
+			case value.IsValid():
+				known++
+				if p.Type() == mapStringAnyType && !value.IsNil() {
+					value = value.Elem() // as ser passes it, for the error
+				}
+				if err := c.refuses(n.fields[i].node, value, w.key(f.name), depth+1); err != nil {
+					return recordFieldError(p.Type(), f.name, err)
+				}
+			case !f.hasDefault:
+				return missingKeyError(p.Type(), f.name)
+			case f.defaultErr != nil:
+				return recordFieldError(p.Type(), f.name, f.defaultErr)
+			}
+		}
+		if known == p.Len() || c.keys == noKeys {
+			return nil
+		} else if known == 0 {
+			return errDropsKey
+		} else if c.keys == someKey {
+			return nil
+		}
+		for it := p.MapRange(); it.Next(); {
+			if !slices.Contains(n.serRecord.names, it.Key().String()) && w.has(it.Key()) {
+				return errDropsKey
+			}
+		}
+		return nil
+	case n.kind == "record":
+		if values := n.serRecord.values([]reflect.Value{}, p); values != nil {
+			for i, value := range values {
+				f := &n.serRecord.fields[i]
+				err := f.defaultErr
+				if value.IsValid() {
+					err = c.refuses(n.fields[i].node, value, w.key(f.name), depth+1)
+				}
+				if err != nil {
+					return recordFieldError(p.Type(), f.name, err)
+				}
+			}
+			return nil
+		}
+	}
+	// A value of the wrong kind, whose encoder ends here.
+	_, err := n.ser(nil, v, depth)
+	return err
+}
+
+// quick reports whether misfits can encode a field to see if it fits: it is a
+// scalar, or a scalar or null, that no CustomType encodes.
+func (m *fieldMeta) quick() bool {
+	if m == nil || m.hasCustomType {
+		return false
+	}
+	switch m.avroType {
+	case "boolean", "int", "long", "float", "double", "string", "bytes", "enum", "fixed":
+		return true
+	case "nullunion":
+		return m.inner.quick()
+	}
+	return false
+}
+
+// values appends to buf the value of each field that the struct or ArrayRecord
+// v has for s, or returns nil if v is neither or does not fit s. A field that
+// omitzero leaves to its default is the zero Value.
+func (s *serRecord) values(buf []reflect.Value, v reflect.Value) []reflect.Value {
+	var mapping *cachedMapping
+	if v.Type() == arrayRecordType {
+		if v.Len() != len(s.fields) {
+			return nil
+		}
+	} else if v.Kind() != reflect.Struct {
+		return nil
+	} else if mapping = loadFieldMapping(s.names, &s.cache, v.Type(), false); mapping.err != nil {
+		return nil
+	}
+	for i := range s.fields {
+		buf = append(buf, s.value(v, mapping, i))
+	}
+	return buf
+}
+
+// value returns the value of field i in v, an ArrayRecord, or a struct with
+// mapping, or the zero Value if we omit the field.
+func (s *serRecord) value(v reflect.Value, mapping *cachedMapping, i int) reflect.Value {
+	if mapping == nil {
+		if value := arrayRecordOf(v)[i]; value != nil {
+			return reflect.ValueOf(value)
+		}
+		return reflect.Zero(anyType)
+	}
+	fv := fieldByIndexZero(v, mapping.indices[i])
+	if mapping.omitzero[i] && valueIsZero(fv) && s.fields[i].omitzeroAction() != ozNoop {
+		return reflect.Value{}
+	}
+	return fv
+}
+
+// ser encodes a union value. A value that nests, which includes every tagged
+// one, goes to unionTags.write. For any other we try the branches, since it
+// nests nothing unless a CustomType makes it a value that does: first the
+// branches that v's Go type is for, as Java, fastavro, and hamba do; see
+// unionTags.prefer. If v's type is for none, or none takes v, we try every
+// branch in order, which keeps the documented whole-number-float and
+// json.Number-into-int promotions.
+func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	// Nil-first dispatch: a nil-equivalent v takes the null branch whatever
 	// the arity, as the 2-branch serNullUnionAt does, so a nil []byte
 	// against ["null","int","bytes"] routes to null rather than "bytes".
-	if nullIdx, ok := s.tags.branchByKind("null"); ok && isNilValue(v) {
-		return appendVarint(dst, int32(nullIdx)), nil
+	if isNilValue(v) {
+		if nullIdx, ok := s.tags.branchByKind("null"); ok {
+			return appendVarint(dst, int32(nullIdx)), nil
+		}
 	}
 
-	base := dst
 	first, then, only := s.tags.prefer(v)
 	var lastErr error
 	for _, branches := range [...][]int{first, then} {
 		for _, idx := range branches {
-			result, err := s.fns[idx](appendVarint(base, int32(idx)), v, depth)
-			if err == nil || errors.Is(err, errTooDeep) {
-				return result, err
+			if kindNests(s.tags.branches[idx].kind) {
+				continue
+			}
+			result, err := s.fns[idx](appendVarint(dst, int32(idx)), v, depth)
+			if err == nil {
+				return result, nil
 			}
 			lastErr = branchErr(lastErr, err)
 		}
 	}
 	if only {
 		return nil, unionNoMatch(v, lastErr)
+	}
+	if p, ok := nested(v); ok {
+		out, err := s.tags.write(dst, v, p, first, depth, func(i int, v reflect.Value, depth int) ([]byte, error) {
+			return s.fns[i](appendVarint(dst, int32(i)), v, depth)
+		})
+		if (err != nil || out == nil) && !errors.Is(err, errTooDeep) {
+			return nil, unionNoMatch(v, err)
+		}
+		return out, err
 	}
 
 	// Try every branch, keeping an error as branchErr does, so you see why a
@@ -182,18 +947,9 @@ func (s *serUnion) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
 	// appendAvroJSONUnion does.
 	lastErr = nil
 	for i, fn := range s.fns {
-		if err := s.tags.misfit(i, v, depth); err != nil {
-			lastErr = branchErr(lastErr, err)
-			continue
-		}
-		attempt := appendVarint(base, int32(i))
-		out, err := fn(attempt, v, depth)
-		if err == nil {
-			return out, nil
-		}
-		// Propagate too-deep now; the trial loop would mask it.
-		if errors.Is(err, errTooDeep) {
-			return nil, err
+		out, err := fn(appendVarint(dst, int32(i)), v, depth)
+		if err == nil || errors.Is(err, errTooDeep) || errors.Is(err, errUndecided) {
+			return out, err
 		}
 		lastErr = branchErr(lastErr, err)
 	}
@@ -220,47 +976,63 @@ func unionNoMatch(v reflect.Value, lastErr error) error {
 	return e
 }
 
-// misfitDepth is how deep a value nests before misfit looks at it, in the
-// records, arrays, and maps that maxDepth counts. It trades the work that the
-// levels above repeat against the cost of looking. Where a union of records
-// contains itself, misfit looks at each union below the fifth record.
-const misfitDepth = 5
+// misfits reports whether s does not take v, a map, a struct, or an
+// ArrayRecord, going by the fields that v lacks and, with scalars, by the
+// fields that do not nest.
+func (s *serRecord) misfits(v reflect.Value, scalars bool, depth int) bool {
+	var m map[string]any
+	switch t := v.Type(); {
+	case t == mapStringAnyType:
+		m = v.Interface().(map[string]any)
+		for i := range s.fields {
+			if _, ok := m[s.fields[i].name]; !ok && !s.fields[i].hasDefault {
+				return true
+			}
+		}
+	case t == arrayRecordType:
+		if v.Len() != len(s.fields) {
+			return true
+		}
+	case v.Kind() == reflect.Struct:
+		if fast := s.fastFor(t); fast == nil && loadFieldMapping(s.names, &s.cache, t, false).err != nil {
+			return true
+		}
+	default:
+		return false // another map type, which we look at in full
+	}
+	var buf []byte
+	for i := range s.fields {
+		if !scalars {
+			break
+		}
+		var err error
+		if buf, err = s.scalar(buf[:0], v, i, depth); err != nil {
+			return true
+		}
+	}
+	return false
+}
 
-// misfit returns the error that branch i would give for v, when v is a
-// map[string]any, the branch is one of several records, and a field that does
-// not nest says so. Encoding the branch finds out too, but only after it
-// encodes the fields before that one. Where those refer to the union again,
-// each level of v would encode everything below it once for each branch.
-func (t *unionTags) misfit(i int, v reflect.Value, depth int) error {
-	if depth < misfitDepth || t == nil || t.records == nil || t.records[i] == nil {
-		return nil
+// scalar writes field i of v to dst, or nothing for a field that is no scalar, a
+// field that v lacks, and a nil. v fits s but for its values.
+func (s *serRecord) scalar(dst []byte, v reflect.Value, i, depth int) ([]byte, error) {
+	f := &s.fields[i]
+	if !f.meta.quick() {
+		return dst, nil
 	}
-	v, err := indirect(v)
-	if err != nil || v.Type() != mapStringAnyType {
-		return nil
+	var value reflect.Value
+	switch t := v.Type(); {
+	case t == mapStringAnyType:
+		value = reflect.ValueOf(v.Interface().(map[string]any)[f.name])
+	case t == arrayRecordType:
+		value = s.value(v, nil, i)
+	case v.Kind() == reflect.Struct:
+		value = s.value(v, loadFieldMapping(s.names, &s.cache, t, false), i)
 	}
-	m := v.Interface().(map[string]any)
-	var buf [64]byte
-	for j := range t.records[i].fields {
-		f := &t.records[i].fields[j]
-		value, ok := m[f.name]
-		if !ok {
-			if !f.hasDefault {
-				return missingKeyError(v.Type(), f.name)
-			}
-			continue
-		}
-		if value == nil || f.meta != nil && f.meta.hasCustomType {
-			continue
-		}
-		switch f.avroType() {
-		case "boolean", "int", "long", "float", "double", "string", "bytes", "enum", "fixed":
-			if _, err := f.fn(buf[:0], reflect.ValueOf(value), depth+1); err != nil {
-				return recordFieldError(v.Type(), f.name, err)
-			}
-		}
+	if !value.IsValid() || value.Kind() == reflect.Interface && value.IsNil() {
+		return dst, nil
 	}
-	return nil
+	return f.fn(dst, value, depth&^trying+1)
 }
 
 // unionTypeNameForValue returns the Avro primitive kind name matching v's Go
@@ -331,17 +1103,17 @@ func serNullUnionAt(u *serUnion, valIdx int, nullByte, valByte byte) serfn {
 			if isNilValue(v) {
 				return append(dst, nullByte), nil
 			}
-			if idx, inner, ok := u.tryUnwrapTagged(v); ok {
-				if idx != valIdx && isNilValue(inner) {
-					return append(dst, nullByte), nil
+			// For any value but a map with one key, pick returns valIdx.
+			if p, err := indirect(v); err == nil && p.Kind() == reflect.Map && p.Len() == 1 {
+				i, inner, err := u.tags.pick(v, depth)
+				if i < 0 {
+					return nil, err
 				}
-				if idx == valIdx {
-					if result, err := u.fns[valIdx](append(dst, valByte), inner, depth); err == nil {
-						return result, nil
-					} else if errors.Is(err, errTooDeep) {
-						return nil, err
-					}
+				tag := valByte
+				if i != valIdx {
+					tag = nullByte
 				}
+				return u.fns[i](append(dst, tag), inner, depth)
 			}
 		}
 		return u.fns[valIdx](append(dst, valByte), v, depth)
@@ -1122,7 +1894,7 @@ func (f *serRecordField) readDefault() ([]byte, error) {
 // field of a record at depth, passes the limit. We ask before we write a
 // default, whose bytes no serializer walked.
 func fillTooDeep(depth, nest int) bool {
-	return nest > 0 && depth+nest >= maxDepth
+	return nest > 0 && tooDeep(depth+nest)
 }
 
 // ozAction is what an omitzero-tagged field does when its Go value is zero (or
@@ -1219,7 +1991,7 @@ func arrayRecordOf(v reflect.Value) ArrayRecord {
 }
 
 func (s *serRecord) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	v, err := indirect(v)
@@ -1505,7 +2277,7 @@ func arrayZeroByteEncodeCompliance(emptyBody bool, n int) error {
 }
 
 func (s *serArray) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	dst, v, l, err := serArrayPreamble(dst, v)
@@ -1562,7 +2334,7 @@ func appendArrayPrimitive(
 	dst []byte, v reflect.Value, depth int, avroType string,
 	appendFn func([]byte, reflect.Value) ([]byte, error),
 ) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	dst, v, l, err := serArrayPreamble(dst, v)
@@ -1679,7 +2451,7 @@ func appendMapPrimitive(
 	dst []byte, v reflect.Value, depth int, avroType string,
 	appendFn func([]byte, reflect.Value) ([]byte, error),
 ) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	dst, v, l, err := serMapPreamble(dst, v)
@@ -1831,7 +2603,7 @@ type serMap struct {
 }
 
 func (s *serMap) ser(dst []byte, v reflect.Value, depth int) ([]byte, error) {
-	if depth >= maxDepth {
+	if tooDeep(depth) {
 		return nil, errTooDeep
 	}
 	dst, v, l, err := serMapPreamble(dst, v)
@@ -2381,8 +3153,8 @@ func rejectNonNumericStructuredString(v reflect.Value, avroType, logical string)
 // cannot read is left alone, so the decoder fails on the framing itself.
 func chargeOpaqueDecimalBytes(v reflect.Value, avroType, logical string) error {
 	// The base serializer names its own error for a value that is not a byte
-	// carrier. We do not check a wireBytes; see its doc.
-	if k := v.Kind(); k != reflect.Slice && k != reflect.Array || v.Type() == wireBytesType {
+	// carrier.
+	if k := v.Kind(); k != reflect.Slice && k != reflect.Array {
 		return nil
 	}
 	if v.Type().Elem().Kind() != reflect.Uint8 {

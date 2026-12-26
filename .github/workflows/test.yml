@@ -169,7 +169,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: actions/cache@v6
+        id: avro-tools
+        with:
+          path: avro-tools.jar
+          key: avro-tools-${{ env.AVRO_TOOLS_VERSION }}
       - name: Fetch avro-tools
+        if: steps.avro-tools.outputs.cache-hit != 'true'
         run: |
           curl -fsSL --retry 5 -o avro-tools.jar \
             "https://repo1.maven.org/maven2/org/apache/avro/avro-tools/${AVRO_TOOLS_VERSION}/avro-tools-${AVRO_TOOLS_VERSION}.jar"

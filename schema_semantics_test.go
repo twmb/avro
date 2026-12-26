@@ -6731,6 +6731,75 @@ func TestMatrix_NullStrayBodyRidesToProps(t *testing.T) {
 			}
 		})
 	}
+
+	// In the Props of a reference from Root, a value that marshals as null or
+	// as a number is that null or number.
+	src := `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"enum","name":"E","symbols":["A"]}},{"name":"b","type":"E"}]}`
+	write := func(key string, v any) string {
+		ref := avro.MustParse(src).Root().Fields[1].Type
+		ref.Props = map[string]any{key: v}
+		if key == "items" {
+			ref.Props[key] = map[string]any{"type": "fixed", "name": "F", "size": v, "x": math.NaN()}
+		}
+		s, err := ref.Schema()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.String()
+	}
+	for _, key := range []string{"size", "items"} {
+		if null, num := write(key, nil), write(key, 4); null == num || !strings.Contains(null, `"size":null`) {
+			t.Fatalf("%s: a null wrote %s, and a number wrote %s", key, null, num)
+		}
+		for _, c := range []struct{ v, same any }{
+			{(*int)(nil), nil}, {json.RawMessage(nil), nil}, {json.RawMessage("null"), nil}, {ptr(4), 4}, {json.RawMessage("4"), 4},
+		} {
+			if got, want := write(key, c.v), write(key, c.same); got != want {
+				t.Errorf("%s of %T %v: got %s, want %s", key, c.v, c.v, got, want)
+			}
+		}
+	}
+
+	// A key that the definition binds takes no value from the Props of a
+	// reference, however the value spells its string.
+	type named string
+	src = `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"fixed","name":"E","size":4}},{"name":"b","type":"E"}]}`
+	for _, v := range []any{named("decimal"), json.RawMessage(`"decimal"`), ptr("decimal")} {
+		if got, want := write("logicalType", v), write("logicalType", "decimal"); got != want {
+			t.Errorf("logicalType of %T: got %s, want %s", v, got, want)
+		}
+		// Two copies that spell the logicalType differently are equal, and a
+		// reference on its own reads the one of its definition.
+		copyOf := func(name string, l any) avro.SchemaField {
+			return avro.SchemaField{Name: name, Type: avro.SchemaNode{Type: "fixed", Name: "F", Size: 4, Precision: 4, Props: map[string]any{"logicalType": l}}}
+		}
+		n := avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{copyOf("a", "decimal"), copyOf("b", v)}}
+		if _, err := n.Schema(); err != nil {
+			t.Errorf("two copies, one with a logicalType of %T: %v", v, err)
+		}
+		alone := func(l any) string {
+			root := avro.MustParse(src).Root()
+			def, ref := &root.Fields[0].Type, &root.Fields[1].Type
+			def.Precision, def.Props, ref.Props = 4, map[string]any{"logicalType": l}, map[string]any{"scale": 2}
+			s, err := ref.Schema()
+			return fmt.Sprint(s, err)
+		}
+		if got, want := alone(v), alone("decimal"); got != want {
+			t.Errorf("a reference to a definition with a logicalType of %T: got %s, want %s", v, got, want)
+		}
+	}
+
+	// A namespace that marshals as null is no namespace, so the two copies of
+	// F differ however it is spelled.
+	for _, v := range []any{nil, (*string)(nil), json.RawMessage("null"), 5} {
+		field := func(name string, props map[string]any) avro.SchemaField {
+			return avro.SchemaField{Name: name, Type: avro.SchemaNode{Type: "fixed", Name: "F", Size: 4, Props: props}}
+		}
+		n := avro.SchemaNode{Type: "record", Name: "R", Fields: []avro.SchemaField{field("a", nil), field("b", map[string]any{"namespace": v})}}
+		if _, err := n.Schema(); err == nil || !strings.Contains(err.Error(), "conflicting definitions") {
+			t.Errorf("two copies, one with the namespace %#v: got error %v, want a conflict", v, err)
+		}
+	}
 }
 
 // TestMatrix_NullUnconsumedDecimalParamsRideToProps is the same rule for the
@@ -16227,12 +16296,11 @@ func TestRegression_FlatFixedNameRefDefaultCoerced(t *testing.T) {
 
 // ---------- lax_internal_reparse_test.go ----------
 
-// Internal re-parse surfaces vs user lax names. Two sites re-parse
-// library-produced schema text: Resolve's custom-free writer view and
-// SchemaCache.Parse's rebuild from the spliced JSON. WithLaxNames(nil) does not
-// subsume any user validator, being stricter for empty name components. That is
-// the only class lax(nil) rejects that a user fn can accept. The original parse
-// already validated those names, so both sites use internalReparseNames.
+// Internal re-parses vs user lax names. SchemaCache.Parse re-parses the JSON
+// it splices together. WithLaxNames(nil) does not subsume any user validator,
+// being stricter for empty name components. That is the only class lax(nil)
+// rejects that a user fn can accept. The original parse already validated those
+// names, so the re-parse uses internalReparseNames.
 
 // ctLong is a decode-side domain type so the custom wiring in these tests
 // is observable, not just registered.
@@ -17748,11 +17816,11 @@ func TestMatrix_EmptyNameTaggedUnion(t *testing.T) {
 		})
 	}
 
-	// Resolved DecodeJSON keeps the empty-named branch's identity through
-	// the tagged intermediate. The writer names the enum branch whose value
-	// "B" would also satisfy the string branch, and the reader's enum drops
-	// "B" for its declared default. A routing flip is then observable both as
-	// branch identity and as the resolved value.
+	// Resolved DecodeJSON keeps the empty-named branch's identity. The writer
+	// names the enum branch whose value "B" would also satisfy the string
+	// branch, and the reader's enum drops "B" for its declared default. A
+	// routing flip is then observable both as branch identity and as the
+	// resolved value.
 	t.Run("resolved-routing", func(t *testing.T) {
 		w, err := avro.Parse(`["null",{"type":"enum","name":"","namespace":"ok","symbols":["A","B"]},"string"]`, avro.WithLaxNames(acceptAll))
 		if err != nil {

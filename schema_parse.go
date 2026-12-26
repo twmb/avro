@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 )
 
 // parseSchemaTree decodes a schema JSON string into the aschema parse tree in
@@ -424,15 +425,17 @@ func stringSliceFrom(m map[string]any, key string) ([]string, bool, error) {
 	return out, true, nil
 }
 
-// jsonNullBody reports whether a decoded JSON body is the null literal. A
-// typed decode accepts null in silence, leaving the zero value, and that zero
-// is not neutral: a fixed of size 0 is a usable schema and a decimal of
-// scale 0 changes what every wire value means. So every typed body read asks
-// this first and treats null as malformed, rejecting where the kind binds the
-// key and routing to props where it does not. Keys read by type assertion
-// need no guard, since a nil any satisfies no assertion.
-func jsonNullBody(v any) bool {
-	return v == nil
+// jsonNullBody reports whether a marshaled JSON body is the null literal. We
+// ask it of the marshaled body, since Props can also have a nil pointer or a
+// json.RawMessage that marshals as null. A typed decode accepts null in
+// silence, leaving the zero value, and that zero is not neutral: a fixed of
+// size 0 is a usable schema and a decimal of scale 0 changes what every wire
+// value means. So every typed body read asks this first and treats null as
+// malformed, rejecting where the kind binds the key and routing to props where
+// it does not. Keys read by type assertion need no guard, since a nil any
+// satisfies no assertion.
+func jsonNullBody(raw []byte) bool {
+	return string(raw) == "null"
 }
 
 // decodeLaxInt re-marshals a decoded JSON value and reads it back through
@@ -441,12 +444,12 @@ func jsonNullBody(v any) bool {
 // "size", shared by the parse arm, the metadata capture, and the stray shape
 // verdict, so a value that fails here rides to props on every path.
 func decodeLaxInt(key string, v any) (laxInt, error) {
-	if jsonNullBody(v) {
-		return 0, schemaTypeMismatch(key, "integer")
-	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return 0, err
+	}
+	if jsonNullBody(raw) {
+		return 0, schemaTypeMismatch(key, "integer")
 	}
 	var l laxInt
 	if err := l.UnmarshalJSON(raw); err != nil {
@@ -465,12 +468,12 @@ func intPtrFrom(m map[string]any, key string) (*int, error) {
 	if !ok {
 		return nil, nil
 	}
-	if jsonNullBody(v) {
-		return nil, schemaTypeMismatch(key, "integer")
-	}
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
+	}
+	if jsonNullBody(raw) {
+		return nil, schemaTypeMismatch(key, "integer")
 	}
 	var n int
 	if err := json.Unmarshal(raw, &n); err != nil {
@@ -552,40 +555,30 @@ func strayKeyBinds(typ, key string) bool {
 // the matching structural field, anything else stays a Props entry, and the
 // accept/reject boundary for binding kinds is untouched (their arms still
 // propagate the error).
-func strayBodyShapeOK(key string, v any) bool {
+//
+// The bodies of items, values, and fields can nest. A caller that asks again
+// about a body inside one passes a memo, which spares each body a decode per
+// enclosing level; see strayShapeMemo.
+func strayBodyShapeOK(memo strayShapeMemo, key string, v any) bool {
 	switch key {
 	case "name", "namespace":
 		_, ok := v.(string)
 		return ok
 	case "symbols", "aliases":
 		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for _, e := range arr {
-			if _, ok := e.(string); !ok {
-				return false
-			}
-		}
-		return true
+		return ok && !slices.ContainsFunc(arr, func(e any) bool { _, ok := e.(string); return !ok })
 	case "size":
 		_, err := decodeLaxInt(key, v)
 		return err == nil
 	case "items", "values":
 		var s aschema
-		return aschemaFromAny(v, &s, nil) == nil
+		return aschemaFromAny(v, &s, memo) == nil
 	case "fields":
 		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for i := range arr {
+		return ok && !slices.ContainsFunc(arr, func(e any) bool {
 			var f afield
-			if afieldFromAny(arr[i], &f, nil) != nil {
-				return false
-			}
-		}
-		return true
+			return afieldFromAny(e, &f, memo) != nil
+		})
 	}
 	return false
 }
@@ -605,34 +598,6 @@ type strayShapeMemo map[uintptr]bool
 // whether the error is nil), so we never report its text.
 var errStrayShapeCached = errors.New("avro: stray shape (cached invalid)")
 
-// strayBodyShapeOKMemo is strayBodyShapeOK with per-subtree memoization for
-// the recursive keys (items/values/fields), whose bodies can nest and so
-// drive the O(depth^2). A miss runs the ordinary decode threaded with the
-// memo (recording this body and every subtree it walks); a later query of
-// an already-walked subtree short-circuits at aobjectFromMap. The
-// non-recursive keys carry no compounding cost and take the plain check.
-func strayBodyShapeOKMemo(memo strayShapeMemo, key string, v any) bool {
-	switch key {
-	case "items", "values":
-		var s aschema
-		return aschemaFromAny(v, &s, memo) == nil
-	case "fields":
-		arr, ok := v.([]any)
-		if !ok {
-			return false
-		}
-		for i := range arr {
-			var f afield
-			if afieldFromAny(arr[i], &f, memo) != nil {
-				return false
-			}
-		}
-		return true
-	default:
-		return strayBodyShapeOK(key, v)
-	}
-}
-
 // strayPresence returns the presence bit for a stray-routed key whose body
 // parses as the key's shape, else 0. It is the verdict for a key nothing
 // decoded before routing: a wrapped reference's props, which the cache
@@ -641,7 +606,7 @@ func strayBodyShapeOKMemo(memo strayShapeMemo, key string, v any) bool {
 // nothing.
 func strayPresence(k string, v any) presenceSet {
 	bit, stray := strayKeyBit(k)
-	if !stray || !strayBodyShapeOK(k, v) {
+	if !stray || !strayBodyShapeOK(nil, k, v) {
 		return 0
 	}
 	return bit

@@ -517,8 +517,10 @@ func mapKeyAs(mapType reflect.Type, key reflect.Value) reflect.Value {
 }
 
 // fieldByIndex is reflect.Value.FieldByIndex, except we allocate nil embedded
-// pointer structs along the path. Decoding needs that.
-func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
+// pointer structs along the path. Decoding needs that. fresh is the first nil
+// pointer that we allocate, or that indirectAlloc would allocate at the field:
+// a decode whose value fails sets it back to nil.
+func fieldByIndex(v reflect.Value, index []int) (field, fresh reflect.Value, err error) {
 	for _, i := range index {
 		if v.Kind() == reflect.Pointer {
 			if v.IsNil() {
@@ -527,9 +529,15 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 				// allocate it. We error cleanly rather than panic in Set.
 				// encoding/json cannot write through one either.
 				if !v.CanSet() {
-					return reflect.Value{}, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
+					if fresh.IsValid() {
+						fresh.SetZero()
+					}
+					return reflect.Value{}, reflect.Value{}, fmt.Errorf("avro: cannot decode into a field promoted through a nil unexported embedded pointer")
 				}
 				v.Set(reflect.New(v.Type().Elem()))
+				if !fresh.IsValid() {
+					fresh = v
+				}
 			}
 			v = v.Elem()
 		}
@@ -540,11 +548,14 @@ func fieldByIndex(v reflect.Value, index []int) (reflect.Value, error) {
 	if !v.CanSet() && v.CanAddr() {
 		v = reflect.NewAt(v.Type(), v.Addr().UnsafePointer()).Elem()
 	}
-	return v, nil
+	if !fresh.IsValid() {
+		fresh = nilPointerOnPath(v)
+	}
+	return v, fresh, nil
 }
 
 // fieldByIndexZero is the counterpart of fieldByIndex that leaves a nil
-// embedded pointer nil, for the encoders and for undoTagged. We walk index
+// embedded pointer nil, for the encoders. We walk index
 // from v and return the target field's zero value when the path crosses a nil
 // embedded pointer, rather than panicking. So a nil embedded *struct encodes
 // its promoted fields as zero, symmetric with fieldByIndex allocating them on
@@ -592,6 +603,7 @@ func fieldTypeByIndex(t reflect.Type, index []int) reflect.Type {
 type cachedMapping struct {
 	indices  [][]int
 	omitzero []bool
+	err      *SemanticError // set if the type does not fit, with no indices
 }
 
 // unmapped reports whether schema field i has no Go field, the sentinel
@@ -627,11 +639,23 @@ func typeFieldMapping(fieldNames []string, cache *sync.Map, t reflect.Type) (*ca
 //
 // We cache the result in the given sync.Map, keyed by type and mode.
 func typeFieldMappingSkip(fieldNames []string, cache *sync.Map, t reflect.Type, skipUnknown bool) (*cachedMapping, error) {
+	m := loadFieldMapping(fieldNames, cache, t, skipUnknown)
+	if m.err != nil {
+		err := *m.err // the caller can add a field path to it
+		return nil, &err
+	}
+	return m, nil
+}
+
+// loadFieldMapping is typeFieldMappingSkip with the error in the mapping, where
+// it is shared.
+func loadFieldMapping(fieldNames []string, cache *sync.Map, t reflect.Type, skipUnknown bool) (result *cachedMapping) {
 	ckey := mappingKey{t, skipUnknown}
 	if cache != nil {
 		if v, ok := cache.Load(ckey); ok {
-			return v.(*cachedMapping), nil
+			return v.(*cachedMapping)
 		}
+		defer func() { cache.Store(ckey, result) }()
 	}
 
 	// The walk is lenient: a tag SchemaFor refuses never stopped an encode
@@ -651,7 +675,7 @@ func typeFieldMappingSkip(fieldNames []string, cache *sync.Map, t reflect.Type, 
 	ozs := make([]bool, 0, len(fieldNames))
 	for _, name := range fieldNames {
 		if names, amb := ambiguous[name]; amb {
-			return nil, &SemanticError{GoType: t, AvroType: "record", Err: ambiguousFieldError(t, name, names)}
+			return &cachedMapping{err: &SemanticError{GoType: t, AvroType: "record", Err: ambiguousFieldError(t, name, names)}}
 		}
 		w, exists := byName[name]
 		if !exists {
@@ -662,17 +686,13 @@ func typeFieldMappingSkip(fieldNames []string, cache *sync.Map, t reflect.Type, 
 			}
 			// name has no length cap and rides in .Err, which Error() does
 			// not truncate, so we bound it here.
-			return nil, &SemanticError{GoType: t, AvroType: "record", Err: fmt.Errorf("missing field %s", truncForError(name))}
+			return &cachedMapping{err: &SemanticError{GoType: t, AvroType: "record", Err: fmt.Errorf("missing field %s", truncForError(name))}}
 		}
 		ats = append(ats, fields[w].index)
 		ozs = append(ozs, fields[w].hasOption("omitzero"))
 	}
 
-	result := &cachedMapping{indices: ats, omitzero: ozs}
-	if cache != nil {
-		cache.Store(ckey, result)
-	}
-	return result, nil
+	return &cachedMapping{indices: ats, omitzero: ozs}
 }
 
 // promotedField is one field a struct type promotes to the Avro record: the

@@ -1,6 +1,8 @@
 package avro
 
 import (
+	"cmp"
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -60,7 +62,8 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 		})
 	}
 	// The checks after Schema run only on a tree that converts, and a
-	// mutation can find a bug only while the generator still makes it.
+	// mutation can find a bug only while the generator still makes it. The race
+	// detector's 200 cases are too few to have every mutation.
 	t.Logf("%d of %d trees convert; cases per mutation: %v", converted, cases, shapes)
 	if converted < int(cases)/5 {
 		t.Errorf("only %d of %d trees convert; the round-trip checks barely run", converted, cases)
@@ -69,7 +72,7 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 		t.Errorf("only %d of %d renamed trees convert; the twin check barely runs", twins, cases)
 	}
 	for _, k := range genShapeKinds {
-		if shapes[k] < int(cases)/200 {
+		if shapes[k] < int(cases)/500 {
 			t.Errorf("only %d of %d cases have %q", shapes[k], cases, k)
 		}
 	}
@@ -315,8 +318,7 @@ func genHasKindKey(f *SchemaField) bool {
 // names a kind, in one, and to a plain name in the other. What a type is named
 // changes nothing else, so every walker must treat the two alike, and where
 // Schema converts the tree, SchemaFor must convert it under each option, except
-// for the null-namespace references that Avro has no spelling for, and a tree
-// at the depth limit, which SchemaFor puts in a record.
+// for a tree at the depth limit, which SchemaFor puts in a record.
 //
 // Four trees are left out, whose meaning the rename changes: one with a bare
 // node of Type odd, which becomes a reference, one with a reference to N that
@@ -341,6 +343,18 @@ func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails
 	}
 	genRename(n, "N", odd)
 	genRename(twin, "N", plain)
+	// A logicalType of a string type of its own marshals as the same string.
+	typed := func(props map[string]any) {
+		if l, ok := props["logicalType"].(string); ok {
+			props["logicalType"] = pinnedNamedString(l)
+		}
+	}
+	for _, m := range genStampReach(twin) {
+		typed(m.Props)
+		for i := range m.Fields {
+			typed(m.Fields[i].Props)
+		}
+	}
 	schemaFor := func(n *SchemaNode, opts ...SchemaOpt) (*Schema, error) {
 		return SchemaFor[customHolder](append(opts, CustomType{GoType: reflect.TypeFor[customValue](), Schema: n})...)
 	}
@@ -370,7 +384,7 @@ func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails
 				return nil, false
 			}
 			ok = terr == nil
-		} else if ok && terr != nil && !strings.Contains(terr.Error(), "null-namespace type") && !strings.Contains(terr.Error(), "nests deeper") {
+		} else if ok && terr != nil && !strings.Contains(terr.Error(), "nests deeper") {
 			fails = append(fails, genFailure{"option-parity", c.name, "Schema converts the tree: " + terr.Error()})
 		}
 		if got, want := genCanon(s, err), strings.ReplaceAll(genCanon(ts, terr), plain, odd); got != want {
@@ -528,7 +542,11 @@ func (g *schemaGen) named(dst *SchemaNode, kind, ns string, depth int) {
 			f := &dst.Fields[i]
 			f.Name = "f" + strconv.Itoa(i)
 			g.fill(&f.Type, child, depth+1)
-			g.fieldExtras(f)
+			if f.Type.Precision != 0 && g.r.IntN(2) == 0 {
+				g.lift(f)
+			} else {
+				g.fieldExtras(f)
+			}
 		}
 	case "enum":
 		dst.Symbols = []string{"A", "B", "C"}[:g.r.IntN(4)]
@@ -544,6 +562,12 @@ func (g *schemaGen) named(dst *SchemaNode, kind, ns string, depth int) {
 			dst.Size, dst.LogicalType = 12, "duration"
 		case 2:
 			dst.Size, dst.LogicalType = 16, "uuid"
+		}
+	}
+	if dst.LogicalType == "" && g.r.IntN(6) == 0 {
+		dst.Precision, dst.Scale = g.r.IntN(3), g.r.IntN(3)
+		if kind != "fixed" { // which a parse drops, as any that misfits
+			dst.LogicalType = []string{"decimal", "date", ""}[g.r.IntN(3)]
 		}
 	}
 }
@@ -1235,6 +1259,18 @@ var genBaseShapes = []struct {
 			{Name: "int-fields", Type: SchemaNode{Type: "int", Fields: fs}},
 		}}
 	}},
+	{"field lift onto an enum that sets a decimal's parameters", func() *SchemaNode {
+		return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{
+			{Name: "a", Type: SchemaNode{Type: "enum", Name: "E", LogicalType: "decimal", Precision: 1, Scale: 1, Symbols: []string{"A"}}, Props: map[string]any{"logicalType": "date"}},
+			{Name: "b", Type: SchemaNode{Type: "E"}},
+		}}
+	}},
+	{"field lift onto a fixed that sets a scale", func() *SchemaNode {
+		return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{
+			{Name: "a", Type: SchemaNode{Type: "fixed", Name: "F", Size: 8, Scale: 1}, Props: map[string]any{"logicalType": "decimal", "precision": 2}},
+			{Name: "b", Type: SchemaNode{Type: "F"}},
+		}}
+	}},
 	{"field lift beside a reference, from Root", func() *SchemaNode {
 		return MustParse(`{"type":"record","name":"Top","fields":[{"name":"p1","type":{"type":"record","name":"P","fields":[
 			{"name":"a","type":{"type":"fixed","name":"Q","size":8}},{"name":"b","type":"Q","logicalType":"decimal","precision":4,"scale":1},
@@ -1588,7 +1624,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	local, names, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
 	errHas := func(err error, s string) bool { return err != nil && strings.Contains(err.Error(), s) }
 	lifts := slices.ContainsFunc(far, func(m *SchemaNode) bool {
-		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { _, ok := fieldLiftBranch(&f); return ok })
+		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { return fieldLiftNode(f.Props, &f.Type, (*SchemaNode).typeName) != nil })
 	})
 	tolerated := lifts && errHas(ferr, "two different definitions") || ferr == nil && errHas(perr, "nests deeper than the supported limit")
 	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(byFullname(names)) == len(byFullname(local)) || ferr == nil && perr == nil) {
@@ -1619,10 +1655,8 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	lifted := map[*SchemaNode]bool{}
 	for _, m := range reach {
 		for i := range m.Fields {
-			if branch, ok := fieldLiftBranch(&m.Fields[i]); ok && branch < 0 {
-				lifted[&m.Fields[i].Type] = true
-			} else if ok {
-				lifted[&m.Fields[i].Type.Branches[branch]] = true
+			if at := fieldLiftNode(m.Fields[i].Props, &m.Fields[i].Type, (*SchemaNode).typeName); at != nil {
+				lifted[at] = true
 			}
 		}
 	}
@@ -1656,8 +1690,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	// SchemaFor with a CustomType before n's that defines each short name of
 	// n's where n does not: in the null namespace for a namespaced type, and
 	// in each of n's namespaces for a null-namespace type. n's types stay as
-	// the parse built them on their own, or SchemaFor refuses with the
-	// null-namespace error.
+	// the parse built them on their own.
 	if shadows := genShadowsFor(n); shadows != nil {
 		var cs *Schema
 		var cerr error
@@ -1670,9 +1703,9 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		switch {
 		case cerr != nil && strings.Contains(cerr.Error(), "nests deeper"):
 			// customPair nests n a level deeper than n alone.
-		case cerr != nil && !strings.Contains(cerr.Error(), "null-namespace type"):
+		case cerr != nil:
 			fail("parity", "SchemaFor", "beside %s: %v", genTrunc(genOutcome(shadows.Schema())), cerr)
-		case cerr == nil && !sameCompiledTypes(cs.node.fields[1].node, s.node, sameLogical, map[[2]*schemaNode]bool{}):
+		case !sameCompiledTypes(cs.node.fields[1].node, s.node, sameLogical, map[[2]*schemaNode]bool{}):
 			fail("binding", "SchemaFor", "beside %s, n's types change:\n  %s", genTrunc(genOutcome(shadows.Schema())), genTrunc(genOutcome(cs, nil)))
 		}
 	}
@@ -1698,11 +1731,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		if !guard(walker+".Schema", func() { xs, xerr = x.Schema() }) {
 			return false
 		}
-		// A node may hold a type in the null namespace again inside a
-		// namespace where a parse binds that short name to the namespace's
-		// own type, and no reference can name the null-namespace type.
-		nullNS := xerr != nil && strings.Contains(xerr.Error(), "null-namespace type")
-		if xerr != nil && !nullNS || xerr == nil && want != "" && string(xs.Canonical()) != want {
+		if xerr != nil || want != "" && string(xs.Canonical()) != want {
 			fail("round-trip", walker, "Schema: %s\n  %s.Schema: %s", genTrunc(out), walker, genTrunc(genOutcome(xs, xerr)))
 		}
 		if xerr == nil && w != nil {
@@ -2620,4 +2649,766 @@ func genDiff(a, b string) string {
 		}
 	}
 	return fmt.Sprintf("%d lines before, %d after", len(al), len(bl))
+}
+
+type (
+	propTextV struct{ S string }
+	propTextP struct{ S string }
+	propJSONV struct{ S string }
+	propEmbed struct { // its MarshalText panics where the pointer is nil
+		*propTextV
+		N int
+	}
+	propInner struct{ I any }
+	propTags  struct {
+		propInner
+		Skip any       `json:"-"`
+		Zero propEmbed `json:",omitzero"`
+		Omit any       `json:"o,omitempty"`
+		Str  int       `json:",string"`
+	}
+	propNode struct {
+		Up   *propNode `json:"-"`
+		Kids []*propNode
+	}
+	propHidden struct {
+		Up   *propShadow
+		Tags map[any]any
+	}
+	propShadow struct { // its own fields hide those of propHidden
+		propHidden
+		Up, Tags int
+	}
+	propZero   struct{ Up *propIsZero }
+	propIsZero struct {
+		Z propZero `json:",omitzero"`
+	}
+	propOwned     struct{ Owner *propOwner }
+	propOwner     struct{ Kids []propOwned }
+	propEmbedSelf struct {
+		X int
+		*propEmbedSelf
+	}
+)
+
+func (propZero) IsZero() bool                   { return true }
+func (*propOwned) MarshalJSON() ([]byte, error) { return []byte("1"), nil }
+
+func (t propTextV) MarshalText() ([]byte, error)  { return []byte("v" + t.S), nil }
+func (t *propTextP) MarshalText() ([]byte, error) { return []byte("p" + t.S), nil }
+func (t propJSONV) MarshalJSON() ([]byte, error)  { return json.Marshal([]any{t.S}) }
+
+// genPropType returns a random Go type for a Props value. The kinds of key are
+// those that we name as encoding/json does.
+func genPropType(r *rand.Rand, depth int) reflect.Type {
+	leaves := []reflect.Type{
+		reflect.TypeFor[any](), reflect.TypeFor[encoding.TextMarshaler](), reflect.TypeFor[json.RawMessage](), reflect.TypeFor[int](), reflect.TypeFor[string](), reflect.TypeFor[chan int](),
+		reflect.TypeFor[propTextV](), reflect.TypeFor[propTextP](), reflect.TypeFor[propJSONV](), reflect.TypeFor[propEmbed](), reflect.TypeFor[propTags](), reflect.TypeFor[propNode](),
+		reflect.TypeFor[propShadow](), reflect.TypeFor[propIsZero](), reflect.TypeFor[propOwner](), reflect.TypeFor[propEmbedSelf](),
+	}
+	if depth > 3 {
+		return leaves[r.IntN(len(leaves))]
+	}
+	switch r.IntN(8) {
+	case 0, 1:
+		return reflect.PointerTo(genPropType(r, depth+1))
+	case 2:
+		return reflect.SliceOf(genPropType(r, depth+1))
+	case 3:
+		return reflect.ArrayOf(2, genPropType(r, depth+1))
+	case 4:
+		keys := []reflect.Type{reflect.TypeFor[string](), reflect.TypeFor[int](), reflect.TypeFor[propTextV](), reflect.TypeFor[*propTextV](), reflect.TypeFor[encoding.TextMarshaler](), reflect.TypeFor[propEmbed]()}
+		return reflect.MapOf(keys[r.IntN(len(keys))], genPropType(r, depth+1))
+	}
+	return leaves[r.IntN(len(leaves))]
+}
+
+// genPropValue sets v, of a type that genPropType returns, to a random value.
+func genPropValue(r *rand.Rand, v reflect.Value, depth int) {
+	switch n := v.Addr().Interface().(type) {
+	case *propNode:
+		n.Kids = []*propNode{{Up: n}}
+		return
+	case *propShadow:
+		n.propHidden = propHidden{n, map[any]any{1.5: 1}}
+		return
+	case *propIsZero:
+		n.Z.Up = n
+		return
+	case *propOwner:
+		n.Kids = []propOwned{{n}}
+		return
+	case *propEmbedSelf:
+		n.propEmbedSelf = n
+		return
+	}
+	switch t := v.Type(); t.Kind() {
+	case reflect.Int:
+		v.SetInt(int64(r.IntN(3)))
+	case reflect.String:
+		v.SetString([]string{"", "a", "<\u2028"}[r.IntN(3)])
+	case reflect.Pointer:
+		if r.IntN(3) != 0 {
+			v.Set(reflect.New(t.Elem()))
+			genPropValue(r, v.Elem(), depth+1)
+		}
+	case reflect.Interface:
+		if ct := genPropType(r, depth+1); depth < 8 && ct.Kind() != reflect.Interface {
+			if !ct.Implements(t) {
+				ct = reflect.PointerTo(ct)
+			}
+			if c := reflect.New(ct).Elem(); ct.Implements(t) {
+				genPropValue(r, c, depth+1)
+				v.Set(c)
+			}
+		}
+	case reflect.Slice:
+		if t == reflect.TypeFor[json.RawMessage]() {
+			v.SetBytes([][]byte{nil, []byte(`{"r":[1, null]}`), []byte("null"), []byte("{")}[r.IntN(4)])
+		} else if r.IntN(4) != 0 {
+			v.Set(reflect.MakeSlice(t, 1, 1))
+			genPropValue(r, v.Index(0), depth+1)
+		}
+	case reflect.Array:
+		for i := range t.Len() {
+			genPropValue(r, v.Index(i), depth+1)
+		}
+	case reflect.Map:
+		if r.IntN(4) != 0 {
+			k, e := reflect.New(t.Key()).Elem(), reflect.New(t.Elem()).Elem()
+			for genPropValue(r, k, depth+1); !k.Comparable(); k.SetZero() {
+			}
+			genPropValue(r, e, depth+1)
+			v.Set(reflect.MakeMap(t))
+			v.SetMapIndex(k, e)
+		}
+	case reflect.Struct:
+		for i := range t.NumField() {
+			if t.Field(i).IsExported() {
+				genPropValue(r, v.Field(i), depth+1)
+			}
+		}
+	}
+}
+
+// TestGenerative_PropsMatchJSON checks that Schema writes a random Go value in
+// Props as encoding/json does, and refuses one that encoding/json refuses.
+// Where encoding/json panics, a method of the value did, and we may too.
+func TestGenerative_PropsMatchJSON(t *testing.T) {
+	var wrote, refused, panicked int
+	for seed := range uint64(20000) {
+		r := rand.New(rand.NewPCG(seed, 0))
+		v := reflect.New(genPropType(r, 0)).Elem()
+		genPropValue(r, v, 0)
+		props := map[string]any{"p": v.Interface()}
+		want, wantErr, jsonPanic := callNoPanic(func() (string, error) {
+			b, err := json.Marshal(props["p"])
+			return string(b), err
+		})
+		if jsonPanic != nil {
+			panicked++
+			continue
+		}
+		got, err, p := callNoPanic(func() (string, error) {
+			s, err := (&SchemaNode{Type: "int", Props: props}).Schema()
+			if err != nil {
+				return "", err
+			}
+			return s.String(), nil
+		})
+		switch {
+		case p != nil:
+			t.Errorf("seed %d, %v: panic: %v", seed, v.Type(), p)
+		case (err != nil) != (wantErr != nil):
+			t.Errorf("seed %d, %v: got error %v, and encoding/json has %v", seed, v.Type(), err, wantErr)
+		case err != nil:
+			refused++
+		default:
+			wrote++
+			var g struct{ P any }
+			var w any
+			if json.Unmarshal([]byte(got), &g) != nil || json.Unmarshal([]byte(want), &w) != nil || !reflect.DeepEqual(g.P, w) {
+				t.Errorf("seed %d, %v: got %s, want p to be %s", seed, v.Type(), got, want)
+			}
+		}
+	}
+	if wrote < 5000 || refused < 1000 || panicked > 5000 {
+		t.Errorf("wrote %d, refused %d, and encoding/json panicked for %d", wrote, refused, panicked)
+	}
+
+	// The size limit counts what an embedded unexported struct writes.
+	var wide any = strings.Repeat("a", 1<<10)
+	for range 17 {
+		wide = []any{wide, wide}
+	}
+	if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": struct{ propInner }{propInner{wide}}}}).Schema(); err == nil {
+		t.Error("a value over the size limit in an embedded struct was accepted")
+	}
+
+	// A value of a few nodes that encoding/json would write as 2^40.
+	wide = 1
+	for range 40 {
+		wide = []any{wide, wide}
+	}
+	for _, p := range []any{propInner{wide}, &propInner{wide}, struct{ propInner }{propInner{wide}}, struct{ M map[string]any }{map[string]any{"k": wide}}} {
+		if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": p}}).Schema(); err == nil || !strings.Contains(err.Error(), "nodes") {
+			t.Errorf("a value over the node limit in a %T: got error %v", p, err)
+		}
+	}
+
+	// A struct that nests so deep that walking it would overflow the stack, by
+	// pointer and by value, and one just inside the limit on depth.
+	type link struct{ Next any }
+	for _, c := range []struct {
+		levels int
+		err    bool
+	}{{maxSchemaJSONDepth - 10, false}, {maxSchemaJSONDepth + 10, true}, {450_000, true}} {
+		var ptr, val any
+		for range c.levels {
+			ptr, val = &link{ptr}, link{val}
+		}
+		for _, p := range []any{ptr, val} {
+			_, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": p}}).Schema()
+			if c.err != (err != nil && strings.Contains(err.Error(), "nests deeper")) || !c.err && err != nil {
+				t.Errorf("%d levels of %T: got error %v, want one: %v", c.levels, p, err, c.err)
+			}
+		}
+	}
+
+	// A pointer around each map adds no level to the JSON.
+	var maps any
+	for range maxSchemaJSONDepth - 10 {
+		inner := maps
+		maps = map[string]any{"d": &inner}
+	}
+	if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": maps}}).Schema(); err != nil {
+		t.Errorf("maps behind pointers inside the depth limit: %v", err)
+	}
+
+	// Each part that encoding/json writes counts toward the limits before
+	// json.Marshal runs, however few bytes it takes in memory.
+	big, prefixes := strings.Repeat("k", 1<<20), make([]any, 40)
+	for i := range prefixes {
+		prefixes[i] = prefixes[:i]
+	}
+	repeat := func(v any) (vs []any) { return slices.Repeat([]any{v}, 300) }
+	for name, p := range map[string]any{
+		"string":      repeat(big),
+		"key":         repeat(map[string]any{big: 1}),
+		"RawMessage":  repeat(json.RawMessage(`"` + big + `"`)),
+		"json.Number": repeat(json.Number(strings.Repeat("1", 1<<20))),
+		"prefixes":    prefixes,
+	} {
+		ran := false
+		_, err := (&SchemaNode{Type: "int", Props: map[string]any{"p": struct{ A, B any }{marshalRan{&ran}, p}}}).Schema()
+		if err == nil || !strings.Contains(err.Error(), "expands to more") || ran {
+			t.Errorf("%s: got error %v, and json.Marshal ran: %v", name, err, ran)
+		}
+	}
+}
+
+// marshalRan records that json.Marshal wrote it.
+type marshalRan struct{ ran *bool }
+
+func (m marshalRan) MarshalJSON() ([]byte, error) { *m.ran = true; return []byte("1"), nil }
+
+// TestMatrix_SchemaForCopiesSpellReferences crosses how two copies of a
+// definition in one CustomType's Schema spell a type that another CustomType
+// defines. The copies are equal when the names bind the same type.
+func TestMatrix_SchemaForCopiesSpellReferences(t *testing.T) {
+	n := SchemaNode{Type: "fixed", Name: "N", Namespace: "a", Size: 4}
+	other := SchemaNode{Type: "fixed", Name: "N", Namespace: "b", Size: 4}
+	type abRec struct {
+		A tagAliasA
+		B tagAliasB
+		C tagAliasC
+	}
+	type baRec struct {
+		B tagAliasB
+		A tagAliasA
+		C tagAliasC
+	}
+	for _, x := range []string{"N", "a.N", "b.N"} {
+		for _, y := range []string{"N", "a.N", "b.N"} {
+			var fields []SchemaField
+			for i, ref := range []string{x, y} {
+				fields = append(fields, SchemaField{Name: fmt.Sprint("f", i), Type: SchemaNode{Type: "record", Name: "T", Namespace: "a", Fields: []SchemaField{{Name: "f", Type: SchemaNode{Type: ref}}}}})
+			}
+			opts := []SchemaOpt{
+				CustomType{GoType: reflect.TypeFor[tagAliasA](), Schema: &n},
+				CustomType{GoType: reflect.TypeFor[tagAliasB](), Schema: &SchemaNode{Type: "record", Name: "Two", Fields: fields}},
+				CustomType{GoType: reflect.TypeFor[tagAliasC](), Schema: &other},
+			}
+			equal := (x == "b.N") == (y == "b.N")
+			for _, typ := range []reflect.Type{reflect.TypeFor[abRec](), reflect.TypeFor[baRec]()} {
+				if _, err := schemaFor(typ, opts...); (err == nil) != equal || !equal && !strings.Contains(err.Error(), "definition") {
+					t.Errorf("%v with copies that name %s and %s: got error %v, want the copies to be equal: %v", typ, x, y, err, equal)
+				}
+			}
+		}
+	}
+}
+
+type (
+	tagAliasA   struct{ V int }
+	tagAliasB   struct{ V int }
+	tagAliasC   struct{ V int }
+	tagAliasRec struct {
+		A tagAliasA
+		B *tagAliasB
+	}
+)
+
+// aliasLeaf returns the named type that a type-alias on a field of type n
+// applies to, or nil. Where a union below has two named types, the first is the
+// one that the Schema defines.
+func aliasLeaf(n *schemaNode) *schemaNode {
+	for ; n != nil && !isNamedKind(n.kind); n = cmp.Or(n.items, n.values) {
+		if i := slices.IndexFunc(n.branches, func(b *schemaNode) bool { return aliasLeaf(b) != nil }); i >= 0 {
+			return aliasLeaf(n.branches[i])
+		}
+	}
+	return n
+}
+
+// TestGenerative_SchemaForTypeAliases builds a struct of random fields whose
+// types have random CustomType Schemas, many of them named N, and puts
+// type-alias tags on the fields. The schema without the tags says what each
+// field names, and so whether SchemaFor takes the tags, and on what type.
+func TestGenerative_SchemaForTypeAliases(t *testing.T) {
+	fixed := func(name, ns string) *SchemaNode {
+		return &SchemaNode{Type: "fixed", Name: name, Namespace: ns, Size: 4}
+	}
+	rec := func(name, ns string, types ...*SchemaNode) *SchemaNode {
+		n := &SchemaNode{Type: "record", Name: name, Namespace: ns}
+		for i, typ := range types {
+			n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("a", i), Type: *typ})
+		}
+		return n
+	}
+	ref := func(name string) *SchemaNode { return &SchemaNode{Type: name} }
+	schemas := []*SchemaNode{
+		fixed("N", ""), fixed("N", "x"), fixed("N", "q"), fixed("union", ""), rec("N", ""), rec("N", "x", ref("N")),
+		rec("R", "", fixed("N", "")), rec("R", "q", fixed("N", "")), rec("R", "q", ref(".N")), rec("R", "x", fixed("N", "q"), ref("q.N")),
+		ref("N"), ref(".N"), ref("x.N"), ref("q.N"), ref("union"), ref("int"), ref("q.R"),
+		{Type: "N", Props: map[string]any{"p": 1}}, {Type: ".N", Props: map[string]any{"p": 1}}, {Type: "union", Props: map[string]any{"p": 1}},
+		{Type: "array", Items: ref(".N")}, {Type: "map", Values: fixed("N", "")}, {Type: "union", Branches: []SchemaNode{*ref("null"), *fixed("N", "")}},
+		{Type: "union", Branches: []SchemaNode{*fixed("N", "x"), *ref(".N")}},
+	}
+	optSets := [][]SchemaOpt{{WithName("Y")}, {WithName("x.Y")}, {WithName("Y"), WithNamespace("x")}, {WithName("q.Y"), WithNamespace("x")}, {WithName("N"), WithNamespace("x")}}
+	types := []reflect.Type{reflect.TypeFor[tagAliasA](), reflect.TypeFor[tagAliasB](), reflect.TypeFor[tagAliasC](), reflect.TypeFor[tagAliasRec]()}
+
+	var took, refused int
+	for seed := range uint64(10000) {
+		r := rand.New(rand.NewPCG(seed, 1))
+		opts := slices.Clone(optSets[r.IntN(len(optSets))])
+		defines := map[reflect.Type]bool{types[3]: true}
+		for _, typ := range types[:3] {
+			schema := schemas[r.IntN(len(schemas))]
+			opts = append(opts, CustomType{GoType: typ, Schema: schema})
+			n := cmp.Or(schema.Items, schema.Values, schema)
+			defines[typ] = n.Name != "" || slices.ContainsFunc(n.Branches, func(b SchemaNode) bool { return b.Name != "" })
+		}
+		var plain, tagged []reflect.StructField
+		var fieldDefines []bool
+		tags := make([]string, 2+r.IntN(3))
+		for i := range tags {
+			typ := types[r.IntN(len(types))]
+			fieldDefines = append(fieldDefines, defines[typ])
+			switch r.IntN(8) {
+			case 0:
+				typ = reflect.PointerTo(typ)
+			case 1:
+				typ = reflect.SliceOf(typ)
+			case 2:
+				typ = reflect.MapOf(reflect.TypeFor[string](), typ)
+			}
+			f := reflect.StructField{Name: fmt.Sprint("F", i), Type: typ}
+			plain = append(plain, f)
+			if tags[i] = []string{"", "z", "z", "y"}[r.IntN(4)]; tags[i] != "" {
+				f.Tag = reflect.StructTag(`avro:",type-alias=` + tags[i] + `"`)
+			}
+			tagged = append(tagged, f)
+		}
+		want, wantErr := schemaFor(reflect.StructOf(plain), opts...)
+		got, err := schemaFor(reflect.StructOf(tagged), opts...)
+		desc := fmt.Sprintf("seed %d, tags %q", seed, tags)
+		if wantErr != nil {
+			if err == nil {
+				t.Errorf("%s: got %s, and without the tags %v", desc, got, wantErr)
+			}
+			continue
+		}
+
+		// The field that defines a type must have the alias. A later field has
+		// the same alias or none, and an earlier one has none.
+		ok, aliases := true, make(map[*schemaNode]string)
+		visit := func(n *schemaNode, tag string, defines bool) {
+			leaf := aliasLeaf(n)
+			first, seen := aliases[leaf]
+			switch {
+			case leaf == nil || !seen && !defines:
+				ok = ok && tag == ""
+			case !seen:
+				aliases[leaf] = tag
+			default:
+				ok = ok && (tag == "" || tag == first)
+			}
+		}
+		for i, tag := range tags {
+			n := want.node.fields[i].node
+			if leaf := aliasLeaf(n); leaf != nil && leaf.name.short == "tagAliasRec" {
+				visit(leaf.fields[0].node, "", defines[types[0]])
+				visit(leaf.fields[1].node, "", defines[types[1]])
+			}
+			visit(n, tag, fieldDefines[i])
+		}
+		if !ok {
+			refused++
+			if err == nil {
+				t.Errorf("%s: got %s, want an error for %s", desc, got, want)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%s: got error %v for %s", desc, err, want)
+			continue
+		}
+		took++
+		if s := strings.NewReplacer(`"aliases":["z"],`, "", `"aliases":["y"],`, "").Replace(got.String()); s != want.String() {
+			t.Errorf("%s: got %s, want the types of %s", desc, got, want)
+			continue
+		}
+		for i := range tags {
+			leaf, gotLeaf := aliasLeaf(want.node.fields[i].node), aliasLeaf(got.node.fields[i].node)
+			if leaf != nil && strings.Join(gotLeaf.bareAliases, " ") != aliases[leaf] {
+				t.Errorf("%s: field %d names a type with aliases %q, want %q, in %s", desc, i, gotLeaf.bareAliases, aliases[leaf], got)
+			}
+		}
+	}
+	if took < 1000 || refused < 1000 {
+		t.Errorf("took the tags of %d and refused those of %d", took, refused)
+	}
+}
+
+// placeGraph is a graph of named types with short names that repeat across
+// namespaces. Type i is a fixed of size i+1, or a record whose first field is
+// named k<i> and whose others are unions of null and a type.
+type placeGraph []placeType
+
+type placeType struct {
+	name nameKey
+	refs []int // the types of a record's fields, or nil for a fixed
+
+	// label is what the definition has of its own. Two types with one label
+	// differ only where the types that they refer to do.
+	label int
+}
+
+// id returns the type that n is, or that it refers to in a Root tree.
+func (placeGraph) id(n *SchemaNode) int {
+	if n.refTarget != nil {
+		n = n.refTarget
+	}
+	if n.Type == "fixed" {
+		return n.Size - 1
+	}
+	id, _ := strconv.Atoi(n.Fields[0].Name[1:])
+	return id
+}
+
+// render writes type root, asking define at each place of a type not defined
+// yet whether to define it there, and wrap at each reference to a null-namespace
+// type whether to give the reference a property of its own.
+func (g placeGraph) render(root int, define, wrap func() bool) string {
+	defined := make(map[int]bool)
+	var at func(id int) string
+	at = func(id int) string {
+		t := g[id]
+		if defined[id] || len(defined) > 0 && !define() {
+			if t.name.ns == "" && wrap() {
+				return fmt.Sprintf(`{"type":".%s","w":1}`, t.name.short)
+			}
+			return strconv.Quote(t.name.fullname())
+		}
+		defined[id] = true
+		if t.refs == nil {
+			return fmt.Sprintf(`{"type":"fixed","name":%q,"namespace":%q,"size":%d}`, t.name.short, t.name.ns, t.label+1)
+		}
+		s := fmt.Sprintf(`{"type":"record","name":%q,"namespace":%q,"fields":[{"name":"k%d","type":"int"}`, t.name.short, t.name.ns, t.label)
+		for i, to := range t.refs {
+			s += fmt.Sprintf(`,{"name":"f%d","type":["null",%s]}`, i, at(to))
+		}
+		return s + "]}"
+	}
+	return at(root)
+}
+
+// binds reports whether each reference in s binds the type that g has there.
+func (g placeGraph) binds(s *Schema, root int) bool {
+	type pair struct {
+		n  *SchemaNode
+		id int
+	}
+	seen := make(map[pair]bool)
+	var at func(n *SchemaNode, id int) bool
+	at = func(n *SchemaNode, id int) bool {
+		if g.id(n) != g[id].label {
+			return false
+		}
+		if n.refTarget != nil {
+			n = n.refTarget
+		}
+		if seen[pair{n, id}] || g[id].refs == nil {
+			return true
+		}
+		seen[pair{n, id}] = true
+		for i, to := range g[id].refs {
+			if !at(&n.Fields[i+1].Type.Branches[1], to) {
+				return false
+			}
+		}
+		return true
+	}
+	return at(s.Root(), root)
+}
+
+// equal reports whether types i and j have equal definitions, all the way down.
+func (g placeGraph) equal(i, j int) bool {
+	seen := make(map[[2]int]bool)
+	var at func(i, j int) bool
+	at = func(i, j int) bool {
+		if i == j || seen[[2]int{i, j}] {
+			return true
+		}
+		seen[[2]int{i, j}] = true
+		if g[i].name != g[j].name || g[i].label != g[j].label {
+			return false
+		}
+		return slices.EqualFunc(g[i].refs, g[j].refs, at)
+	}
+	return at(i, j)
+}
+
+// randomTree appends types that refer to one another to g.
+func randomTree(r *rand.Rand, g placeGraph) placeGraph {
+	first := len(g)
+	shorts := []string{"N", "M", "P"}
+	if r.IntN(4) == 0 {
+		shorts = []string{"N", "array", "fixed"}
+	}
+	used := make(map[nameKey]bool)
+	for range 3 + r.IntN(5) {
+		k := nameKey{[]string{"", "b", "c"}[r.IntN(3)], shorts[r.IntN(3)]}
+		if used[k] {
+			continue
+		}
+		used[k] = true
+		t := placeType{name: k, label: len(g)}
+		if len(g) == first || r.IntN(4) > 0 {
+			t.refs = make([]int, 1+r.IntN(3))
+		}
+		g = append(g, t)
+	}
+	// In half of the trees a null-namespace type refers only to others, so that
+	// it can move without a type of a namespace.
+	var null []int
+	for i := first; i < len(g); i++ {
+		if g[i].name.ns == "" {
+			null = append(null, i)
+		}
+	}
+	alone := r.IntN(2) == 0
+	for _, t := range g[first:] {
+		for i := range t.refs {
+			t.refs[i] = first + r.IntN(len(g)-first)
+			if alone && t.name.ns == "" {
+				t.refs[i] = null[r.IntN(len(null))]
+			}
+		}
+	}
+	return g
+}
+
+// placeNodes appends types that refer to one another to g, and returns the nodes
+// that define or name them in the Root tree of a schema with all of them. It
+// returns none where the text binds a name to another type.
+func placeNodes(r *rand.Rand, g placeGraph, wrap bool) (placeGraph, []*SchemaNode) {
+	first := len(g)
+	if first > 1 && !wrap && r.IntN(4) > 0 {
+		// A copy of the tree before, with one type changed: it can have another
+		// label, or refer to another type. The definitions of a copy with wrap
+		// would differ in the properties of their references too.
+		n := first - 1
+		for _, t := range g[1:first] {
+			t.refs = slices.Clone(t.refs)
+			for i := range t.refs {
+				t.refs[i] += n
+			}
+			g = append(g, t)
+		}
+		if t := &g[first+r.IntN(n)]; t.refs == nil || r.IntN(2) == 0 {
+			t.label = len(g)
+		} else {
+			t.refs[r.IntN(len(t.refs))] = first + r.IntN(n)
+		}
+	} else {
+		g = randomTree(r, g)
+	}
+	var nodes []*SchemaNode
+	s, err := Parse(g.render(first, func() bool { return r.IntN(3) != 0 }, func() bool { return wrap && r.IntN(3) == 0 }))
+	if err == nil && g.binds(s, first) {
+		for _, n := range genReach(s.Root()) {
+			if n.refTarget != nil || n.Type == "record" || n.Type == "fixed" {
+				nodes = append(nodes, n)
+			}
+		}
+	}
+	return g, nodes
+}
+
+// join appends a record type of the name k to g, whose fields are two or three
+// of nodes, and returns the node that defines it. The tree of nodes begins at
+// type from.
+func (g placeGraph) join(r *rand.Rand, k nameKey, nodes []*SchemaNode, from int) (placeGraph, *SchemaNode) {
+	t := placeType{name: k, label: len(g)}
+	n := &SchemaNode{Type: "record", Name: k.short, Namespace: k.ns, Fields: []SchemaField{{Name: fmt.Sprint("k", t.label), Type: SchemaNode{Type: "int"}}}}
+	for i := range 2 + r.IntN(2) {
+		part := nodes[r.IntN(len(nodes))]
+		t.refs = append(t.refs, g.index(part, from))
+		n.Fields = append(n.Fields, SchemaField{Name: fmt.Sprint("f", i), Type: nullable(part)})
+	}
+	return append(slices.Clip(g), t), n
+}
+
+// index returns the type that n is, of the tree that begins at type from.
+func (g placeGraph) index(n *SchemaNode, from int) int {
+	label := g.id(n)
+	return from + slices.IndexFunc(g[from:], func(t placeType) bool { return t.label == label })
+}
+
+func nullable(n *SchemaNode) SchemaNode {
+	return SchemaNode{Type: "union", Branches: []SchemaNode{{Type: "null"}, *n}}
+}
+
+// clash reports whether two types that type 0 reaches can have one name, where
+// type 0 has the name top and a null-namespace type can move to home.
+func (g placeGraph) clash(top nameKey, home string) bool {
+	names, seen := map[nameKey]int{top: 0}, map[int]bool{0: true}
+	for todo := []int{0}; len(todo) > 0; todo = todo[1:] {
+		for _, id := range g[todo[0]].refs {
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			todo = append(todo, id)
+			k := g[id].name
+			for _, k := range []nameKey{k, {cmp.Or(k.ns, home), k.short}} {
+				if other, ok := names[k]; ok && !g.equal(other, id) {
+					return true
+				}
+				names[k] = id
+			}
+		}
+	}
+	return false
+}
+
+// TestGenerative_SchemaNodeSharedShortNames converts parts of Root trees whose
+// types share short names between the null namespace and others. Schema gives a
+// schema where each reference binds its type, and so does SchemaFor for parts of
+// two trees, unless two types get one name.
+func TestGenerative_SchemaNodeSharedShortNames(t *testing.T) {
+	seeds := 20000
+	if testing.Short() || raceEnabled {
+		seeds = 2000
+	}
+	type a struct{ X chan int }
+	type b struct{ X chan int }
+	type T struct {
+		K int32 `avro:"k0"`
+		A a     `avro:"f0"`
+		B b     `avro:"f1"`
+	}
+	converted, dotted, inferred := 0, 0, 0
+	for seed := range seeds {
+		r := rand.New(rand.NewPCG(uint64(seed), 7))
+		wrap := r.IntN(2) == 0
+		g, nodes := placeNodes(r, placeGraph{{name: nameKey{"", "T"}}}, wrap)
+		if nodes == nil {
+			continue
+		}
+		// Each part alone, and then two or three under a new record.
+		for i := range len(nodes) + 4 {
+			g, root, n := g, 0, (*SchemaNode)(nil)
+			if i < len(nodes) {
+				n = nodes[i]
+				root = g.id(n)
+			} else {
+				root = len(g)
+				g, n = g.join(r, nameKey{[]string{"", "b", "z"}[r.IntN(3)], "Top"}, nodes, 1)
+			}
+			got, err := n.Schema()
+			if err != nil {
+				t.Fatalf("seed %d, part %d of %v: %v", seed, i, g, err)
+			}
+			if !g.binds(got, root) {
+				t.Fatalf("seed %d, part %d of %v: a reference binds another type in %s", seed, i, g, got)
+			}
+			converted++
+			if strings.Contains(got.String(), `".`) {
+				dotted++
+			}
+		}
+		// Two parts of one tree or of two, each as the Schema of a CustomType.
+		others, from := nodes, 1
+		if r.IntN(3) > 0 {
+			from = len(g)
+			if g, others = placeNodes(r, g, wrap); others == nil {
+				continue
+			}
+		}
+		// In half of the pairs, the first is a record of types that move, and the
+		// second is a record in a namespace, where they stay.
+		x, y := nodes[r.IntN(len(nodes))], others[r.IntN(len(others))]
+		g[0].refs = []int{g.index(x, 1), g.index(y, from)}
+		if r.IntN(2) == 0 {
+			null := slices.DeleteFunc(slices.Clone(nodes), func(n *SchemaNode) bool { return g[g.index(n, 1)].name.ns != "" })
+			if len(null) == 0 {
+				null = nodes
+			}
+			g[0].refs = []int{len(g), len(g) + 1}
+			g, x = g.join(r, nameKey{"", "X"}, null, 1)
+			g, y = g.join(r, nameKey{"z", "Y"}, others, from)
+		}
+		nx, ny := nullable(x), nullable(y)
+		for _, c := range []struct {
+			top  nameKey
+			home string // the namespace that a null-namespace type can move to
+			opts []SchemaOpt
+		}{
+			{nameKey{"", "N"}, "", []SchemaOpt{WithName("N")}},
+			{nameKey{"b", "T"}, "", []SchemaOpt{WithNamespace("b")}},
+			{nameKey{"b", "T"}, "b", []SchemaOpt{WithName("b.T")}},
+			{nameKey{"x", "N"}, "x", []SchemaOpt{WithName("x.N")}},
+			{nameKey{"x", "T"}, "x", []SchemaOpt{WithName("x.T")}},
+			{nameKey{"x", "N"}, "", []SchemaOpt{WithName("x.N"), WithNamespace("b")}},
+		} {
+			opts := c.opts
+			got, err := SchemaFor[T](append(opts, CustomType{GoType: reflect.TypeFor[a](), Schema: &nx}, CustomType{GoType: reflect.TypeFor[b](), Schema: &ny})...)
+			if err != nil {
+				if !strings.Contains(err.Error(), "two different definitions") || !g.clash(c.top, c.home) {
+					t.Fatalf("seed %d, SchemaFor with %v of %v: %v", seed, opts, g, err)
+				}
+				continue
+			}
+			if !g.binds(got, 0) {
+				t.Fatalf("seed %d, SchemaFor with %v of %v: a reference binds another type in %s", seed, opts, g, got)
+			}
+			inferred++
+		}
+	}
+	if converted < seeds || dotted < seeds/20 || inferred < seeds/2 {
+		t.Errorf("%d parts convert, %d of them with a leading dot, and SchemaFor takes %d", converted, dotted, inferred)
+	}
 }

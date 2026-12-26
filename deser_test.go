@@ -3223,13 +3223,13 @@ func TestSemanticErrorFormat(t *testing.T) {
 
 	// A union of records keeps the error too, where field s of record A has
 	// a value with UnmarshalText only: with the union at the top, and deep
-	// enough that the encoder checks a map's keys before it encodes a branch.
-	// A struct has no keys to check, and gets the same error at either depth.
+	// enough that the encoder checks a map or a struct before it encodes a
+	// branch.
 	const twoRecords = `[{"type":"record","name":"A","fields":[{"name":"s","type":"string"}]},{"type":"record","name":"B","fields":[{"name":"k","type":"long"}]}]`
 	type recA struct {
 		S rtStructUnmarshal `avro:"s"`
 	}
-	for _, depth := range []int{0, misfitDepth} {
+	for _, depth := range []int{0, 5} {
 		for _, leaf := range []any{map[string]any{"s": rtStructUnmarshal{}}, recA{}} {
 			schema, v := twoRecords, leaf
 			for i := range depth {
@@ -8001,13 +8001,11 @@ func TestDeserFixedArrayItemError(t *testing.T) {
 }
 
 func TestDecodeJSONNullWithNonNilInput(t *testing.T) {
-	// Passing a non-null JSON value with a null schema.
-	// DecodeJSON sees 42 with a null schema.
-	s, _ := Parse(`"null"`)
+	s := mustParse(t, `"null"`)
 	var got any
-	err := s.DecodeJSON([]byte(`42`), &got)
-	// This may error during Encode(nil) or succeed with nil.
-	_ = err
+	if err := s.DecodeJSON([]byte(`42`), &got); err == nil || got != nil {
+		t.Errorf("42 as a null: got %v, %v, want an error", got, err)
+	}
 	// Just verify no panic.
 }
 
@@ -8380,18 +8378,20 @@ func TestCustomTypePointerGoTypeEncodeSkip(t *testing.T) {
 }
 
 func TestCustomTypeNilPointerEncode(t *testing.T) {
-	// Nil pointer value should pass through without panic.
-	s, _ := Parse(`{"type":"string","logicalType":"wrapped"}`, CustomType{
+	// A nil pointer is a null, even where the GoType is a pointer.
+	s := mustParse(t, `{"type":"string","logicalType":"wrapped"}`, CustomType{
 		LogicalType: "wrapped",
 		GoType:      reflect.TypeFor[*testMoney](),
 		Encode: func(v any, _ *SchemaNode) (any, error) {
 			return "converted", nil
 		},
 	})
-	// Encode nil *testMoney via a map with nil value.
-	_, err := s.Encode((*testMoney)(nil))
-	// Should not panic. May error (nil for non-null string) but not panic.
-	_ = err
+	if got, err := s.Encode((*testMoney)(nil)); err == nil || !strings.Contains(err.Error(), "invalid nil") {
+		t.Errorf("a nil *testMoney: got %x, %v, want an error for a nil", got, err)
+	}
+	if got, want := mustEncode(t, s, &testMoney{}), mustEncode(t, mustParse(t, `"string"`), "converted"); !bytes.Equal(got, want) {
+		t.Errorf("a *testMoney: got %x, want %x", got, want)
+	}
 }
 
 type testShape interface{ Area() int64 }
@@ -9848,38 +9848,29 @@ func TestAliasInputIsNotASchemaOpt(t *testing.T) {
 	}
 }
 
-// TestInvariant_ResolvedJSONDropsAliasingOpts reads decodeJSONResolved from
-// source. The composed resolved-JSON path decodes from a re-encoded
-// intermediate it allocates itself, so forwarding an aliasing option there
-// points the caller's values at a buffer they never handed over and pins it for
-// as long as one field is held. Nothing observable distinguishes it (the
-// intermediate is per-call and unreachable), so a source guard is the only
-// thing that can hold the forward honest.
-func TestInvariant_ResolvedJSONDropsAliasingOpts(t *testing.T) {
-	const decl = "func (s *Schema) decodeJSONResolved("
-	src := readFile(t, "json_codec.go")
-	i := strings.Index(src, decl)
-	if i < 0 {
-		t.Fatalf("%s not found in json_codec.go — this guard reads it from source, so a rename must update the guard, not silence it", decl)
+// TestResolvedDecodeJSONCopiesUnderAliasInput: DecodeJSON ignores AliasInput
+// on a resolved schema too, so nothing it returns changes with the input.
+func TestResolvedDecodeJSONCopiesUnderAliasInput(t *testing.T) {
+	rec := func(b, s string) *Schema {
+		return MustParse(`{"type":"record","name":"R","fields":[{"name":"b","type":"` + b + `"},{"name":"s","type":"` + s + `"}]}`)
 	}
-	body := src[i:]
-	if e := strings.Index(body, "\n}\n"); e >= 0 {
-		body = body[:e+2]
-	}
-	call := strings.Index(body, "s.Decode(")
-	if call < 0 {
-		t.Fatalf("decodeJSONResolved no longer calls s.Decode:\n\n%s", body)
-	}
-	line := body[call:]
-	if e := strings.IndexByte(line, '\n'); e >= 0 {
-		line = line[:e]
-	}
-	in := []Opt{TaggedUnions(), AliasInput(), SkipUnknown(), AliasInput()}
-	if got := dropAliasingOpts(in); !reflect.DeepEqual(got, []Opt{TaggedUnions(), SkipUnknown()}) || len(in) != 4 {
-		t.Errorf("dropAliasingOpts(%v) = %v, want [TaggedUnions SkipUnknown], and the input as it was", in, got)
-	}
-	if !strings.Contains(line, "dropAliasingOpts(opts)") {
-		t.Errorf("decodeJSONResolved forwards the caller's options raw:\n    %s\nThe buffer it decodes is an intermediate this function allocated, not the caller's src.", strings.TrimSpace(line))
+	for _, types := range [][2]string{{"bytes", "string"}, {"string", "bytes"}} {
+		s, err := Resolve(rec("bytes", "string"), rec(types[0], types[1]))
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := []byte(`{"b":"abcdef","s":"ghijkl"}`)
+		var got any
+		if err := s.DecodeJSON(src, &got, AliasInput()); err != nil {
+			t.Fatal(err)
+		}
+		before := fmt.Sprintf("%q", got)
+		for i := range src {
+			src[i] = 'X'
+		}
+		if after := fmt.Sprintf("%q", got); after != before {
+			t.Errorf("%v: the value changed with the input from %s to %s", types, before, after)
+		}
 	}
 }
 
@@ -9893,6 +9884,8 @@ func TestInvariant_ResolvedJSONDropsAliasingOpts(t *testing.T) {
 // Keyed "enclosing func: callee: arg0", the spelling
 // TestInvariant_ForeignBufferDecodeSitesAreRowed derives.
 var foreignBufferDecodeSites = map[string]string{
+	"jsonLeaf: resolved.deser: b": "the binary of one JSON value, which leafBinary allocates; DecodeJSON never sets the alias flag",
+
 	"deser: (&deserFixed{…}).deser: append(b[:0:0], b...)": "a fresh copy of just this value's payload, made so the delegate's remainder is the copy's tail rather than the caller's; nothing else can reach it, so aliasing it is aliasing per-call garbage the value itself keeps alive",
 
 	"applyFieldDefault: node.deserRecord.fields[idx].fn: enc": "the schema's pre-encoded default; DecodeJSON never sets the alias flag, so this path copies out of it regardless",

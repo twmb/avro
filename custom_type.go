@@ -47,14 +47,16 @@ type CustomType struct {
 
 	// GoType adds an encode-time filter: when set, we only call your
 	// Encode function when the value's concrete type matches GoType.
-	// Values of other types pass through to the underlying serializer
-	// unchanged. If nil, we call Encode for all values on matched schema
-	// nodes (those matching LogicalType/AvroType).
+	// The built-in encoder takes values of other types. If nil, we call
+	// Encode for all values on matched schema nodes (those matching
+	// LogicalType/AvroType).
 	//
 	// In a union, GoType also picks the branch: we write a value of this type in
-	// the branch this custom type matches, before any other branch that could
-	// take the value. A type that no package declares, such as string or
-	// []byte, does not pick one.
+	// the branch this custom type matches. If the built-in types of another
+	// branch include GoType, such as a [time.Time] for a timestamp, or another
+	// custom type has the same GoType, we write the first such branch.
+	// A type that no package declares, such as string or []byte, does not pick
+	// a branch.
 	//
 	// [SchemaFor] uses GoType to match T and the type of each field, item,
 	// map value, and pointer target in T: where one equals GoType, we emit
@@ -80,14 +82,13 @@ type CustomType struct {
 	// We preserve every fullname the schema declares: a namespaced type
 	// keeps its namespace, and a null-namespace type embedded under
 	// [WithNamespace] keeps its null namespace (the emitted definition
-	// carries a "namespace":"" escape). Note that a null-namespace type
-	// used on two or more fields under WithNamespace is an error, because
-	// Avro has no way to reference the null namespace from inside another
-	// namespace. So is a reference by short name to a null-namespace type
-	// inside a namespace where a parse binds that name to the namespace's
-	// own type. Under a dotted [WithName] without WithNamespace, a
-	// null-namespace type takes the namespace of that name instead, as the
-	// record's other types do.
+	// carries a "namespace":"" escape). Under a dotted [WithName] without
+	// WithNamespace, a null-namespace type takes the namespace of that name
+	// instead, as the record's other types do. A short name that the schema
+	// does not define itself names the type that [Parse] reads there: of the
+	// types defined before it, and then of all types, one in the namespace
+	// around the name, or else one in the null namespace. If there is neither,
+	// it names a type that took the namespace of a dotted WithName.
 	//
 	// We work on a private copy, so SchemaFor never mutates your
 	// SchemaNode or anything reachable from it. A schema over the
@@ -108,7 +109,7 @@ type CustomType struct {
 	// pointer; return the corresponding Avro-native value (e.g. int64
 	// cents). Return [ErrSkipCustomType] to fall through to the next
 	// matching custom type or built-in behavior. Any other non-nil error is
-	// fatal.
+	// fatal. We do not call Encode for a nil pointer, which is a null.
 	//
 	// If nil, we use the built-in logical type encoder, which accepts
 	// both enriched types ([time.Time], [time.Duration]) and raw
@@ -131,6 +132,10 @@ type CustomType struct {
 	// type you want. Into an any, your result replaces the value the any
 	// has, a pointer included. Return [ErrSkipCustomType] to fall
 	// through. Any other non-nil error is fatal.
+	//
+	// A CustomType with neither LogicalType nor AvroType does not replace the
+	// built-in logical types, so we call it with what an any gets: a
+	// [time.Time] for a timestamp-millis, and an int64 for a plain long.
 	//
 	// When all matching decoders skip at a node, we decode the value as if no
 	// CustomType matched, except into an any. If one that matched sets

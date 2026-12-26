@@ -11,8 +11,6 @@ import (
 	"time"
 	"unicode/utf8"
 	"unsafe"
-
-	"github.com/twmb/avro/internal/optmark"
 )
 
 // Opt configures encoding and decoding. Each option's doc says which functions
@@ -153,19 +151,6 @@ func (linkedinFloats) opt() {}
 // regardless.
 func LinkedinFloats() Opt { return linkedinFloats{} }
 
-// wireForm sets jsonDecoder.wire, for decodeJSONResolved only.
-type wireForm struct{}
-
-func (wireForm) opt() {}
-
-// wireBytes is what DecodeJSON under wireForm decodes a decimal's bytes to in
-// an any. Encode writes a wireBytes without the decimal size check:
-// decodeJSONResolved only carries it to the resolving Decode, which checks the
-// reader's decimal.
-type wireBytes []byte
-
-var wireBytesType = reflect.TypeFor[wireBytes]()
-
 type optConfig struct {
 	tagged      bool
 	tagLogical  bool
@@ -173,7 +158,6 @@ type optConfig struct {
 	skipUnknown bool
 	rejectKeys  bool
 	alias       bool
-	wire        bool
 	// inDefault is above zero while the JSON encoder writes a field's
 	// default; appendAvroJSONUnion reads it. Every encode builds its own
 	// optConfig, so only that encode's goroutine writes it.
@@ -200,8 +184,6 @@ func parseOpts(opts []Opt) optConfig {
 			cfg.rejectKeys = true
 		case aliasInput:
 			cfg.alias = true
-		case wireForm:
-			cfg.wire = true
 		}
 	}
 	return cfg
@@ -249,7 +231,8 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 //
 // A bare number for a decimal decodes to its exact value, even if the schema
 // cannot carry it, such as 1.255 for a scale of 2. Note that [Schema.Encode]
-// never rounds, so it refuses that value.
+// never rounds, so it refuses that value. A []byte gets the bytes that Encode
+// writes for the number.
 //
 // We accept every input format: tagged and bare unions, the Java and goavro
 // NaN/Infinity conventions, and the linkedin/goavro union branch naming
@@ -271,15 +254,18 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 // producer using the writer schema would emit it. We apply full
 // writer-to-reader resolution: promotion, enum-symbol remapping to the reader
 // default, field add and drop, and aliases, matching Java's ResolvingDecoder
-// over a JsonDecoder. Note that this path decodes the writer's JSON and then
-// resolves through a binary decode, so it is slower than a plain DecodeJSON.
+// over a JsonDecoder.
 func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return errNonPointerTarget
 	}
-	if s.resolveWriter != nil {
-		return s.decodeJSONResolved(src, rv, opts...)
+	node := s.node
+	if s.resolveJSON != nil {
+		var err error
+		if node, err = s.resolveJSON(); err != nil {
+			return err
+		}
 	}
 	cfg := parseOpts(opts)
 	sl := slabPool.Get().(*slab)
@@ -296,15 +282,8 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 		scanner:    jsonScanner{data: src},
 		slab:       sl,
 		rejectKeys: cfg.rejectKeys,
-		wire:       cfg.wire,
 	}
-	// A nil pointer that v points at, and that the decode allocates before
-	// its value fails, stays nil.
-	fresh := nilPointerOnPath(rv.Elem())
-	err := ctx.decodeValue(rv.Elem(), s.node)
-	if err != nil && fresh.IsValid() {
-		fresh.SetZero()
-	}
+	err := ctx.decodeValue(rv.Elem(), node)
 	if err == nil {
 		// One DecodeJSON call decodes exactly one value and returns no
 		// offset, so we reject any trailing non-whitespace content,
@@ -316,75 +295,6 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	}
 	sl.put()
 	return err
-}
-
-// decodeJSONResolved composes already-validated paths: we decode the JSON with
-// the writer schema, re-encode that to writer binary, then run the resolving
-// binary decode. Java does the same, wrapping a JsonDecoder built with the
-// writer schema in a ResolvingDecoder. Resolution is not throughput-critical,
-// so reusing the binary resolver keeps the code small and correct by
-// construction.
-func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) error {
-	w := s.resolveWriter
-	if s.resolveWriterRaw != nil {
-		raw, err := s.resolveWriterRaw()
-		if err != nil {
-			return err
-		}
-		w = raw
-	}
-	// The custom-free writer view: this is a wire-shape transform, so the
-	// intermediate must hold raw Avro-native values; the reader's customs
-	// and your opts apply only in the final resolving s.Decode. TaggedUnions
-	// on the intermediate keeps the branch envelope, the only carrier of the
-	// writer's branch choice: bare, the re-encode would re-derive the branch
-	// by first match and rewrite branch identity whenever a later branch's
-	// value also satisfies an earlier one.
-	//
-	// wireForm keeps each logical type's binary form in the intermediate,
-	// which w.Encode writes back unchanged. A decimal decoded to a *big.Rat
-	// would be encoded again in its shortest form, and Encode rejects one
-	// past its precision, which Decode accepts.
-	//
-	// src is in the writer's shape, so RejectUnknownKeys judges its keys
-	// against the writer's records.
-	interOpts := []Opt{TaggedUnions(), wireForm{}}
-	if parseOpts(opts).rejectKeys {
-		interOpts = append(interOpts, RejectUnknownKeys())
-	}
-	var inter any
-	if err := w.DecodeJSON(src, &inter, interOpts...); err != nil {
-		return err
-	}
-	wb, err := w.Encode(inter)
-	if err != nil {
-		return &causeError{"avro: re-encoding resolved JSON intermediate", err}
-	}
-	_, err = s.Decode(wb, rv.Interface(), dropAliasingOpts(opts)...)
-	return err
-}
-
-// dropAliasingOpts returns opts without any that would make decoded values
-// reference the decode input. The buffer this hands Decode is a re-encoded
-// intermediate, not your src, so honoring one here would point the result at
-// memory you never gave and DecodeJSON never promised. We return opts
-// untouched when there is nothing to drop, so the common call allocates
-// nothing.
-func dropAliasingOpts(opts []Opt) []Opt {
-	for i, o := range opts {
-		if _, ok := o.(optmark.AliasesInput); !ok {
-			continue
-		}
-		kept := make([]Opt, i, len(opts)-1)
-		copy(kept, opts[:i])
-		for _, o := range opts[i+1:] {
-			if _, ok := o.(optmark.AliasesInput); !ok {
-				kept = append(kept, o)
-			}
-		}
-		return kept
-	}
-	return opts
 }
 
 // kindNests reports whether a node of this kind counts a level against
@@ -399,7 +309,7 @@ func kindNests(kind string) bool {
 // the schema tree together, writing JSON directly with no intermediate binary
 // encoding step.
 func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
-	if depth >= maxDepth && kindNests(node.kind) {
+	if tooDeep(depth) && kindNests(node.kind) {
 		return nil, errTooDeep
 	}
 	if !v.IsValid() {
@@ -490,9 +400,9 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 	case "string":
 		return appendAvroJSONStringValue(buf, v, node)
 	case "bytes":
-		return appendAvroJSONBytesValue(buf, v, node, custom)
+		return appendAvroJSONBytesValue(buf, v, node)
 	case "fixed":
-		return appendAvroJSONFixed(buf, v, node, custom)
+		return appendAvroJSONFixed(buf, v, node)
 	case "enum":
 		return appendAvroJSONEnum(buf, v, node)
 	case "array":
@@ -617,67 +527,58 @@ func appendAvroJSONStringValue(buf []byte, v reflect.Value, node *schemaNode) ([
 	return appendAvroStringJSON(buf, v)
 }
 
-func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
+func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
 	// Decimal emits the spec form: the two's-complement big-endian
 	// unscaled integer as an Avro JSON byte string, as Java and fastavro
 	// do. No decimalRatFor match falls through to the generic targets
-	// below. We skip the decimal arm exactly when the binary build
-	// replaced the logical serializer with the base one, which is when a
-	// non-wildcard matching CustomType has an Encode (encodeSuppresses);
-	// the runtime proxy custom[node].encode != nil would wrongly skip it
-	// for a wildcard with Encode.
-	noCustomEnc := custom[node] == nil || !custom[node].encodeSuppresses
+	// below.
 	switch node.logical {
 	case "decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "bytes", err)
+		}
+		if ok {
+			b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "bytes", v.Type())
 			if err != nil {
-				return nil, semErrW(v, "bytes", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "bytes", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, b), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serBytesDecimal path) rather than fall through to
-			// the opaque raw-bytes string arm below. []byte keeps the opaque
-			// fall-through; big-decimal (next case) stays opaque-symmetric.
-			if err := rejectNonNumericStructuredString(v, "bytes", "decimal"); err != nil {
 				return nil, err
 			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "decimal"); err != nil {
-				return nil, err
-			}
+			return appendAvroJSONBytes(buf, b), nil
+		}
+		// A non-numeric string carrier is not a valid decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and with
+		// the binary serBytesDecimal path) rather than fall through to
+		// the opaque raw-bytes string arm below. []byte keeps the opaque
+		// fall-through; big-decimal (next case) stays opaque-symmetric.
+		if err := rejectNonNumericStructuredString(v, "bytes", "decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "bytes", "decimal"); err != nil {
+			return nil, err
 		}
 	case "big-decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "bytes", err)
+		}
+		if ok {
+			inner, err := buildBigDecimalPayload(r)
 			if err != nil {
 				return nil, semErrW(v, "bytes", err)
 			}
-			if ok {
-				inner, err := buildBigDecimalPayload(r)
-				if err != nil {
-					return nil, semErrW(v, "bytes", err)
-				}
-				return appendAvroJSONBytes(buf, inner), nil
-			}
-			// A non-numeric string carrier is not a valid big-decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and the
-			// binary serBigDecimal path) rather than fall through to the
-			// opaque raw string arm below. A crafted string whose bytes form
-			// valid framing would otherwise decode to a different value.
-			// []byte keeps the opaque fall-through.
-			if err := rejectNonNumericStructuredString(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
+			return appendAvroJSONBytes(buf, inner), nil
+		}
+		// A non-numeric string carrier is not a valid big-decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and the
+		// binary serBigDecimal path) rather than fall through to the
+		// opaque raw string arm below. A crafted string whose bytes form
+		// valid framing would otherwise decode to a different value.
+		// []byte keeps the opaque fall-through.
+		if err := rejectNonNumericStructuredString(v, "bytes", "big-decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "bytes", "big-decimal"); err != nil {
+			return nil, err
 		}
 	}
 	if v.Kind() == reflect.String {
@@ -704,91 +605,87 @@ func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, cus
 	return nil, semErr(v, "bytes")
 }
 
-func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
+func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
 	// Decimal: the spec form padded and sign-extended to the schema size.
 	// UUID: a hex-dash string parses to 16 bytes, checked before the
 	// generic extraction so a 36-char string is not rejected as size
-	// != 16. We skip every logical arm exactly when the binary fixed
-	// build replaced the logical serializer with serSize, which is when
-	// a non-wildcard matching CustomType has an Encode (encodeSuppresses).
-	if custom[node] == nil || !custom[node].encodeSuppresses {
-		switch node.logical {
-		case "decimal":
-			r, ok, err := decimalRatFor(v)
+	// != 16.
+	switch node.logical {
+	case "decimal":
+		r, ok, err := decimalRatFor(v)
+		if err != nil {
+			return nil, semErrW(v, "fixed", err)
+		}
+		if ok {
+			b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "fixed", v.Type())
 			if err != nil {
-				return nil, semErrW(v, "fixed", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "fixed", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				padded, err := appendDecimalFixed(nil, b, node.size, v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, padded), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serFixedDecimal path) rather than fall through to
-			// the size-checked opaque raw arm below. []byte keeps the opaque
-			// fall-through.
-			if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
 				return nil, err
 			}
-			if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+			padded, err := appendDecimalFixed(nil, b, node.size, v.Type())
+			if err != nil {
 				return nil, err
 			}
-		case "duration":
-			// Duration.Bytes() always emits 12 bytes, so it is only correct
-			// for the spec-required size-12 fixed. A CustomType-resurrected
-			// wrong-size duration (mirroring the binary fixed build) falls
-			// through to the size-checked raw path below, so JSON encode stays
-			// raw and self-readable.
-			if node.size == 12 && v.Type() == avroDurationType {
-				raw := durationOf(v).Bytes()
-				return appendAvroJSONBytes(buf, raw[:]), nil
-			}
-		case "uuid":
-			// Only emit the 16-byte UUID form for the spec-required size-16
-			// fixed; a CustomType-resurrected wrong-size uuid (mirroring the
-			// binary fixed build) breaks to the size-checked raw path below,
-			// so JSON encode stays raw and self-readable.
-			if node.size != 16 {
-				break
-			}
-			// [16]byte trusts its bytes (uuidBytes-first, matching binary
-			// serFixedUUIDReflect): the raw 16 bytes are the wire form, with
-			// no MarshalText and parseUUID round trip. Without this, a
-			// [16]byte type that also implements TextMarshaler, such as
-			// google/uuid.UUID, diverged from the binary path.
-			if u, ok := uuidBytes(v); ok {
-				return appendAvroJSONBytes(buf, u[:]), nil
-			}
-			// TextMarshaler / AppendText before the reflect.String arm
-			// (parity with serFixedUUIDReflect). MarshalText must produce a
-			// UUID hex-dash string, which parseUUID validates into 16 bytes.
-			n := len(buf)
-			if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
+			return appendAvroJSONBytes(buf, padded), nil
+		}
+		// A non-numeric string carrier is not a valid decimal, so we
+		// reject it (numeric-text-only, symmetric with decode and with
+		// the binary serFixedDecimal path) rather than fall through to
+		// the size-checked opaque raw arm below. []byte keeps the opaque
+		// fall-through.
+		if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
+			return nil, err
+		}
+		if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
+			return nil, err
+		}
+	case "duration":
+		// Duration.Bytes() always emits 12 bytes, so it is only correct
+		// for the spec-required size-12 fixed. A CustomType-resurrected
+		// wrong-size duration (mirroring the binary fixed build) falls
+		// through to the size-checked raw path below, so JSON encode stays
+		// raw and self-readable.
+		if node.size == 12 && v.Type() == avroDurationType {
+			raw := durationOf(v).Bytes()
+			return appendAvroJSONBytes(buf, raw[:]), nil
+		}
+	case "uuid":
+		// Only emit the 16-byte UUID form for the spec-required size-16
+		// fixed; a CustomType-resurrected wrong-size uuid (mirroring the
+		// binary fixed build) breaks to the size-checked raw path below,
+		// so JSON encode stays raw and self-readable.
+		if node.size != 16 {
+			break
+		}
+		// [16]byte trusts its bytes (uuidBytes-first, matching binary
+		// serFixedUUIDReflect): the raw 16 bytes are the wire form, with
+		// no MarshalText and parseUUID round trip. Without this, a
+		// [16]byte type that also implements TextMarshaler, such as
+		// google/uuid.UUID, diverged from the binary path.
+		if u, ok := uuidBytes(v); ok {
+			return appendAvroJSONBytes(buf, u[:]), nil
+		}
+		// TextMarshaler / AppendText before the reflect.String arm
+		// (parity with serFixedUUIDReflect). MarshalText must produce a
+		// UUID hex-dash string, which parseUUID validates into 16 bytes.
+		n := len(buf)
+		if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
+			return nil, err
+		} else if ok {
+			u, err := parseUUIDBytes(out[n:])
+			if err != nil {
 				return nil, err
-			} else if ok {
-				u, err := parseUUIDBytes(out[n:])
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(out[:n], u[:]), nil
 			}
-			if v.Kind() == reflect.String {
-				if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
-					return nil, err
-				}
-				u, err := parseUUID(v.String())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, u[:]), nil
+			return appendAvroJSONBytes(out[:n], u[:]), nil
+		}
+		if v.Kind() == reflect.String {
+			if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
+				return nil, err
 			}
+			u, err := parseUUID(v.String())
+			if err != nil {
+				return nil, err
+			}
+			return appendAvroJSONBytes(buf, u[:]), nil
 		}
 	}
 	var raw []byte
@@ -1158,15 +1055,7 @@ func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *op
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}
 				} else {
-					// A nil is the zero any, as in the binary map arm, so
-					// both wires read it, and refuse it, the same way.
-					var rv reflect.Value
-					if value != nil {
-						rv = reflect.ValueOf(value)
-					} else {
-						rv = reflect.Zero(anyType)
-					}
-					buf, err = appendAvroJSON(buf, rv, f.node, cfg, custom, depth+1)
+					buf, err = appendAvroJSON(buf, reflect.ValueOf(value), f.node, cfg, custom, depth+1)
 					if err != nil {
 						return nil, recordFieldError(v.Type(), f.name, err)
 					}
@@ -1276,43 +1165,8 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	if cfg.inDefault > 0 {
 		return appendJSONDefaultUnion(buf, v, node, cfg, depth)
 	}
-
-	// We peel pointer and interface layers for the tagged-map detection below,
-	// mirroring binary serUnion.tryUnwrapTagged. v itself stays un-peeled. The
-	// try-each loop then hands the original value to branch encoders, so a
-	// branch's custom encoder with a pointer GoType matches at the pointer
-	// level. isNilValue and unionTypeNameForValue peel internally on their own,
-	// so only the tagged-map check needs a peeled view here.
-	tv := v
-	for ptrs := 0; followsIndirect(tv, &ptrs); {
-		if tv.Kind() != reflect.Pointer && tv.Kind() != reflect.Interface {
-			break
-		}
-		if tv.IsNil() {
-			break
-		}
-		tv = tv.Elem()
-	}
-
-	// We accept tagged union maps, {"typeName": value}, matching the Avro JSON
-	// convention and what binary Encode does.
-	if tv.Kind() == reflect.Map && tv.Len() == 1 {
-		iter := tv.MapRange()
-		iter.Next()
-		key := iter.Key()
-		if key.Kind() == reflect.String {
-			if branch := findUnionBranch(node, key.String()); branch != nil {
-				out, err := appendUnionBranch(buf, iter.Value(), node, branch, cfg, custom, depth)
-				if err == nil {
-					return out, nil
-				}
-				if errors.Is(err, errTooDeep) {
-					return nil, err
-				}
-				// The branch the key names refused the value, so we go on
-				// as Encode does.
-			}
-		}
+	encode := func(i int, v reflect.Value, depth int) ([]byte, error) {
+		return appendUnionBranch(buf, v, node, node.branches[i], cfg, custom, depth)
 	}
 
 	// Nil-first dispatch: a nil-equivalent v takes the null branch whatever
@@ -1324,50 +1178,47 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 		}
 	}
 
-	// The branches that v's Go type is for, as in serUnion.ser.
-	if first, then, only := node.tags.prefer(v); first != nil || then != nil {
-		var lastErr error
-		for _, branches := range [...][]int{first, then} {
-			for _, idx := range branches {
-				out, err := appendUnionBranch(buf, v, node, node.branches[idx], cfg, custom, depth)
-				if err == nil || errors.Is(err, errTooDeep) {
-					return out, err
-				}
-				lastErr = branchErr(lastErr, err)
+	// The branches that v's Go type is for, and then pick or each branch, as
+	// in serUnion.ser.
+	var lastErr error
+	first, then, only := node.tags.prefer(v)
+	for _, branches := range [...][]int{first, then} {
+		for _, idx := range branches {
+			if kindNests(node.branches[idx].kind) {
+				continue
 			}
-		}
-		if only {
-			return nil, unionNoMatch(v, lastErr)
+			out, err := encode(idx, v, depth)
+			if err == nil {
+				return out, nil
+			}
+			lastErr = branchErr(lastErr, err)
 		}
 	}
-
-	// We try each branch, mirroring serUnion.ser; v is non-nil here, since
-	// the nil-first dispatch ran. Null handling is arity-dependent so a
-	// wildcard custom encode hook fires the same number of times on both
-	// paths: the binary 2-branch fast path never trials null for a non-nil
-	// value, so we skip it too, while the N>=3 try-each does trial it. We
-	// keep an error as branchErr does, so the final message says why a
-	// branch refused v.
-	var lastErr error
-	for i, branch := range node.branches {
-		if len(node.branches) == 2 && branch.kind == "null" {
-			continue
+	if only {
+		return nil, unionNoMatch(v, lastErr)
+	}
+	lastErr = nil
+	if p, ok := nested(v); ok {
+		out, err := node.tags.write(buf, v, p, first, depth, encode)
+		if out != nil || errors.Is(err, errTooDeep) {
+			return out, err
 		}
-		if err := node.tags.misfit(i, v, depth); err != nil {
+		lastErr = err
+	} else {
+		// Null handling is arity-dependent so a wildcard custom encode hook
+		// fires the same number of times on both paths: the binary 2-branch
+		// fast path never trials null for a non-nil value, so we skip it too,
+		// while the N>=3 try-each does trial it.
+		for i, branch := range node.branches {
+			if len(node.branches) == 2 && branch.kind == "null" {
+				continue
+			}
+			out, err := encode(i, v, depth)
+			if err == nil || errors.Is(err, errTooDeep) || errors.Is(err, errUndecided) {
+				return out, err
+			}
 			lastErr = branchErr(lastErr, err)
-			continue
 		}
-		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
-		if err == nil {
-			return out, nil
-		}
-		// We propagate too-deep without trying further branches. The trial
-		// loop would otherwise mask the recursion limit error behind a
-		// misleading "no branch matched".
-		if errors.Is(err, errTooDeep) {
-			return nil, err
-		}
-		lastErr = branchErr(lastErr, err)
 	}
 	// No-match identity mirrors the binary dispatch split: a 2-branch null
 	// union returns the value branch's own error unwrapped, as
@@ -1824,8 +1675,14 @@ func jsonCoerceToFloat64(v reflect.Value, avroType string, bitSize int) (float64
 	case v.CanFloat():
 		return v.Float(), nil
 	case v.CanInt():
+		if bitSize == 32 {
+			return float64(float32(v.Int())), nil
+		}
 		return float64(v.Int()), nil
 	case v.CanUint():
+		if bitSize == 32 {
+			return float64(float32(v.Uint())), nil
+		}
 		return float64(v.Uint()), nil
 	case v.Type() == jsonNumberType:
 		// Route through the shared json.Number to float64 helper, the

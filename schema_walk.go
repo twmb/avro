@@ -75,7 +75,7 @@ func walkNodeChildren(v map[string]any, childNS string, vis nodeChildVisitor) {
 	typ, _ := v["type"].(string)
 	if vis.fields != nil || vis.field != nil || vis.flatField != nil {
 		if fv, ok := v["fields"]; ok &&
-			(isRecordKind(typ) || (vis.strayKeys && strayBodyShapeOKMemo(vis.strayShapeMemo, "fields", fv))) {
+			(isRecordKind(typ) || (vis.strayKeys && strayBodyShapeOK(vis.strayShapeMemo, "fields", fv))) {
 			if arr, ok := fv.([]any); ok {
 				if vis.fields != nil {
 					vis.fields(arr)
@@ -111,13 +111,13 @@ func walkNodeChildren(v map[string]any, childNS string, vis nodeChildVisitor) {
 	}
 	if vis.items != nil {
 		if iv, ok := v["items"]; ok &&
-			(typ == "array" || (vis.strayKeys && strayBodyShapeOKMemo(vis.strayShapeMemo, "items", iv))) {
+			(typ == "array" || (vis.strayKeys && strayBodyShapeOK(vis.strayShapeMemo, "items", iv))) {
 			vis.items("items", childNS)
 		}
 	}
 	if vis.values != nil {
 		if vv, ok := v["values"]; ok &&
-			(typ == "map" || (vis.strayKeys && strayBodyShapeOKMemo(vis.strayShapeMemo, "values", vv))) {
+			(typ == "map" || (vis.strayKeys && strayBodyShapeOK(vis.strayShapeMemo, "values", vv))) {
 			vis.values("values", childNS)
 		}
 	}
