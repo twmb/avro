@@ -18465,6 +18465,45 @@ func TestMatrix_SchemaMagnitudeArithmetic(t *testing.T) {
 			}
 		}
 	}
+
+	// A decimal is padded to the size of its fixed, so an encoder must refuse
+	// a size over 2^31-1 before it writes any of it.
+	t.Run("encode", func(t *testing.T) {
+		for _, size := range []int64{math.MaxInt32 + 1, math.MaxInt64 / 2, math.MaxInt64} {
+			if size > math.MaxInt {
+				continue // an int of this build has 32 bits
+			}
+			fixed := fmt.Sprintf(`{"type":"fixed","name":"F","size":%d,"logicalType":"decimal","precision":9,"scale":2}`, size)
+			// A []byte takes the bytes of a decimal that is a JSON number.
+			var b []byte
+			if err := avrotest.MustParse(t, fixed).DecodeJSON([]byte("1.25"), &b); err == nil || parityBadError(err) != "" {
+				t.Errorf("DecodeJSON of 1.25 in %s: %d bytes, error %v", fixed, len(b), err)
+			}
+			for _, c := range []struct {
+				schema string
+				wrap   func(v any) any
+			}{
+				{fixed, func(v any) any { return v }},
+				{`["null",` + fixed + `]`, func(v any) any { return v }},
+				{`["null",` + fixed + `]`, func(v any) any { return map[string]any{"F": v} }},
+				{`{"type":"array","items":` + fixed + `}`, func(v any) any { return []any{v} }},
+				{`{"type":"record","name":"R","fields":[{"name":"f","type":` + fixed + `}]}`, func(v any) any { return map[string]any{"f": v} }},
+			} {
+				s := avrotest.MustParse(t, c.schema)
+				for _, v := range []any{big.NewRat(5, 4), *big.NewRat(-5, 4), json.Number("1.25"), "1.25", 1.25, float32(1.25)} {
+					for name, encode := range map[string]func() ([]byte, error){
+						"Encode":             func() ([]byte, error) { return s.Encode(c.wrap(v)) },
+						"EncodeJSON":         func() ([]byte, error) { return s.EncodeJSON(c.wrap(v)) },
+						"AppendSingleObject": func() ([]byte, error) { return s.AppendSingleObject(nil, c.wrap(v)) },
+					} {
+						if b, err := encode(); err == nil || parityBadError(err) != "" {
+							t.Errorf("%s of the %T %v in %s: %d bytes, error %v", name, v, v, c.schema, len(b), err)
+						}
+					}
+				}
+			}
+		}
+	})
 }
 
 // magFramed prepends whatever the entry point's outer record needs before the

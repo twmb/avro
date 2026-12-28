@@ -5210,6 +5210,24 @@ func TestDoSBattery_C13_DefaultExpansion(t *testing.T) {
 		t.Errorf("the error of too many steps says the default is wrong: %v", stepsErr)
 	}
 	wantAccept(t, "Parse/items-of-a-wide-enum", func() error { _, err := Parse(checked(100_000, enum, `"last"`)); return err })
+	// Each branch but the last reads the text of a, and then refuses b.
+	reread := func(branches int, typ, a string) func() error {
+		all := make([]string, branches)
+		for i := range all {
+			all[i] = fmt.Sprintf(`{"type":"record","name":"U%d","fields":[{"name":"a","type":%s},{"name":"b","type":"int"}]}`, i, typ)
+		}
+		return func() error {
+			_, err := Parse(`{"type":"record","name":"T","fields":[{"name":"w","type":[` + strings.Join(all, ",") +
+				`,{"type":"map","values":["boolean",` + typ + `]}],"default":{"a":` + a + `,"b":true}}]}`)
+			return err
+		}
+	}
+	number := "1." + strings.Repeat("0", 994)
+	numbers := `[` + strings.Repeat(number+",", 99) + number + `]`
+	wantAccept(t, "Parse/numbers-of-a-wide-union", reread(100, `{"type":"array","items":"double"}`, numbers))
+	wantReject(t, "Parse/numbers-of-a-wider-union", reread(2500, `{"type":"array","items":"double"}`, numbers))
+	wantAccept(t, "Parse/bytes-of-a-wide-union", reread(20, `"bytes"`, `"`+strings.Repeat("s", 1<<20)+`"`))
+	wantReject(t, "Parse/bytes-of-a-wider-union", reread(300, `"bytes"`, `"`+strings.Repeat("s", 1<<20)+`"`))
 	// The steps have an edge as the bytes do. Each of the 4096 strings takes
 	// a step for the union and one for each of its 4128 branches, and the
 	// array one more, so these defaults take exactly maxDefaultWork plus

@@ -2094,6 +2094,10 @@ func appendDecimalFixed(dst, b []byte, size int) ([]byte, error) {
 	if len(b) > size {
 		return nil, fmt.Errorf("decimal value requires %d bytes, exceeds fixed size %d", len(b), size)
 	}
+	// A schema can have any size, and we would pad until we run out of memory.
+	if size > math.MaxInt32 {
+		return nil, fmt.Errorf("fixed size %d is larger than a decimal can have", size)
+	}
 	pad := byte(0)
 	if len(b) > 0 && b[0]&0x80 != 0 {
 		pad = 0xff

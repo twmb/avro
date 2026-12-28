@@ -2719,6 +2719,10 @@ func (r *defaultResolver) errorf(format string, args ...any) error {
 	return fmt.Errorf(format, args...)
 }
 
+// read counts the steps of reading text, which can be far longer than a value
+// is to look at. Each branch of a union reads it again.
+func (r *defaultResolver) read(text string) { r.steps += len(text) / 8 }
+
 // mismatch returns the error of the default val, whose JSON type is not want,
 // the one that node's kind takes. Most branches of a wide union end here, so in
 // a union we format nothing.
@@ -2752,6 +2756,7 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		if !ok {
 			return nil, r.mismatch("number", val, node)
 		}
+		r.read(string(num))
 		// We accept whole numbers written in fractional or exponent form
 		// ("1.0", "4e1"), which Java and fastavro reject, since the encoders
 		// accept them.
@@ -2778,9 +2783,11 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		var f float64
 		var err error
 		if num, ok := val.(json.Number); ok {
+			r.read(string(num))
 			f, err = parseJSONNumberAsFloat(string(num), bits)
 		} else {
 			text, ok := val.(string)
+			r.read(text)
 			if f, err = parseFloatAcceptOverflow(text, bits); !ok || inUnion || err != nil {
 				return nil, r.mismatch("number", val, node)
 			}
@@ -2801,6 +2808,7 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		if !ok {
 			return nil, r.mismatch("string", val, node)
 		}
+		r.read(s)
 		if err := validateAvroByteString(s, node.kind); err != nil {
 			return nil, err
 		}
@@ -2817,6 +2825,7 @@ func (r *defaultResolver) resolve(val any, node *schemaNode, inUnion bool) (any,
 		if !ok {
 			return nil, r.mismatch("string", val, node)
 		}
+		r.read(sym)
 		// Java and fastavro accept a default that is no symbol. We refuse it,
 		// since it can never encode, and a union can then try a later branch.
 		if _, ok := node.symbolIndex(sym); !ok {
