@@ -55,22 +55,23 @@
 //
 // # Block size limits
 //
-// We cap both the compressed block we read off the wire ([WithMaxBlockBytes])
-// and what that block decompresses to ([WithMaxDecompressedBlockBytes]), each
-// 64 MiB by default, to bound memory and decode time on untrusted input. We
-// also refuse a block that claims more records than fit in its bytes. A record
-// that encodes to no bytes ("null", an empty record) takes none of a block, so
-// we refuse a block of more than 1,048,576 such records. The Writer applies
-// neither byte cap, matching Java's DataFileWriter and fastavro, so it writes a
-// block as large as the datums you give it. It flushes records that encode to
-// no bytes every 4,096, so a Reader never refuses a Writer's block for its
-// count.
+// To bound memory and decode time on untrusted input, we cap the compressed
+// block we read off the wire, at 64 MiB by default ([WithMaxBlockBytes]), and
+// what that block decompresses to, at 256 MiB by default
+// ([WithMaxDecompressedBlockBytes]). We also refuse a block that claims more
+// records than fit in its bytes. A record that encodes to no bytes ("null", an
+// empty record) takes none of a block, so we refuse a block of more than
+// 1,048,576 such records. The Writer applies neither byte cap, matching Java's
+// DataFileWriter and fastavro, so it writes a block as large as the datums you
+// give it. It flushes records that encode to no bytes every 4,096, so a Reader
+// never refuses a Writer's block for its count.
 //
 // A single Avro datum cannot be split across blocks, so a value larger than
-// the reader's default cap (say an 80 MiB blob) is written as one block that
-// a default reader refuses. The error names the option to raise:
+// the reader's default cap (say an 80 MiB blob in a file with no compression)
+// is written as one block that a default reader refuses. The error names the
+// option to raise:
 //
-//	r, err := ocf.NewReader(f, ocf.WithMaxDecompressedBlockBytes(128<<20))
+//	r, err := ocf.NewReader(f, ocf.WithMaxBlockBytes(128<<20))
 //
 // Match the cap to the largest block your writer produces. For single large
 // values, the largest block is the datum size, not [WithBlockBytes].
@@ -328,15 +329,16 @@ func WithReaderSchemaFunc(fn func(rd *Reader) (*avro.Schema, error)) ReaderOpt {
 func WithMaxBlockBytes(n int64) ReaderOpt { return opt(func(o *options) { o.maxBlockBytes = n }) }
 
 // defaultMaxDecompressedBytes bounds what one block decompresses to. A codec
-// can allocate the length that the payload declares, so without a bound an
-// 89-byte snappy block can demand 200 MiB.
-const defaultMaxDecompressedBytes = 64 << 20
+// can allocate the length that the payload declares, and a snappy block of a few
+// bytes can declare 4 GiB. It is more than defaultMaxBlockBytes, since a block
+// is mostly larger once it is decompressed.
+const defaultMaxDecompressedBytes = 256 << 20
 
 // defaultMaxBlockBytes is the default of [WithMaxBlockBytes].
 const defaultMaxBlockBytes = 1 << 26
 
 // WithMaxDecompressedBlockBytes sets the maximum decompressed size in bytes of
-// a single block we accept when reading, overriding the default of 64 MiB.
+// a single block we accept when reading, overriding the default of 256 MiB.
 // [WithMaxBlockBytes] bounds the compressed size of a block we read off the
 // wire; WithMaxDecompressedBlockBytes bounds what the block decompresses to,
 // guarding against "zip bomb" inputs where a tiny compressed block expands to a

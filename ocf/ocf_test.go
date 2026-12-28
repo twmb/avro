@@ -6261,6 +6261,7 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 	hello := strings.Repeat("hello world ", 2000)
 	half := make([]byte, 512<<10)
 	tiny := make([]byte, 100)
+	large := make([]byte, 80<<20)
 	type capRow struct {
 		name   string
 		data   []byte
@@ -6287,6 +6288,8 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 		{"deflate file under cap 0, the default cap", written(DeflateCodec(1), `"string"`, hello), nil, 0, false, hello},
 		{"deflate file under a 64 MiB cap", written(DeflateCodec(1), `"string"`, hello), nil, 64 << 20, false, hello},
 		{"deflate file under the default cap", written(DeflateCodec(1), `"string"`, "hello"), nil, -1, false, "hello"},
+		{"snappy block of 80 MiB under the default cap", written(SnappyCodec(), `"bytes"`, large), nil, -1, false, large},
+		{"snappy block one byte over the default cap", ocfWith(`"null"`, "snappy", 1, append(binary.AppendUvarint(nil, 256<<20+1), snap[len(snap)-8:]...)), nil, -1, true, nil},
 		{"512 KiB zstd block under a 256 KiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, 256 << 10, true, nil},
 		{"512 KiB zstd block under a 1 MiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, cap, false, half},
 		{"100 byte zstd block under a 512 byte cap", written(zstdInstance(), `"bytes"`, tiny), []ReaderOpt{WithCodec(zstdInstance())}, 512, false, tiny},
