@@ -1414,7 +1414,7 @@ func TestMatrix_ExpandReferencesCopy(t *testing.T) {
 			{"record", `{"type":"record","name":"Q","fields":[{"name":"x","type":"int"}]}`, `"logicalType":"x-tag"`, ""},
 			{"fixed-lifted", `{"type":"fixed","name":"Q","size":8}`, `"logicalType":"decimal","precision":4,"scale":1`, `,"logicalType":"decimal","precision":4,"scale":1`},
 		} {
-			p := `{"type":"record","name":"P","fields":[{"name":"a","type":` + q.def + q.defLift + `},{"name":"b","type":"Q",` + q.lift + `},{"name":"c","type":"Q","tag":"keep"}]}`
+			p := `{"type":"record","name":"P","fields":[{"name":"a","type":` + q.def + q.defLift + `},{"name":"b","type":"Q","tag":"keep",` + q.lift + `},{"name":"c","type":"Q","tag":"keep"}]}`
 			for _, twice := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/twice=%v", q.name, twice), func(t *testing.T) {
 					top := `{"type":"record","name":"Top","fields":[{"name":"p1","type":` + p + `}`
@@ -1435,8 +1435,9 @@ func TestMatrix_ExpandReferencesCopy(t *testing.T) {
 						if kind := fs[0].Type.Type; fs[1].Type.Type != kind || fs[2].Type.Type != kind {
 							t.Fatalf("P%d: b and c hold %q and %q, want the expanded %s", i+1, fs[1].Type.Type, fs[2].Type.Type, kind)
 						}
-						if (len(fs[0].Props) != 0) != (q.defLift != "") || len(fs[1].Props) != 0 || !reflect.DeepEqual(fs[2].Props, map[string]any{"tag": "keep"}) {
-							t.Errorf("P%d: field Props a %v, b %v, c %v; want a's own, b empty, and c's tag", i+1, fs[0].Props, fs[1].Props, fs[2].Props)
+						tag := map[string]any{"tag": "keep"}
+						if (len(fs[0].Props) != 0) != (q.defLift != "") || !reflect.DeepEqual(fs[1].Props, tag) || !reflect.DeepEqual(fs[2].Props, tag) {
+							t.Errorf("P%d: field Props a %v, b %v, c %v; want a's own, and only the tag on b and c", i+1, fs[0].Props, fs[1].Props, fs[2].Props)
 						}
 					}
 					if twice && &e.Fields[0].Type.Fields[0] != &e.Fields[1].Type.Fields[0] {

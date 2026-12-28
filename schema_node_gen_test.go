@@ -398,21 +398,27 @@ func checkRenamedTwin(w *genWorker, build func() *SchemaNode, odd string) (fails
 // counts once per path, a named type's body once per fullname, and a cycle
 // stops where it closes.
 func genExpandedSize(n *SchemaNode) int {
-	memo := map[*SchemaNode]int{}
+	// Under a key that its node's kind does not have, such as values on an
+	// array, Schema writes each definition in full every time.
+	type at struct {
+		n      *SchemaNode
+		inProp bool
+	}
+	memo := map[at]int{}
 	onPath := map[*SchemaNode]bool{}
 	named := map[string]bool{}
-	var size func(m *SchemaNode, depth int) int
-	size = func(m *SchemaNode, depth int) int {
+	var size func(m *SchemaNode, inProp bool, depth int) int
+	size = func(m *SchemaNode, inProp bool, depth int) int {
 		if m == nil || depth > maxSchemaJSONDepth+10 {
 			return 0
 		}
 		if onPath[m] {
 			return 1
 		}
-		if v, ok := memo[m]; ok {
+		if v, ok := memo[at{m, inProp}]; ok {
 			return v
 		}
-		if isNamedKind(m.Type) && m.Name != "" {
+		if isNamedKind(m.Type) && m.Name != "" && !inProp {
 			if fn := nodeFullname(m); named[fn] {
 				return 1
 			} else {
@@ -422,19 +428,19 @@ func genExpandedSize(n *SchemaNode) int {
 		onPath[m] = true
 		total := 1
 		add := func(v int) { total = min(total+v, 1<<30) }
-		add(size(m.Items, depth+1))
-		add(size(m.Values, depth+1))
+		add(size(m.Items, inProp || m.Type != "array", depth+1))
+		add(size(m.Values, inProp || m.Type != "map", depth+1))
 		for i := range m.Fields {
-			add(size(&m.Fields[i].Type, depth+1))
+			add(size(&m.Fields[i].Type, inProp || !isRecordKind(m.Type), depth+1))
 		}
 		for i := range m.Branches {
-			add(size(&m.Branches[i], depth+1))
+			add(size(&m.Branches[i], inProp || m.Type != "union", depth+1))
 		}
 		delete(onPath, m)
-		memo[m] = total
+		memo[at{m, inProp}] = total
 		return total
 	}
-	return size(n, 0)
+	return size(n, false, 0)
 }
 
 func (g *schemaGen) note(format string, args ...any) {
@@ -1592,7 +1598,11 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 		// a definition in place of. Where the copy has the definition later,
 		// it keeps the reference, and the key fails the parse, or its value
 		// fails json or holds itself.
-		if eerr == nil || !slices.ContainsFunc([]string{"marshaling schema node", "unknown complex type", "property value nests deeper"}, func(s string) bool { return strings.Contains(eerr.Error(), s) }) {
+		//
+		// The copy can also convert where n does not: where it expands a
+		// reference, it has no logicalType, precision, or scale of the field's.
+		dropped := eerr == nil && err != nil && genDropsUnwritable(far)
+		if !dropped && (eerr == nil || !slices.ContainsFunc([]string{"marshaling schema node", "unknown complex type", "property value nests deeper"}, func(s string) bool { return strings.Contains(eerr.Error(), s) })) {
 			fail("expand-parity", "ExpandReferences", "Schema: %s\n  ExpandReferences().Schema: %s", genTrunc(out), genTrunc(genOutcome(es, eerr)))
 		}
 	} else if err == nil && !sameCompiledTypes(es.node, s.node, sameLogical, map[[2]*schemaNode]bool{}) {
@@ -1942,6 +1952,27 @@ func genHoldsItself(n *SchemaNode, open map[*SchemaNode]bool) bool {
 	}
 	open[n] = false
 	return found
+}
+
+// genDropsUnwritable reports whether a field with a reference has a logicalType
+// and a precision or scale that Schema cannot write. Those are the keys
+// ExpandReferences deletes.
+func genDropsUnwritable(nodes []*SchemaNode) bool {
+	for _, n := range nodes {
+		for i := range n.Fields {
+			f := &n.Fields[i]
+			at := f.Type.liftAt(f.Props)
+			if at == nil || serPrimitive[at.Type] != nil || reusedKindName(at.Type) {
+				continue
+			}
+			for _, k := range []string{"precision", "scale"} {
+				if _, err := (&SchemaNode{Type: "int", Props: map[string]any{"x-" + k: f.Props[k]}}).Schema(); err != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // genBinds returns the fullname that m, a bare reference in namespace ns,

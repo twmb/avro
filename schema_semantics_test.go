@@ -9213,37 +9213,67 @@ func unionEmitTagForTest(t *testing.T, s *avro.Schema, branch int, tagLogical bo
 // envelope name. A logical qualifier colliding with a named branch's fullname
 // is the other case: legal Avro that stays accepted, with only the emitted tag
 // degrading.
+//
+// We cross every two branches, in both orders: each named kind with each odd
+// name, an ordinary one, two in a namespace, and the empty one that
+// WithLaxNames can accept, and the unnamed kinds. A union parses exactly if
+// the two branches have different names, and then each branch's value makes the
+// trip under its name on both wires.
 func TestMatrix_UnionNamedTypeSpelledLikeAKindIsRejected(t *testing.T) {
-	reject := []string{
-		`[{"type":"record","name":"map","fields":[{"name":"x","type":"int"}]},{"type":"map","values":"int"}]`,
-		`[{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]},{"type":"array","items":"int"}]`,
-		`[{"type":"fixed","name":"map","size":4},{"type":"map","values":"int"}]`,
-		`[{"type":"enum","name":"array","symbols":["A"]},{"type":"array","items":"int"}]`,
-		// Declaration order does not change the answer.
-		`[{"type":"map","values":"int"},{"type":"record","name":"map","fields":[{"name":"x","type":"int"}]}]`,
+	type branch struct {
+		key, text string
+		named     bool
+		v         any
 	}
-	for _, sc := range reject {
-		if _, err := avro.Parse(sc); err == nil {
-			t.Errorf("two branches would share one JSON envelope name, so this must be refused:\n  %s", sc)
-		} else if !strings.Contains(err.Error(), "duplicate union type") {
-			t.Errorf("refused for the wrong reason (%v):\n  %s", err, sc)
+	branches := []branch{
+		{"int", `"int"`, false, int32(7)},
+		{"array", `{"type":"array","items":"int"}`, false, []any{int32(1)}},
+		{"map", `{"type":"map","values":"int"}`, false, map[string]any{"k": int32(1)}},
+	}
+	for _, name := range append([]string{"", "N", "ns.map", "ns.record"}, oddNames...) {
+		for _, k := range []struct {
+			text string
+			v    any
+		}{
+			{`{"type":"record","name":%q,"fields":[{"name":"x","type":"int"}]}`, map[string]any{"x": int32(1)}},
+			{`{"type":"error","name":%q,"fields":[{"name":"x","type":"int"}]}`, map[string]any{"x": int32(1)}},
+			{`{"type":"enum","name":%q,"symbols":["A"]}`, "A"},
+			{`{"type":"fixed","name":%q,"size":2}`, []byte("ab")},
+		} {
+			branches = append(branches, branch{name, fmt.Sprintf(k.text, name), true, k.v})
 		}
 	}
-	// Controls. A namespace keeps the fullname off the kind's spelling, and a
-	// name spelled like a kind is fine when no branch of that kind is present.
-	accept := []string{
-		`[{"type":"record","name":"map","namespace":"ns","fields":[{"name":"x","type":"int"}]},{"type":"map","values":"int"}]`,
-		`[{"type":"record","name":"array","namespace":"ns","fields":[{"name":"x","type":"int"}]},{"type":"array","items":"int"}]`,
-		`[{"type":"record","name":"map","fields":[{"name":"x","type":"int"}]},"int"]`,
-		`[{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]},"int"]`,
-		// A record with the empty name, which WithLaxNames can accept, is not
-		// named after its kind.
-		`[{"type":"record","name":"","fields":[]},{"type":"enum","name":"record","symbols":["A"]}]`,
-		`[{"type":"error","name":"","fields":[]},{"type":"enum","name":"record","symbols":["A"]}]`,
-	}
-	for _, sc := range accept {
-		if _, err := avro.Parse(sc, avro.WithLaxNames(func(string) error { return nil })); err != nil {
-			t.Errorf("no two branches share an envelope name here, so this must parse: %v\n  %s", err, sc)
+	for i, a := range branches {
+		for j, b := range branches {
+			text := "[" + a.text + "," + b.text + "]"
+			s, err := avro.Parse(text, avro.WithLaxNames(func(string) error { return nil }))
+			if a.key == b.key {
+				if err == nil {
+					t.Errorf("two branches would share one JSON envelope name, so this must be refused:\n  %s", text)
+				} else if i != j && a.named != b.named && !strings.Contains(err.Error(), "duplicate union type") {
+					t.Errorf("refused for the wrong reason (%v):\n  %s", err, text)
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("no two branches share an envelope name here, so this must parse: %v\n  %s", err, text)
+				continue
+			}
+			for n, br := range []branch{a, b} {
+				want := map[string]any{br.key: br.v}
+				bin, err1 := s.Encode(want)
+				js, err2 := s.EncodeJSON(want, avro.TaggedUnions())
+				if err1 != nil || err2 != nil || bin[0] != byte(2*n) {
+					t.Errorf("%s: Encode of %v gives %x (%v), EncodeJSON %s (%v); want branch %d", text, want, bin, err1, js, err2, n)
+					continue
+				}
+				var fromBin, fromJS any
+				_, err1 = s.Decode(bin, &fromBin, avro.TaggedUnions())
+				err2 = s.DecodeJSON(js, &fromJS, avro.TaggedUnions())
+				if err1 != nil || err2 != nil || !reflect.DeepEqual(fromBin, want) || !reflect.DeepEqual(fromJS, want) {
+					t.Errorf("%s: Decode gives %v (%v), DecodeJSON of %s %v (%v); want %v", text, fromBin, err1, js, fromJS, err2, want)
+				}
+			}
 		}
 	}
 }

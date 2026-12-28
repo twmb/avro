@@ -8964,6 +8964,27 @@ func TestMatrix_TruncationTerminalErrorIdentity(t *testing.T) {
 					}
 				}
 			}
+
+			// The same file with one bit changed, which can be in a count, a
+			// size, a sync marker, or a value: once a Decode fails, every
+			// later one returns the same error.
+			for L := headerEnd; L < len(file); L++ {
+				for _, bit := range []byte{0x02, 0x80} {
+					bad := bytes.Clone(file)
+					bad[L] ^= bit
+					r := mustNewReader(t, bytes.NewReader(bad))
+					var v int32
+					var first error
+					for first == nil {
+						first = r.Decode(&v)
+					}
+					for range 3 {
+						if err := r.Decode(&v); err == nil || err.Error() != first.Error() {
+							t.Fatalf("byte %d ^ %#x: Decode returns %v, and then value %d, error %v", L, bit, first, v, err)
+						}
+					}
+				}
+			}
 		})
 	}
 

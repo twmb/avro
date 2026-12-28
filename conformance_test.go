@@ -11942,6 +11942,7 @@ func TestParity_ResolveMatrix(t *testing.T) {
 // narrowed to one type, enum symbols added, dropped with a default, or
 // reordered, fields added with a default, dropped, renamed through an alias,
 // or reordered, named types renamed through an alias, and a namespace change.
+// An alias can be there twice, or be the name itself.
 // The oracle is an independent projection of each generated value: the
 // resolved decode of the writer's bytes must equal the reader's decode of the
 // projected value encoded with the reader.
@@ -12402,8 +12403,15 @@ func (m *rpMut) breakStep() bool {
 
 func (m *rpMut) rename(t, w *rpType) {
 	if m.chance(4) {
-		t.name, t.aliases = w.name+"N", []string{w.full()}
+		t.name = w.name + "N"
+		t.aliases = m.aliases(w.full(), t.name)
 	}
+}
+
+// aliases returns an alias list with old in it, which can repeat old, and can
+// have the name that the aliases are for.
+func (m *rpMut) aliases(old, name string) []string {
+	return [][]string{{old}, {old}, {old, old}, {name, old}}[m.g.r.Intn(4)]
 }
 
 func (m *rpMut) copy(w *rpType, inUnion bool) *rpType {
@@ -12481,7 +12489,8 @@ func (m *rpMut) copy(w *rpType, inUnion bool) *rpType {
 			}
 			nf := rpField{name: f.name, t: m.copy(f.t, false)}
 			if m.chance(5) {
-				nf.name, nf.aliases = f.name+"n", []string{f.name}
+				nf.name = f.name + "n"
+				nf.aliases = m.aliases(f.name, nf.name)
 			}
 			t.fields = append(t.fields, nf)
 		}
@@ -12586,7 +12595,8 @@ func (g *rpGen) otherJSON(doc []byte) []byte {
 	if err := d.Decode(&v); err != nil {
 		panic(err)
 	}
-	others := []any{nil, true, json.Number("7"), json.Number("-1.5"), json.Number("5e9"), "", "NaN", "S1", []any{}, map[string]any{}}
+	others := []any{nil, true, json.Number("7"), json.Number("-1.5"), json.Number("5e9"), "", "NaN", "S1", []any{}, map[string]any{},
+		json.Number(strings.Repeat("9", 1000) + "e30"), strings.Repeat("s", 2000)}
 	var change func(v any) any
 	change = func(v any) any {
 		if g.r.Intn(40) == 0 {
@@ -12739,14 +12749,17 @@ func (e rpEncoder) takes(t *rpType, v any) (ok, reads bool) {
 // the first of: the branch that a tag names, where the writer reads the value;
 // the record, map, or array branch for an object or an array, whether or not it
 // takes v; a tag's branch that takes the value as its Avro type; and for any
-// other value, the first branch where the writer reads it, or that takes it.
+// other value, the first branch where the writer reads it, or that takes it. A
+// record with no field of a tag's name refuses the tagged object, since it
+// would drop the value.
 func (e rpEncoder) branch(t *rpType, v any) (int, any, error) {
 	obj, isObj := v.(map[string]any)
 	_, isArr := v.([]any)
-	first := -1
+	first, tag := -1, ""
 	if len(obj) == 1 {
 		for i, b := range t.branches {
 			if inner, ok := obj[rpTag(b)]; ok {
+				tag = rpTag(b)
 				ok, reads := e.takes(b, inner)
 				if reads {
 					return i, inner, nil
@@ -12758,8 +12771,11 @@ func (e rpEncoder) branch(t *rpType, v any) (int, any, error) {
 	}
 	for i, b := range t.branches {
 		if isArr && b.kind == "array" || isObj && (b.kind == "map" || b.kind == "record") {
-			if ok, _ := e.takes(b, v); !ok && first >= 0 {
+			drops := tag != "" && b.kind == "record" && !slices.ContainsFunc(b.fields, func(f rpField) bool { return f.name == tag })
+			if ok, _ := e.takes(b, v); (!ok || drops) && first >= 0 {
 				return 0, nil, errRPNoBytes
+			} else if drops {
+				return 0, nil, fmt.Errorf("a record would drop the value of %v", v)
 			}
 			return i, v, nil
 		}
@@ -13067,18 +13083,27 @@ func rpRunSeed(t *testing.T, seed int64, n *rpCounts) {
 			if errors.Is(werr, errRPNoBytes) {
 				continue
 			}
-			if werr == nil && ws.DecodeJSON(doc, new(any)) != nil {
+			plainErr := ws.DecodeJSON(doc, new(any))
+			if bad := parityBadError(plainErr); bad != "" {
+				fail("the writer's DecodeJSON: %s", bad)
+				return
+			}
+			if werr == nil && plainErr != nil {
 				n.goless++
 			}
 			if werr == nil {
 				n.others++
 			}
 			for i, s := range []*avro.Schema{res, resRaw, resSkips, resTakes} {
-				if s == rraw {
-					continue // Resolve gave the reader back, which reads its own JSON
+				if res == rs || s == rraw {
+					continue // Resolve gave each reader back, which reads its own JSON
 				}
 				var gb, gj any
 				jerr := s.DecodeJSON(doc, &gj)
+				if bad := parityBadError(jerr); bad != "" {
+					fail("reader %d: the resolved DecodeJSON: %s", i, bad)
+					return
+				}
 				if werr != nil && jerr != nil {
 					continue
 				}
@@ -18043,16 +18068,6 @@ func TestMatrix_ErrorMessageBoundedForHostileInput(t *testing.T) {
 			t.Errorf("%s: short-input error %q lost diagnostic content (expected to contain %q)", label, err.Error(), prefix)
 		}
 	}
-
-	t.Run("long_exponent_into_long", func(t *testing.T) {
-		long := avrotest.MustParse(t, `"long"`)
-		digits := strings.Repeat("9", 1000)
-		for _, n := range []string{digits + "e30", digits + "e-2000"} {
-			if _, err := long.Encode(json.Number(n)); err == nil || len(err.Error()) > 500 {
-				t.Errorf("Encode(%.10s...): got an error of %d bytes, want one that names part of the number", n, len(fmt.Sprint(err)))
-			}
-		}
-	})
 
 	t.Run("tryCoerceToRat json.Number length-cap", func(t *testing.T) {
 		s := avro.MustParse(`{"type":"bytes","logicalType":"decimal","precision":10,"scale":2}`)
