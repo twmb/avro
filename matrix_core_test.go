@@ -2857,16 +2857,12 @@ func TestMatrix_GenerativePointerIndirection(t *testing.T) {
 // struct-field container fast paths.
 //
 // TestMatrix_GenerativePointerIndirection crosses depth x context, but its
-// contexts carry the chain at top level or as a scalar struct field. They
-// reach only the reflect serArray/serMap and the unsafe scalar field-pointer
-// path, never the unsafe struct-field container paths (usArrayRecord ->
-// usArrayPtrRecord / udArrayPtrRecord, usNullUnionRecord / udNullUnionRecord,
-// usArrayNullUnionRecord / usArrayNullUnionPtr). Those fire only for an array /
+// contexts carry the chain at top level or as a scalar struct field. They reach
+// only the reflect serArray/serMap and the unsafe scalar field-pointer path,
+// never an array or null union at a field's address. Those take an array /
 // null-union / array-of-null-union element inside an addressable struct field.
-// Each hand-peels exactly one pointer level inline and delegates the remainder
-// to a full-budget indirect. So the recurring family bug is a missing
-// multi-level decline at one arm: it accepts 1+maxIndirectDepth where the
-// reflect element handler, the encode side, and every other context cap at
+// The recurring bug is a chain that starts counting again at the element: it
+// accepts 1+maxIndirectDepth where every other context caps at
 // maxIndirectDepth. That emits a wire which the same struct encoded as a
 // non-addressable value, a top-level encode, and the wire's own reader refuse.
 //
@@ -2880,10 +2876,8 @@ func TestMatrix_GenerativePointerIndirection(t *testing.T) {
 
 // ptrIndRec is the record base for the field-of-container pointer net: a
 // minimal fully-unsafe-compileable struct. A []*...*ptrIndRec / *...*ptrIndRec
-// struct field therefore reaches the unsafe record container arms
-// (usArrayPtrRecord, usNullUnionRecord, usArrayNullUnionRecord, and their
-// decode twins). It keeps reaching them until the element/optional pointer
-// depth forces a decline back to reflect.
+// struct field therefore reaches pointerCodec around recordCodec, until the
+// pointer depth is past what we follow.
 type ptrIndRec struct {
 	X int32 `avro:"x"`
 }
@@ -2904,11 +2898,9 @@ type ptrCBase struct {
 }
 
 func ptrCBases() []ptrCBase {
-	// A primitive base exercises the usArrayDirect / usNullUnionPtr /
-	// usArrayNullUnionPtr arms (+ the scalar field-pointer fast path on the
-	// element). A record base exercises the usArrayPtrRecord / usNullUnionRecord
-	// / usArrayNullUnionRecord arms the family bug recurred in. We add string as
-	// a second, differently-shaped primitive.
+	// A primitive base exercises pointerCodec around a number, and a record
+	// base exercises it around recordCodec. We add string as a second,
+	// differently-shaped primitive.
 	return []ptrCBase{
 		{"int", `"int"`, reflect.TypeOf(int32(0)), reflect.ValueOf(int32(7)), int32(7)},
 		{"string", `"string"`, reflect.TypeOf(""), reflect.ValueOf("v"), "v"},
@@ -3380,9 +3372,7 @@ func TestMatrix_NullUnionNilEquivalenceParity(t *testing.T) {
 // string, big-decimal on fixed. That matches Java/fastavro/hamba, and a
 // registered CustomType whose LogicalType matches resurrects it. The contract:
 // a resurrected wrong-kind/wrong-size logical must fall through to the raw
-// size/kind-checked path on every axis, applying logicalUnderlyingAccept
-// uniformly. Prior rounds closed one cell per round (25a6e66, 8236008,
-// ff86592). We drive every cell at once:
+// size/kind-checked path on every axis. We drive every cell:
 //
 //	  logical × {wrong-kind, wrong-size} × {encode, decode}
 //	         × {binary, JSON} × {natural, resolved deser}
@@ -3398,9 +3388,9 @@ func TestMatrix_NullUnionNilEquivalenceParity(t *testing.T) {
 // The three resurrecting shapes matter independently: wildcard ({LogicalType})
 // resurrects and suppresses on any kind; AvroType-match resurrects and
 // suppresses when the kind matches; AvroType-mismatch resurrects (LogicalType-
-// keyed) but does NOT suppress. That is the decode-side gap: the bare
-// hasMatchingCustomType suppression doesn't fire there, but
-// logicalUnderlyingAccept must still keep the codec raw.
+// keyed) but does NOT suppress. That is the decode-side gap:
+// hasMatchingCustomType does not suppress there, but logicalFits must still
+// keep the codec raw.
 //
 // Non-vacuity: each cell feeds both a raw underlying value and a "canary" the
 // wrongly-applied logical serializer would accept (a UUID string, an
@@ -3643,11 +3633,11 @@ func runResurrectionCell(t *testing.T, c resurrectionCell) {
 				}
 			}
 
-			// --- resolved via type promotion. When the reader kind is a promotion
-			// target (writer int->long, string->bytes, bytes->string), doResolve
-			// wraps the widening deser with promotionDeserForLogical to re-apply
-			// the reader's logical. A resurrected wrong-kind logical must NOT be
-			// re-applied there either: the promoted decode must equal the plain
+			// --- resolved via type promotion. When the reader kind is a
+			// promotion target (writer int->long, string->bytes,
+			// bytes->string), the promotion stores the value with the reader's
+			// logical. A resurrected wrong-kind logical must NOT be re-applied
+			// there either: the promoted decode must equal the plain
 			// (soft-dropped) reader's promoted decode. The resolution above
 			// resolves the schema against itself, so it never promotes. ---
 			if src, ok := promotionSourceFor(c.kind); ok {
@@ -4980,7 +4970,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 	// --- forward-ref family: positional binding of a reference relative to a
 	// local definition, including the namespace-shadow corner ---
 	//
-	// inlineTreeDefs binds a reference the way the parser does: eager,
+	// spliceSchema binds a reference the way the parser does: eager,
 	// in-scope-first, and positional. A local definition wins only for
 	// references after it; a reference BEFORE it binds the cache-inherited type.
 	// Below we cross the reference/def order with a distinct-name vs
@@ -5045,11 +5035,11 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 			}
 		}
 		// We cross the shadowed reference over every position and spelling.
-		// inlineTreeDefs walks fields, array items, map values, and union branches
-		// through distinct arms, so the forward-shadow splice must fire in each.
-		// The wrapped spelling must reach the splice as a whole at the shadow
-		// corner too. The bare ref binds the cached null-ns T because the local
-		// x.T is not yet in scope.
+		// spliceSchema walks fields, array items, map values, and union
+		// branches through distinct arms, so the forward-shadow splice must
+		// fire in each. The wrapped spelling must reach the splice as a whole
+		// at the shadow corner too. The bare ref binds the cached null-ns T
+		// because the local x.T is not yet in scope.
 		for _, spelling := range spellings {
 			for _, pos := range []string{"field", "union", "array", "map"} {
 				cases = append(cases, fwd{
@@ -5374,7 +5364,7 @@ func TestMatrix_SchemaCacheMultiParseSelfContained(t *testing.T) {
 	t.Logf("multi-parse self-containment net: %d cells", cells)
 }
 
-// Non-vacuity (neuter cache.go's inlineTreeDefs, observe the failures):
+// Non-vacuity (neuter cache.go's spliceSchema, observe the failures):
 //
 //   - Collapse the wrapper only when the wrapped reference splices: the 76
 //     repeat2 / repeat_chain / local_forwardref wrapped cells fail with "String
@@ -6959,11 +6949,8 @@ func TestMatrix_OptionsCube(t *testing.T) {
 // "reflect path tested, unsafe path missed" class.
 //
 // twmb has two encode paths, the reflect serializers and the unsafe ones,
-// selected for an addressable struct field via serRecordFast. Bug after bug
-// landed where a fix covered the reflect path and silently missed its
-// compiled unsafe twin. Examples: usArrayRecord's zero-byte cap;
-// usTimeMillisTime and usTimeMicrosTime were never executed at all.
-// Vigilance is not a fix; this driver is.
+// selected for a value with an address. A fix to one can miss the other, so we
+// compare them.
 //
 // For a single-field record the wire is exactly the field's encoding. So a
 // value encoded top-level and encoded as the single field of an addressable
@@ -6992,16 +6979,13 @@ func TestMatrix_ReflectUnsafePathParity(t *testing.T) {
 		{"fixed16", `{"type":"fixed","name":"F16","size":16}`, [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}},
 		{"uuid-fixed", `{"type":"fixed","name":"FU","size":16,"logicalType":"uuid"}`, [16]byte{15: 1}},
 
-		// Logical time types, both the time.Duration carrier and the
-		// time.Time carrier. The time.Time forms against time-millis/micros
-		// are usTimeMillisTime/usTimeMicrosTime: no test coverage until now.
+		// Logical time types, both the time.Duration carrier and the time.Time
+		// carrier.
 		{"date", `{"type":"int","logicalType":"date"}`, time.Date(2020, 6, 1, 0, 0, 0, 0, time.UTC)},
 		{"timestamp-millis", `{"type":"long","logicalType":"timestamp-millis"}`, time.UnixMilli(1234567).UTC()},
 		{"timestamp-micros", `{"type":"long","logicalType":"timestamp-micros"}`, time.UnixMicro(1234567).UTC()},
 		{"timestamp-nanos", `{"type":"long","logicalType":"timestamp-nanos"}`, time.Unix(0, 1234567890123).UTC()},
-		// local-timestamp-* and timestamp-nanos exercise usTimestampNanos /
-		// usLocalTimestamp{Millis,Micros,Nanos}, unsafe twins the parity
-		// battery previously omitted (a twin-path catalog gap).
+		// local-timestamp-* and timestamp-nanos.
 		{"local-timestamp-millis", `{"type":"long","logicalType":"local-timestamp-millis"}`, time.Date(2020, 1, 2, 3, 4, 5, 6000000, time.UTC)},
 		{"local-timestamp-micros", `{"type":"long","logicalType":"local-timestamp-micros"}`, time.Date(2020, 1, 2, 3, 4, 5, 6000, time.UTC)},
 		{"local-timestamp-nanos", `{"type":"long","logicalType":"local-timestamp-nanos"}`, time.Date(2020, 1, 2, 3, 4, 5, 6, time.UTC)},
@@ -7532,11 +7516,10 @@ func TestMatrix_UnsafeArrayBlockBoundParity(t *testing.T) {
 		{"string", `"string"`, reflect.TypeFor[string](), []byte{0}},
 		{"fixed8", `{"type":"fixed","name":"BB8","size":8}`, reflect.TypeFor[[8]byte](), []byte{0, 0, 0, 0, 0, 0, 0, 0}},
 		{"null", `"null"`, reflect.TypeFor[any](), nil},
-		// Record elements take the other unsafe array decoder
-		// (udArrayPtrRecord, which is selected by a single-pointer element),
-		// so the element axis spans both of them rather than only the
-		// primitive one. The empty record is also a second zero-minimum
-		// element, reached through that decoder instead of the reflect one.
+		// Pointers to records take pointerBlock, which allocates a block of
+		// elements together, so the element axis has both loops. The empty
+		// record is also a second zero-minimum element, reached through that
+		// loop.
 		{"ptr-record-empty", `{"type":"record","name":"BPE","fields":[]}`, reflect.TypeFor[*struct{}](), nil},
 		{"ptr-record-long", `{"type":"record","name":"BPL","fields":[{"name":"n","type":"long"}]}`,
 			reflect.PointerTo(reflect.StructOf([]reflect.StructField{
@@ -8328,12 +8311,11 @@ func TestMatrix_AliasEvolution(t *testing.T) {
 // target, on verdict and value. The natural decode is the reader schema reading
 // its own wire. The agreement holds across composition contexts (top level,
 // record field, array element, null-union branch behind a pointer). The natural
-// path is the independent oracle: the promotion arms delegate to the same target
-// dispatchers. A promotion arm that hand-rolls its own target handling, or a
-// resolution that drops the reader's logical wrapper, drifts observably here.
-// Reject cells pin verdict parity too, and the logical-reader rows drive
-// promotionDeserForLogical's typed arms, which no other generative axis
-// reaches.
+// path is the independent oracle: the promotion arms delegate to the same
+// target dispatchers. A promotion arm that hand-rolls its own target handling,
+// or a resolution that drops the reader's logical wrapper, drifts observably
+// here. Reject cells pin verdict parity too, and the logical-reader rows store
+// a promoted value into every type its logical type takes.
 func TestMatrix_PromotionTypedTargets(t *testing.T) {
 	type row struct {
 		name    string
@@ -8378,8 +8360,8 @@ func TestMatrix_PromotionTypedTargets(t *testing.T) {
 			[]reflect.Type{bs, b2, str, anyT}},
 		{"bytes-to-string", `"bytes"`, `"string"`, []byte("bs"), "bs",
 			[]reflect.Type{str, bs, anyT}},
-		// Logical readers: promotionDeserForLogical wraps the writer's wire
-		// read with the reader's logical conversion.
+		// Logical readers: we read the writer's wire and store the value with
+		// the reader's logical type.
 		{"int-to-long-timestamp-millis", `"int"`, `{"type":"long","logicalType":"timestamp-millis"}`,
 			int32(86400001), time.UnixMilli(86400001).UTC(),
 			[]reflect.Type{tt, i64, anyT}},
@@ -9047,7 +9029,7 @@ func TestMatrix_NilShapesAcrossUnions(t *testing.T) {
 // duplicate spellings of one reserved key, the net is
 // TestMatrix_ReservedKeyDuplicateSpellings plus its field-level and
 // cache-splice twins; that is the axis the single-spelling rows here never
-// cross. A new consumer of walkNodeChildren, or any walker of either tree
+// cross. A new walker of either tree
 // representation (FIX.md item 3's checklist), owes cells there, not a row here.
 type featureWalkerRow struct {
 	name string
@@ -12208,6 +12190,15 @@ func TestMatrix_FieldLevelLogicalLift(t *testing.T) {
 			if err != nil || !bytes.Equal(got2, got) {
 				t.Fatalf("rebuilt lifted schema wire differs: err=%v\n got=%x\nreb=%x\nrebuilt: %s", err, got, got2, rebuilt.String())
 			}
+			// The union's branch is written as it was where the null branch
+			// has the same node under a key that does nothing there.
+			if bs := root.Fields[0].Type.Branches; len(bs) == 2 {
+				bs[0].Values = &bs[1]
+				shared, err := root.Schema()
+				if err != nil || !strings.Contains(shared.String(), `,"long"]`) {
+					t.Fatalf("a node in two places: err=%v, want the bare long: %s", err, shared)
+				}
+			}
 		})
 	}
 }
@@ -12520,10 +12511,10 @@ func TestMatrix_FiveLevelTower(t *testing.T) {
 // Generative int->float promotion-precision net.
 //
 // Documented rule ("Precision: the reader schema is the contract"): when the
-// writer is int/long and the reader is float/double, the value converts
-// through the reader's float width. That rounding is preserved when decoding
-// into an any/float64 target. promoteIntFloatMantissa does
-// `float64(float32(n))` for a 32-bit-wire reader.
+// writer is int/long and the reader is float/double, the value converts through
+// the reader's float width. That rounding is preserved when decoding into an
+// any/float64 target. promoteNumber does `float64(float32(n))` for a
+// 32-bit-wire reader.
 //
 // TestMatrix_PromotionPairsByContext misses a bug in that rounding two ways.
 // Its values are small, so float64(float32(n)) == float64(n). It also
@@ -14510,15 +14501,17 @@ func parityInside(x any) any {
 // decodes them back, under each set of options. A set gives each option to the
 // encoders or decoders that it changes. The encoders must agree: both fail with
 // the same error or neither does, neither panics, and the two outputs decode to
-// the same value. A value that decodes must make the trip again unchanged on
-// both wires, and its bytes do not change on the trip after that: raw bytes you
-// encode need not be the form a decoded value encodes to, and that form must
-// hold. Decoding into a new value of the encoded Go type works or fails the
-// same on both decoders, gives the same value as decoding into an any, and
-// makes the trip too. The bare JSON form decodes to the same value as the
-// tagged form wherever it has one reading. TestParity_RoundTripMatrix checks
-// hand-picked cells against expected values; this test crosses the schemas, Go
-// inputs, and positions and checks the paths against each other.
+// the same value. An input encodes to the same bytes in every position of one
+// schema, whether it is in an any or in a slot of its own type. A value that
+// decodes must make the trip again unchanged on both wires, and its bytes do
+// not change on the trip after that: raw bytes you encode need not be the form
+// a decoded value encodes to, and that form must hold. Decoding into a new
+// value of the encoded Go type works or fails the same on both decoders, gives
+// the same value as decoding into an any, and makes the trip too. The bare JSON
+// form decodes to the same value as the tagged form wherever it has one
+// reading. TestParity_RoundTripMatrix checks hand-picked cells against expected
+// values; this test crosses the schemas, Go inputs, and positions and checks
+// the paths against each other.
 func TestMatrix_RoundTripParity(t *testing.T) {
 	t.Parallel()
 	ct := parityCustom()
@@ -14571,6 +14564,15 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 	} {
 		opts := option.opts
 		tagged := append([]avro.Opt{avro.TaggedUnions()}, option.enc...)
+		// The first position to encode each input under each schema. We read a
+		// value in an any through reflect, and one in a slot of its own type at
+		// its address, and both must write the same bytes.
+		type encoded struct {
+			pos string
+			bin []byte
+			err error
+		}
+		firsts := make(map[string]encoded)
 		for _, pos := range positions {
 			for _, sc := range cases {
 				s := avro.MustParse(pos.schema(sc.text), ct)
@@ -14584,7 +14586,7 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 						v    any
 					}{fmt.Sprintf("value %d", i), v})
 				}
-				for _, in := range append(vals, inputs...) {
+				for n, in := range append(vals, inputs...) {
 					// The encoded value is the target a position builds around the
 					// input. A slot of the input's own type needs the input's type.
 					ptr, _ := pos.target(in.v)
@@ -14605,6 +14607,15 @@ func TestMatrix_RoundTripParity(t *testing.T) {
 					be := try(func() (err error) { bin, err = s.AppendEncode(nil, w); return err })
 					je := try(func() (err error) { js, err = s.AppendEncodeJSON(nil, w, tagged...); return err })
 					re := try(func() (err error) { bare, err = s.AppendEncodeJSON(nil, w, option.enc...); return err })
+					key := fmt.Sprintf("%s | %s | %d", pos.schema(""), sc.name, n)
+					if first, ok := firsts[key]; !ok {
+						firsts[key] = encoded{pos.name, bin, be}
+					} else if _, ok := in.v.(parityMoney); ok && strings.Contains(pos.name, "pointer") {
+						// The CustomType takes a *parityMoney, which this field
+						// makes of it.
+					} else if (first.err == nil) != (be == nil) || !bytes.Equal(first.bin, bin) && !parityMultiKey(in.v) {
+						fail("%s: Encode wrote %x, err %v; in position %s it wrote %x, err %v", cell, bin, be, first.pos, first.bin, first.err)
+					}
 					switch {
 					case isPanic(be) || isPanic(je) || isPanic(re):
 						fail("%s: Encode %v, EncodeJSON %v, bare EncodeJSON %v", cell, be, je, re)
@@ -15359,41 +15370,51 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 				return &x, func() bool { return x.Outer == nil }
 			}},
 			// 1000 does not fit the int8 behind each pointer that has a nil
-			// pointer. Only DecodeJSON leaves these nil: Decode would look for
-			// such a pointer at each item.
-			{"slice of pointers to a pointer", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+			// pointer.
+			{"slice of pointers to a pointer", arr(long), []byte{2, 0xd0, 0x0f, 0}, []byte(`[1000]`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := []**int8{pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"any in a slice", arr(long), nil, []byte(`[1000]`), func() (any, func() bool) {
+			{"any in a slice", arr(long), []byte{2, 0xd0, 0x0f, 0}, []byte(`[1000]`), func() (any, func() bool) {
 				pp := new(*int8)
 				var x any = []any{pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"any in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+			{"any in a map", `{"type":"map","values":"long"}`, []byte{2, 2, 'k', 0xd0, 0x0f, 0}, []byte(`{"k":1000}`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := map[string]any{"k": pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"pointer in a map", `{"type":"map","values":"long"}`, nil, []byte(`{"k":1000}`), func() (any, func() bool) {
+			{"pointer in a map", `{"type":"map","values":"long"}`, []byte{2, 2, 'k', 0xd0, 0x0f, 0}, []byte(`{"k":1000}`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := map[string]**int8{"k": pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"record in a map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+			{"record in a map", rec(long), []byte{0xd0, 0x0f}, []byte(`{"f":1000}`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := map[string]any{"f": pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"record in a typed map", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+			{"record in a typed map", rec(long), []byte{0xd0, 0x0f}, []byte(`{"f":1000}`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := map[string]**int8{"f": pp}
 				return &x, func() bool { return *pp == nil }
 			}},
-			{"ArrayRecord", rec(long), nil, []byte(`{"f":1000}`), func() (any, func() bool) {
+			{"ArrayRecord", rec(long), []byte{0xd0, 0x0f}, []byte(`{"f":1000}`), func() (any, func() bool) {
 				pp := new(*int8)
 				x := avro.ArrayRecord{pp}
+				return &x, func() bool { return *pp == nil }
+			}},
+			{"pointer to an any with a pointer", long, []byte{0xd0, 0x0f}, []byte(`1000`), func() (any, func() bool) {
+				pp := new(*int8)
+				var x any = pp
+				px := &x
+				return &px, func() bool { return *pp == nil }
+			}},
+			{"TaggedUnions envelope", nl, []byte{2, 0xd0, 0x0f}, []byte(`{"long":1000}`), func() (any, func() bool) {
+				pp := new(*int8)
+				var x any = map[string]any{"long": pp}
 				return &x, func() bool { return *pp == nil }
 			}},
 			// A value of the wrong type fails after the pointer would be
@@ -15424,12 +15445,11 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 		} {
 			s := avro.MustParse(c.schema)
 			for name, decode := range map[string]func(v any) error{
-				"binary": func(v any) error { _, err := s.Decode(c.bin, v); return err },
-				"json":   func(v any) error { return s.DecodeJSON(c.js, v) },
+				"binary":        func(v any) error { _, err := s.Decode(c.bin, v); return err },
+				"json":          func(v any) error { return s.DecodeJSON(c.js, v) },
+				"binary tagged": func(v any) error { _, err := s.Decode(c.bin, v, avro.TaggedUnions()); return err },
+				"json tagged":   func(v any) error { return s.DecodeJSON(c.js, v, avro.TaggedUnions()) },
 			} {
-				if name == "binary" && c.bin == nil {
-					continue
-				}
 				ptr, isNil := c.target()
 				if err := decode(ptr); err == nil || !isNil() {
 					t.Errorf("%s/%s: err %v, pointer nil %v; want an error and nil", c.name, name, err, isNil())
@@ -15456,6 +15476,10 @@ func TestMatrix_TypedContainerReuse(t *testing.T) {
 		}
 		if err := dj.DecodeJSON([]byte(`{}`), &dflt); err == nil || dflt.D != nil {
 			t.Errorf("JSON default: err %v, pointer %v; want an error and nil", err, dflt.D)
+		}
+		slot := new(*string)
+		if err := dj.DecodeJSON([]byte(`{}`), &map[string]any{"d": slot}); err == nil || *slot != nil {
+			t.Errorf("JSON default in a map: err %v, pointer %v; want an error and nil", err, *slot)
 		}
 		// Through Resolve, a record field that fails, or a reader field's
 		// default that the Go field cannot take, leaves the nil pointer nil.
@@ -16258,8 +16282,8 @@ type reuseNullUnionReflect struct {
 
 // Sibling of the record-element case: null-union array elements ([]*int64 over
 // array<["null","long"]>) flow through the same pointer-element branch. So the
-// unsafe path (udNullUnionEnter) and the reflect path must reuse retained
-// element pointers identically.
+// unsafe path (pointerCodec) and the reflect path must reuse retained element
+// pointers identically.
 func TestRegression_ArrayNullUnionPointerElementReuseAcrossDecodePaths(t *testing.T) {
 	const schema = `{"type":"record","name":"R","fields":[{"name":"f","type":{"type":"array","items":["null","long"]}}]}`
 	s := avro.MustParse(schema)
@@ -16611,11 +16635,9 @@ func TestMatrix_SelfReadableAtScale(t *testing.T) {
 	// Unsafe struct-field path. The generators above pass top-level []any /
 	// map[string]any values, which route through the reflect encoders. A
 	// zero-byte array that is an addressable struct field instead routes
-	// through the unsafe encoders (usArrayRecord / usArrayPtrRecord /
-	// usArrayDirect). That is a structurally distinct code path the first
-	// producer-compliance fix missed. This net was blind to it until it drove
-	// typed struct fields. Each wrapper holds the same zero-byte array element
-	// type as a typed slice field, swept across the cap.
+	// through the encoders that compileSer returns. Each wrapper holds the same
+	// zero-byte array element type as a typed slice field, swept across the
+	// cap.
 	for _, uc := range unsafeArrayCases() {
 		for _, n := range []int{4097, 1 << 20, 1<<20 + 1} {
 			t.Run(fmt.Sprintf("unsafe-field/%s×%d", uc.label, n), func(t *testing.T) {
@@ -17456,10 +17478,9 @@ func runTypedCell(t *testing.T, fr typedFrag, pos typedPosition) {
 	}
 }
 
-// Typed containers per fragment: []T and map[string]T for every typed
-// fragment. The per-element fast-path gates (fastPathSafeForElem and the
-// unsafe loops) dispatch per element type, and historically each new
-// slow-path-only type-class missed a gate.
+// Typed containers per fragment: []T and map[string]T for every typed fragment.
+// nativeFor and codecFor choose a path per element type, so each type must
+// match its scalar.
 func TestMatrix_TypedContainersPerFragment(t *testing.T) {
 	all := append(typedFrags(), typedExtraFrags()...)
 	for _, fr := range all {

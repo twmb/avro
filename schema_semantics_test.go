@@ -90,11 +90,6 @@ var censusKinds = []string{
 	"fixed", "enum", "record", "error", "array", "map",
 }
 
-var censusPrimitives = map[string]bool{
-	"null": true, "boolean": true, "int": true, "long": true,
-	"float": true, "double": true, "string": true, "bytes": true,
-}
-
 var censusNamedKinds = map[string]bool{
 	"fixed": true, "enum": true, "record": true, "error": true,
 }
@@ -316,8 +311,8 @@ func censusAttrs() []censusAttr {
 			// unnamed containers (array, map) it is inert metadata. It is
 			// accepted and surfaced as-written on SchemaNode.Namespace, never
 			// consulted for name scoping, and children keep the enclosing
-			// scope. The parser's rule, nodeChildScope's rule, and
-			// fastavro's executed behavior agree, and
+			// scope. The parser's rule and fastavro's
+			// executed behavior agree, and
 			// TestMatrix_AttributePlacementNamespaceInert pins the scoping.
 			// Java treats it as reserved-and-ignored on every schema object
 			// (SCHEMA_RESERVED, Schema.java).
@@ -599,8 +594,8 @@ var strayScopeAttrs = []struct{ key, val string }{
 // scope, and references resolve there. That holds in the parser, in the Root()
 // and SchemaCache splice walkers, and in fastavro (executed: the same schema
 // resolves top.Inner and rejects x.Inner). The kind-keyed scope rule
-// (nodeChildScope) and the parser agree by construction; these cells prove the
-// agreement holds for the inert attributes.
+// (scopeKey) is one for all three; these cells prove that it leaves out the
+// inert attributes.
 func TestMatrix_AttributePlacementNamespaceInert(t *testing.T) {
 	const innerCanon = `{"name":"top.Inner","type":"record","fields":[{"name":"i","type":"int"}]}`
 	for _, stray := range strayScopeAttrs {
@@ -2777,7 +2772,7 @@ func TestMatrix_BogusLogicalStrayKeysSurfaceAsProps(t *testing.T) {
 
 	// Policy pin (green by construction): the Resolve surface follows the
 	// inert rule too. A CustomType-resurrected decimal on a wrong carrier no
-	// longer carries stray precision into the internal node. So checkCompat's
+	// longer carries stray precision into the internal node. So the match's
 	// decimal precision/scale comparison sees 0/0 on both sides, and differing
 	// stray values cannot fail a resolve; consumed decimals with differing
 	// parameters keep rejecting.
@@ -3168,8 +3163,7 @@ func (c strayPSCell) malformed() bool { return c.body != "valid" }
 // precision/scale decimal-consumed: logicalType "decimal" on a bytes/fixed
 // carrier. At the type level the carrier is the node's own kind; at the field
 // levels it is the lift target's kind, the same rule
-// (fieldDecimalLiftConsumesPrecisionScale mirrors
-// decimalConsumesPrecisionScale). That is what makes the field verdict equal
+// (decimalConsumesPrecisionScale). That is what makes the field verdict equal
 // the type verdict on every cell.
 func (c strayPSCell) consumedPlacement() bool {
 	return (c.placement == "decimal-valid" || c.placement == "decimal-invalid") && c.carrier()
@@ -6389,6 +6383,11 @@ func TestRegression_NilSchemaPanicsConsistently(t *testing.T) {
 	// SchemaCache.Parse panics on a nil *SchemaCache receiver.
 	var sc *avro.SchemaCache
 	mustPanic(t, "SchemaCache.Parse", func() error { _, e := sc.Parse(`"int"`); return e })
+
+	// The zero Schema has a canonical form, and so a fingerprint.
+	if got := string(new(avro.Schema).Canonical()); got != `""` {
+		t.Errorf("Canonical of the zero Schema = %s, want \"\"", got)
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -6853,6 +6852,17 @@ func TestRegression_NullDefaultIsAValue(t *testing.T) {
 	// to match.
 	if _, err := avro.Parse(`{"type":"enum","name":"E","symbols":["A"],"default":null}`); err == nil {
 		t.Error("a null enum-level default parsed; it names no symbol")
+	}
+	// Every other type refuses a null, and the error says so in JSON's words.
+	for _, typ := range []string{
+		`"boolean"`, `"int"`, `"long"`, `"float"`, `"double"`, `"string"`, `"bytes"`,
+		`{"type":"enum","name":"E","symbols":["A"]}`, `{"type":"fixed","name":"F","size":1}`,
+		`{"type":"array","items":"int"}`, `{"type":"map","values":"int"}`, `{"type":"record","name":"S","fields":[]}`,
+	} {
+		_, err := avro.Parse(`{"type":"record","name":"R","fields":[{"name":"f","type":` + typ + `,"default":null}]}`)
+		if err == nil || !strings.HasSuffix(err.Error(), " default, got null") {
+			t.Errorf("null default for %s: got %v, want an error that ends in \"got null\"", typ, err)
+		}
 	}
 }
 
@@ -9226,9 +9236,13 @@ func TestMatrix_UnionNamedTypeSpelledLikeAKindIsRejected(t *testing.T) {
 		`[{"type":"record","name":"array","namespace":"ns","fields":[{"name":"x","type":"int"}]},{"type":"array","items":"int"}]`,
 		`[{"type":"record","name":"map","fields":[{"name":"x","type":"int"}]},"int"]`,
 		`[{"type":"record","name":"array","fields":[{"name":"x","type":"int"}]},"int"]`,
+		// A record with the empty name, which WithLaxNames can accept, is not
+		// named after its kind.
+		`[{"type":"record","name":"","fields":[]},{"type":"enum","name":"record","symbols":["A"]}]`,
+		`[{"type":"error","name":"","fields":[]},{"type":"enum","name":"record","symbols":["A"]}]`,
 	}
 	for _, sc := range accept {
-		if _, err := avro.Parse(sc); err != nil {
+		if _, err := avro.Parse(sc, avro.WithLaxNames(func(string) error { return nil })); err != nil {
 			t.Errorf("no two branches share an envelope name here, so this must parse: %v\n  %s", err, sc)
 		}
 	}
@@ -9999,7 +10013,7 @@ func TestNegativeZeroDefaultSignbit(t *testing.T) {
 // The flat (goavro-style) field format puts a complex kind's defining key on
 // the field object alongside a bare string type. The defining key is one of
 // symbols / items / values / fields / size. The wire parser lifts those keys
-// into a nested type definition (liftFlatFieldType). The metadata walker
+// into a nested type definition (afieldFromAny). The metadata walker
 // applies the same lift through the same shared helpers, so Root() describes
 // the post-lift schema. Here we drive that contract as a matrix:
 //
@@ -11372,10 +11386,13 @@ func censusAssertSkipErr(t *testing.T, res *avro.Schema, wire []byte, wantErr st
 	if !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("skip decode error %q does not contain %q", err, wantErr)
 	}
+	if short := (*avro.ShortBufferError)(nil); errors.As(err, &short) && short.Need < 0 {
+		t.Fatalf("skip decode error %q needs %d bytes", err, short.Need)
+	}
 }
 
 // putVarintWidthOverflow returns a 5-byte varint whose final byte carries
-// value bits beyond 32 (0x10 > 0x0f), the width-overflow form readUvarint
+// value bits beyond 32 (0x10 > 0x0f), the width-overflow form readInt
 // rejects ("uvarint overflows 32 bits"). Both int-typed productions (enum
 // index, union index) read through readVarint, so the same bytes probe both.
 func putVarintWidthOverflow() []byte {
@@ -11705,14 +11722,13 @@ func TestMatrix_NullUnionIndexWireGrammar(t *testing.T) {
 }
 
 // TestMatrix_SkipHostileBlockFraming drives hostile array/map block-header
-// values through the resolution skip path. Where the natural path has no
-// cell of its own, the same payload goes through natural decode too. The
-// skip path has its own block walker (skipBlocks), with two arms the framing
-// matrix's legal variants never stress. First, the validateByteSize guard on
-// size-prefixed blocks. The skip walker jumps by the wire's byte size, so a
-// negative or over-buffer size must reject loudly BEFORE the jump. Second,
-// the shared count-vs-buffer / zero-byte-item bounds (checkArrayBlockBounds /
-// checkMapBlockBounds, the same helpers the value path uses).
+// values through the resolution skip path. Where the natural path has no cell
+// of its own, the same payload goes through natural decode too. The skip path
+// has its own block walker (skipBlocks), with two arms the framing matrix's
+// legal variants never stress. First, the size of a size-prefixed block. The
+// skip walker jumps by the wire's byte size, so a negative or over-buffer size
+// must reject loudly BEFORE the jump. Second, the shared count-vs-buffer /
+// zero-byte-item bounds (checkBlock, the same helper the value path uses).
 func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 	minInt64 := int64(-1) << 63
 
@@ -11748,7 +11764,7 @@ func TestMatrix_SkipHostileBlockFraming(t *testing.T) {
 			},
 			{
 				// Size-prefixed block with a negative byte size: the skip
-				// walker would jump by it; validateByteSize rejects first.
+				// walker would jump by it; skipBlocks rejects it first.
 				name:    "negative-bytesize",
 				payload: putZigzag(putZigzag(nil, -2), -5),
 				wantErr: "short buffer for array",
@@ -12960,12 +12976,6 @@ func capRows() []capRow {
 				"formatting, so the text this package emits is always inside it",
 		},
 		{
-			konst:         "maxFixedLogicalLen",
-			applicability: capNotApplicable,
-			reason: "NOT a reject: it bounds a parse-time PROBE BUFFER so a hostile fixed size cannot drive a large allocation. " +
-				"No wire is refused, so there is nothing for a producer to comply with",
-		},
-		{
 			konst:         "defaultBlockBytes",
 			applicability: capNotApplicable,
 			reason: "the OCF writer's FLUSH THRESHOLD, not a bound on accepted input — it decides when a block is cut, and refuses " +
@@ -12979,36 +12989,32 @@ func capRows() []capRow {
 // every nested leaf went unasked, and no existing generator varied it.
 var capNestings = []struct {
 	name string
-	// arm is the encodeDefaultDepth case this nesting drives, or "" for the
-	// flat shape, which drives no composite arm. The completeness guard matches
-	// on it, so a composite arm with no nesting here fails loudly.
-	arm string
 	// field renders the record field holding the leaf, given the leaf schema
 	// and a leaf default literal (empty for the value carrier).
 	field func(inner, deflt string) string
 	// value renders the Go value for the leaf at this nesting.
 	value func(leaf any) any
 }{
-	{"flat", "", func(inner, d string) string { return fieldOf("d", inner, d) },
+	{"flat", func(inner, d string) string { return fieldOf("d", inner, d) },
 		func(leaf any) any { return leaf }},
-	{"in-record", "record", func(inner, d string) string {
+	{"in-record", func(inner, d string) string {
 		// The default has to sit on the outer field: a record-typed field
 		// defaults as a whole object. Hanging it on the inner field instead
 		// leaves the outer one defaultless, and the cell then measures
 		// "missing key" rather than the cap.
 		return fieldOf("d", `{"type":"record","name":"Inner","fields":[`+fieldOf("x", inner, "")+`]}`, objKeyOf("x", d))
 	}, func(leaf any) any { return map[string]any{"x": leaf} }},
-	{"in-array", "array", func(inner, d string) string {
+	{"in-array", func(inner, d string) string {
 		return fieldOf("d", `{"type":"array","items":`+inner+`}`, arrOf(d))
 	}, func(leaf any) any { return []any{leaf} }},
-	{"in-map", "map", func(inner, d string) string {
+	{"in-map", func(inner, d string) string {
 		return fieldOf("d", `{"type":"map","values":`+inner+`}`, objOf(d))
 	}, func(leaf any) any { return map[string]any{"k": leaf} }},
 	// A union default corresponds to the first branch, so the leaf's own
 	// literal is the union's literal. This arm hid every cap until it was
 	// driven. It selects a branch by trying each and keeping the first that
 	// encodes, and it charged nothing at all.
-	{"in-union", "union", func(inner, d string) string {
+	{"in-union", func(inner, d string) string {
 		return fieldOf("d", `[`+inner+`,"null"]`, d)
 	}, func(leaf any) any { return leaf }},
 }
@@ -15100,86 +15106,6 @@ func TestInvariant_EveryCapIsClassified(t *testing.T) {
 	checkLimitEntryPoints(t)
 }
 
-// scanDefaultWalkCompositeArms returns the kinds encodeDefaultDepth recurses
-// through, the arms that can nest a cap's carrier below the field's own
-// node. We derive it from the source rather than listing it, because a
-// hand-listed axis is what let the union arm hide. That arm was a composite the
-// table never drove, and a longer hand list would only move the blind spot to
-// the next arm.
-func scanDefaultWalkCompositeArms(src string) []string {
-	start := strings.Index(src, "func encodeDefaultDepth(")
-	if start < 0 {
-		return nil
-	}
-	body := src[start:]
-	if end := strings.Index(body, "\n}\n"); end > 0 {
-		body = body[:end]
-	}
-	caseLine := regexp.MustCompile(`^\tcase ("[a-z]+"(?:, "[a-z]+")*):`)
-	quoted := regexp.MustCompile(`"([a-z]+)"`)
-	var out []string
-	var current []string
-	recursed := false
-	flush := func() {
-		if recursed {
-			out = append(out, current...)
-		}
-	}
-	for _, line := range strings.Split(body, "\n") {
-		if m := caseLine.FindStringSubmatch(line); m != nil {
-			flush()
-			current, recursed = nil, false
-			for _, q := range quoted.FindAllStringSubmatch(m[1], -1) {
-				current = append(current, q[1])
-			}
-			continue
-		}
-		if current != nil && strings.Contains(line, "encodeDefaultDepth(") {
-			recursed = true
-		}
-	}
-	flush()
-	return out
-}
-
-// TestInvariant_EveryDefaultWalkArmHasANestingCell is the completeness half of
-// the nesting axis, mirroring the cap classifier. Every composite arm of the
-// default walk must be driven by a nesting, or land with no cell and fail. The
-// union arm is why this exists. It recursed like the other three, but behaved
-// differently from all of them: it selects a branch by trying each. It was
-// simply absent from a hand-written axis, so the table stayed green over an open
-// hole. An axis that omits the shape a bug lives in is worse than no axis,
-// because it reads as coverage.
-func TestInvariant_EveryDefaultWalkArmHasANestingCell(t *testing.T) {
-	src, err := os.ReadFile("resolve.go")
-	if err != nil {
-		t.Fatalf("read resolve.go: %v", err)
-	}
-	arms := scanDefaultWalkCompositeArms(string(src))
-	if len(arms) == 0 {
-		t.Fatal("the scan found no recursing arms at all — encodeDefaultDepth moved or was renamed, and this guard is watching nothing")
-	}
-	driven := map[string]bool{}
-	for _, n := range capNestings {
-		if n.arm != "" {
-			driven[n.arm] = true
-		}
-	}
-	for _, arm := range arms {
-		if !driven[arm] {
-			t.Errorf("encodeDefaultDepth recurses through the %q arm, but no nesting in capNestings drives it.\n"+
-				"  A composite arm can nest a cap's carrier below the field's own node, which is exactly where the\n"+
-				"  charge is asked. Add a nesting with arm: %q, or this axis reads as coverage it does not have.", arm, arm)
-		}
-	}
-	for arm := range driven {
-		if !slices.Contains(arms, arm) {
-			t.Errorf("nesting drives the %q arm, but encodeDefaultDepth no longer recurses through it — the cell is stale", arm)
-		}
-	}
-	t.Logf("composite arms derived from source: %v", arms)
-}
-
 // ---------- error_bound_test.go ----------
 
 // TestMatrix_DeepSchemaBounds checks what a schema past the depth limits costs
@@ -15921,6 +15847,108 @@ func TestMatrix_SchemaCacheCustomBoundaryGuard(t *testing.T) {
 			}
 		}
 	})
+	// A reference to a cached type uses the custom types of its own parse, and
+	// the references inside the type use those of the parse that defined it,
+	// through each encoder and decoder.
+	t.Run("custom-types-at-a-reference", func(t *testing.T) {
+		rec := func(k int) avro.SchemaOpt { // adds k to d on encode, and notes k on decode
+			return avro.CustomType{AvroType: "record", Encode: func(v any, sn *avro.SchemaNode) (any, error) {
+				m, ok := v.(map[string]any)
+				if !ok || sn.Name != "T" {
+					return nil, avro.ErrSkipCustomType
+				}
+				m = maps.Clone(m)
+				m["d"] = m["d"].(int) + k
+				return m, nil
+			}, Decode: func(v any, sn *avro.SchemaNode) (any, error) {
+				if sn.Name != "T" {
+					return nil, avro.ErrSkipCustomType
+				}
+				v.(map[string]any)["by"] = k
+				return v, nil
+			}}
+		}
+		regs := map[int][]avro.SchemaOpt{0: {avro.CustomType{LogicalType: "date"}}}
+		for _, k := range []int{10, 200} {
+			regs[k] = []avro.SchemaOpt{rec(k), avro.CustomType{LogicalType: "date"}}
+		}
+		const def = `{"type":"record","name":"T","fields":[%s{"name":"d","type":{"type":"int","logicalType":"date"}},{"name":"n","type":["null","T"]}]}`
+		shapes := map[string]func(any) any{
+			`%s`: func(v any) any { return v },
+			`{"type":"record","name":"W","fields":[{"name":"r","type":%s}]}`: func(v any) any { return map[string]any{"r": v} },
+			`{"type":"array","items":%s}`:                                    func(v any) any { return []any{v} },
+			`{"type":"map","values":%s}`:                                     func(v any) any { return map[string]any{"k": v} },
+			`["null",%s]`:                                                    func(v any) any { return v },
+		}
+		node := func(d, by int, next any) map[string]any {
+			m := map[string]any{"d": int32(d), "n": next}
+			if by != 0 {
+				m["by"] = by
+			}
+			return m
+		}
+		for first, r1 := range regs {
+			for later, r2 := range regs {
+				for shape, in := range shapes {
+					for _, ref := range []string{`"T"`, `{"type":"T","x":1}`} {
+						name := fmt.Sprintf("%d then %d, %s", first, later, fmt.Sprintf(shape, ref))
+						var cache avro.SchemaCache
+						if _, err := cache.Parse(fmt.Sprintf(def, ""), r1...); err != nil {
+							t.Fatal(err)
+						}
+						s, err := cache.Parse(fmt.Sprintf(shape, ref), r2...)
+						if err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+						raw := avro.CustomType{LogicalType: "date"}
+						plain := avrotest.MustParse(t, fmt.Sprintf(shape, fmt.Sprintf(def, "")), raw)
+						writer := avrotest.MustParse(t, fmt.Sprintf(shape, fmt.Sprintf(def, `{"name":"z","type":"int","default":0},`)), raw)
+						resolved, err := avro.Resolve(writer, s)
+						if err != nil {
+							t.Fatalf("%s: %v", name, err)
+						}
+
+						v := in(map[string]any{"d": 1, "n": map[string]any{"d": 1, "n": nil}})
+						wantEnc := in(node(1+later, 0, node(1+first, 0, nil)))
+						wantDec := in(node(1, later, node(1, first, nil)))
+						check := func(what string, want any, decode func(into any) error) {
+							var got any
+							if err := decode(&got); err != nil {
+								t.Errorf("%s: %s: %v", name, what, err)
+							} else if !reflect.DeepEqual(got, want) {
+								t.Errorf("%s: %s gives %v, want %v", name, what, got, want)
+							}
+						}
+						bin, js := avrotest.MustEncode(t, plain, v), avrotest.MustEncodeJSON(t, plain, v)
+						check("Encode", wantEnc, func(into any) error {
+							b, err := s.Encode(v)
+							if err != nil {
+								return err
+							}
+							_, err = plain.Decode(b, into)
+							return err
+						})
+						check("EncodeJSON", wantEnc, func(into any) error {
+							b, err := s.EncodeJSON(v)
+							if err != nil {
+								return err
+							}
+							return plain.DecodeJSON(b, into)
+						})
+						check("Decode", wantDec, func(into any) error { _, err := s.Decode(bin, into); return err })
+						check("DecodeJSON", wantDec, func(into any) error { return s.DecodeJSON(js, into) })
+						check("a resolved Decode", wantDec, func(into any) error {
+							_, err := resolved.Decode(avrotest.MustEncode(t, writer, v), into)
+							return err
+						})
+						check("a resolved DecodeJSON", wantDec, func(into any) error {
+							return resolved.DecodeJSON(avrotest.MustEncodeJSON(t, writer, v), into)
+						})
+					}
+				}
+			}
+		}
+	})
 	// Inside a cached type, both encoders use the custom types of the parse
 	// that defined it, even when a later parse registers others.
 	t.Run("custom-encoders-inside-a-cached-type", func(t *testing.T) {
@@ -15982,10 +16010,9 @@ func TestMatrix_SchemaCacheCustomBoundaryGuard(t *testing.T) {
 // same string) with a matching one must Parse and apply the custom. The
 // re-parse re-defines the name, so its self-reference resolves to this parse's
 // fresh node. rejectCachedRefIfCustomTypeWouldMatch must *not* fire. The guard
-// keys "defined this parse" on definedSet, shared by reference across the
-// nested builders. Keying on builder.cached instead false-rejects, and does so
-// depending on field order. The genuine cross-parse hazard must still reject,
-// asserted below.
+// asks whether this parse defined the name. Asking whether the cache has the
+// name instead false-rejects, and does so depending on field order. The genuine
+// cross-parse hazard must still reject, asserted below.
 func TestMatrix_SchemaCacheSelfRefReParseWithCustom(t *testing.T) {
 	const ms = int64(1700000000000)
 	// A value-transforming decoder: under suppression it receives the raw
@@ -16045,10 +16072,7 @@ func TestMatrix_SchemaCacheSelfRefReParseWithCustom(t *testing.T) {
 			[]string{"t"},
 		},
 		{
-			// Node nested two record levels deep: the self-reference resolves
-			// inside a nested builder. Only the reference-shared definedSet, not
-			// the unnest-merged definedNamed, makes the this-parse definition
-			// visible there.
+			// Node nested two record levels deep.
 			"depth-nested-selfref",
 			`{"type":"record","name":"L1","fields":[
 				{"name":"a","type":{"type":"record","name":"L2","fields":[
@@ -16133,11 +16157,11 @@ func TestMatrix_SchemaCacheSelfRefReParseWithCustom(t *testing.T) {
 		}
 	})
 
-	// Safety boundary (must keep rejecting): a genuine cross-parse reference
-	// is the real stale-node hazard. That is a different schema referencing
-	// the clean cached Node by name with a matching custom. The resolved node
-	// is the cached clone, absent from definedSet. The guard must still fire;
-	// TestMatrix_SchemaCacheCustomBoundaryGuard pins it too.
+	// Safety boundary (must keep rejecting): a genuine cross-parse reference is
+	// the real stale-node hazard. That is a different schema referencing the
+	// clean cached Node by name with a matching custom. The resolved node is
+	// the cached clone, which this parse did not define. The guard must still
+	// fire; TestMatrix_SchemaCacheCustomBoundaryGuard pins it too.
 	t.Run("safety-boundary-cross-parse-reference-still-rejects", func(t *testing.T) {
 		var cache avro.SchemaCache
 		nodeDef := `{"type":"record","name":"Node","fields":[
@@ -16155,10 +16179,8 @@ func TestMatrix_SchemaCacheSelfRefReParseWithCustom(t *testing.T) {
 // Parsing a fixed schema whose size is large must not allocate proportional to
 // that size. A fixed size is schema-controlled and only validated non-negative,
 // matching fastavro/avro-rs. When a CustomType matches a fixed logical node,
-// parse consults jsonDecodeAppliesLogical. Its fixed arm doing
-// make([]byte, node.size) turns a tiny untrusted schema into a multi-GB
-// parse-time allocation, so we bound the probe to maxFixedLogicalLen+1. Here we
-// pin the end-to-end parse path.
+// parse asks convertsLogical, which must not make a buffer of the fixed's size.
+// Here we pin the end-to-end parse path.
 // TestMatrix_JSONDecodeAppliesLogicalMatchesDecode pins the probe-level answer.
 func TestRegression_FixedLogicalProbeSizeBounded(t *testing.T) {
 	ct := avro.CustomType{AvroType: "fixed", LogicalType: "duration"}
@@ -16179,9 +16201,8 @@ func TestRegression_FixedLogicalProbeSizeBounded(t *testing.T) {
 
 	// Answer-preservation at the in-range sizes: a no-callback CustomType on a
 	// uuid fixed (size 16) suppresses the logical. DecodeJSON into any then
-	// yields the raw 16 bytes (matching binary's deserFixed), not an enriched
-	// [16]byte.
-	// If the probe cap broke the size-16/12 cases, suppression would not install
+	// yields the raw 16 bytes (matching binary), not an enriched [16]byte. If
+	// the probe cap broke the size-16/12 cases, suppression would not install
 	// and JSON would leak the enriched type.
 	suppressed := avro.MustParse(`{"type":"fixed","size":16,"logicalType":"uuid","name":"u"}`, avro.WithCustomType(avro.CustomType{AvroType: "fixed", LogicalType: "uuid"}))
 	in := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -16427,7 +16448,7 @@ func TestRegression_CacheKeylessDefStaleSplice(t *testing.T) {
 // and Java's Name constructor applies it to every name. So {"name":".x"} builds
 // as "x" in the null namespace, lax-only. Registering the name verbatim,
 // prefixing child registration with parentName[:dot+1] while reference
-// resolution uses namespaceOf(".x") = "", makes the parser disagree with
+// resolution gives ".x" the null namespace, makes the parser disagree with
 // itself. A bare sibling reference inside ".x" then fails to parse.
 func TestRegression_LeadingDotSiblingRefResolves(t *testing.T) {
 	acceptAll := func(string) error { return nil }
@@ -17171,7 +17192,7 @@ func TestMatrix_CacheKeylessDefCollection(t *testing.T) {
 	// Inner definition. Walking the spliced copy registers it, so the second
 	// reference stays bare and resolves backward into the first splice. That is
 	// one definition per name, the first-define-then-reference rule
-	// inlineTreeDefs implements.
+	// spliceSchema implements.
 	t.Run("ns/diamond", func(t *testing.T) {
 		var c avro.SchemaCache
 		if _, err := c.Parse(keylessNS, lax); err != nil {

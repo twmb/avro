@@ -51,8 +51,8 @@ type CustomType struct {
 	// Encode for all values on matched schema nodes (those matching
 	// LogicalType/AvroType).
 	//
-	// In a union, GoType also picks the branch: we write a value of this type in
-	// the branch this custom type matches. If the built-in types of another
+	// In a union, GoType also picks the branch: we write a value of this type
+	// in the branch this custom type matches. If the built-in types of another
 	// branch include GoType, such as a [time.Time] for a timestamp, or another
 	// custom type has the same GoType, we write the first such branch.
 	// A type that no package declares, such as string or []byte, does not pick
@@ -165,8 +165,7 @@ type CustomType struct {
 	// from v, but do not write through v. Returning v is fine.
 	Decode func(v any, schema *SchemaNode) (any, error)
 
-	// Set by NewCustomType; if true and AvroType is "", Parse returns
-	// an error ("unsupported Avro native type").
+	// Set by NewCustomType, for Parse to refuse an A that is no Avro type.
 	needsAvroType bool
 }
 
@@ -177,8 +176,7 @@ func (CustomType) schemaOpt() {}
 // satisfy [SchemaOpt] directly, so this wrapper is optional.
 func WithCustomType(ct CustomType) SchemaOpt { return ct }
 
-// matches reports whether ct applies to a schema node of this kind and
-// logical type. A ct with neither matches every node.
+// matches reports whether ct is for a node of this kind and logical type.
 func (ct CustomType) matches(kind, logical string) bool {
 	return (ct.LogicalType == "" || ct.LogicalType == logical) && (ct.AvroType == "" || ct.AvroType == kind)
 }
@@ -224,14 +222,10 @@ func NewCustomType[G, A any](
 		decFn = func(v any, sn *SchemaNode) (any, error) {
 			a, ok := v.(A)
 			if !ok {
-				// The base deserializer produces the canonical Go value for A's
-				// Avro kind (int32 for int, []byte for bytes, and so on). When A
-				// is a *named* type over that kind (type UnixMillis int64), the
-				// value's dynamic type is the base kind, not A, so a bare v.(A)
-				// panics. inferAvroType keys on A's reflect.Kind, so we convert
-				// the canonical value to A rather than assert. A []byte does
-				// not convert to a slice of a named byte type, so we set the
-				// bytes.
+				// v has the plain Go type of its Avro kind, and A can be a
+				// named one (type UnixMillis int64), so v.(A) could panic. We
+				// convert v, or for a slice of a named byte type, which does
+				// not convert, set its bytes.
 				rv := reflect.ValueOf(v)
 				switch b, isBytes := v.([]byte); {
 				case isBytes && aType.Kind() == reflect.Slice && aType.Elem().Kind() == reflect.Uint8:
@@ -258,42 +252,26 @@ func NewCustomType[G, A any](
 	}
 }
 
-// inferAvroType returns "" for an unsupported type, which Parse validates.
+// inferAvroType returns the primitive Avro type that Decode decodes to t's
+// kind, or "" for an unsupported type, which Parse validates.
 func inferAvroType(t reflect.Type) string {
-	switch t.Kind() {
-	case reflect.Bool:
-		return "boolean"
-	case reflect.Int32:
-		return "int"
-	case reflect.Int64:
-		return "long"
-	case reflect.Float32:
-		return "float"
-	case reflect.Float64:
-		return "double"
-	case reflect.String:
-		return "string"
-	case reflect.Slice:
-		if t.Elem().Kind() == reflect.Uint8 {
-			return "bytes"
-		}
+	typ := primitiveOf(t)
+	if typ == "int" && t.Kind() != reflect.Int32 || typ == "long" && t.Kind() != reflect.Int64 {
+		return ""
 	}
-	return ""
+	return typ
 }
 
-// setCustomResult sets a custom conversion result into the target, allocating
-// pointees along the way. A result the final target cannot take is a
-// SemanticError, not a reflect.Value.Set panic.
+// setCustomResult stores a custom type's result in v, allocating pointers, or
+// returns an error if it does not fit.
 func setCustomResult(v reflect.Value, result any, avroType string) error {
 	if result == nil {
-		setZero(v)
+		v.SetZero()
 		return nil
 	}
 	rv := reflect.ValueOf(result)
-	// Walk pointers, allocating as needed, stopping early once the result is
-	// directly assignable. Bounded by maxIndirectDepth, the same ceiling the
-	// non-custom path applies: a cyclic target type (type P *P) would otherwise
-	// allocate a level per iteration forever.
+	// We stop at the first pointer that takes result, and after
+	// maxIndirectDepth, since a type can point to itself (type P *P).
 	for i := 0; v.Kind() == reflect.Pointer; i++ {
 		if rv.Type().AssignableTo(v.Type()) {
 			v.Set(rv)
@@ -314,10 +292,8 @@ func setCustomResult(v reflect.Value, result any, avroType string) error {
 	return nil
 }
 
-// runDecoders runs the CustomType Decode chain on val, the Avro-native value,
-// and stores the first result in v. A decoder that returns ErrSkipCustomType
-// passes val to the next one. runDecoders reports whether a decoder took
-// val; when every decoder skips, v is left as it is.
+// runDecoders gives val to each decoder until one does not skip it, stores that
+// result in v, and returns true. If all skip, v stays as it is.
 func runDecoders(v reflect.Value, val any, decoders []func(any, *SchemaNode) (any, error), sn *SchemaNode, sl *slab) (bool, error) {
 	for _, dec := range decoders {
 		result, err := dec(val, sn)
@@ -333,64 +309,58 @@ func runDecoders(v reflect.Value, val any, decoders []func(any, *SchemaNode) (an
 	return false, nil
 }
 
-// wrapDeserWithCustomDecoders wraps a deserfn with custom decode functions.
-// When every decoder returns ErrSkipCustomType, we re-decode the wire into
-// the real target through inner, the same decode a no-custom schema
-// performs. A naive re-decode re-runs nested wrappers, O(depth^2), so if no
-// nested custom matched during the probe, bypassCustom makes the re-decode
-// one pass. A fresh interface target needs no probe: inner's output is the
-// canonical value and doubles as the chain input.
+// wrapDeserWithCustomDecoders returns inner with decoders run on its result.
 func wrapDeserWithCustomDecoders(inner deserfn, decoders []func(any, *SchemaNode) (any, error), sn *SchemaNode) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		// A no-match ancestor set this so the whole subtree decodes through inner
-		// once: no custom matched anywhere in it, so skipping the chain is
-		// identical to running it all-skip.
-		if sl.bypassCustom {
-			return inner(src, v, sl)
-		}
-		// A nil interface target decodes straight into v and reads it back
-		// for the chain. v is nil again while the chain runs, so that a
-		// decoder that fails or panics leaves it nil. A non-nil interface
-		// would reuse the value it has in place, so it takes the probe and
-		// re-decode path.
-		if v.Kind() == reflect.Interface && v.Type().NumMethod() == 0 && v.IsNil() {
-			rest, err := inner(src, v, sl)
-			if err != nil {
-				return rest, err
-			}
-			chainVal := v.Interface()
-			v.SetZero()
-			if took, err := runDecoders(v, chainVal, decoders, sn, sl); err != nil {
-				return nil, err
-			} else if !took {
-				setAny(v, chainVal) // all-skip: the no-custom value
-			}
-			return rest, nil
-		}
-		// Typed target: probe into a throwaway any for the chain, then re-decode
-		// faithfully into v on the all-skip fall-through.
-		var tmp any
-		savedMatches, savedItems := sl.customMatches, sl.zeroByteItems
-		rest, err := inner(src, reflect.ValueOf(&tmp).Elem(), sl)
-		if err != nil {
-			return rest, err
-		}
-		if took, err := runDecoders(v, tmp, decoders, sn, sl); err != nil {
-			return nil, err
-		} else if took {
-			return rest, nil
-		}
-		// Every decoder skipped: re-decode the original wire into the typed
-		// target. No nested custom matched, so bypass for a single pass;
-		// otherwise re-decode with customs active to reproduce the nested match.
-		sl.zeroByteItems = savedItems // the same items again
-		if sl.customMatches == savedMatches {
-			sl.bypassCustom = true
-			_, err = inner(src, v, sl)
-			sl.bypassCustom = false
-			return rest, err
-		}
-		_, err = inner(src, v, sl)
+		var rest []byte
+		err := decodeCustom(v, decoders, sn, sl, func(v reflect.Value) (err error) {
+			rest, err = inner(src, v, sl)
+			return err
+		})
 		return rest, err
 	}
+}
+
+// decodeCustom decodes one value into v through decoders. decode decodes the
+// value into what it is given, from the value's start on every call.
+func decodeCustom(
+	v reflect.Value, decoders []func(any, *SchemaNode) (any, error), sn *SchemaNode, sl *slab,
+	decode func(v reflect.Value) error,
+) error {
+	// The caller found that no custom type matches in here, or wants none.
+	if sl.bypassCustom {
+		return decode(v)
+	}
+	// A nil any decodes in place, and is nil again while the decoders run, so
+	// that one that fails or panics leaves it nil. An any with a value would
+	// decode into that value, so it goes below.
+	if v.Kind() == reflect.Interface && v.Type().NumMethod() == 0 && v.IsNil() {
+		if err := decode(v); err != nil {
+			return err
+		}
+		val := v.Interface()
+		v.SetZero()
+		took, err := runDecoders(v, val, decoders, sn, sl)
+		if err == nil && !took {
+			setAny(v, val)
+		}
+		return err
+	}
+	// Any other target decodes into a throwaway any for the decoders. We do not
+	// follow v's pointers, so that a *T result can go into a *T target.
+	var tmp any
+	matches, items := sl.customMatches, sl.zeroByteItems
+	if err := decode(reflect.ValueOf(&tmp).Elem()); err != nil {
+		return err
+	}
+	if took, err := runDecoders(v, tmp, decoders, sn, sl); took || err != nil {
+		return err
+	}
+	// All skipped, so we decode again, into v. If none matched further in, we
+	// skip them all, or each level would decode everything below it twice.
+	sl.zeroByteItems = items // the same items again
+	sl.bypassCustom = sl.customMatches == matches
+	err := decode(v)
+	sl.bypassCustom = false
+	return err
 }

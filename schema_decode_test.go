@@ -26,25 +26,7 @@ import (
 // alternative is comparing against whatever the decoder currently does.
 // ---------------------------------------------------------------------
 
-func oracleDecodeLenient(schema string) (any, error) {
-	v, _, err := oracleDecodeLenientOffset(schema)
-	return v, err
-}
-
-// oracleDecodeLenientOffset also reports where the stdlib decoder stopped. That
-// gives the consumed count the shared decoder returns an independent answer to
-// check against, rather than leaving it merely self-consistent.
-func oracleDecodeLenientOffset(schema string) (any, int, error) {
-	dec := json.NewDecoder(strings.NewReader(schema))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
-		return nil, 0, err
-	}
-	return v, int(dec.InputOffset()), nil
-}
-
-func oracleDecodeStrict(schema string) (any, error) {
+func oracleDecodeAny(schema string) (any, error) {
 	dec := json.NewDecoder(strings.NewReader(schema))
 	dec.UseNumber()
 	var v any
@@ -60,12 +42,12 @@ func oracleDecodeStrict(schema string) (any, error) {
 
 // oracleParseSchemaTree is parseSchemaTree with the stdlib decode.
 func oracleParseSchemaTree(schema string) (*aschema, error) {
-	v, err := oracleDecodeStrict(schema)
+	v, err := oracleDecodeAny(schema)
 	if err != nil {
 		return nil, boundJSONErrorEcho(err)
 	}
 	var s aschema
-	if err := aschemaFromAny(v, &s, nil); err != nil {
+	if err := aschemaFromAny(v, &s); err != nil {
 		return nil, err
 	}
 	return &s, nil
@@ -73,7 +55,7 @@ func oracleParseSchemaTree(schema string) (*aschema, error) {
 
 // oracleUnmarshalAny is unmarshalAnyPreservePrecision with the stdlib decode.
 func oracleUnmarshalAny(raw string) (any, error) {
-	v, err := oracleDecodeStrict(raw)
+	v, err := oracleDecodeAny(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -83,7 +65,7 @@ func oracleUnmarshalAny(raw string) (any, error) {
 // oracleCacheNormalize is SchemaCache.Parse's input normalization with the
 // stdlib decode: re-marshal only when the input is exactly one JSON value.
 func oracleCacheNormalize(schema string) string {
-	v, err := oracleDecodeStrict(schema)
+	v, err := oracleDecodeAny(schema)
 	if err != nil {
 		return schema
 	}
@@ -278,9 +260,9 @@ type decodeSite struct {
 
 var decodeSites = []decodeSite{
 	{
-		name:   "decodeSchemaAnyStrict",
-		run:    func(in string) (any, error) { return decodeSchemaAnyStrict(in) },
-		oracle: func(in string) (any, error) { return oracleDecodeStrict(in) },
+		name:   "decodeSchemaAny",
+		run:    func(in string) (any, error) { return decodeSchemaAny(in) },
+		oracle: func(in string) (any, error) { return oracleDecodeAny(in) },
 	},
 	{
 		name:   "parseSchemaTree",
@@ -291,15 +273,6 @@ var decodeSites = []decodeSite{
 		name:   "unmarshalAnyPreservePrecision",
 		run:    func(in string) (any, error) { return unmarshalAnyPreservePrecision(in) },
 		oracle: func(in string) (any, error) { return oracleUnmarshalAny(in) },
-	},
-	{
-		name: "unmarshalDefault",
-		// Never fails by contract: it re-reads bytes an earlier decode
-		// already accepted. Feeding it the whole corpus asks more of
-		// it than production does, which is the point. A decoder that
-		// diverges on malformed input diverges on valid input too.
-		run:    func(in string) (any, error) { return unmarshalDefault(json.RawMessage(in)), nil },
-		oracle: func(in string) (any, error) { v, _ := oracleDecodeLenient(in); return v, nil },
 	},
 	{
 		name:   "SchemaCache.Parse normalization",
@@ -321,7 +294,7 @@ var decodeSites = []decodeSite{
 // The oracle is encoding/json, executed here rather than described, so no cell
 // passes by agreeing with the decoder about something they are both wrong
 // about. The site axis is the one the mechanism turns on. We prove a single
-// decoder serving six callers on the callers, not on itself.
+// decoder serving every caller on the callers, not on itself.
 func TestMatrix_SchemaJSONDecodeCallSiteParity(t *testing.T) {
 	t.Parallel()
 	classSeen := map[string]int{}
@@ -380,7 +353,7 @@ func TestInvariant_SchemaDecodeNumbersStayLiteral(t *testing.T) {
 	}
 	for _, lit := range literals {
 		t.Run(lit[:min(len(lit), 24)], func(t *testing.T) {
-			v, err := decodeSchemaAnyStrict(`{"p":` + lit + `,"a":[` + lit + `]}`)
+			v, err := decodeSchemaAny(`{"p":` + lit + `,"a":[` + lit + `]}`)
 			if err != nil {
 				t.Fatalf("decode: %v", err)
 			}
@@ -405,13 +378,6 @@ func TestInvariant_SchemaDecodeNumbersStayLiteral(t *testing.T) {
 // The call-site guard.
 // ---------------------------------------------------------------------
 
-// sharedDecoderEntryPoints are the decoder's exported-to-the-package entry
-// points. A call to either is a site whose behavior the matrix owes a cell.
-var sharedDecoderEntryPoints = map[string]bool{
-	"decodeSchemaAny":       true,
-	"decodeSchemaAnyStrict": true,
-}
-
 // schemaDecodeCallers is the call-site set the matrix claims to cover, keyed by
 // the enclosing function. [TestCensus_SchemaJSONDecodeCallSites] derives the
 // set from source rather than trusting this list, and we compare the derivation
@@ -419,13 +385,12 @@ var sharedDecoderEntryPoints = map[string]bool{
 // here rather than a silent change.
 var schemaDecodeCallers = map[string]string{
 	"parseSchemaTree":               "schema_parse.go",
-	"unmarshalAnyPreservePrecision": "schema.go",
-	"unmarshalDefault":              "schema.go",
+	"unmarshalAnyPreservePrecision": "schema_decode.go",
+	"decodeSchemaAny":               "schema_decode.go", // for the callers below
 	"cacheNormalizeSchema":          "cache.go",
 	"tagDefaultValue":               "schema_for.go",
-	"asParsed":                      "schema_for.go",    // only what json.Marshal wrote, so no cell's spelling reaches it
-	"toJSONWalk":                    "schema_node.go",   // a property's value, also only what json.Marshal wrote
-	"decodeSchemaAnyStrict":         "schema_decode.go", // the strict wrapper calls the lenient form
+	"asParsed":                      "schema_for.go",  // only what json.Marshal wrote, so no cell's spelling reaches it
+	"toJSONWalk":                    "schema_node.go", // a property's value, also only what json.Marshal wrote
 }
 
 // TestCensus_SchemaJSONDecodeCallSites derives the shared decoder's callers
@@ -461,7 +426,7 @@ func TestCensus_SchemaJSONDecodeCallSites(t *testing.T) {
 				}
 				switch sel := call.Fun.(type) {
 				case *ast.Ident:
-					if sharedDecoderEntryPoints[sel.Name] {
+					if sel.Name == "decodeSchemaAny" || sel.Name == "decodeJSONText" {
 						found[fn.Name.Name] = path
 					}
 				case *ast.SelectorExpr:
@@ -491,7 +456,7 @@ func TestCensus_SchemaJSONDecodeCallSites(t *testing.T) {
 		}
 	}
 	for file, lines := range useNumber {
-		t.Errorf("%s puts a json.Decoder into UseNumber mode at line(s) %v — that is the hand-spelled schema decode the shared decoder replaced. Route it through decodeSchemaAny / decodeSchemaAnyStrict", file, lines)
+		t.Errorf("%s puts a json.Decoder into UseNumber mode at line(s) %v — that is the hand-spelled schema decode the shared decoder replaced. Route it through decodeSchemaAny", file, lines)
 	}
 
 	// Anti-rot: with an empty derivation this guard passes forever while
@@ -913,22 +878,15 @@ func addDecodeSeeds(f *testing.F) {
 	}
 }
 
-// FuzzSchemaDecodeParity: the decoder against the stdlib decode, in both the
-// lenient and strict forms, plus the normalized tree the metadata surfaces read.
+// FuzzSchemaDecodeParity: the decoder against the stdlib decode, plus the
+// normalized tree the metadata surfaces read.
 func FuzzSchemaDecodeParity(f *testing.F) {
 	addDecodeSeeds(f)
 	f.Fuzz(func(t *testing.T, in string) {
-		wantLenient, wantOff, wantErr := oracleDecodeLenientOffset(in)
-		gotLenient, gotOff, gotErr := decodeSchemaAny(in)
+		want, wantErr := oracleDecodeAny(in)
+		got, gotErr := decodeSchemaAny(in)
 		if (wantErr == nil) != (gotErr == nil) {
-			t.Fatalf("lenient accept/reject differs: stdlib=%v shared=%v", wantErr, gotErr)
-		}
-		// The consumed count is an answer, not bookkeeping: it is the whole
-		// of what every strict caller decides on, so a decoder landing on
-		// the right value at the wrong offset would split the two callers
-		// that share this decode.
-		if wantErr == nil && wantOff != gotOff {
-			t.Fatalf("consumed count differs: stdlib=%d shared=%d for %q", wantOff, gotOff, in)
+			t.Fatalf("accept/reject differs: stdlib=%v shared=%v", wantErr, gotErr)
 		}
 		// Parse echoes a decode error rather than replacing it, so these two
 		// sentinels are part of what a caller can ask about the failure:
@@ -938,22 +896,13 @@ func FuzzSchemaDecodeParity(f *testing.F) {
 				t.Fatalf("errors.Is(%v) differs: stdlib err=%v shared err=%v", sentinel, wantErr, gotErr)
 			}
 		}
-		if wantErr == nil && !reflect.DeepEqual(wantLenient, gotLenient) {
-			t.Fatalf("lenient value differs\n stdlib %#v\n shared %#v", wantLenient, gotLenient)
-		}
-
-		wantStrict, wantErr := oracleDecodeStrict(in)
-		gotStrict, gotErr := decodeSchemaAnyStrict(in)
-		if (wantErr == nil) != (gotErr == nil) {
-			t.Fatalf("strict accept/reject differs: stdlib=%v shared=%v", wantErr, gotErr)
-		}
 		if wantErr != nil {
 			return
 		}
-		if !reflect.DeepEqual(wantStrict, gotStrict) {
-			t.Fatalf("strict value differs\n stdlib %#v\n shared %#v", wantStrict, gotStrict)
+		if !reflect.DeepEqual(want, got) {
+			t.Fatalf("value differs\n stdlib %#v\n shared %#v", want, got)
 		}
-		if !reflect.DeepEqual(normalizeJSONValue(wantStrict), normalizeJSONValue(gotStrict)) {
+		if !reflect.DeepEqual(normalizeJSONValue(want), normalizeJSONValue(got)) {
 			t.Fatalf("normalized value differs for %q", in)
 		}
 	})
@@ -1232,7 +1181,7 @@ func TestExpandReferencesIsBounded(t *testing.T) {
 	// reference G, which names no type of the tree.
 	ns := []byte("x.y")
 	need := newWalkBudget()
-	valueWalkLimit(reflect.ValueOf(ns), maxSchemaJSONDepth, &need)
+	need.takeValue(ns, maxSchemaJSONDepth)
 	need = walkBudget{nodes: maxSchemaJSONNodes - need.nodes, bytes: maxSchemaJSONBytes - need.bytes}
 	tree := &SchemaNode{Type: "record", Name: "T", Fields: []SchemaField{
 		{Name: "g", Type: SchemaNode{Type: "fixed", Name: "G", Size: 1, Props: map[string]any{"namespace": ns}}},

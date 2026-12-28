@@ -1,9 +1,7 @@
 package avro
 
 import (
-	"errors"
-	"math/bits"
-	"unsafe"
+	"fmt"
 )
 
 func appendUint32(dst []byte, u uint32) []byte {
@@ -15,54 +13,10 @@ func appendUint64(dst []byte, u uint64) []byte {
 		byte(u>>32), byte(u>>40), byte(u>>48), byte(u>>56))
 }
 
-// uvarintLens maps bits.Len32's result to the uvarint byte length. Only
-// indices 0..32 are read; the table is 256 long so the compiler can prove
-// byte(bits.Len32(u)) is in bounds and drop the check. The padding past 32
-// is not a valid 64-bit extension (the entries are written as decimal
-// digits, so index 64 holds 16, not 10), and appendVarlong does its own
-// magnitude switch.
-const uvarintLens = "\x01\x01\x01\x01\x01\x01\x01\x01\x02\x02\x02\x02\x02\x02\x02\x03\x03\x03\x03\x03\x03\x03\x04\x04\x04\x04\x04\x04\x04\x05\x05\x05\x05\x05\x05\x05\x06\x06\x06\x06\x06\x06\x06\x07\x07\x07\x07\x07\x07\x07\x08\x08\x08\x08\x08\x08\x08\x09\x09\x09\x09\x09\x09\x09\x10\x10\x10\x10\x10\x10\x10\x11\x11\x11\x11\x11\x11\x11\x12\x12\x12\x12\x12\x12\x12\x13\x13\x13\x13\x13\x13\x13\x14\x14\x14\x14\x14\x14\x14\x15\x15\x15\x15\x15\x15\x15\x16\x16\x16\x16\x16\x16\x16\x17\x17\x17\x17\x17\x17\x17\x18\x18\x18\x18\x18\x18\x18\x19\x19\x19\x19\x19\x19\x19\x20\x20\x20\x20\x20\x20\x20\x21\x21\x21\x21\x21\x21\x21\x22\x22\x22\x22\x22\x22\x22\x23\x23\x23\x23\x23\x23\x23\x24\x24\x24\x24\x24\x24\x24\x25\x25\x25\x25\x25\x25\x25\x26\x26\x26\x26\x26\x26\x26\x27\x27\x27\x27\x27\x27\x27\x28\x28\x28\x28\x28\x28\x28\x29\x29\x29\x29\x29\x29\x29\x30\x30\x30\x30\x30\x30\x30\x31\x31\x31\x31\x31\x31\x31\x32\x32\x32\x32\x32\x32\x32\x33\x33\x33\x33\x33\x33\x33\x34\x34\x34\x34\x34\x34\x34\x35\x35\x35\x35\x35\x35\x35\x36\x36\x36\x36\x36\x36\x36\x37\x37\x37"
+func appendVarint(dst []byte, i int32) []byte { return appendVarlong(dst, int64(i)) }
 
-func uvarintLen(u uint32) int {
-	return int(uvarintLens[byte(bits.Len32(u))])
-}
-
-func appendVarint(dst []byte, i int32) []byte {
-	return appendUvarint(dst, uint32(i)<<1^uint32(i>>31))
-}
-
-func appendUvarint(dst []byte, u uint32) []byte {
-	switch uvarintLen(u) {
-	case 5:
-		return append(dst,
-			byte(u&0x7f|0x80),
-			byte((u>>7)&0x7f|0x80),
-			byte((u>>14)&0x7f|0x80),
-			byte((u>>21)&0x7f|0x80),
-			byte(u>>28))
-	case 4:
-		return append(dst,
-			byte(u&0x7f|0x80),
-			byte((u>>7)&0x7f|0x80),
-			byte((u>>14)&0x7f|0x80),
-			byte(u>>21))
-	case 3:
-		return append(dst,
-			byte(u&0x7f|0x80),
-			byte((u>>7)&0x7f|0x80),
-			byte(u>>14))
-	case 2:
-		return append(dst,
-			byte(u&0x7f|0x80),
-			byte(u>>7))
-	default:
-		return append(dst, byte(u))
-	}
-}
-
-// appendVarlong writes i as a zigzag-encoded varlong (1-10 bytes). We
-// mirror appendUvarint's length-keyed switch: benchmarks put the switch
-// 30-50% ahead of the generic loop at every byte length.
+// appendVarlong appends i as a zigzag varint of 1 to 10 bytes. The switch is
+// 30-50% faster than a loop at every length.
 func appendVarlong(dst []byte, i int64) []byte {
 	u := uint64(i)<<1 ^ uint64(i>>63)
 	switch {
@@ -89,70 +43,35 @@ func appendVarlong(dst []byte, i int64) []byte {
 	}
 }
 
-// readUvar reads an unsigned varint of U's width: at most five bytes for
-// uint32, ten for uint64. The width picks the loop bound and the last byte's
-// overflow mask, and both fold to constants per instantiation, so each width
-// compiles to the direct loop the two hand-written readers had. The body
-// calls nothing on its hot path: a call inside a generic body is not
-// inlined, so a helper here would cost a call per varint.
-func readUvar[U uint32 | uint64](src []byte) (U, []byte, error) {
-	width := int(unsafe.Sizeof(U(0))) * 8
-	last := width / 7 // index of the byte that cannot carry a continuation
-	name, overflow := "uvarint", "uvarint overflows 32 bits"
-	if width == 64 {
-		name, overflow = "uvarlong", "uvarlong overflows 64 bits"
+// readInt reads a zigzag varint of 32 or 64 bits: at most 5 or 10 bytes.
+func readInt(src []byte, bits int) (int64, []byte, error) {
+	if len(src) > 0 && src[0] < 0x80 {
+		u := int64(src[0])
+		return u>>1 ^ -(u & 1), src[1:], nil
 	}
-	var u U
-	for i := range last {
-		if i >= len(src) {
-			return 0, nil, &ShortBufferError{Type: name}
+	last, name := 9, "uvarlong" // last is the byte that must end the varint
+	if bits == 32 {
+		last, name = 4, "uvarint"
+	}
+	var u uint64
+	for i, b := range src {
+		if i == last && b >= 1<<(bits-7*last) {
+			return 0, nil, fmt.Errorf("%s overflows %d bits", name, bits)
 		}
-		b := src[i]
-		u |= U(b&0x7f) << (7 * i)
-		if b&0x80 == 0 {
-			return u, src[i+1:], nil
+		u |= uint64(b&0x7f) << (7 * i & 63)
+		if b < 0x80 {
+			return int64(u>>1) ^ -int64(u&1), src[i+1:], nil
 		}
 	}
-	if len(src) <= last {
-		return 0, nil, &ShortBufferError{Type: name}
-	}
-	b := src[last]
-	if b > 1<<(width-7*last)-1 {
-		return 0, nil, errors.New(overflow)
-	}
-	u |= U(b) << (7 * last)
-	return u, src[last+1:], nil
+	return 0, nil, &ShortBufferError{Type: name}
 }
 
-func readUvarint(src []byte) (uint32, []byte, error)  { return readUvar[uint32](src) }
-func readUvarlong(src []byte) (uint64, []byte, error) { return readUvar[uint64](src) }
-
-// readVarint and readVarlong stay two plain functions: each inlines its
-// readUvar wrapper and so calls the instantiation directly on the multi-byte
-// path, where a shared generic body would add a call.
 func readVarint(src []byte) (int32, []byte, error) {
-	if len(src) > 0 && src[0] < 0x80 {
-		u := uint32(src[0])
-		return int32(u>>1) ^ -int32(u&1), src[1:], nil
-	}
-	u, src, err := readUvarint(src)
-	if err != nil {
-		return 0, nil, err
-	}
-	return int32(u>>1) ^ -int32(u&1), src, nil
+	n, src, err := readInt(src, 32)
+	return int32(n), src, err
 }
 
-func readVarlong(src []byte) (int64, []byte, error) {
-	if len(src) > 0 && src[0] < 0x80 {
-		u := uint64(src[0])
-		return int64(u>>1) ^ -int64(u&1), src[1:], nil
-	}
-	u, src, err := readUvarlong(src)
-	if err != nil {
-		return 0, nil, err
-	}
-	return int64(u>>1) ^ -int64(u&1), src, nil
-}
+func readVarlong(src []byte) (int64, []byte, error) { return readInt(src, 64) }
 
 func readUint32(src []byte) (uint32, []byte, error) {
 	if len(src) < 4 {

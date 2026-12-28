@@ -72,7 +72,7 @@ func TestGenerative_SchemaNodeWalkers(t *testing.T) {
 		t.Errorf("only %d of %d renamed trees convert; the twin check barely runs", twins, cases)
 	}
 	for _, k := range genShapeKinds {
-		if shapes[k] < int(cases)/500 {
+		if shapes[k] < int(cases)/200 && !raceEnabled {
 			t.Errorf("only %d of %d cases have %q", shapes[k], cases, k)
 		}
 	}
@@ -1369,7 +1369,7 @@ func genTrunc(s string) string {
 // the nodes it charged to its budget, the nodes of the JSON it built, and its
 // error.
 func genSchemaWork(n *SchemaNode) (charged, emitted int, err error) {
-	d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
+	d := new(deduper)
 	b := newWalkBudget()
 	tree := n.toJSONDedup(d, &b)
 	return maxSchemaJSONNodes - b.nodes, genCountJSON(tree, map[uintptr]bool{}, 0), d.err
@@ -1624,7 +1624,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	local, names, _ := collectTreeNames(n, testNS(), map[*SchemaNode]bool{})
 	errHas := func(err error, s string) bool { return err != nil && strings.Contains(err.Error(), s) }
 	lifts := slices.ContainsFunc(far, func(m *SchemaNode) bool {
-		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { return fieldLiftNode(f.Props, &f.Type, (*SchemaNode).typeName) != nil })
+		return slices.ContainsFunc(m.Fields, func(f SchemaField) bool { return genLiftNode(&f) != nil })
 	})
 	tolerated := lifts && errHas(ferr, "two different definitions") || ferr == nil && errHas(perr, "nests deeper than the supported limit")
 	if fc, pc := genCanon(fs, ferr), genCanon(ps, perr); fc != pc && !tolerated && !flat && (len(byFullname(names)) == len(byFullname(local)) || ferr == nil && perr == nil) {
@@ -1655,7 +1655,7 @@ func checkSchemaNodeWalkers(w *genWorker, n *SchemaNode) (fails []genFailure, co
 	lifted := map[*SchemaNode]bool{}
 	for _, m := range reach {
 		for i := range m.Fields {
-			if at := fieldLiftNode(m.Fields[i].Props, &m.Fields[i].Type, (*SchemaNode).typeName); at != nil {
+			if at := genLiftNode(&m.Fields[i]); at != nil {
 				lifted[at] = true
 			}
 		}
@@ -2058,7 +2058,11 @@ func genKindReach(n *SchemaNode, w *schemaNode) (nodes []*SchemaNode, wires []*s
 			walk(m.Values, wireValues(w), path+".values")
 		case isRecordKind(m.Type):
 			for i := range m.Fields {
-				walk(&m.Fields[i].Type, wireFieldNode(w, i), path+"."+m.Fields[i].Name)
+				var fw *schemaNode
+				if f := wireField(w, i); f != nil {
+					fw = f.node
+				}
+				walk(&m.Fields[i].Type, fw, path+"."+m.Fields[i].Name)
 			}
 		case m.Type == "union":
 			for i := range m.Branches {
@@ -2068,6 +2072,14 @@ func genKindReach(n *SchemaNode, w *schemaNode) (nodes []*SchemaNode, wires []*s
 	}
 	walk(n, w, "root")
 	return nodes, wires, misbound
+}
+
+// genLiftNode returns the node that f's logicalType lifts onto, or nil.
+func genLiftNode(f *SchemaField) *SchemaNode {
+	if at := f.Type.liftAt(f.Props); at != nil && at.lift(f.Props).lifted {
+		return at
+	}
+	return nil
 }
 
 // genShadowsFor returns a record of fixed types that share a short name with

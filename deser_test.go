@@ -428,9 +428,9 @@ func TestDecodeArrayBlockError(t *testing.T) {
 }
 
 func TestDecodeArrayOversizedCountUnsafe(t *testing.T) {
-	// A crafted array block count that exceeds the buffer length. We drive
-	// the unsafe fast path (udArrayDirect and udArrayPtrRecord) to prove
-	// neither allocates on an untrusted count.
+	// A crafted array block count that exceeds the buffer length. We decode
+	// into slices of ints and of pointers to prove neither allocates on an
+	// untrusted count.
 	schema := `{"type":"array","items":"int"}`
 	s := mustParse(t, schema)
 	// count=999999 (zigzag-encoded), but only a few bytes of data.
@@ -929,10 +929,9 @@ func BenchmarkDeserializeGeneric(b *testing.B) {
 // Unsafe fast-path coverage: all Go type widths through struct fields
 // -----------------------------------------------------------------------
 
-// Here we drive every branch in usInteger/udInteger for both wire widths,
-// usFloat/udFloat, and usDouble/udDouble. The Go struct field types vary across record schemas.
-// The unsafe fast path compiles per-Kind closures, so we need a struct field
-// of each Kind.
+// Here we drive integerCodec for both wire widths, and floatCodec for float and
+// double. The Go struct field types vary across record schemas. A codec is per
+// Kind, so we need a struct field of each Kind.
 
 func testUnsafeIntLongAllKinds(t *testing.T, avroType string) {
 	t.Helper()
@@ -1079,7 +1078,7 @@ func TestUnsafeFloatDoubleKinds(t *testing.T) {
 }
 
 func TestUnsafePointerToPrimitive(t *testing.T) {
-	// Here we drive tryCompileFieldSer's recursive pointer-through-primitive path.
+	// Here we drive pointerCodec through more than one pointer.
 	type R struct {
 		V *int32 `avro:"v"`
 	}
@@ -1144,9 +1143,8 @@ func TestUnsafeDecodeTruncatedBuffer(t *testing.T) {
 }
 
 // numericKindTestType returns a reflect.Type whose Kind is k. We feed it to
-// the unsafe per-kind ser/deser constructors (usInteger/udInteger/
-// udFloating), which take the field's reflect.Type so SemanticError.GoType
-// matches the reflect path. Test-only helper.
+// integerCodec and floatCodec, which take the field's reflect.Type so
+// SemanticError.GoType matches the reflect path. Test-only helper.
 func numericKindTestType(k reflect.Kind) reflect.Type {
 	switch k {
 	case reflect.Bool:
@@ -1179,19 +1177,19 @@ func numericKindTestType(k reflect.Kind) reflect.Type {
 	return nil
 }
 
-// TestUnsafeSerializeDefaults covers usInteger/usFloat/usDouble returning
-// nil for unsupported Go kinds (the default: branches).
+// TestUnsafeSerializeDefaults covers codecFor having no codec for a Go kind
+// that is not a number.
 func TestUnsafeSerializeDefaults(t *testing.T) {
-	if usInteger[int32](numericKindTestType(reflect.Bool)) != nil {
+	if integerCodec[int32](numericKindTestType(reflect.Bool)).ser != nil {
 		t.Fatal("usInt(Bool) should be nil")
 	}
-	if usInteger[int64](numericKindTestType(reflect.Bool)) != nil {
+	if integerCodec[int64](numericKindTestType(reflect.Bool)).ser != nil {
 		t.Fatal("usLong(Bool) should be nil")
 	}
-	if usFloat(reflect.Bool) != nil {
+	if floatCodec[float32](numericKindTestType(reflect.Bool)).ser != nil {
 		t.Fatal("usFloat(Bool) should be nil")
 	}
-	if usDouble(reflect.Bool) != nil {
+	if floatCodec[float64](numericKindTestType(reflect.Bool)).ser != nil {
 		t.Fatal("usDouble(Bool) should be nil")
 	}
 }
@@ -1199,16 +1197,16 @@ func TestUnsafeSerializeDefaults(t *testing.T) {
 // TestUnsafeDeserializeDefaults covers udInteger/udFloat/udDouble returning
 // nil for unsupported Go kinds (the default: branches).
 func TestUnsafeDeserializeDefaults(t *testing.T) {
-	if udInteger[int32](numericKindTestType(reflect.Bool)) != nil {
+	if integerCodec[int32](numericKindTestType(reflect.Bool)).deser != nil {
 		t.Fatal("udInt(Bool) should be nil")
 	}
-	if udInteger[int64](numericKindTestType(reflect.Bool)) != nil {
+	if integerCodec[int64](numericKindTestType(reflect.Bool)).deser != nil {
 		t.Fatal("udLong(Bool) should be nil")
 	}
-	if udFloat(reflect.Bool) != nil {
+	if floatCodec[float32](numericKindTestType(reflect.Bool)).deser != nil {
 		t.Fatal("udFloat(Bool) should be nil")
 	}
-	if udDouble(numericKindTestType(reflect.Bool)) != nil {
+	if floatCodec[float64](numericKindTestType(reflect.Bool)).deser != nil {
 		t.Fatal("udDouble(Bool) should be nil")
 	}
 }
@@ -1221,7 +1219,7 @@ func TestUnsafeDeserializeLongErrors(t *testing.T) {
 		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
 	}
 	for _, k := range kinds {
-		fn := udInteger[int64](numericKindTestType(k))
+		fn := integerCodec[int64](numericKindTestType(k)).deser
 		if fn == nil {
 			t.Fatalf("udInteger[int64](%v) returned nil", k)
 		}
@@ -1237,7 +1235,7 @@ func TestUnsafeDeserializeLongErrors(t *testing.T) {
 // closures when given truncated input.
 func TestUnsafeDeserializeFloatErrors(t *testing.T) {
 	for _, k := range []reflect.Kind{reflect.Float32, reflect.Float64} {
-		fn := udFloat(k)
+		fn := floatCodec[float32](numericKindTestType(k)).deser
 		if fn == nil {
 			t.Fatalf("udFloat(%v) returned nil", k)
 		}
@@ -1248,7 +1246,7 @@ func TestUnsafeDeserializeFloatErrors(t *testing.T) {
 		}
 	}
 	for _, k := range []reflect.Kind{reflect.Float32, reflect.Float64} {
-		fn := udDouble(numericKindTestType(k))
+		fn := floatCodec[float64](numericKindTestType(k)).deser
 		if fn == nil {
 			t.Fatalf("udDouble(%v) returned nil", k)
 		}
@@ -1413,15 +1411,10 @@ func TestMatrix_FastPathDeclinesOnIncompleteFieldMeta(t *testing.T) {
 	}{
 		{"no-meta-at-all/ptr", reflect.TypeFor[*int32](), nil,
 			&fieldMeta{avroType: "nullunion", inner: intMeta()}},
-		{"no-meta-at-all/slice", reflect.SliceOf(reflect.TypeFor[int32]()), nil,
-			&fieldMeta{avroType: "array", inner: intMeta()}},
 		{"no-meta-at-all/scalar", reflect.TypeFor[int32](), nil, intMeta()},
 		{"nullunion/no-inner", reflect.TypeFor[*int32](),
 			&fieldMeta{avroType: "nullunion"},
 			&fieldMeta{avroType: "nullunion", inner: intMeta()}},
-		{"array/no-inner", reflect.SliceOf(reflect.TypeFor[int32]()),
-			&fieldMeta{avroType: "array"},
-			&fieldMeta{avroType: "array", inner: intMeta()}},
 	}
 
 	realized := 0
@@ -1431,17 +1424,17 @@ func TestMatrix_FastPathDeclinesOnIncompleteFieldMeta(t *testing.T) {
 				complete := c.complete
 				switch wire {
 				case "encode":
-					if got := tryCompileFieldSer(&serRecordField{meta: c.incomplete}, c.goType); got != nil {
+					if got := codecFor(c.incomplete, c.goType).ser; got != nil {
 						t.Fatalf("compiled a fast path from incomplete metadata")
 					}
-					if got := tryCompileFieldSer(&serRecordField{meta: complete}, c.goType); got == nil {
+					if got := codecFor(complete, c.goType).ser; got == nil {
 						t.Fatalf("declined the COMPLETE twin, so the refusal above is not attributable to the missing metadata")
 					}
 				case "decode":
-					if got := tryCompileFieldDeser(&deserRecordField{meta: c.incomplete}, c.goType, false); got != nil {
+					if got := codecFor(c.incomplete, c.goType).deser; got != nil {
 						t.Fatalf("compiled a fast path from incomplete metadata")
 					}
-					if got := tryCompileFieldDeser(&deserRecordField{meta: complete}, c.goType, false); got == nil {
+					if got := codecFor(complete, c.goType).deser; got == nil {
 						t.Fatalf("declined the COMPLETE twin, so the refusal above is not attributable to the missing metadata")
 					}
 				}
@@ -1453,71 +1446,42 @@ func TestMatrix_FastPathDeclinesOnIncompleteFieldMeta(t *testing.T) {
 	// The record arm needs a real compiled table on both wires, so we cross
 	// it separately rather than force it into the table above.
 	t.Run("encode/record/no-table", func(t *testing.T) {
-		if got := tryCompileFieldSer(&serRecordField{meta: &fieldMeta{avroType: "record"}}, recGo); got != nil {
+		if got := codecFor(&fieldMeta{avroType: "record"}, recGo).ser; got != nil {
 			t.Fatalf("compiled a record fast path with no serRecord")
 		}
-		if got := tryCompileFieldSer(&serRecordField{meta: &fieldMeta{avroType: "record", serRecord: rec.node.serRecord}}, recGo); got == nil {
+		if got := codecFor(&fieldMeta{avroType: "record", serRecord: rec.node.serRecord}, recGo).ser; got == nil {
 			t.Fatalf("declined the COMPLETE twin, so the refusal above is not attributable to the missing table")
 		}
 	})
 	realized++
 	t.Run("decode/record/no-table", func(t *testing.T) {
-		if got := tryCompileFieldDeser(&deserRecordField{meta: &fieldMeta{avroType: "record"}}, recGo, false); got != nil {
+		if got := codecFor(&fieldMeta{avroType: "record"}, recGo).deser; got != nil {
 			t.Fatalf("compiled a record fast path with no deserRecord")
 		}
-		if got := tryCompileFieldDeser(&deserRecordField{meta: &fieldMeta{avroType: "record", deserRecord: rec.node.deserRecord}}, recGo, false); got == nil {
+		if got := codecFor(&fieldMeta{avroType: "record", deserRecord: rec.node.deserRecord}, recGo).deser; got == nil {
 			t.Fatalf("declined the COMPLETE twin, so the refusal above is not attributable to the missing table")
 		}
 	})
 	realized++
-
-	// Element shapes an array declines for reasons of its own. We keep them
-	// because they are the arms that walk the inner metadata one level deeper.
-	if fn := tryCompileFieldSer(&serRecordField{
-		meta: &fieldMeta{avroType: "array", inner: &fieldMeta{avroType: "nullunion", inner: intMeta()}},
-	}, reflect.SliceOf(reflect.TypeFor[int32]())); fn != nil {
-		t.Error("compiled an array-of-nullunion fast path for a non-pointer element")
-	}
-	if fn := tryCompileFieldSer(&serRecordField{
-		meta: &fieldMeta{avroType: "array", inner: &fieldMeta{avroType: "nullunion", inner: &fieldMeta{avroType: "map"}}},
-	}, reflect.SliceOf(reflect.TypeFor[*map[string]int]())); fn != nil {
-		t.Error("compiled an array-of-nullunion fast path for a non-compilable inner")
-	}
 
 	if want := len(cells)*2 + 2; realized != want {
 		t.Fatalf("realized %d cells, want %d", realized, want)
 	}
 }
 
-// TestUsArraySerErrorPaths covers the error handling in usArrayNullUnionPtr
-// and usArrayDirect, via a synthetic error-returning userfn.
-func TestUsArraySerErrorPaths(t *testing.T) {
+// TestArraySerItemError covers an item whose encoder fails, for each way that
+// the array's encoder reads its items.
+func TestArraySerItemError(t *testing.T) {
 	errFake := fmt.Errorf("fake")
-	failFn := func(dst []byte, p unsafe.Pointer, depth int) ([]byte, error) {
-		return nil, errFake
+	s := &serItems{serItem: func([]byte, reflect.Value, int) ([]byte, error) { return nil, errFake }}
+	for _, v := range []any{[]int32{1}, []*int32{ptr(int32(1))}, [1]int32{1}, &[1]int32{1}} {
+		if _, err := s.array(nil, reflect.ValueOf(v), 0); err != errFake {
+			t.Errorf("%T: got error %v, want the item's", v, err)
+		}
 	}
-
-	t.Run("null_union_ptr", func(t *testing.T) {
-		fn := usArrayNullUnionPtr(failFn, 0, 2)
-		s := []*int32{ptr(int32(1))}
-		_, err := fn(nil, unsafe.Pointer(&s), 0)
-		if err != errFake {
-			t.Errorf("expected fake error, got %v", err)
-		}
-	})
-
-	t.Run("direct", func(t *testing.T) {
-		fn := usArrayDirect(failFn, unsafe.Sizeof(int32(0)))
-		s := []int32{1}
-		_, err := fn(nil, unsafe.Pointer(&s), 0)
-		if err != errFake {
-			t.Errorf("expected fake error, got %v", err)
-		}
-	})
 }
 
-// TestUnsafePtrNilSerialize covers the nil-pointer check in the ptr-wrapping
-// closure generated by tryCompileFieldSer (unsafe.go lines 178-180).
+// TestUnsafePtrNilSerialize covers a nil pointer in pointerCodec.
 func TestUnsafePtrNilSerialize(t *testing.T) {
 	type S struct {
 		X *int32 `avro:"x"`
@@ -1633,25 +1597,25 @@ func TestDeserNullUnionErrors(t *testing.T) {
 	})
 }
 
-func TestReadUvarintOverflow(t *testing.T) {
+func TestReadVarintOverflow(t *testing.T) {
 	// 5 bytes all with continuation bit set: overflow error.
-	_, _, err := readUvarint([]byte{0x80, 0x80, 0x80, 0x80, 0x80})
+	_, _, err := readVarint([]byte{0x80, 0x80, 0x80, 0x80, 0x80})
 	if err == nil {
 		t.Fatal("expected overflow error")
 	}
 }
 
-func TestReadUvarlongOverflow(t *testing.T) {
+func TestReadVarlongOverflow(t *testing.T) {
 	// 10 bytes all with continuation bit set: overflow error.
-	_, _, err := readUvarlong([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})
+	_, _, err := readVarlong([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})
 	if err == nil {
 		t.Fatal("expected overflow error")
 	}
 }
 
-func TestReadUvarlongShort10(t *testing.T) {
+func TestReadVarlongShort10(t *testing.T) {
 	// 9 continuation bytes with no 10th byte: short buffer.
-	_, _, err := readUvarlong([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})
+	_, _, err := readVarlong([]byte{0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80})
 	if err == nil {
 		t.Fatal("expected short buffer error")
 	}
@@ -1850,9 +1814,9 @@ func TestMapDeserTruncatedPrimitives(t *testing.T) {
 	}
 }
 
-// TestArrayFastLoopErrors covers the error paths inside the specialized fast
-// loop functions (deserArrayStringLoop, etc.). We craft payloads whose block
-// count passes the outer sanity check but whose element data is malformed.
+// TestArrayFastLoopErrors covers the error paths inside the loops over a block
+// of primitive items. We craft payloads whose block count passes the outer
+// sanity check but whose element data is malformed.
 func TestArrayFastLoopErrors(t *testing.T) {
 	t.Run("string_negative_length", func(t *testing.T) {
 		s := mustParse(t, `{"type":"array","items":"string"}`)
@@ -2244,14 +2208,14 @@ func TestUsIntOverflow(t *testing.T) {
 	})
 }
 
-// TestSerFixedDefault covers the default case in serSize.ser (fixed)
-// when given a type that is neither array, slice, nor uint8-based.
+// TestSerFixedDefault covers serFixed given a type that is neither array,
+// slice, nor uint8-based.
 func TestSerFixedDefault(t *testing.T) {
 	encodeErr(t, `{"type":"fixed","name":"f","size":4}`, &struct{}{})
 }
 
-// TestRegularUnionField covers the "union" avroType path in tryCompileFieldSer
-// and tryCompileFieldDeser, which return nil and fall back to the reflect path.
+// TestRegularUnionField covers a field of a union that is not a null union,
+// which codecFor has no codec for and reflect encodes and decodes.
 func TestRegularUnionField(t *testing.T) {
 	type Wrapper struct {
 		Val any `avro:"val"`
@@ -2291,8 +2255,8 @@ func TestRegularUnionField(t *testing.T) {
 	}
 }
 
-// TestArrayPtrRecordNilError covers the nil pointer error in usArrayPtrRecord
-// when an array element is nil but the schema items are a record (not null-union).
+// TestArrayPtrRecordNilError covers the nil pointer error when an array element
+// is nil but the schema items are a record (not null-union).
 func TestArrayPtrRecordNilError(t *testing.T) {
 	type Outer struct {
 		Items []*Inner `avro:"items"`
@@ -2313,8 +2277,8 @@ func TestArrayPtrRecordNilError(t *testing.T) {
 	}
 }
 
-// TestArrayDeserTruncatedData covers error paths in udArrayDirect and
-// udArrayPtrRecord when the data is truncated mid-element.
+// TestArrayDeserTruncatedData covers arrays of values and of pointers when the
+// data is truncated mid-element.
 func TestArrayDeserTruncatedData(t *testing.T) {
 	t.Run("direct_truncated_count", func(t *testing.T) {
 		schema := arrayOfIntSchema
@@ -2387,7 +2351,7 @@ func TestArrayDeserTruncatedData(t *testing.T) {
 	})
 }
 
-// TestArraySerError covers error paths in usArrayDirect and usArrayRecord.
+// TestArraySerError covers an array whose item fails to encode.
 func TestArraySerError(t *testing.T) {
 	type Inner struct {
 		P *int32 `avro:"p"` // non-null-union pointer; nil errors
@@ -2404,7 +2368,7 @@ func TestArraySerError(t *testing.T) {
 	}
 }
 
-// TestArrayEmptyPtrRecord covers the n==0 early return in usArrayPtrRecord.
+// TestArrayEmptyPtrRecord covers an empty slice of pointers to records.
 func TestArrayEmptyPtrRecord(t *testing.T) {
 	type Wrapper struct {
 		Items []*Rec `avro:"items"`
@@ -2417,8 +2381,8 @@ func TestArrayEmptyPtrRecord(t *testing.T) {
 	}
 }
 
-// TestUdNullUnionRecordErrors covers error paths in udNullUnionRecord
-// after the fast path has been warmed up.
+// TestUdNullUnionRecordErrors covers errors in a null union of a record, after
+// a first decode compiled the record.
 func TestUdNullUnionRecordErrors(t *testing.T) {
 	schema := longListSchema
 	s := mustParse(t, schema)
@@ -2494,8 +2458,8 @@ func TestArrayNegativeCountReadVarlongError(t *testing.T) {
 	})
 }
 
-// TestRecordMappedToMap covers tryCompileFieldSer/tryCompileFieldDeser
-// returning nil for a record avroType with a map Go type.
+// TestRecordMappedToMap covers a record field whose Go type is a map, which
+// codecFor has no codec for.
 func TestRecordMappedToMap(t *testing.T) {
 	type Outer struct {
 		Inner map[string]any `avro:"inner"`
@@ -2623,9 +2587,8 @@ func TestAdversarialBytesLengthLie(t *testing.T) {
 	}
 }
 
-// TestAdversarialArrayCountLie drives the unsafe array deserializers
-// (udArrayDirect and udArrayPtrRecord) with block counts that lie about the
-// number of items available in the data.
+// TestAdversarialArrayCountLie decodes into slices of values and of pointers
+// with block counts that lie about the number of items available in the data.
 func TestAdversarialArrayCountLie(t *testing.T) {
 	t.Run("direct_int", func(t *testing.T) {
 		type R struct {
@@ -4125,7 +4088,7 @@ func TestMapBlockCountExceedsBuffer(t *testing.T) {
 	}
 }
 
-// ---- Coverage: deserTimestampNanos short buffer ----
+// ---- Coverage: timestamp-nanos short buffer ----
 
 func TestDeserTimestampNanosShortBuffer(t *testing.T) {
 	s, _ := Parse(`{"type":"long","logicalType":"timestamp-nanos"}`)
@@ -4136,7 +4099,7 @@ func TestDeserTimestampNanosShortBuffer(t *testing.T) {
 	}
 }
 
-// ---- Coverage: deserUUID readVarlong error ----
+// ---- Coverage: uuid readVarlong error ----
 
 func TestDeserUUIDShortBuffer(t *testing.T) {
 	s, _ := Parse(`{"type":"string","logicalType":"uuid"}`)
@@ -4147,7 +4110,7 @@ func TestDeserUUIDShortBuffer(t *testing.T) {
 	}
 }
 
-// ---- Coverage: deserUUID TextUnmarshaler error ----
+// ---- Coverage: uuid TextUnmarshaler error ----
 
 func TestDeserUUIDTextUnmarshalerError(t *testing.T) {
 	s, _ := Parse(`{"type":"string","logicalType":"uuid"}`)
@@ -4168,7 +4131,7 @@ func TestDecimalScaleExceedsPrecision(t *testing.T) {
 	}
 }
 
-// ---- Coverage: serTimestampNanos nil pointer, serUUID nil pointer ----
+// ---- Coverage: timestamp-nanos nil pointer, serUUID nil pointer ----
 
 func TestSerTimestampNanosNilPointer(t *testing.T) {
 	s, _ := Parse(`{"type":"long","logicalType":"timestamp-nanos"}`)
@@ -4201,7 +4164,7 @@ func TestDuplicateUnionNamedTypeSameName(t *testing.T) {
 	}
 }
 
-// ---- Coverage: unsafe udTimestampNanos error path ----
+// ---- Coverage: timestamp-nanos at a field's address, error path ----
 
 func TestUnsafeUdTimestampNanosError(t *testing.T) {
 	type R struct {
@@ -4338,7 +4301,7 @@ func TestFixedSliceRoundTrip(t *testing.T) {
 func TestSetLongValueInterface(t *testing.T) {
 	var v any
 	rv := reflect.ValueOf(&v).Elem()
-	if err := setLongValue(rv, 42); err != nil {
+	if err := setIntegerWire(rv, int64(42), "long", nil); err != nil {
 		t.Fatal(err)
 	}
 	if v.(int64) != 42 {
@@ -4349,7 +4312,7 @@ func TestSetLongValueInterface(t *testing.T) {
 func TestSetIntValueInterface(t *testing.T) {
 	var v any
 	rv := reflect.ValueOf(&v).Elem()
-	if err := setIntValue(rv, 7); err != nil {
+	if err := setIntegerWire(rv, int32(7), "int", nil); err != nil {
 		t.Fatal(err)
 	}
 	if v.(int32) != 7 {
@@ -4364,7 +4327,7 @@ func TestSetIntValueInterface(t *testing.T) {
 // path. Without parity, the unsafe path silently truncates/wraps
 // values that the safe path explicitly rejects.
 
-// Finding 6: deserFixedUUIDReflect aliased input on []byte target.
+// A []byte target of a fixed uuid must not alias the input.
 func TestRegression_DeserFixedUUIDBytesAliasesInput(t *testing.T) {
 	sch := MustParse(`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`)
 	src := [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
@@ -4385,9 +4348,8 @@ func TestRegression_DeserFixedUUIDBytesAliasesInput(t *testing.T) {
 // compatible with the reader at Resolve time, and we return the first
 // incompatibility eagerly. This deliberately diverges from Java's
 // Resolver.WriterUnion (per-branch ErrorAction deferred to decode time) and
-// fastavro's read_union; see checkWriterUnion's doc for the rationale. A
-// producer that narrowed during evolution but never emits the dropped branch
-// must update its schema first.
+// fastavro's read_union. A producer that narrowed during evolution but never
+// emits the dropped branch must update its schema first.
 func TestRegression_WriterUnionBranchMismatchFailsFast(t *testing.T) {
 	writer := MustParse(`["null","string"]`)
 	reader := MustParse(`"string"`)
@@ -4550,12 +4512,10 @@ func TestRegression_JSONBytesUnicodeCharCodepointSemantics(t *testing.T) {
 	}
 }
 
-// TestMatrix_TimestampDeserParity locks in that
-// deserTimestamp{Millis,Micros,Nanos} and deserDate handle the same
-// five target shapes (any, time.Time, typed-interface-implemented-by-
+// TestMatrix_TimestampDeserParity locks in that the timestamps and dates handle
+// the same five target shapes (any, time.Time, typed-interface-implemented-by-
 // time.Time, typed-interface-not-implemented, plain integer) in lockstep.
-// All four sites route through deserTimeAsLong + setIface so the
-// interface guard is shared and can't drift across changes.
+// timeLogical.set stores all of them.
 func TestMatrix_TimestampDeserParity(t *testing.T) {
 	type stringerIface interface{ String() string } // time.Time implements
 	type unsupported interface{ Mock() }            // time.Time does not
@@ -4608,7 +4568,7 @@ func TestMatrix_TimestampDeserParity(t *testing.T) {
 				t.Errorf("unsupported iface: expected error")
 			}
 
-			// 5. Plain integer fallback (setLongValue/setIntValue).
+			// 5. Plain integer fallback (setInteger).
 			if tc.name == "date" {
 				var n int32
 				if _, err := s.Decode(enc, &n); err != nil {
@@ -4824,9 +4784,9 @@ func TestMatrix_TimestampMillisMicrosSilentOverflow(t *testing.T) {
 	}
 }
 
-// TestRegression_TimestampMillisMicrosUnsafeOverflow is the unsafe-path
-// parity test: the struct-field fast path (usTimestampMillis etc.) must
-// also reject overflow, matching the safe path.
+// TestRegression_TimestampMillisMicrosUnsafeOverflow is the unsafe-path parity
+// test: the struct-field fast path (timeCodec) must also reject overflow,
+// matching the safe path.
 func TestRegression_TimestampMillisMicrosUnsafeOverflow(t *testing.T) {
 	type RMillis struct {
 		T time.Time `avro:"t"`
@@ -4864,14 +4824,12 @@ func TestRegression_TimestampMillisMicrosUnsafeOverflow(t *testing.T) {
 }
 
 // TestMatrix_DecodeJSONLongOverflowGap locks in that JSON-encoded long values
-// exceeding int64 are rejected, not silently wrapped. parseJSONInt64 uses a
-// per-digit pre-multiply bound that is safe near 2^64/9, the boundary where the
-// naive "n*10+d wrapped if it went down" post-multiply check has a gap, since
-// n*10+d can wrap mod 2^64 to a value still ≥ prev. The 20-digit family
-// 2049638230412172402d (d ∈ 0..9) probes that boundary. Java's
-// JsonParser.getLongValue throws InputCoercionException; goavro's ParseInt rejects.
-// A mantissa past int64 with a fraction or exponent can still be an int64, and
-// must parse as one.
+// exceeding int64 are rejected, not silently wrapped. A check that "n*10+d
+// wrapped if it went down" has a gap near 2^64/9, since n*10+d can wrap mod
+// 2^64 to a value still ≥ prev. The 20-digit family 2049638230412172402d (d ∈
+// 0..9) probes that boundary. Java's JsonParser.getLongValue throws
+// InputCoercionException; goavro's ParseInt rejects. A mantissa past int64 with
+// a fraction or exponent can still be an int64, and must parse as one.
 func TestMatrix_DecodeJSONLongOverflowGap(t *testing.T) {
 	long := MustParse(`"long"`)
 	rec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`)
@@ -5685,14 +5643,13 @@ func TestRegression_ResolveReaderUnionAmbiguousUnqualifiedNames(t *testing.T) {
 	}
 }
 
-// TestRegression_JSONEncodeNonStringKeyMap locks in that the JSON
-// encoder rejects a map whose Go key kind isn't reflect.String,
-// matching the binary path's serMapPreamble (ser.go) which errors
-// with SemanticError{AvroType: "map"}. The JSON path checks both
-// v.Kind() == reflect.Map *and* the key kind: without the key check,
-// a map[int]V would silently emit JSON object keys like
-// "<int Value>" (invalid Avro JSON that round-trips to a wrong
-// map). Avro spec: "Map keys are assumed to be strings."
+// TestRegression_JSONEncodeNonStringKeyMap locks in that the JSON encoder
+// rejects a map whose Go key kind isn't reflect.String, matching serMap.ser,
+// which errors with SemanticError{AvroType: "map"}. The JSON path checks both
+// v.Kind() == reflect.Map *and* the key kind: without the key check, a
+// map[int]V would silently emit JSON object keys like "<int Value>" (invalid
+// Avro JSON that round-trips to a wrong map). Avro spec: "Map keys are assumed
+// to be strings."
 func TestRegression_JSONEncodeNonStringKeyMap(t *testing.T) {
 	s := MustParse(`{"type":"map","values":"long"}`)
 	in := map[int]int64{1: 100}
@@ -5812,7 +5769,7 @@ func TestMatrix_ArrayMapMultiLevelPointerElements(t *testing.T) {
 
 // TestMatrix_FloatDecodeIntegerOverflowBoundary pins that decoding a
 // float/double wire value into an integer Go target performs its out-of-range
-// check in float space, like the encode-side floatFitsInt64, not via the
+// check in float space, like the encode-side floatFitsInt, not via the
 // platform-dependent int64(f) round trip. Go's float-to-int conversion is
 // implementation-defined on overflow, so `f != float64(int64(f))` gives
 // different answers per platform for |f| >= 2^63: on arm64 it silently accepts
@@ -5866,7 +5823,7 @@ func TestMatrix_FloatDecodeIntegerOverflowBoundary(t *testing.T) {
 	})
 	t.Run("encode-decode symmetry at 2^63", func(t *testing.T) {
 		// The encode side already rejects float64(2^63) against an exact int
-		// schema (floatFitsInt64, float-space bound) and accepts it against a
+		// schema (floatFitsInt, float-space bound) and accepts it against a
 		// lossy double schema. Decode must mirror that boundary: reject into
 		// int64, accept into double. Locking both directions documents the
 		// encode<->decode parity at the exact MaxInt64+1 boundary.
@@ -5975,9 +5932,8 @@ func TestMatrix_FloatDecodeIntegerTargetMatrix(t *testing.T) {
 // ---------- resolve_test.go ----------
 
 func TestResolveWriterUnionReaderNonUnion(t *testing.T) {
-	// Writer is ["null","int"], reader is just "int". The null branch
-	// is incompatible with the int reader, so Resolve must fail eagerly
-	// (fail-fast posture; see checkWriterUnion's doc comment).
+	// Writer is ["null","int"], reader is just "int". The null branch is
+	// incompatible with the int reader, so Resolve must fail eagerly.
 	writer := mustParse(t, `{"type":"record","name":"R","fields":[
 		{"name":"a","type":["null","int"]}
 	]}`)
@@ -6185,6 +6141,31 @@ func TestKeptMemory(t *testing.T) {
 		runtime.KeepAlive(kept)
 	}
 	runtime.KeepAlive(&cache)
+
+	// A decimal is computed in a pool, so it allocates nothing. A pool that is in
+	// use never empties, so a huge value must not leave its memory there.
+	dec := mustParse(t, `{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}`)
+	small, dst := any(big.NewRat(-7, 100)), make([]byte, 0, 64)
+	for name, encode := range map[string]func([]byte, any, ...Opt) ([]byte, error){"Encode": dec.AppendEncode, "EncodeJSON": dec.AppendEncodeJSON} {
+		if n := testing.AllocsPerRun(100, func() { _, err = encode(dst, small) }); n != 0 || err != nil {
+			t.Errorf("%s of a decimal: %v allocations, %v, want 0", name, n, err)
+		}
+	}
+	before := heap()
+	if _, err := dec.Encode(new(big.Rat).SetInt(new(big.Int).Lsh(big.NewInt(1), 8*4<<20))); err == nil {
+		t.Fatal("Encode of a decimal of 4 MiB: want an error")
+	}
+	for range 3 {
+		if _, err := dec.Encode(small); err != nil {
+			t.Fatal(err)
+		}
+		runtime.GC()
+	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	if grew := int(m.HeapAlloc) - before; grew > 1<<20 {
+		t.Errorf("a decimal of 4 MiB that we refused keeps %d bytes while later ones encode", grew)
+	}
 }
 
 // errOf returns the error of a call, without its value.
@@ -6215,7 +6196,7 @@ func TestPromoteStringToBytesTyped(t *testing.T) {
 	// SetBytes slice path.
 	var b []byte
 	v := reflect.ValueOf(&b).Elem()
-	_, err := promoteStringToBytes(data, v, &slab{})
+	_, err := promotions["string>bytes"].deser(deserPrimitive["bytes"])(data, v, &slab{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6226,20 +6207,20 @@ func TestPromoteStringToBytesTyped(t *testing.T) {
 	// SemanticError (wrong type).
 	var i int
 	v = reflect.ValueOf(&i).Elem()
-	_, err = promoteStringToBytes(data, v, &slab{})
+	_, err = promotions["string>bytes"].deser(deserPrimitive["bytes"])(data, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for int target")
 	}
 
 	// readVarlong error.
-	_, err = promoteStringToBytes(nil, v, &slab{})
+	_, err = promotions["string>bytes"].deser(deserPrimitive["bytes"])(nil, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for empty input")
 	}
 
 	// Short buffer after length.
 	short := appendVarlong(nil, 100) // length=100 but no data
-	_, err = promoteStringToBytes(short, v, &slab{})
+	_, err = promotions["string>bytes"].deser(deserPrimitive["bytes"])(short, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for short buffer")
 	}
@@ -6253,7 +6234,7 @@ func TestPromoteBytesToStringTyped(t *testing.T) {
 	// SetString path.
 	var s string
 	v := reflect.ValueOf(&s).Elem()
-	_, err := promoteBytesToString(data, v, &slab{})
+	_, err := promotions["bytes>string"].deser(deserPrimitive["string"])(data, v, &slab{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -6264,20 +6245,20 @@ func TestPromoteBytesToStringTyped(t *testing.T) {
 	// SemanticError (wrong type).
 	var i int
 	v = reflect.ValueOf(&i).Elem()
-	_, err = promoteBytesToString(data, v, &slab{})
+	_, err = promotions["bytes>string"].deser(deserPrimitive["string"])(data, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for int target")
 	}
 
 	// readVarlong error.
-	_, err = promoteBytesToString(nil, v, &slab{})
+	_, err = promotions["bytes>string"].deser(deserPrimitive["string"])(nil, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for empty input")
 	}
 
 	// Short buffer after length.
 	short := appendVarlong(nil, 100)
-	_, err = promoteBytesToString(short, v, &slab{})
+	_, err = promotions["bytes>string"].deser(deserPrimitive["string"])(short, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for short buffer")
 	}
@@ -6296,19 +6277,14 @@ func TestResolveEnumIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The canonical forms come out the same here, so Resolve would
-	// short-circuit. We call resolveEnum directly instead.
-	resolved, err := resolveEnum(reader.node, writer.node, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Identity: should return reader.node directly.
-	if resolved != reader.node {
-		t.Fatal("expected identity path to return reader node")
+	// short-circuit. We call the resolver directly instead.
+	if d := (&resolveCtx{seen: make(map[nodePair]*resolved)}).decoder(reader.node, writer.node); !d.same {
+		t.Fatal("the same symbols did not resolve to the reader's own decoder")
 	}
 }
 
 func TestResolveBuildDeserSemanticError(t *testing.T) {
-	// buildDeser with unsupported target type (e.g. slice).
+	// A resolved record with an unsupported target type (e.g. slice).
 	writer := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`)
 	reader := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"a","type":"long"}]}`)
 	resolved := mustResolve(t, writer, reader)
@@ -6323,7 +6299,7 @@ func TestResolveBuildDeserSemanticError(t *testing.T) {
 	}
 }
 
-func TestEncodeDefaultErrors(t *testing.T) {
+func TestResolveDefaultErrors(t *testing.T) {
 	tests := []struct {
 		name   string
 		val    any
@@ -6399,7 +6375,7 @@ func TestEncodeDefaultErrors(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := mustParse(t, tt.schema)
-			_, err := encodeDefaultDepth(nil, tt.val, s.node, 0, nil, false)
+			_, err := new(defaultResolver).resolve(tt.val, s.node, false)
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -6407,18 +6383,9 @@ func TestEncodeDefaultErrors(t *testing.T) {
 	}
 }
 
-func TestEncodeDefaultUnsupportedType(t *testing.T) {
-	// Unknown node kind.
-	node := &schemaNode{kind: "unknown_kind"}
-	_, err := encodeDefaultDepth(nil, nil, node, 0, nil, false)
-	if err == nil {
-		t.Fatal("expected error for unsupported type")
-	}
-}
-
-func TestEncodeDefaultEmptyUnion(t *testing.T) {
+func TestResolveDefaultEmptyUnion(t *testing.T) {
 	node := &schemaNode{kind: "union", branches: nil}
-	_, err := encodeDefaultDepth(nil, nil, node, 0, nil, false)
+	_, err := new(defaultResolver).resolve(nil, node, false)
 	if err == nil {
 		t.Fatal("expected error for empty union")
 	}
@@ -6437,7 +6404,7 @@ func TestPromoteStringToBytesNegativeLength(t *testing.T) {
 	data := appendVarlong(nil, -1)
 	var b []byte
 	v := reflect.ValueOf(&b).Elem()
-	_, err := promoteStringToBytes(data, v, &slab{})
+	_, err := promotions["string>bytes"].deser(deserPrimitive["bytes"])(data, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for negative length")
 	}
@@ -6447,7 +6414,7 @@ func TestPromoteBytesToStringNegativeLength(t *testing.T) {
 	data := appendVarlong(nil, -1)
 	var s string
 	v := reflect.ValueOf(&s).Elem()
-	_, err := promoteBytesToString(data, v, &slab{})
+	_, err := promotions["bytes>string"].deser(deserPrimitive["string"])(data, v, &slab{})
 	if err == nil {
 		t.Fatal("expected error for negative length")
 	}
@@ -6486,7 +6453,7 @@ func TestResolveDeserReadError(t *testing.T) {
 func TestResolveDeserDefaultError(t *testing.T) {
 	// Set up a resolved schema where reader has a field with a default
 	// whose deser will fail due to bad encoded data. This is hard to trigger
-	// normally, so we test the deserMap/deserStruct error paths for defaults
+	// normally, so we test the map and struct error paths for defaults
 	// by using valid data that exercises the default code path.
 	writer := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"a","type":"int"}]}`)
 	reader := mustParse(t, `{"type":"record","name":"R","fields":[
@@ -6527,37 +6494,37 @@ func TestResolveDeserDefaultError(t *testing.T) {
 	}
 }
 
-func TestEncodeDefaultArrayNil(t *testing.T) {
+func TestResolveDefaultArrayNil(t *testing.T) {
 	// Java, fastavro, and hamba all reject null as an array default
 	// (Schema.java ARRAY case: `if (!defaultValue.isArray()) return
 	// false;`). Accepting it lenient would make a union [Array,null]
 	// with default null match the Array branch (empty-array bytes)
 	// instead of falling through to the null branch.
 	node := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
-	if _, err := encodeDefaultDepth(nil, nil, node, 0, nil, false); err == nil {
+	if _, err := new(defaultResolver).resolve(nil, node, false); err == nil {
 		t.Fatal("expected error for nil array default")
 	}
 }
 
-func TestEncodeDefaultArrayItemError(t *testing.T) {
+func TestResolveDefaultArrayItemError(t *testing.T) {
 	node := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
 	// Array with wrong-type item.
-	_, err := encodeDefaultDepth(nil, []any{"not_a_number"}, node, 0, nil, false)
+	_, err := new(defaultResolver).resolve([]any{"not_a_number"}, node, false)
 	if err == nil {
 		t.Fatal("expected error for wrong item type in array")
 	}
 }
 
-func TestEncodeDefaultMapValueError(t *testing.T) {
+func TestResolveDefaultMapValueError(t *testing.T) {
 	node := &schemaNode{kind: "map", values: &schemaNode{kind: "int"}}
 	// Map with wrong-type value.
-	_, err := encodeDefaultDepth(nil, map[string]any{"k": "not_a_number"}, node, 0, nil, false)
+	_, err := new(defaultResolver).resolve(map[string]any{"k": "not_a_number"}, node, false)
 	if err == nil {
 		t.Fatal("expected error for wrong value type in map")
 	}
 }
 
-func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
+func TestResolveDefaultRecordMissingFieldNoDefault(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
 		name: nameKey{short: "R"},
@@ -6565,13 +6532,13 @@ func TestEncodeDefaultRecordMissingFieldNoDefault(t *testing.T) {
 			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: false},
 		},
 	}
-	_, err := encodeDefaultDepth(nil, map[string]any{}, node, 0, nil, false)
+	_, err := new(defaultResolver).resolve(map[string]any{}, node, false)
 	if err == nil {
 		t.Fatal("expected error for missing field with no default")
 	}
 }
 
-func TestEncodeDefaultRecordFieldSubError(t *testing.T) {
+func TestResolveDefaultRecordFieldSubError(t *testing.T) {
 	node := &schemaNode{
 		kind: "record",
 		name: nameKey{short: "R"},
@@ -6580,7 +6547,7 @@ func TestEncodeDefaultRecordFieldSubError(t *testing.T) {
 		},
 	}
 	// Provide wrong type for field.
-	_, err := encodeDefaultDepth(nil, map[string]any{"a": "not_a_number"}, node, 0, nil, false)
+	_, err := new(defaultResolver).resolve(map[string]any{"a": "not_a_number"}, node, false)
 	if err == nil {
 		t.Fatal("expected error for wrong field type")
 	}
@@ -6611,181 +6578,6 @@ func TestSkipMapMinInt64(t *testing.T) {
 	_, err := skip(data, &slab{})
 	if err == nil {
 		t.Fatal("expected error for math.MinInt64 block count")
-	}
-}
-
-func TestDoResolveIncompatible(t *testing.T) {
-	// Call doResolve directly for incompatible types.
-	r := &schemaNode{kind: "int"}
-	w := &schemaNode{kind: "string"}
-	_, err := doResolve(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible types")
-	}
-}
-
-func TestResolveNodeError(t *testing.T) {
-	// Call resolveNode directly to trigger the doResolve error path.
-	r := &schemaNode{kind: "int"}
-	w := &schemaNode{kind: "boolean"}
-	_, err := resolveNode(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible types")
-	}
-}
-
-func TestResolveRecordFieldError(t *testing.T) {
-	// Call resolveRecord directly with incompatible field types.
-	r := &schemaNode{
-		kind: "record", name: nameKey{short: "R"},
-		fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "int"}},
-		},
-	}
-	w := &schemaNode{
-		kind: "record", name: nameKey{short: "R"},
-		fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "boolean"}},
-		},
-	}
-	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible field types")
-	}
-}
-
-func TestResolveRecordDefaultError(t *testing.T) {
-	// Call resolveRecord directly with a field whose default has no bytes.
-	r := &schemaNode{
-		kind: "record", name: nameKey{short: "R"},
-		fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "int"}, hasDefault: true},
-		},
-		serRecord: &serRecord{fields: []serRecordField{{name: "a", defaultErr: errTooDeep}}},
-	}
-	w := &schemaNode{
-		kind: "record", name: nameKey{short: "R"},
-		fields: nil,
-	}
-	_, err := resolveRecord(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for bad default value")
-	}
-}
-
-func TestResolveEnumNoDefault(t *testing.T) {
-	// Call resolveEnum directly: writer has symbol not in reader, no default.
-	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}}
-	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
-	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for writer symbol not in reader")
-	}
-}
-
-func TestResolveEnumBadDefault(t *testing.T) {
-	// Call resolveEnum directly: reader has default not in its own symbols.
-	r := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B"}, enumDef: "MISSING", hasEnumDef: true}
-	w := &schemaNode{kind: "enum", name: nameKey{short: "E"}, symbols: []string{"A", "B", "C"}}
-	_, err := resolveEnum(r, w, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for invalid enum default")
-	}
-}
-
-func TestResolveArrayError(t *testing.T) {
-	// Call resolveArray directly with incompatible items.
-	r := &schemaNode{kind: "array", items: &schemaNode{kind: "int"}}
-	w := &schemaNode{kind: "array", items: &schemaNode{kind: "boolean"}}
-	_, err := resolveArray(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible array items")
-	}
-}
-
-func TestResolveMapError(t *testing.T) {
-	// Call resolveMap directly with incompatible values.
-	r := &schemaNode{kind: "map", values: &schemaNode{kind: "int"}}
-	w := &schemaNode{kind: "map", values: &schemaNode{kind: "boolean"}}
-	_, err := resolveMap(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible map values")
-	}
-}
-
-func TestResolveWriterUnionError(t *testing.T) {
-	// Call resolveWriterUnion directly: any incompatible branch causes
-	// Resolve to fail eagerly (fail-fast posture; see resolveWriterUnion
-	// doc comment).
-	r := &schemaNode{kind: "int"}
-	w := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "boolean"},
-	}}
-	_, err := resolveWriterUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error when a writer branch is incompatible")
-	}
-}
-
-func TestResolveReaderUnionError(t *testing.T) {
-	// Call resolveReaderUnion directly: no matching branch.
-	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "null"},
-		{kind: "int"},
-	}}
-	w := &schemaNode{kind: "boolean"}
-	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for no matching reader union branch")
-	}
-}
-
-func TestResolveReaderUnionBranchError(t *testing.T) {
-	// Call resolveReaderUnion directly: matching branch found but resolveNode fails.
-	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "int"}},
-		}},
-	}}
-	w := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
-		{name: "a", node: &schemaNode{kind: "boolean"}},
-	}}
-	_, err := resolveReaderUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible record in reader union")
-	}
-}
-
-func TestResolveUnionUnionNoMatch(t *testing.T) {
-	// Call resolveUnionUnion directly: writer branch has no match in reader.
-	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "null"},
-		{kind: "int"},
-	}}
-	w := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "boolean"},
-	}}
-	_, err := resolveUnionUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for unmatched writer union branch")
-	}
-}
-
-func TestResolveUnionUnionBranchError(t *testing.T) {
-	// Call resolveUnionUnion directly: branch matches by kind but resolveNode fails.
-	r := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "int"}},
-		}},
-	}}
-	w := &schemaNode{kind: "union", branches: []*schemaNode{
-		{kind: "record", name: nameKey{short: "R"}, fields: []fieldNode{
-			{name: "a", node: &schemaNode{kind: "boolean"}},
-		}},
-	}}
-	_, err := resolveUnionUnion(r, w, nil, &resolveCtx{seen: make(map[nodePair]*schemaNode)})
-	if err == nil {
-		t.Fatal("expected error for incompatible records in union-union")
 	}
 }
 
@@ -6835,6 +6627,12 @@ func TestResolveDeserStructMissingField(t *testing.T) {
 	if _, err := mustResolve(t, w2, r2).Decode(cut, &got, SkipUnknown()); err == nil || !strings.Contains(err.Error(), "field b") {
 		t.Fatalf("SkipUnknown resolved decode of data that ends inside b: %v, want an error at field b", err)
 	}
+	// The error names the struct where the field's own name is empty too.
+	unnamed := mustParse(t, `{"type":"record","name":"R","fields":[{"name":"","type":"string"},{"name":"c","type":"long"}]}`, WithLaxNames(func(string) error { return nil }))
+	var se *SemanticError
+	if _, err := unnamed.Decode([]byte{6, 'x'}, &got, SkipUnknown()); !errors.As(err, &se) || se.GoType != reflect.TypeFor[partial2]() {
+		t.Fatalf("SkipUnknown decode of data that ends inside a field with an empty name: %v, want an error for partial2", err)
+	}
 }
 
 // ---------- map_setiter_test.go ----------
@@ -6842,8 +6640,7 @@ func TestResolveDeserStructMissingField(t *testing.T) {
 // long-to-int JSON native decode must never silently truncate: a wire value
 // outside int32 range into []int / map[string]int is preserved on 64-bit
 // (native) and rejected on 32-bit (reflect fallback), but never garbage. The
-// int32 value type always rejects (parseJSONInt32 range-checks). Locks the
-// 32-bit narrowing fix.
+// int32 value type always rejects (parseJSONInt range-checks).
 func TestRegression_JSONNativeLongIntNoTruncate(t *testing.T) {
 	const big = `5000000000` // > math.MaxInt32
 
@@ -6877,7 +6674,7 @@ func TestRegression_JSONNativeLongIntNoTruncate(t *testing.T) {
 }
 
 // []fpString (named string, no text method) decodes via the array fast loop
-// (deserArrayStringLoop / JSON reflect): the native loop's exact-string
+// and the JSON one: the native loop's exact-string
 // assertion misses it. map[string]fpString covers the map fast block; this
 // covers the array path, binary and JSON.
 func TestRegression_ArrayNamedStringFastLoopDecode(t *testing.T) {
@@ -6897,15 +6694,14 @@ func TestRegression_ArrayNamedStringFastLoopDecode(t *testing.T) {
 	}
 }
 
-// appendMapPrimitive, serMap.ser, and the JSON map encoder reuse two addressable
-// Values via SetIterKey/SetIterValue instead of allocating a fresh Value per
-// entry. Because the reused value Value is addressable (iter.Value() is not), a
-// struct-valued map now reaches serRecord's unsafe fast path. Here we pin that
-// the change is behavior-neutral: every map shape round-trips on both wires to
-// a deep-equal value, and the struct-valued map's record bytes match a
-// standalone encode. Maps iterate in randomized order, so multi-entry wire is
-// not byte-stable. We compare decoded values instead, except for the
-// deterministic single-entry struct case.
+// serMap.ser and appendAvroJSONMap reuse two addressable Values via
+// SetIterKey/SetIterValue instead of allocating a fresh Value per entry.
+// Because the reused value Value is addressable (iter.Value() is not), we
+// encode a struct in a map at its address. Here every map shape must round-trip
+// on both wires to a deep-equal value, and the struct-valued map's record bytes
+// must match a standalone encode. Maps iterate in randomized order, so
+// multi-entry wire is not byte-stable. We compare decoded values instead,
+// except for the deterministic single-entry struct case.
 
 type setIterRec struct {
 	A int32  `avro:"a"`
@@ -6968,11 +6764,10 @@ func TestMatrix_MapSetIterRoundTrip(t *testing.T) {
 	}
 }
 
-// The numeric/bool value switch in appendMapPrimitive must be byte-identical
-// to the general (named-type) path it replaced. Single-entry maps have
-// deterministic wire order, so bytes are directly comparable: a builtin
-// value type takes the switch, a same-underlying named type takes the
-// general appendFn path.
+// The loops that nativeFor returns for maps of numbers and bools must write the
+// same bytes as the general path. Single-entry maps have deterministic wire
+// order, so bytes are directly comparable: a builtin value type takes the loop,
+// and a named type of the same kind takes the general path.
 func TestMatrix_MapValueSwitchMatchesGeneral(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -7293,11 +7088,9 @@ func TestRegression_JSONDecodeNative(t *testing.T) {
 }
 
 // A named map type (type M map[string]int32) has Key()==string and
-// Elem()==int32, so it enters appendMapPrimitive's native switch, but
-// v.Interface() yields the named type, so the comma-ok assertion to the
-// unnamed map[string]int32 fails and it must fall through to the reflect
-// path (not panic, not mis-encode). Single-entry wire must match the
-// unnamed map.
+// Elem()==int32, as the map[string]int32 that nativeFor has a loop for does,
+// but it is another type. It must encode through reflect (not panic, not
+// mis-encode). Single-entry wire must match the unnamed map.
 type (
 	namedIntMap   map[string]int32
 	namedFloatMap map[string]float32
@@ -7374,7 +7167,7 @@ func TestRegression_MapStructValueMatchesStandaloneRecord(t *testing.T) {
 
 // matchTierOracle ranks how strongly a reader branch matches a writer node.
 // This is the rule written out longhand from the spec clauses, rather than
-// read off branchMatchTiers. It is an independent
+// read off readerBranchLookup. It is an independent
 // statement of what the index is supposed to encode. A disagreement means the
 // index changed a verdict rather than only its cost.
 type matchTierOracle int
@@ -7430,7 +7223,7 @@ func oracleTier(r, w *schemaNode) matchTierOracle {
 			return oracleExact
 		}
 	}
-	if promotionDeser(w.kind, r.kind) != nil {
+	if promotions[w.kind+">"+r.kind] != nil {
 		return oraclePromotion
 	}
 	return oracleNone
@@ -7517,7 +7310,10 @@ func TestInvariant_ReaderBranchLookupMatchesTheScan(t *testing.T) {
 		for _, writerText := range branchMatchWriters() {
 			w := MustParse(writerText).node
 			wantNode, wantTier := oracleMatch(r, w)
-			gotNode := lk.match(w)
+			var gotNode *schemaNode
+			if i := lk.match(w); i >= 0 {
+				gotNode = r.branches[i]
+			}
 			cells++
 			tierHits[wantTier]++
 			if gotNode != wantNode {
@@ -7545,60 +7341,6 @@ func nodeDesc(n *schemaNode) string {
 		return fmt.Sprintf("%s(%s)", n.kind, n.fullname())
 	}
 	return n.kind
-}
-
-// TestInvariant_EveryBranchMatchTierIsDriven derives the rank set from
-// branchMatchTiers rather than listing it, so a rank added there without a
-// corpus shape fails here instead of shipping unexercised. It also asserts each
-// rank actually answers for some cell: a rank whose writerName never returns a
-// registered key is present in source and absent from behavior.
-func TestInvariant_EveryBranchMatchTierIsDriven(t *testing.T) {
-	answered := make([]int, len(branchMatchTiers))
-	for _, readerText := range branchMatchCorpus() {
-		r := MustParse(readerText).node
-		lk := newReaderBranchLookup(r)
-		for _, writerText := range branchMatchWriters() {
-			w := MustParse(writerText).node
-			for ti, tier := range branchMatchTiers {
-				name, ok := tier.writerName(w)
-				if !ok {
-					continue
-				}
-				if _, hit := lk.byTier[ti][branchMatchKey{kind: w.kind, name: name, size: branchSizeKey(w)}]; hit {
-					answered[ti]++
-				}
-			}
-		}
-	}
-	for ti, tier := range branchMatchTiers {
-		if answered[ti] == 0 {
-			t.Errorf("rank %q (branchMatchTiers[%d]) answers no corpus cell — add a reader/writer pair that it selects, or the rank is unexercised", tier.name, ti)
-		}
-	}
-	// The promotion rank has no tier entry (it is keyed by kind alone), so its
-	// vocabulary is checked against the table it derives from.
-	if len(promotionTargetKinds) == 0 {
-		t.Fatal("promotionTargetKinds derived nothing from the promotions table")
-	}
-	for writerKind, readerKinds := range promotionTargetKinds {
-		for _, readerKind := range readerKinds {
-			if promotionDeser(writerKind, readerKind) == nil {
-				t.Errorf("promotionTargetKinds says %s→%s but the promotions table has no such entry", writerKind, readerKind)
-			}
-		}
-	}
-	for key := range promotions {
-		writerKind, readerKind, _ := strings.Cut(key, ">")
-		found := false
-		for _, k := range promotionTargetKinds[writerKind] {
-			if k == readerKind {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("the promotions table has %s but promotionTargetKinds dropped it — the promotion rank would never select that reader kind", key)
-		}
-	}
 }
 
 // TestMatrix_UnionBranchSelectionSurvivesIndexing pins the individual
@@ -7647,8 +7389,8 @@ func TestMatrix_UnionBranchSelectionSurvivesIndexing(t *testing.T) {
 			r := MustParse(tc.reader).node
 			w := MustParse(tc.writer).node
 			got := ""
-			if n := newReaderBranchLookup(r).match(w); n != nil {
-				got = nodeDesc(n)
+			if i := newReaderBranchLookup(r).match(w); i >= 0 {
+				got = nodeDesc(r.branches[i])
 			}
 			if got != tc.want {
 				t.Errorf("selected %q, want %q", got, tc.want)
@@ -7735,13 +7477,8 @@ func ptrAny[T any](v T) *T { return &v }
 
 // ---------- logical_gate_test.go ----------
 
-// jsonDecodeAppliesLogical derives its answer by probing decodeLogical*, so it
-// can't drift from what decode actually does. This test independently pins the
-// probe's output against the human-known transform set for every logical. If
-// the probe's type-assertion logic is ever wrong, or a decodeLogical* change
-// flips a logical's transform behavior, one of these explicit expectations
-// fails, forcing a conscious review. Expected values are spelled out (not
-// re-probed) so this is a genuine check, not a tautology.
+// TestMatrix_JSONDecodeAppliesLogicalMatchesDecode spells out, for each logical
+// type and kind, whether decode makes another Go type of it.
 func TestMatrix_JSONDecodeAppliesLogicalMatchesDecode(t *testing.T) {
 	cases := []struct {
 		kind, logical string
@@ -7764,15 +7501,14 @@ func TestMatrix_JSONDecodeAppliesLogicalMatchesDecode(t *testing.T) {
 		{"fixed", "uuid", 16, true},                 // -> [16]byte
 		{"fixed", "duration", 12, true},             // -> avro.Duration
 
-		// uuid-on-string transforms for a *typed* target: decodeString parses the
+		// uuid-on-string transforms for a *typed* target: setUUID parses the
 		// hex-dash string into a [16]byte / UUID-typed target. Into *any/string
-		// it is identity, but the gate must report the transform, so a no-Decode
-		// CustomType installs the suppression wrapper and the raw decode matches
-		// binary's deserString, which has no [16]byte arm.
+		// it is identity, but the gate must report the transform, so a
+		// no-Decode CustomType installs the suppression wrapper and we store
+		// with setString, which has no [16]byte arm.
 		{"string", "uuid", 0, true},
 
-		// Non-transforming: no logical; and an unknown future logical
-		// (decodeLogical* returns raw).
+		// Non-transforming: no logical, and an unknown future logical.
 		{"int", "", 0, false},
 		{"long", "", 0, false},
 		{"bytes", "", 0, false},
@@ -7784,40 +7520,31 @@ func TestMatrix_JSONDecodeAppliesLogicalMatchesDecode(t *testing.T) {
 		// Logical types on a kind they are NOT spec-valid for, reachable only
 		// when a CustomType resurrects a soft-dropped non-standard placement.
 		// uuid/duration are fixed-only, big-decimal is bytes-only. On the wrong
-		// kind neither the *any decodeLogical{Bytes,Fixed} nor the typed-target
-		// assignBytes transforms (assignBytes is kind-gated), so the decode is
-		// raw on both wire formats and the probe must report false. Otherwise a
-		// no-Decode CustomType would over-install the suppression wrapper for a
-		// transform that no longer exists.
+		// kind the decode is raw on both wire formats.
 		{"bytes", "uuid", 0, false},
 		{"bytes", "duration", 0, false},
 		{"fixed", "big-decimal", 8, false},
 
-		// Hostile fixed size: the probe must NOT allocate proportional to size.
-		// jsonDecodeAppliesLogical caps its probe buffer at maxFixedLogicalLen+1.
-		// A size > maxFixedLogicalLen is neither the uuid(16) nor duration(12)
-		// length, so it yields the same answer the small non-match case does,
-		// while decimal still transforms at any length. fixed size is
-		// schema-controlled and only validated non-negative, so without the cap
-		// make([]byte, size) here is a parse-time DoS. At 1<<62 a regressed cap
-		// panics immediately with "makeslice: len out of range" (it exceeds the
-		// runtime max alloc). The size is written from the int width so the
-		// table compiles where int is 32 bits, and there it is 1<<30.
+		// A schema can declare any fixed size, and the answer must not allocate
+		// one. The size is written from the int width so the table compiles
+		// where int is 32 bits.
 		{"fixed", "uuid", 1 << (bits.UintSize - 2), false},
 		{"fixed", "duration", 1 << (bits.UintSize - 2), false},
 		{"fixed", "decimal", 1 << (bits.UintSize - 2), true},
 	}
 	for _, c := range cases {
-		node := &schemaNode{kind: c.kind, logical: c.logical, size: c.size}
-		if got := jsonDecodeAppliesLogical(node); got != c.want {
-			t.Errorf("jsonDecodeAppliesLogical(kind=%s logical=%q)=%v, want %v — probe disagrees with the known transform set (decodeLogical* changed?)", c.kind, c.logical, got, c.want)
+		size, precision := laxInt(c.size), 1
+		o := &aobject{Type: c.kind, Logical: c.logical, Size: &size, Precision: &precision}
+		node := new(builder).buildLeaf(o, serPrimitive[c.kind], deserPrimitive[c.kind]).node
+		if got := node.convertsLogical(); got != c.want {
+			t.Errorf("convertsLogical(kind=%s logical=%q)=%v, want %v", c.kind, c.logical, got, c.want)
 		}
 	}
 }
 
 // ---------- integration_test.go ----------
 
-// TestDecodeStringIntoBytes tests deserString into []byte directly.
+// TestDecodeStringIntoBytes tests a string into a []byte.
 func TestDecodeStringIntoBytes(t *testing.T) {
 	s, _ := Parse(`"string"`)
 	binary, _ := s.Encode("hello")
@@ -8495,7 +8222,7 @@ func TestCustomTypeFixedLogicalType(t *testing.T) {
 }
 
 func TestCustomTypeJsonNumberInt64Validation(t *testing.T) {
-	// Exercises jsonNumberToInt64 non-whole-number error.
+	// A json.Number that is not whole is an error for a long.
 	s := mustParse(t, `{"type":"array","items":"long"}`)
 	_, err := s.Encode([]any{json.Number("1.5")})
 	if err == nil {
@@ -8504,7 +8231,7 @@ func TestCustomTypeJsonNumberInt64Validation(t *testing.T) {
 }
 
 func TestCustomTypeDecodeIntIntoAny(t *testing.T) {
-	// Exercises setIntValue interface path through custom decode wrapper.
+	// Exercises setInteger's interface path through custom decode wrapper.
 	ct := CustomType{
 		AvroType: "int",
 		Decode: func(v any, _ *SchemaNode) (any, error) {
@@ -8527,8 +8254,8 @@ func TestCustomTypeDecodeIntIntoAny(t *testing.T) {
 // Without it, applyFieldDefault dispatched through the *unwrapped* deser, built
 // before applyCustomTypes installed the chain, so the raw Avro-native value
 // reached a target expecting the user's domain type. Subtests cover the three
-// iterateRecordFields entry points, and the struct subtest pairs the JSON
-// decode with its binary round-trip equivalent.
+// kinds of record target, and the struct subtest pairs the JSON decode with its
+// binary round-trip equivalent.
 func TestMatrix_DecodeJSONFillsDefaultThroughCustomDecoder(t *testing.T) {
 	s := parseMoney(t, `{"type":"record","name":"R","fields":[
 		{"name":"price","type":{"type":"long","logicalType":"money"},"default":42}
@@ -8828,10 +8555,10 @@ func TestMatrix_TextOutCallbackReturnShapes(t *testing.T) {
 	})
 
 	// Sibling user-value failures with the same two-wire contract: a
-	// wrong-length source for fixed, and a source map missing a
-	// defaultless record field. Binary rejects both as *SemanticError
-	// (serSize's shape check; the record loop's "missing key"
-	// construction); JSON encode must carry the identical identity.
+	// wrong-length source for fixed, and a source map missing a defaultless
+	// record field. Binary rejects both as *SemanticError (serFixed's size
+	// check; the record loop's "missing key" construction); JSON encode must
+	// carry the identical identity.
 	t.Run("fixed-size-mismatch-identity", func(t *testing.T) {
 		s := MustParse(`{"type":"fixed","name":"F","size":4}`)
 		for _, wire := range []string{"binary", "json"} {
@@ -9115,6 +8842,15 @@ func TestMatrix_TextUnmarshalerReturnShapes(t *testing.T) {
 		var f failingUnmarshaler
 		if _, err := strS.Decode(wire, &f); err != nil || f.S != "okYes" {
 			t.Fatalf("control: %v %q", err, f.S)
+		}
+		// An unnamed struct has the method of the type that it embeds.
+		var e struct{ failingUnmarshaler }
+		if _, err := strS.Decode(wire, &e); err != nil || e.S != "okYes" {
+			t.Errorf("Decode into an unnamed struct: %v %q", err, e.S)
+		}
+		e.S = ""
+		if err := strS.DecodeJSON([]byte(`"okYes"`), &e); err != nil || e.S != "okYes" {
+			t.Errorf("DecodeJSON into an unnamed struct: %v %q", err, e.S)
 		}
 	})
 }
@@ -9821,6 +9557,26 @@ func TestAliasInputMutationIsVisible(t *testing.T) {
 		t.Errorf("bytes did not follow src: %q, want Qyz", got.B)
 	}
 
+	// A decimal is copied, even where the target takes its bytes.
+	for _, schema := range []string{
+		`{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}`,
+		`{"type":"bytes","logicalType":"big-decimal"}`,
+		`{"type":"fixed","name":"F","size":3,"logicalType":"decimal","precision":6,"scale":2}`,
+	} {
+		s := MustParse(schema)
+		src, err := s.Encode("12.5")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var dec []byte
+		mustAliasDecode(t, s, src, &dec, AliasInput())
+		want := bytes.Clone(dec)
+		clear(src)
+		if len(dec) == 0 || !bytes.Equal(dec, want) {
+			t.Errorf("%s: the bytes changed from %x to %x with src", schema, want, dec)
+		}
+	}
+
 	// And the inverse, which is what every existing caller relies on.
 	var plain struct {
 		S string `avro:"s"`
@@ -9884,16 +9640,13 @@ func TestResolvedDecodeJSONCopiesUnderAliasInput(t *testing.T) {
 // Keyed "enclosing func: callee: arg0", the spelling
 // TestInvariant_ForeignBufferDecodeSitesAreRowed derives.
 var foreignBufferDecodeSites = map[string]string{
-	"jsonLeaf: resolved.deser: b": "the binary of one JSON value, which leafBinary allocates; DecodeJSON never sets the alias flag",
+	"deser: to: value": "the number that a promotion writes to the slab, which no decoder of a number aliases, or the string or bytes that it takes from src, which the caller supplied",
 
-	"deser: (&deserFixed{…}).deser: append(b[:0:0], b...)": "a fresh copy of just this value's payload, made so the delegate's remainder is the copy's tail rather than the caller's; nothing else can reach it, so aliasing it is aliasing per-call garbage the value itself keeps alive",
+	"jsonLeaf: deser: b": "the binary of one JSON value, which leafBinary allocates; DecodeJSON never sets the alias flag",
 
-	"applyFieldDefault: node.deserRecord.fields[idx].fn: enc": "the schema's pre-encoded default; DecodeJSON never sets the alias flag, so this path copies out of it regardless",
+	"applyFieldDefault: node.deserRecord.fields[idx].fn.into: enc": "the schema's pre-encoded default; DecodeJSON never sets the alias flag, so this path copies out of it regardless",
 
-	"deserInterface: d.deser: d.encodedDefault":   "the schema's pre-encoded default, shared by every decode of this resolution; AliasInput's contract forbids writing to anything a decode returns, which is what makes handing it out sound",
-	"deserMap: d.deser: d.encodedDefault":         "same buffer and same rule as deserInterface",
-	"deserStruct: d.deser: d.encodedDefault":      "same buffer and same rule as deserInterface; a struct target is not a different contract",
-	"deserArrayRecord: d.deser: d.encodedDefault": "same buffer and same rule as deserInterface; an ArrayRecord target is not a different contract",
+	"record: deser: encoded": "the schema's pre-encoded default, shared by every decode of this resolution; AliasInput's contract forbids writing to anything a decode returns, which is what makes handing it out sound",
 
 	"encode: s.zeroByteSkip: out[len(dst):]": "what this encode just wrote; a skip decodes no value and keeps nothing of the buffer, so no alias can reach it",
 }
@@ -9946,11 +9699,11 @@ func typedPackageFiles(t *testing.T) (*token.FileSet, []*ast.File, *types.Packag
 	return fset, files, pkg, info
 }
 
-// TestInvariant_ForeignBufferDecodeSitesAreRowed derives, from the type
-// checker rather than from a spelling, every call whose callee has a deserfn's
-// or skipfn's signature and whose first argument is not the enclosing src, and
+// TestInvariant_ForeignBufferDecodeSitesAreRowed derives, from the type checker
+// rather than from a spelling, every call whose callee has a deserfn's or
+// skipfn's signature and whose first argument is not the enclosing src, and
 // requires each to be rowed. Signature rather than named type on purpose: a
-// method value like (&deserFixed{n}).deser has the shape without the name, and
+// method value like (&deserArray{}).deser has the shape without the name, and
 // keying on the name would drop it.
 //
 // It reds in both directions: a new site that feeds a decode some other buffer

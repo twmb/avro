@@ -1,77 +1,36 @@
 package avro
 
 import (
-	"bytes"
 	"iter"
 	"strconv"
 	"unicode/utf8"
 )
 
-// canonicalBytes writes the stripped schema tree root as its Parsing Canonical
-// Form. Strings go out as raw UTF-8 per the PCF [STRINGS] rule: only the
-// mandatory JSON escapes (quote, backslash, controls) are escaped, and <, >, &,
-// U+2028, and U+2029 go out verbatim, matching Java's SchemaNormalization.
-func canonicalBytes(root aschema) []byte {
-	w := canonWriter{defs: map[nameKey]*aobject{}, seen: map[nameKey]bool{}}
-	collectCanonDefs(root, w.defs)
-	return w.schema(make([]byte, 0, 256), &root)
+// canonicalBytes returns the Parsing Canonical Form of s, with the escapes that
+// appendCanonString has, as in Java.
+func (s *Schema) canonicalBytes() []byte {
+	w := canonWriter{own: s.textDefines, seen: map[nameKey]bool{}}
+	return w.write(make([]byte, 0, 256), s.node)
 }
 
-// canonChunks yields root's canonical form in pieces of about 4 KiB, so that a
-// reader of the form does not keep all of it in memory. A piece is longer where
-// one string, or one enum's symbols, is longer.
-func canonChunks(root aschema) iter.Seq[[]byte] {
+// canonChunks yields the canonical form in pieces of about 4 KiB, or more for
+// one long string or enum.
+func (s *Schema) canonChunks() iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
-		w := canonWriter{defs: map[nameKey]*aobject{}, seen: map[nameKey]bool{}, flush: yield}
-		collectCanonDefs(root, w.defs)
-		if dst := w.schema(make([]byte, 0, 4096), &root); !w.stopped && len(dst) > 0 {
+		w := canonWriter{own: s.textDefines, seen: map[nameKey]bool{}, flush: yield}
+		if dst := w.write(make([]byte, 0, 4096), s.node); !w.stopped && len(dst) > 0 {
 			yield(dst)
 		}
 	}
 }
 
-// canonEqual reports whether a and b have the same canonical form. We compare
-// the two forms as we write them, so neither is built whole.
-func canonEqual(a, b aschema) bool {
-	next, stop := iter.Pull(canonChunks(b))
-	defer stop()
-	var pend []byte // what b wrote that we have not compared yet
-	equal := true
-	for p := range canonChunks(a) {
-		for len(p) > 0 {
-			if len(pend) == 0 {
-				c, ok := next()
-				if !ok {
-					equal = false
-					break
-				}
-				pend = c
-			}
-			n := min(len(p), len(pend))
-			if !bytes.Equal(p[:n], pend[:n]) {
-				equal = false
-				break
-			}
-			p, pend = p[n:], pend[n:]
-		}
-		if !equal {
-			break
-		}
-	}
-	if !equal || len(pend) > 0 {
-		return false
-	}
-	for c, ok := next(); ok; c, ok = next() {
-		if len(c) > 0 {
-			return false
-		}
-	}
-	return true
+// canonEqual reports whether a and b have the same canonical form, where the
+// texts of both define every type that they name.
+func canonEqual(a, b *Schema) bool {
+	return sameCompiledTypes(a.node, b.node, func(_, _ *schemaNode) bool { return true }, make(map[[2]*schemaNode]bool))
 }
 
-// appendCanonName appends k's fullname as a canonical string. The dot is
-// ASCII, so escaping the namespace and the short name apart escapes the
-// fullname.
+// appendCanonName appends the fullname of k as a string.
 func appendCanonName(dst []byte, k nameKey) []byte {
 	if k.ns == "" {
 		return appendCanonString(dst, k.short)
@@ -83,23 +42,21 @@ func appendCanonName(dst []byte, k nameKey) []byte {
 	return append(dst[:n], dst[n+1:]...) // drop the short name's opening quote
 }
 
-// canonWriter writes each named type's definition at its first occurrence in
-// field-walk order and its fullname at every later one, Apache Avro's
-// SchemaNormalization rule. The parse-time tree has the definition where the
-// text defines it, which differs on a forward reference, and the parse
-// writes each reference as the fullname that it bound.
+// canonWriter writes a named type's definition the first time, and its name
+// after that, as in Java.
 type canonWriter struct {
-	defs map[nameKey]*aobject // every definition, by name
-	seen map[nameKey]bool     // the definitions written so far
+	own  map[nameKey]bool // Schema.textDefines
+	seen map[nameKey]bool // the definitions written so far
 
-	// flush, where set, takes what we wrote so far, and we write on into
-	// the same buffer. stopped is set once flush returns false, and we write
-	// nothing after that.
+	// flush, if set, takes what we wrote, and we then reuse the buffer. We stop
+	// once it returns false.
 	flush   func([]byte) bool
 	stopped bool
 }
 
-func (w *canonWriter) schema(dst []byte, s *aschema) []byte {
+// write writes n in PCF key order. A kind always has its key, even an empty
+// one: a record with no "fields" does not parse.
+func (w *canonWriter) write(dst []byte, n *schemaNode) []byte {
 	if w.flush != nil && len(dst) >= 4096 {
 		w.stopped = w.stopped || !w.flush(dst)
 		dst = dst[:0]
@@ -107,101 +64,53 @@ func (w *canonWriter) schema(dst []byte, s *aschema) []byte {
 	if w.stopped {
 		return dst
 	}
-	switch {
-	case s.primitive != "" || s.ns != "":
-		// A name outside defs is a real primitive, or a type defined outside
-		// this schema (a SchemaCache cross-reference): we write it as is.
-		k := nameKey{s.ns, s.primitive}
-		if _, prim := serPrimitive[s.primitive]; !prim || k.ns != "" {
-			if def := w.defs[k]; def != nil && !w.seen[def.key] {
-				return w.object(dst, def)
-			}
-		}
-		return appendCanonName(dst, k)
-	case s.object != nil:
-		if o := s.object; isNamedKind(o.Type) && o.key != (nameKey{}) && w.seen[o.key] {
-			return appendCanonName(dst, o.key)
-		}
-		return w.object(dst, s.object)
-	case s.union != nil:
-		// Non-nil discriminates union-ness so a zero-branch union emits
-		// `[]` rather than falling into the default arm.
+	if n == nil {
+		return appendCanonString(dst, "") // the zero Schema
+	}
+	if n.kind == "union" {
 		dst = append(dst, '[')
-		for i := range s.union {
+		for i, b := range n.branches {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			dst = w.schema(dst, &s.union[i])
+			dst = w.write(dst, b)
 		}
 		return append(dst, ']')
-	default:
-		// An empty aschema cannot occur in a built canon tree; emit an
-		// empty string so callers never see truncated JSON.
-		return append(dst, '"', '"')
 	}
-}
-
-// object writes an aobject in PCF key order, with the required-empty-array
-// rules (record/error always emit "fields", enum always emits "symbols").
-func (w *canonWriter) object(dst []byte, o *aobject) []byte {
-	if isNamedKind(o.Type) && o.key != (nameKey{}) {
-		w.seen[o.key] = true
+	if !isComplexKind(n.kind) {
+		return appendCanonString(dst, n.kind)
 	}
 	dst = append(dst, '{')
-	first := true
-	key := func(dst []byte, k string) []byte {
-		if !first {
-			dst = append(dst, ',')
+	if isNamedKind(n.kind) {
+		// Nothing can reference the empty name, which [WithLaxNames] can allow.
+		if n.name != (nameKey{}) {
+			if w.seen[n.name] || w.own != nil && !w.own[n.name] {
+				return appendCanonName(dst[:len(dst)-1], n.name)
+			}
+			w.seen[n.name] = true
 		}
-		first = false
-		dst = appendCanonString(dst, k)
-		return append(dst, ':')
+		dst = append(appendCanonName(append(dst, `"name":`...), n.name), ',')
 	}
-
-	// A named kind always emits its name, including the empty fullname a
-	// WithLaxNames fn can accept ("name":""), as fastavro's PCF does. Only a
-	// named kind has a name in the canon tree.
-	if isNamedKind(o.Type) {
-		dst = key(dst, "name")
-		dst = appendCanonName(dst, o.key)
-	}
-	dst = key(dst, "type")
-	dst = appendCanonString(dst, o.Type)
-
-	// A kind that requires the key always emits it, even empty (a record
-	// with no "fields" or an enum with no "symbols" is unparseable). In the
-	// canon tree only a record has "fields" and only an enum has "symbols".
-	if isRecordKind(o.Type) {
-		dst = key(dst, "fields")
-		dst = append(dst, '[')
-		for i := range o.Fields {
+	dst = appendCanonString(append(dst, `"type":`...), n.kind)
+	switch n.kind {
+	case "record":
+		dst = append(dst, `,"fields":[`...)
+		for i, f := range n.fields {
 			if i > 0 {
 				dst = append(dst, ',')
 			}
-			f := &o.Fields[i]
-			dst = append(dst, `{"name":`...)
-			dst = appendCanonString(dst, f.Name)
-			dst = append(dst, `,"type":`...)
-			dst = append(w.schema(dst, f.Type), '}')
+			dst = appendCanonString(append(dst, `{"name":`...), f.name)
+			dst = append(w.write(append(dst, `,"type":`...), f.node), '}')
 		}
 		dst = append(dst, ']')
-	}
-
-	if o.Type == "enum" {
-		dst = key(dst, "symbols")
-		dst = appendCanonStringArray(dst, o.Symbols)
-	}
-	if o.Items != nil {
-		dst = key(dst, "items")
-		dst = w.schema(dst, o.Items)
-	}
-	if o.Values != nil {
-		dst = key(dst, "values")
-		dst = w.schema(dst, o.Values)
-	}
-	if o.Size != nil {
-		dst = key(dst, "size")
-		dst = strconv.AppendInt(dst, int64(*o.Size), 10)
+	case "enum":
+		dst = appendCanonStringArray(append(dst, `,"symbols":`...), n.symbols)
+	case "array":
+		dst = w.write(append(dst, `,"items":`...), n.items)
+	case "map":
+		dst = w.write(append(dst, `,"values":`...), n.values)
+	case "fixed":
+		dst = strconv.AppendInt(append(dst, `,"size":`...), int64(n.size), 10)
 	}
 	return append(dst, '}')
 }
@@ -219,14 +128,10 @@ func appendCanonStringArray(dst []byte, ss []string) []byte {
 
 const hexDigits = "0123456789abcdef"
 
-// appendCanonString writes s as a JSON string with only the mandatory escapes
-// (PCF [STRINGS], i.e. raw UTF-8). We match encoding/json with
-// SetEscapeHTML(false) and no U+2028/U+2029 escaping: <, >, &, the
-// line/paragraph separators, and every other valid code point go out verbatim.
-// Only ", \, and the control characters (< 0x20) are escaped, in the forms
-// encoding/json uses. Invalid UTF-8 becomes U+FFFD, again matching
-// encoding/json, so the canonical bytes and the fingerprint stay identical for
-// every well-formed schema.
+// appendCanonString appends s as a string, where only a quote, a backslash, and
+// control characters are escaped. encoding/json always escapes U+2028 and
+// U+2029 as well, which would change the fingerprint. Invalid UTF-8 becomes
+// U+FFFD, as in encoding/json.
 func appendCanonString(dst []byte, s string) []byte {
 	dst = append(dst, '"')
 	start := 0

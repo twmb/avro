@@ -3,220 +3,63 @@ package avro
 import (
 	"math"
 	"reflect"
-	"time"
+	"unsafe"
 )
 
-func promotionDeser(writerKind, readerKind string) deserfn {
-	key := writerKind + ">" + readerKind
-	return promotions[key]
+// promotion returns one value of the writer's type as the reader's type has it
+// on the wire, and the rest of src. buf is for a number that changes.
+type promotion func(src []byte, buf *[8]byte) (value, rest []byte, err error)
+
+// promotions has the spec's promotions, as writer>reader. We round an integer
+// that a float cannot store exactly, as Java, fastavro, and hamba do, since
+// your schema asks for a float. A decode of a long into a Go float64 is
+// stricter, since there only your Go type asks for one.
+var promotions = map[string]promotion{
+	"int>long":     promoteSame(skipInt),
+	"string>bytes": promoteSame(skipBytes),
+	"bytes>string": promoteSame(skipBytes),
+
+	"int>float":    promoteNumber(readVarint, func(n int32) float32 { return float32(n) }),
+	"int>double":   promoteNumber(readVarint, func(n int32) float64 { return float64(n) }),
+	"long>float":   promoteNumber(readVarlong, func(n int64) float32 { return float32(n) }),
+	"long>double":  promoteNumber(readVarlong, func(n int64) float64 { return float64(n) }),
+	"float>double": promoteNumber(readUint32, func(u uint32) float64 { return float64(math.Float32frombits(u)) }),
 }
 
-var promotions = map[string]deserfn{
-	"int>long":   promoteIntToLong,
-	"int>float":  promoteIntToFloat,
-	"int>double": promoteIntToDouble,
-
-	"long>float":  promoteLongToFloat,
-	"long>double": promoteLongToDouble,
-
-	"float>double": promoteFloatToDouble,
-
-	"string>bytes": promoteStringToBytes,
-	"bytes>string": promoteBytesToString,
+func promoteSame(skip skipfn) promotion {
+	return func(src []byte, _ *[8]byte) (value, rest []byte, err error) {
+		if rest, err = skip(src, nil); err != nil {
+			return nil, nil, err
+		}
+		return src[:len(src)-len(rest)], rest, nil
+	}
 }
 
-func promoteRead[Wire any](
-	read func([]byte) (Wire, []byte, error),
-	apply func(reflect.Value, Wire, *slab) error,
-) deserfn {
+func promoteNumber[W int32 | int64 | uint32, R float32 | float64](read func([]byte) (W, []byte, error), conv func(W) R) promotion {
+	return func(src []byte, buf *[8]byte) (value, rest []byte, err error) {
+		n, rest, err := read(src)
+		if err != nil {
+			return nil, nil, err
+		}
+		if f := conv(n); unsafe.Sizeof(f) == 4 {
+			return appendUint32(buf[:0], math.Float32bits(float32(f))), rest, nil
+		} else {
+			return appendUint64(buf[:0], math.Float64bits(float64(f))), rest, nil
+		}
+	}
+}
+
+// deser returns a decoder that runs p and then `to`, the reader's own decoder,
+// so that logical types and CustomTypes work.
+func (p promotion) deser(to deserfn) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		val, src, err := read(src)
+		value, rest, err := p(src, &sl.promoted)
 		if err != nil {
 			return nil, err
 		}
-		return src, apply(indirectAlloc(v), val, sl)
-	}
-}
-
-// promoteIntFloatMantissa is the int->float conversion shared by the four
-// int/long->float/double promotion arms. A float or double reader schema opts
-// into IEEE precision, so we round any wire magnitude it cannot hold exactly,
-// as Java's ResolvingDecoder.readDouble, fastavro's maybe_promote and hamba's
-// createDoubleConverter all do. Note that the same-schema decode is stricter:
-// decoding a long schema into a float64 still rejects, because there only
-// your Go type is lossy, not the reader schema.
-func promoteIntFloatMantissa(v reflect.Value, n int64, avroType string, bitSize int, sl *slab) error {
-	var f float64
-	if bitSize == 32 {
-		f = float64(float32(n))
-	} else {
-		f = float64(n)
-	}
-	return setFloatValue(v, f, avroType, bitSize, sl)
-}
-
-var (
-	promoteIntToLong = promoteRead(readVarint,
-		func(v reflect.Value, n int32, sl *slab) error {
-			if v.Kind() == reflect.Interface {
-				return setIface(v, reflect.ValueOf(boxNum(sl, int64(n))), "long")
-			}
-			return setLongValue(v, int64(n))
-		})
-	promoteIntToFloat = promoteRead(readVarint,
-		func(v reflect.Value, n int32, sl *slab) error {
-			return promoteIntFloatMantissa(v, int64(n), "float", 32, sl)
-		})
-	promoteIntToDouble = promoteRead(readVarint,
-		func(v reflect.Value, n int32, sl *slab) error {
-			return promoteIntFloatMantissa(v, int64(n), "double", 64, sl)
-		})
-	promoteLongToFloat = promoteRead(readVarlong,
-		func(v reflect.Value, n int64, sl *slab) error { return promoteIntFloatMantissa(v, n, "float", 32, sl) })
-	promoteLongToDouble = promoteRead(readVarlong,
-		func(v reflect.Value, n int64, sl *slab) error { return promoteIntFloatMantissa(v, n, "double", 64, sl) })
-	promoteFloatToDouble = promoteRead(readUint32,
-		func(v reflect.Value, u uint32, sl *slab) error {
-			return setFloatValue(v, float64(math.Float32frombits(u)), "double", 64, sl)
-		})
-)
-
-func promoteStringToBytes(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "string")
-	if err != nil {
-		return nil, err
-	}
-	if err := setBytesValue(indirectAlloc(v), src[:n], "bytes", sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-// promotionDeserForLogical returns a deserfn that reads the writer's wire type
-// *and* applies the reader's logical conversion, or nil when the reader has no
-// logical reachable through a promotion. The bare promotion desers know nothing
-// about logicals, so without this a writer int -> reader {"long",
-// "logicalType":"timestamp-millis"} yields raw int64 instead of time.Time.
-func promotionDeserForLogical(writerKind string, r *schemaNode) deserfn {
-	if r.logical == "" {
-		return nil
-	}
-	// We key on the writer>reader pair, the same key the promotions table
-	// uses, not on the reader kind alone: each wrapper reads the writer's
-	// wire form (a varint for int->long, a length prefix for string<->bytes)
-	// and is correct only for its pair. A promotion added to the table with
-	// no arm here falls through to the bare widening deser. long->float,
-	// long->double and float->double end on kinds that carry no logical
-	// type, so they have no arm.
-	switch writerKind + ">" + r.kind {
-	case "int>long":
-		switch r.logical {
-		case "timestamp-millis", "local-timestamp-millis":
-			return promoteIntToLongTime(timestampMillisToTime)
-		case "timestamp-micros", "local-timestamp-micros":
-			return promoteIntToLongTime(timestampMicrosToTime)
-		case "timestamp-nanos", "local-timestamp-nanos":
-			return promoteIntToLongTime(timestampNanosToTime)
-		case "time-micros":
-			return promoteIntToLongTimeMicros
-		}
-	case "string>bytes":
-		switch r.logical {
-		case "decimal":
-			return promoteStringToBytesDecimal(r.scale)
-		case "big-decimal":
-			return promoteStringToBytesBigDecimal
-		}
-	case "bytes>string":
-		switch r.logical {
-		case "uuid":
-			return promoteBytesToStringUUID
-		}
-	}
-	return nil
-}
-
-func promoteIntToLongTime(conv func(int64) time.Time) deserfn {
-	return func(src []byte, v reflect.Value, _ *slab) ([]byte, error) {
-		val, src, err := readVarint(src)
-		if err != nil {
+		if _, err := to(value, v, sl); err != nil {
 			return nil, err
 		}
-		return src, setTimeAsLongTarget(indirectAlloc(v), int64(val), conv)
+		return rest, nil
 	}
-}
-
-// promoteIntToLongTimeMicros mirrors deserTimeMicros, but we read the writer's
-// varint (int) and widen to int64 before converting. time-micros has its own
-// overflow check inside timeMicrosToDuration; we keep it.
-func promoteIntToLongTimeMicros(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarint(src)
-	if err != nil {
-		return nil, err
-	}
-	return src, setTimeMicrosTarget(indirectAlloc(v), int64(val), sl)
-}
-
-// promoteStringToBytesDecimal is deserBytesDecimal with the length-read shape
-// of promoteStringToBytes: we read the writer's string bytes, then convert at
-// the reader's schema scale.
-func promoteStringToBytesDecimal(scale int) deserfn {
-	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-		n, src, err := readLength(src, "string")
-		if err != nil {
-			return nil, err
-		}
-		b := src[:n]
-		v = indirectAlloc(v)
-		ok, err := setDecimalValue(v, b, scale, "bytes")
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			return src[n:], nil
-		}
-		// Fall through to plain bytes target.
-		if err := setBytesValue(v, b, "bytes", sl); err != nil {
-			return nil, err
-		}
-		return src[n:], nil
-	}
-}
-
-// promoteStringToBytesBigDecimal reads the writer's length-prefixed bytes and
-// dispatches to deserBigDecimal's arms: parse as a structured big-decimal
-// payload, fall back to raw bytes for opaque-pass-through targets.
-func promoteStringToBytesBigDecimal(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "string")
-	if err != nil {
-		return nil, err
-	}
-	if err := setBigDecimalTarget(v, src[:n], sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-// promoteBytesToStringUUID reads the writer's length-prefixed bytes as a
-// canonical UUID string, dispatching to deserFixedUUIDReflect's target arms.
-func promoteBytesToStringUUID(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "bytes")
-	if err != nil {
-		return nil, err
-	}
-	if err := setUUIDTarget(v, src[:n], sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-func promoteBytesToString(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "bytes")
-	if err != nil {
-		return nil, err
-	}
-	if err := setStringValue(indirectAlloc(v), src, n, sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
 }

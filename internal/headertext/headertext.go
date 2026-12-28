@@ -1,12 +1,10 @@
-// Package headertext lets ocf ask package avro about the schema text it writes
-// in a file header, so that ocf needs no copy of avro's naming rules. Package
-// avro sets the functions when it initializes.
+// Package headertext has what ocf asks package avro about the schema text of a
+// file header. Package avro sets the functions when it initializes.
 package headertext
 
 // Dangles reports whether the text of s, an *avro.Schema, names a type that the
-// text does not define. A SchemaCache keeps such text where the text it
-// rebuilds fails to parse or binds a reference to another type. No reader can
-// parse a header with such text.
+// text does not define. A SchemaCache can return such an s, and no reader can
+// parse a header with its text.
 var Dangles func(s any) bool
 
 // Describes reports whether text and s, each an *avro.Schema, have the same

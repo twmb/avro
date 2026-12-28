@@ -12,16 +12,16 @@ import (
 //
 // See [Resolve] for a note on argument order.
 func CheckCompatibility(writer, reader *Schema) error {
-	return checkCompat(reader.node, writer.node, nil, make(map[nodePair]bool))
+	_, err := matchSchemas(reader.node, writer.node)
+	return err
 }
 
 type nodePair struct {
 	r, w *schemaNode
 }
 
-// schemaPath is where a walk of a pair of schemas is. We keep a link for each
-// level and write the path only into an error, since a recursive pair can nest
-// as deep as the product of the two schemas' sizes. Root is nil.
+// schemaPath is where we are in a pair of schemas; the root is nil. We build
+// the text only for an error, since a recursive pair can nest very deep.
 type schemaPath struct {
 	up    *schemaPath
 	name  string // a field's name, or ".items" or ".values"
@@ -56,9 +56,8 @@ func (p *schemaPath) String() string {
 }
 
 // maxPathDepth bounds how deep we walk a pair of schemas. Two recursive types
-// whose cycles have different lengths pair up anew at each level, until the
-// recursion overflows the goroutine stack and ends the process. No field path
-// anyone writes is near this deep.
+// with cycles of different lengths make new pairs at each level, which could
+// overflow the stack.
 const maxPathDepth = 100_000
 
 func compatErr(path *schemaPath, readerType, writerType, detail string) error {
@@ -70,422 +69,216 @@ func compatErr(path *schemaPath, readerType, writerType, detail string) error {
 	}
 }
 
-// Detail strings for the writer-union rule, shared by CheckCompatibility and
-// Resolve so both report the same text.
-const (
-	detailWriterTypeNoReaderBranch   = "writer type matches no reader union branch"
-	detailWriterBranchNoReaderBranch = "writer union branch has no matching reader branch"
-)
+// schemaMatch is how a reader reads a writer, found in one walk.
+type schemaMatch struct {
+	// parts has, for each pair of nodes, what the reader has for each part of
+	// the writer: the index of a field or -1, of a symbol, or of a branch.
+	parts map[nodePair][]int
+	// badDefault is the error of the first default that we cannot read, which
+	// only Resolve needs.
+	badDefault error
+}
 
-func checkCompat(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
+func matchSchemas(r, w *schemaNode) (*schemaMatch, error) {
+	m := &schemaMatch{parts: make(map[nodePair][]int)}
+	return m, m.match(r, w, nil)
+}
+
+// match matches r and w at path, and all inside them. Every branch of a
+// writer's union must match. Java and fastavro return the error only for data
+// that has the branch, but we return it before you read any data.
+func (m *schemaMatch) match(r, w *schemaNode, path *schemaPath) error {
 	if r == nil || w == nil {
 		return compatErr(path, nodeKind(r), nodeKind(w), "nil schema")
 	}
-
 	pair := nodePair{r, w}
-	if seen[pair] {
+	if _, seen := m.parts[pair]; seen {
 		return nil
 	}
-	seen[pair] = true
+	m.parts[pair] = nil
 	if path.len() > maxPathDepth {
 		return &CompatibilityError{Path: "(recursive)", ReaderType: r.kind, WriterType: w.kind, Detail: fmt.Sprintf("the schemas pair up more than %d levels deep", maxPathDepth)}
 	}
 
-	if w.kind == "union" {
-		return checkWriterUnion(r, w, path, seen)
-	}
-	if r.kind == "union" {
-		return checkReaderUnion(r, w, path, seen)
-	}
-
-	if r.kind == w.kind {
-		return checkSameKind(r, w, path, seen)
-	}
-
-	if promotionDeser(w.kind, r.kind) != nil {
+	switch {
+	case r.kind == "union":
+		branches := newReaderBranchLookup(r)
+		if w.kind != "union" {
+			i := branches.match(w)
+			if i < 0 {
+				return compatErr(path, r.kind, w.kind, "writer type matches no reader union branch")
+			}
+			m.parts[pair] = []int{i}
+			return m.match(r.branches[i], w, path)
+		}
+		to := make([]int, len(w.branches))
+		m.parts[pair] = to
+		for i, wb := range w.branches {
+			if to[i] = branches.match(wb); to[i] < 0 {
+				return compatErr(path, r.kind, fmt.Sprintf("union[%d]:%s", i, wb.kind), "writer union branch has no matching reader branch")
+			}
+			if err := m.match(r.branches[to[i]], wb, path); err != nil {
+				return err
+			}
+		}
 		return nil
+	case w.kind == "union":
+		for _, wb := range w.branches {
+			if err := m.match(r, wb, path); err != nil {
+				return err
+			}
+		}
+		return nil
+	case r.kind != w.kind:
+		if promotions[w.kind+">"+r.kind] == nil {
+			return compatErr(path, r.kind, w.kind, "incompatible types")
+		}
+		return nil
+	case isNamedKind(r.kind) && !namesMatch(r, w):
+		return compatErr(path, r.fullname(), w.fullname(), r.kind+" names do not match")
 	}
 
-	return compatErr(path, r.kind, w.kind, "incompatible types")
+	switch r.kind {
+	case "record":
+		return m.record(r, w, path)
+	case "array":
+		return m.match(r.items, w.items, path.to(".items"))
+	case "map":
+		return m.match(r.values, w.values, path.to(".values"))
+	case "enum":
+		to := make([]int, len(w.symbols))
+		m.parts[pair] = to
+		for i, ws := range w.symbols {
+			j, ok := r.symbolIndex(ws)
+			if !ok && r.hasEnumDef {
+				j, ok = r.symbolIndex(r.enumDef)
+			}
+			if !ok {
+				return compatErr(path, r.fullname(), w.fullname(),
+					fmt.Sprintf("writer enum symbol %q not in reader and reader has no default", truncForError(ws)))
+			}
+			to[i] = j
+		}
+		return nil
+	case "fixed":
+		if r.size != w.size {
+			return compatErr(path, fmt.Sprintf("fixed(%d)", r.size), fmt.Sprintf("fixed(%d)", w.size), "fixed sizes differ")
+		}
+	}
+	// The spec: decimals match if their precision and scale do.
+	if r.logical == "decimal" && w.logical == "decimal" && (r.precision != w.precision || r.scale != w.scale) {
+		return compatErr(path,
+			fmt.Sprintf("decimal(%d,%d)", r.precision, r.scale),
+			fmt.Sprintf("decimal(%d,%d)", w.precision, w.scale),
+			"decimal precision or scale differ")
+	}
+	return nil
 }
 
-// checkWriterUnion requires every writer branch to be compatible with the
-// reader, union or not. We return the first failure eagerly.
-//
-// Java and fastavro instead defer per-branch failures to decode time via
-// ErrorAction sentinels, so a writer that narrowed during evolution but
-// never emits the dropped branch stays readable there. We fail fast, like
-// the rest of our resolution: such a producer must update its schema, and in
-// exchange you see schema problems before any data flows.
-func checkWriterUnion(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
-	// Built once for the whole loop: this asks per writer branch, and the
-	// answer is a property of the reader union.
-	var readerBranches readerBranchLookup
-	if r.kind == "union" {
-		readerBranches = newReaderBranchLookup(r)
+func (m *schemaMatch) record(r, w *schemaNode, path *schemaPath) error {
+	to := make([]int, len(w.fields))
+	m.parts[nodePair{r, w}] = to
+	from := make([]int, len(r.fields)) // one more than the index of the writer's field, or 0
+	for i := range w.fields {
+		name := w.fields[i].name
+		j, ok := r.fieldIdx[name]
+		if !ok {
+			to[i] = -1
+			continue
+		}
+		// Two writer fields would go into one reader field. Java refuses that
+		// as well, and fastavro drops the second.
+		if from[j] > 0 {
+			return compatErr(path, "record", "record",
+				fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
+					truncForError(w.fields[from[j]-1].name), truncForError(name), truncForError(r.fields[j].name)))
+		}
+		to[i], from[j] = j, i+1
 	}
-	for i, wb := range w.branches {
-		if r.kind == "union" {
-			rb := readerBranches.match(wb)
-			if rb == nil {
-				return compatErr(path, r.kind, fmt.Sprintf("union[%d]:%s", i, wb.kind),
-					detailWriterBranchNoReaderBranch)
-			}
-			if err := checkCompat(rb, wb, path, seen); err != nil {
+	for j := range r.fields {
+		rf := &r.fields[j]
+		if i := from[j]; i > 0 {
+			if err := m.match(rf.node, w.fields[i-1].node, path.to(rf.name)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := checkCompat(r, wb, path, seen); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkReaderUnion(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
-	rb := newReaderBranchLookup(r).match(w)
-	if rb == nil {
-		return compatErr(path, "union", w.kind, detailWriterTypeNoReaderBranch)
-	}
-	return checkCompat(rb, w, path, seen)
-}
-
-func checkSameKind(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
-	switch r.kind {
-	case "record":
-		if !namesMatch(r, w) {
-			return compatErr(path, r.fullname(), w.fullname(), "record names do not match")
-		}
-		return checkRecordCompat(r, w, path, seen)
-	case "enum":
-		if !namesMatch(r, w) {
-			return compatErr(path, r.fullname(), w.fullname(), "enum names do not match")
-		}
-		return checkEnumCompat(r, w, path)
-	case "array":
-		return checkCompat(r.items, w.items, path.to(".items"), seen)
-	case "map":
-		return checkCompat(r.values, w.values, path.to(".values"), seen)
-	case "fixed":
-		if !namesMatch(r, w) {
-			return compatErr(path, r.fullname(), w.fullname(), "fixed names do not match")
-		}
-		if r.size != w.size {
-			return compatErr(path,
-				fmt.Sprintf("fixed(%d)", r.size),
-				fmt.Sprintf("fixed(%d)", w.size),
-				"fixed sizes differ")
-		}
-	}
-	if r.logical == "decimal" && w.logical == "decimal" {
-		if r.precision != w.precision || r.scale != w.scale {
-			return compatErr(path,
-				fmt.Sprintf("decimal(%d,%d)", r.precision, r.scale),
-				fmt.Sprintf("decimal(%d,%d)", w.precision, w.scale),
-				"decimal precision or scale differ")
-		}
-	}
-	return nil
-}
-
-func checkRecordCompat(r, w *schemaNode, path *schemaPath, seen map[nodePair]bool) error {
-	writerFields := make(map[string]*fieldNode, len(w.fields))
-	for i := range w.fields {
-		writerFields[w.fields[i].name] = &w.fields[i]
-	}
-
-	for _, rf := range r.fields {
-		wf := findWriterField(rf, writerFields)
-		if wf == nil {
-			if !rf.hasDefault {
-				return &CompatibilityError{
-					Path:       path.to(rf.name).String(),
-					ReaderType: rf.node.kind,
-					Detail:     "reader field has no default and is missing from writer",
-				}
-			}
-			continue
-		}
-		if err := checkCompat(rf.node, wf.node, path.to(rf.name), seen); err != nil {
-			return err
-		}
-	}
-
-	// Mirrors resolveRecord's duplicate-claim guard, or CheckCompatibility
-	// returns nil on a pair Resolve then rejects.
-	if err := checkRecordFieldClaimsUnique(r, w, path); err != nil {
-		return err
-	}
-	return nil
-}
-
-// checkRecordFieldClaimsUnique reports two writer fields resolving to one
-// reader-field index: one by canonical name and one by alias, or both by
-// aliases. The twin of resolveRecord's guard.
-func checkRecordFieldClaimsUnique(r, w *schemaNode, path *schemaPath) error {
-	if len(r.fields) == 0 {
-		return nil
-	}
-	// Presence and identity are separate: WithLaxNames admits the empty
-	// field name, so a name is no presence sentinel. claimedBy only names
-	// the collision in the error. resolveRecord splits them the same way.
-	claimed := make([]bool, len(r.fields))
-	claimedBy := make([]string, len(r.fields))
-	readerByName := newReaderFieldLookup(r)
-	for _, wf := range w.fields {
-		ri := readerByName.index(wf.name)
-		if ri < 0 {
-			continue
-		}
-		if claimed[ri] {
+		if !rf.hasDefault {
 			return &CompatibilityError{
-				Path:       path.String(),
-				ReaderType: "record",
-				WriterType: "record",
-				Detail: fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
-					truncForError(claimedBy[ri]), truncForError(wf.name), truncForError(r.fields[ri].name)),
+				Path:       path.to(rf.name).String(),
+				ReaderType: rf.node.kind,
+				Detail:     "reader field has no default and is missing from writer",
 			}
 		}
-		claimed[ri] = true
-		claimedBy[ri] = wf.name
-	}
-	return nil
-}
-
-func checkEnumCompat(r, w *schemaNode, path *schemaPath) error {
-	readerSymbols := make(map[string]bool, len(r.symbols))
-	for _, s := range r.symbols {
-		readerSymbols[s] = true
-	}
-	for _, ws := range w.symbols {
-		if !readerSymbols[ws] && !r.hasEnumDef {
-			return compatErr(path, r.fullname(), w.fullname(),
-				fmt.Sprintf("writer enum symbol %q not in reader and reader has no default", truncForError(ws)))
+		if _, err := r.serRecord.fields[j].readDefault(); err != nil && m.badDefault == nil {
+			m.badDefault = fmt.Errorf("field %s: %w", truncForError(path.to(rf.name).String()), err)
 		}
 	}
 	return nil
 }
 
-// namesMatch checks if two named types match by fully-qualified name,
-// unqualified name, or aliases. Per the Avro spec, named types in different
-// namespaces match if their unqualified names are the same ("both schemas
-// are records with the same (unqualified) name", the same wording for enum
-// and fixed).
-//
-// Aliases carry their qualification. A reader alias matches the writer's
-// exact fullname, and an alias declared without a dot also short-name-matches
-// the writer in any namespace, which is fastavro's raw-string tier and the
-// permissive side of the two references. An explicitly qualified alias never
-// short-matches: the spec makes "x.y" a fully qualified name denoting exactly
-// x.y, and both references reject the cross-namespace match.
+// namesMatch reports whether the types match by fullname, by short name, as the
+// spec says for any namespace, or by one of the reader's aliases. An alias
+// without a dot matches the short name too, as in fastavro. One with a dot
+// matches only that fullname, as in Java and fastavro.
 func namesMatch(r, w *schemaNode) bool {
-	if r.name == w.name {
-		return true
-	}
-	if r.name.short == w.name.short {
-		return true
-	}
-	if slices.Contains(r.aliases, w.name) {
-		return true
-	}
-	return slices.Contains(r.bareAliases, w.name.short)
+	return r.name.short == w.name.short || slices.Contains(r.aliases, w.name) || slices.Contains(r.bareAliases, w.name.short)
 }
 
-func namespaceOf(name string) string {
-	if i := strings.LastIndexByte(name, '.'); i >= 0 {
-		return name[:i]
-	}
-	return ""
-}
-
-func findWriterField(rf fieldNode, writerFields map[string]*fieldNode) *fieldNode {
-	if wf, ok := writerFields[rf.name]; ok {
-		return wf
-	}
-	for _, alias := range rf.aliases {
-		if wf, ok := writerFields[alias]; ok {
-			return wf
-		}
-	}
-	return nil
-}
-
-// readerBranchLookup answers "which reader branch does this writer node
-// select?" in constant time for one reader union. The rule is
-// branchMatchTiers; we index it once ahead of the questions, since both
-// callers ask once per writer branch and a scan inside that loop is quadratic
-// in two counts the schema author picks. The verdict must be what the scan
-// would give.
+// readerBranchLookup finds the branch of a reader's union for a writer's node.
+// The best match is by full name or alias, the next by the name without its
+// namespace, and the last by promotion. The first of two equal branches wins. A
+// kind with no name matches itself as if by a full name.
+//
+// Java matches only a record without its namespace. We do so for an enum and a
+// fixed too, as fastavro does.
 type readerBranchLookup struct {
-	branches []*schemaNode
-	// byTier[i] holds branchMatchTiers[i]'s keys; first branch wins, which is
-	// the declaration-order tie-break.
-	byTier []map[branchMatchKey]int
-	// firstByKind is every reader branch kind's first index. The promotion
-	// tier is keyed by kind alone, so it reads this instead of a tier map.
-	firstByKind map[string]int
+	branches map[branchKey]int
+	kinds    map[string]int // for a promotion, which only a kind with no name has
 }
 
-// branchMatchKey identifies what a reader branch answers to under one tier:
-// kind, because every tier matches within a kind, and size, because the spec
-// folds a fixed's size into the match itself, so a wrong-size same-name fixed
-// does not match and selection continues to a later branch.
-type branchMatchKey struct {
-	kind string
-	name nameKey
-	size int
+// branchKey is what a writer's node must have to match a branch. That includes
+// the size of a fixed, so that the union can have another branch that fits.
+type branchKey struct {
+	kind  string
+	size  int
+	name  nameKey
+	short bool // name has no namespace, and matches any
 }
-
-// branchMatchTier is one rank of the match rule: the names a reader branch
-// answers to, and the name a writer node asks with. The index is built from
-// readerNames and queried with writerName, so the two cannot describe
-// different rules.
-type branchMatchTier struct {
-	name        string
-	readerNames func(r *schemaNode) []nameKey
-	writerName  func(w *schemaNode) (nameKey, bool)
-}
-
-// branchIsNamedKind reports whether a branch carries a name to match on. The
-// builder normalizes "error" into "record" before a node exists, so the three
-// spellings here are the whole set.
-func branchIsNamedKind(n *schemaNode) bool {
-	switch n.kind {
-	case "record", "enum", "fixed":
-		return true
-	}
-	return false
-}
-
-// branchSizeKey is the size a fixed matches on, and zero for every other kind,
-// so the key carries the constraint where the rule puts it.
-func branchSizeKey(n *schemaNode) int {
-	if n.kind == "fixed" {
-		return n.size
-	}
-	return 0
-}
-
-// branchMatchTiers ranks union-branch selection: full name or alias, then
-// unqualified short name, then promotion.
-//
-// The unqualified tier applies to record, enum and fixed, matching fastavro's
-// match_types; Java does the short-name match for records only, and we
-// follow fastavro's more uniform rule. Exact match must outrank it, since the
-// spec permits a union to hold several named types sharing an unqualified
-// name across namespaces.
-//
-// An unnamed kind answers to the empty name at the exact tier and to nothing
-// at the unqualified tier: same kind is an exact match for it, and it has no
-// name to shorten.
-var branchMatchTiers = []branchMatchTier{
-	{
-		name: "full name or alias",
-		readerNames: func(r *schemaNode) []nameKey {
-			if !branchIsNamedKind(r) {
-				return []nameKey{{}}
-			}
-			return append([]nameKey{r.name}, r.aliases...)
-		},
-		writerName: func(w *schemaNode) (nameKey, bool) {
-			if !branchIsNamedKind(w) {
-				return nameKey{}, true
-			}
-			return w.name, true
-		},
-	},
-	{
-		name: "unqualified short name",
-		readerNames: func(r *schemaNode) []nameKey {
-			if !branchIsNamedKind(r) {
-				return nil
-			}
-			// Only an alias declared *without* a dot short-matches across
-			// namespaces; an explicitly-qualified alias denotes exactly
-			// its fullname and the exact tier already handles it. Same
-			// rule as namesMatch; see its alias-qualification comment.
-			names := []nameKey{{short: r.name.short}}
-			for _, a := range r.bareAliases {
-				names = append(names, nameKey{short: a})
-			}
-			return names
-		},
-		writerName: func(w *schemaNode) (nameKey, bool) {
-			if !branchIsNamedKind(w) {
-				return nameKey{}, false
-			}
-			return nameKey{short: w.name.short}, true
-		},
-	},
-}
-
-// promotionTargetKinds maps a writer kind to every reader kind it promotes
-// to, derived from the promotions table so a promotion added there is honored
-// here without an edit.
-var promotionTargetKinds = func() map[string][]string {
-	m := make(map[string][]string, len(promotions))
-	for key := range promotions {
-		writerKind, readerKind, _ := strings.Cut(key, ">")
-		m[writerKind] = append(m[writerKind], readerKind)
-	}
-	return m
-}()
 
 func newReaderBranchLookup(r *schemaNode) readerBranchLookup {
-	lk := readerBranchLookup{
-		branches:    r.branches,
-		byTier:      make([]map[branchMatchKey]int, len(branchMatchTiers)),
-		firstByKind: make(map[string]int, len(r.branches)),
-	}
-	for ti := range branchMatchTiers {
-		lk.byTier[ti] = make(map[branchMatchKey]int, len(r.branches))
-	}
-	for i, rb := range r.branches {
-		if rb == nil {
-			continue
+	lk := readerBranchLookup{make(map[branchKey]int, 2*len(r.branches)), make(map[string]int, len(r.branches))}
+	for i, n := range slices.Backward(r.branches) { // so that the first of two is what stays
+		lk.kinds[n.kind] = i
+		lk.branches[branchKey{n.kind, n.size, n.name, false}] = i
+		for _, alias := range n.aliases {
+			lk.branches[branchKey{n.kind, n.size, alias, false}] = i
 		}
-		if _, taken := lk.firstByKind[rb.kind]; !taken {
-			lk.firstByKind[rb.kind] = i
+		if isNamedKind(n.kind) {
+			lk.branches[branchKey{n.kind, n.size, nameKey{short: n.name.short}, true}] = i
 		}
-		for ti, t := range branchMatchTiers {
-			for _, name := range t.readerNames(rb) {
-				key := branchMatchKey{kind: rb.kind, name: name, size: branchSizeKey(rb)}
-				if _, taken := lk.byTier[ti][key]; !taken {
-					lk.byTier[ti][key] = i
-				}
-			}
+		for _, alias := range n.bareAliases { // see namesMatch
+			lk.branches[branchKey{n.kind, n.size, nameKey{short: alias}, true}] = i
 		}
 	}
 	return lk
 }
 
-// match returns the best reader branch for w, or nil. Tiers are consulted in
-// rank order and the first that answers wins, which is the same verdict as
-// ranking every branch and taking the best tier.
-func (lk readerBranchLookup) match(w *schemaNode) *schemaNode {
-	for ti, t := range branchMatchTiers {
-		name, ok := t.writerName(w)
-		if !ok {
-			continue
-		}
-		if i, ok := lk.byTier[ti][branchMatchKey{kind: w.kind, name: name, size: branchSizeKey(w)}]; ok {
-			return lk.branches[i]
-		}
+// match returns the index of the best branch for w, or -1.
+func (lk readerBranchLookup) match(w *schemaNode) int {
+	if i, ok := lk.branches[branchKey{w.kind, w.size, w.name, false}]; ok {
+		return i
 	}
-	// Promotion is the last tier and the only one that crosses kinds. A
-	// same-kind named branch that failed both tiers above cannot match here,
-	// since nothing promotes into record, enum or fixed.
+	if i, ok := lk.branches[branchKey{w.kind, w.size, nameKey{short: w.name.short}, true}]; ok {
+		return i
+	}
 	best := -1
-	for _, readerKind := range promotionTargetKinds[w.kind] {
-		if i, ok := lk.firstByKind[readerKind]; ok && (best < 0 || i < best) {
+	for kind, i := range lk.kinds {
+		if promotions[w.kind+">"+kind] != nil && (best < 0 || i < best) {
 			best = i
 		}
 	}
-	if best < 0 {
-		return nil
-	}
-	return lk.branches[best]
+	return best
 }
 
 func nodeKind(n *schemaNode) string {

@@ -4,7 +4,7 @@
 // stored in compressed blocks separated by sync markers, which makes files
 // splittable for parallel processing. OCF is the standard way to store Avro
 // on disk. To send individual values over the wire, see
-// [avro.AppendSingleObject] instead.
+// [avro.Schema.AppendSingleObject] instead.
 //
 // See the [Avro specification] for the full format definition.
 //
@@ -82,6 +82,7 @@ package ocf
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"compress/flate"
 	"crypto/rand"
 	"encoding/binary"
@@ -89,13 +90,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"io/fs"
 	"maps"
 	"math"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
@@ -157,17 +158,17 @@ type nopCloser struct{ Codec }
 
 func (nopCloser) Close() error { return nil }
 
-// DecompressBounded forwards the reader's per-block cap to the wrapped codec
-// when it implements [BoundedDecompressor], and otherwise falls back to the
-// unbounded [Codec.Decompress]: an unbounded codec honestly stays unbounded.
-// We always define this method so that wrapping a bounding codec (every
-// built-in) preserves the bound. Embedding the [Codec] interface alone would
-// not, since it promotes only the interface's own methods.
 func (n nopCloser) DecompressBounded(src []byte, max int64) ([]byte, error) {
-	if b, ok := n.Codec.(BoundedDecompressor); ok {
+	return decompress(n.Codec, src, max)
+}
+
+// decompress decompresses src with c, under the limit of max bytes if c is a
+// [BoundedDecompressor].
+func decompress(c Codec, src []byte, max int64) ([]byte, error) {
+	if b, ok := c.(BoundedDecompressor); ok {
 		return b.DecompressBounded(src, max)
 	}
-	return n.Codec.Decompress(src)
+	return c.Decompress(src)
 }
 
 // WriterOpt is an option for [NewWriter].
@@ -182,49 +183,43 @@ type Opt interface {
 	ReaderOpt
 }
 
-type optCodec struct{ c Codec }
-
-func (optCodec) writerOpt() {}
-func (optCodec) readerOpt() {}
-
-type (
-	optBlockCount       struct{ n int }
-	optBlockBytes       struct{ n int }
-	optMetadata         struct{ m map[string][]byte }
-	optSyncMarker       struct{ sync [16]byte }
-	optSchema           struct{ s string }
-	optReaderSchema     struct{ s *avro.Schema }
-	optReaderSchemaFunc struct {
-		fn func(*Reader) (*avro.Schema, error)
-	}
-	optMaxBlockBytes        struct{ n int64 }
-	optMaxDecompressedBytes struct{ n int64 }
-)
-
-func (optBlockCount) writerOpt()           {}
-func (optBlockBytes) writerOpt()           {}
-func (optMetadata) writerOpt()             {}
-func (optSyncMarker) writerOpt()           {}
-func (optSchema) writerOpt()               {}
-func (optReaderSchema) readerOpt()         {}
-func (optReaderSchemaFunc) readerOpt()     {}
-func (optMaxBlockBytes) readerOpt()        {}
-func (optMaxDecompressedBytes) readerOpt() {}
-
-type optSchemaOpts []avro.SchemaOpt
-
-func (optSchemaOpts) readerOpt() {}
-func (optSchemaOpts) writerOpt() {}
-
-type optParseSchema struct {
-	fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)
+// options is what the options of a Writer or a Reader set.
+type options struct {
+	codecs          []Codec // none nil, see isNilCodec
+	maxCount        int
+	maxBytes        int
+	meta            map[string][]byte
+	sync            [16]byte
+	hasSync         bool
+	schemaJSON      string
+	readerSchema    *avro.Schema
+	readerSchemaFn  func(*Reader) (*avro.Schema, error)
+	maxBlockBytes   int64
+	maxDecompressed int64
+	schemaOpts      []avro.SchemaOpt
+	parseSchema     func(string, ...avro.SchemaOpt) (*avro.Schema, error)
+	decodeOpts      []avro.Opt
 }
 
-func (optParseSchema) readerOpt() {}
+type opt func(*options)
 
-type optDecodeOpts []avro.Opt
+func (opt) writerOpt() {}
+func (opt) readerOpt() {}
 
-func (optDecodeOpts) readerOpt() {}
+// collect applies opts in order. We ignore a nil option. A size of 0 or less
+// is the default.
+func collect[O any](opts []O) *options {
+	var c options
+	for _, o := range opts {
+		if o, ok := any(o).(opt); ok {
+			o(&c)
+		}
+	}
+	c.maxBytes = cmp.Or(max(c.maxBytes, 0), defaultBlockBytes)
+	c.maxBlockBytes = cmp.Or(max(c.maxBlockBytes, 0), defaultMaxBlockBytes)
+	c.maxDecompressed = cmp.Or(max(c.maxDecompressed, 0), defaultMaxDecompressedBytes)
+	return &c
+}
 
 // WithCodec sets the compression codec, overriding the default of null (no
 // compression). It is both a [WriterOpt] and a [ReaderOpt]. You do not need to
@@ -252,27 +247,42 @@ func (optDecodeOpts) readerOpt() {}
 // The bound applies to any codec you supply that implements
 // [BoundedDecompressor], including a codec wrapped by [NopCloser]. Every
 // built-in codec implements BoundedDecompressor.
-func WithCodec(c Codec) Opt { return optCodec{c} }
+func WithCodec(c Codec) Opt {
+	return opt(func(o *options) {
+		if !isNilCodec(c) {
+			o.codecs = append(o.codecs, c)
+		}
+	})
+}
 
 // WithBlockCount caps the number of items per block, overriding the default of
 // 0 (unlimited). We flush a block when either the count cap or the
 // [WithBlockBytes] cap is reached.
-func WithBlockCount(n int) WriterOpt { return optBlockCount{n} }
+func WithBlockCount(n int) WriterOpt { return opt(func(o *options) { o.maxCount = n }) }
 
 // WithBlockBytes caps a block's uncompressed bytes, overriding the default of
 // 64 KiB. We flush a block when either the byte cap or the [WithBlockCount]
 // cap is reached.
-func WithBlockBytes(n int) WriterOpt { return optBlockBytes{n} }
+func WithBlockBytes(n int) WriterOpt { return opt(func(o *options) { o.maxBytes = n }) }
 
 // WithMetadata adds custom metadata to the file header. The spec reserves
 // keys starting with "avro.". Repeated calls are cumulative, and a later
 // call's value for a key replaces an earlier one.
-func WithMetadata(m map[string][]byte) WriterOpt { return optMetadata{m} }
+func WithMetadata(m map[string][]byte) WriterOpt {
+	return opt(func(o *options) {
+		if o.meta == nil {
+			o.meta = make(map[string][]byte)
+		}
+		maps.Copy(o.meta, m)
+	})
+}
 
 // WithSyncMarker sets the 16-byte sync marker between blocks, overriding the
 // random one we generate. You mostly need a fixed marker for deterministic
 // test output.
-func WithSyncMarker(sync [16]byte) WriterOpt { return optSyncMarker{sync} }
+func WithSyncMarker(sync [16]byte) WriterOpt {
+	return opt(func(o *options) { o.sync, o.hasSync = sync, true })
+}
 
 // WithSchema sets the schema JSON we write to the file header, overriding the
 // default of [avro.Schema.String]: the original JSON you passed to
@@ -283,7 +293,7 @@ func WithSyncMarker(sync [16]byte) WriterOpt { return optSyncMarker{sync} }
 // to a schema with the same canonical form as the schema it writes with, and
 // unless each logical type the text declares, with its precision and scale,
 // is the schema's at the same place. The text can leave a logical type out.
-func WithSchema(schema string) WriterOpt { return optSchema{schema} }
+func WithSchema(schema string) WriterOpt { return opt(func(o *options) { o.schemaJSON = schema }) }
 
 // WithReaderSchema gives us a reader schema to resolve the file's writer
 // schema against via [avro.Resolve]. [Reader.Decode] then uses the resolved
@@ -292,7 +302,7 @@ func WithSchema(schema string) WriterOpt { return optSchema{schema} }
 //
 // Use [WithReaderSchemaFunc] if you must pick the reader schema from the
 // file's header. You can use at most one of the two.
-func WithReaderSchema(s *avro.Schema) ReaderOpt { return optReaderSchema{s} }
+func WithReaderSchema(s *avro.Schema) ReaderOpt { return opt(func(o *options) { o.readerSchema = s }) }
 
 // WithReaderSchemaFunc is the dynamic counterpart to [WithReaderSchema]. We
 // call fn from [NewReader] once the OCF header is parsed, so it can inspect
@@ -309,35 +319,21 @@ func WithReaderSchema(s *avro.Schema) ReaderOpt { return optReaderSchema{s} }
 // read-only header inspection during the call. You can use at most one of
 // [WithReaderSchema] and WithReaderSchemaFunc.
 func WithReaderSchemaFunc(fn func(rd *Reader) (*avro.Schema, error)) ReaderOpt {
-	return optReaderSchemaFunc{fn}
+	return opt(func(o *options) { o.readerSchemaFn = fn })
 }
 
 // WithMaxBlockBytes sets the maximum compressed block size in bytes we accept
 // when reading, overriding the default of 64 MiB. It guards against malicious
 // or corrupt files that declare very large blocks.
-func WithMaxBlockBytes(n int64) ReaderOpt { return optMaxBlockBytes{n} }
+func WithMaxBlockBytes(n int64) ReaderOpt { return opt(func(o *options) { o.maxBlockBytes = n }) }
 
-// defaultMaxDecompressedBytes bounds the decompressed size of a single block,
-// the twin of the compressed limit. A built-in codec allocates the inflated
-// size from a length declared inside the compressed payload, so without this
-// an ~89-byte snappy frame can demand ~200 MiB. 64 MiB is 1024x any
-// default-writer block and keeps a hostile block's decode time to seconds.
+// defaultMaxDecompressedBytes bounds what one block decompresses to. A codec
+// can allocate the length that the payload declares, so without a bound an
+// 89-byte snappy block can demand 200 MiB.
 const defaultMaxDecompressedBytes = 64 << 20
 
-// defaultMaxBlockBytes is the reader's default ceiling on a block's *declared
-// compressed* size, i.e. the [WithMaxBlockBytes] default. We name it rather
-// than write it inline because a bound with no name is invisible to any guard
-// keyed on names. Such a guard classifies each cap by its constant, and this
-// half of the reader-only block pair could not be classified while it was a
-// literal.
+// defaultMaxBlockBytes is the default of [WithMaxBlockBytes].
 const defaultMaxBlockBytes = 1 << 26
-
-// ocfEagerBlockAllocLimit is the largest declared size we allocate in one
-// shot when your reader cannot say how many bytes remain. It is the default
-// WithMaxBlockBytes, derived rather than restated. A larger block needs a
-// raised cap, and we read it incrementally from such a reader, so a
-// declared-but-absent size cannot force an allocation up to the raised cap.
-const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 
 // WithMaxDecompressedBlockBytes sets the maximum decompressed size in bytes of
 // a single block we accept when reading, overriding the default of 64 MiB.
@@ -356,12 +352,13 @@ const ocfEagerBlockAllocLimit = defaultMaxBlockBytes
 // memory limit pinned in the codec's options; see [ZstdCodec]. The limit
 // applies to every codec that implements BoundedDecompressor: a codec we
 // resolve by name from the file header, and a codec you supply via [WithCodec],
-// including a codec wrapped by [NopCloser].
-// All four built-in codecs implement it. A codec that does not implement
+// including a codec wrapped by [NopCloser]. A codec that does not implement
 // BoundedDecompressor decompresses unbounded, and there is no
 // post-decompression check, since the allocation would already have happened.
 // Supply a self-bounding codec for untrusted data.
-func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompressedBytes{n} }
+func WithMaxDecompressedBlockBytes(n int64) ReaderOpt {
+	return opt(func(o *options) { o.maxDecompressed = n })
+}
 
 // WithSchemaOpts passes [avro.SchemaOpt] values, such as [avro.CustomType] or
 // [avro.WithLaxNames], to the parse of the header's embedded schema.
@@ -372,7 +369,9 @@ func WithMaxDecompressedBlockBytes(n int64) ReaderOpt { return optMaxDecompresse
 //
 // With [WithReaderSchema] or [WithReaderSchemaFunc] we decode with your reader
 // schema's custom types. Parse that schema with them as well.
-func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
+func WithSchemaOpts(opts ...avro.SchemaOpt) Opt {
+	return opt(func(o *options) { o.schemaOpts = append(o.schemaOpts, opts...) })
+}
 
 // WithParseSchema sets the function we parse the header's schema with,
 // overriding the default of [avro.Parse]. We pass fn the schema text and the
@@ -387,7 +386,7 @@ func WithSchemaOpts(opts ...avro.SchemaOpt) Opt { return optSchemaOpts(opts) }
 // We call fn once for each Reader, from the goroutine that calls NewReader, so
 // a cache that goroutines share needs a lock.
 func WithParseSchema(fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)) ReaderOpt {
-	return optParseSchema{fn}
+	return opt(func(o *options) { o.parseSchema = fn })
 }
 
 // WithDecodeOpts passes [avro.Opt] values to the [avro.Schema.Decode] behind
@@ -399,13 +398,11 @@ func WithParseSchema(fn func(string, ...avro.SchemaOpt) (*avro.Schema, error)) R
 // input, such as [avro.AliasInput]. A Reader decodes out of a block buffer it
 // owns, and we do not promise that buffer outlives the next read.
 func WithDecodeOpts(opts ...avro.Opt) ReaderOpt {
-	kept := make(optDecodeOpts, 0, len(opts))
-	for _, o := range opts {
-		if _, aliases := o.(optmark.AliasesInput); !aliases {
-			kept = append(kept, o)
-		}
-	}
-	return kept
+	keep := slices.DeleteFunc(slices.Clone(opts), func(o avro.Opt) bool {
+		_, aliases := o.(optmark.AliasesInput)
+		return aliases
+	})
+	return opt(func(o *options) { o.decodeOpts = append(o.decodeOpts, keep...) })
 }
 
 // DeflateCodec returns a [Codec] using raw DEFLATE compression at the given
@@ -442,9 +439,7 @@ func ZstdCodec(eopts []zstd.EOption, dopts []zstd.DOption) (Codec, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ocf: creating zstd encoder: %w", err)
 	}
-	// The decoder is built lazily by DecompressBounded so the reader's
-	// per-block cap can be folded in as WithDecoderMaxMemory; store the
-	// caller's decoder options until then.
+	// DecompressBounded builds the decoder, once it knows the reader's cap.
 	return &zstdCodec{enc: enc, dopts: dopts}, nil
 }
 
@@ -459,12 +454,14 @@ func MustZstdCodec(eopts []zstd.EOption, dopts []zstd.DOption) Codec {
 
 var magic = [4]byte{'O', 'b', 'j', 0x01}
 
-// randRead generates sync markers. It is a variable so tests can override it
-// to simulate errors.
+// randRead makes sync markers. Tests replace it.
 var randRead = rand.Read
 
 // Writer encodes Avro values into an OCF. We buffer values into blocks and
 // compress and flush them for you. You must Close to flush what remains.
+//
+// Make one call at a time: code that a call runs, such as a CustomType, must not
+// use the Writer.
 type Writer struct {
 	w          io.Writer
 	schema     *avro.Schema
@@ -475,32 +472,27 @@ type Writer struct {
 	count      int
 	maxCount   int
 	maxBytes   int
-	dataHint   int // the last block's data length, to size the next block by
-	lastLen    int // the last encoded datum's length, to make room for the next by
-	err        error
-	userMeta   []kv
-	hasSync    bool
 	closed     bool
+	err        error
+	meta       map[string][]byte
+	hasSync    bool
 }
 
-// errClosed is returned by Writer/Reader methods invoked after Close. A closed
-// OCF object is permanently unusable; mutating it would corrupt the file or
-// reuse a released codec.
+// errClosed is the err of a closed Writer or Reader, which every later read or
+// write returns.
 var errClosed = errors.New("ocf: operation on a closed OCF")
 
 // These are set while we run code of yours that can panic, and stay if it does.
 var (
-	errWriterPanicked = errors.New("ocf: writing: the io.Writer panicked")
+	errWriterPanicked = errors.New("ocf: writing: the io.Writer or the codec panicked")
 	errReaderPanicked = errors.New("ocf: reading block: the io.Reader or the codec panicked")
 )
 
 const defaultBlockBytes = 64 << 10 // 64 KiB
 
 func (w *Writer) shouldFlush() bool {
-	// The third clause bounds a block of records that encode to no bytes:
-	// they never grow the buffer, so without it the byte-driven flush never
-	// triggers and the whole file ends up in one block. Flushing at equality
-	// is exact, since each datum raises count by 1.
+	// Records that encode to no bytes never fill the buffer, so the third
+	// clause bounds their count.
 	return (w.maxCount > 0 && w.count >= w.maxCount) ||
 		len(w.buf) >= w.maxBytes ||
 		w.count >= len(w.buf)+maxOCFZeroByteSlack
@@ -512,67 +504,26 @@ func (wr *Writer) Schema() *avro.Schema { return wr.schema }
 // NewWriter creates a Writer that writes an OCF to w. We write the file
 // header immediately.
 func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (ret *Writer, err error) {
+	o := collect(opts)
 	wr := &Writer{
-		w:      w,
-		schema: s,
-		codec:  nullCodec{},
+		w:          w,
+		schema:     s,
+		schemaJSON: o.schemaJSON,
+		codec:      nullCodec{},
+		sync:       o.sync,
+		hasSync:    o.hasSync,
+		maxCount:   o.maxCount,
+		maxBytes:   o.maxBytes,
+		meta:       o.meta,
 	}
-	// We register the defer before the option loop so it covers every codec that
-	// the loop collects. WithCodec written more than once adopts the last and
-	// drops the rest. adopted is -1 until then, so an exit before closes all.
-	var supplied []Codec
-	adopted := -1
-	defer func() { closeCodecs(supplied, adopted, wr.codec, ret != nil) }()
-	var metaAt map[string]int // the index of each key in wr.userMeta
+	if n := len(o.codecs); n > 0 {
+		wr.codec = o.codecs[n-1]
+	}
+	defer func() { closeCodecs(o.codecs, wr.codec, ret != nil) }()
 
-	for _, o := range opts {
-		switch o := o.(type) {
-		case optCodec:
-			supplied = append(supplied, o.c)
-		case optBlockCount:
-			wr.maxCount = o.n
-		case optBlockBytes:
-			wr.maxBytes = o.n
-		case optMetadata:
-			// Sorted, so the header is the same from run to run.
-			for _, k := range slices.Sorted(maps.Keys(o.m)) {
-				if i, ok := metaAt[k]; ok {
-					wr.userMeta[i].val = o.m[k]
-					continue
-				}
-				if metaAt == nil {
-					metaAt = make(map[string]int)
-				}
-				metaAt[k] = len(wr.userMeta)
-				wr.userMeta = append(wr.userMeta, kv{k, o.m[k]})
-			}
-		case optSyncMarker:
-			wr.sync = o.sync
-			wr.hasSync = true
-		case optSchema:
-			wr.schemaJSON = o.s
-		}
-	}
-	// Last non-nil WithCodec wins. Adopting after the loop keeps the
-	// superseded codecs in supplied with adopted pointing past them, so the
-	// deferred sweep can tell dropped from taken. A nil offer is not a
-	// codec and cannot win, as resolveCodec skips nils on the reader side;
-	// adopting it would defer the crash to writeHeader.
-	for i := len(supplied) - 1; i >= 0; i-- {
-		if !isNilCodec(supplied[i]) {
-			adopted = i
-			wr.codec = supplied[i]
-			break
-		}
-	}
-	// Validating reserved metadata keys after the option loop rather than
-	// inside it keeps the rejection independent of where WithMetadata sits
-	// among the options: rejecting mid-loop returned before a later WithCodec
-	// had been adopted and after an earlier one had, so one spelling released
-	// the codec and the other never took it. Collect first, then check.
-	for _, e := range wr.userMeta {
-		if strings.HasPrefix(e.key, "avro.") {
-			return nil, fmt.Errorf("ocf: metadata key %q is reserved (avro.* namespace)", truncForError(e.key))
+	for _, k := range slices.Sorted(maps.Keys(o.meta)) {
+		if strings.HasPrefix(k, "avro.") {
+			return nil, fmt.Errorf("ocf: metadata key %q is reserved (avro.* namespace)", truncForError(k))
 		}
 	}
 	// A reader decodes with the header text, so the text must describe s. We
@@ -588,53 +539,47 @@ func NewWriter(w io.Writer, s *avro.Schema, opts ...WriterOpt) (ret *Writer, err
 	} else if headertext.Dangles(s) {
 		return nil, errors.New("ocf: the schema's text names a type it does not define, so no reader could parse the header")
 	}
-
-	if wr.maxCount < 0 {
-		wr.maxCount = 0
-	}
-	if wr.maxBytes <= 0 {
-		wr.maxBytes = defaultBlockBytes
-	}
-
-	if !wr.hasSync {
-		if _, err := randRead(wr.sync[:]); err != nil {
-			return nil, fmt.Errorf("ocf: generating sync marker: %w", err)
-		}
-	}
-
 	if err := wr.writeHeader(); err != nil {
 		return nil, err
 	}
 	return wr, nil
 }
 
+// writeHeader writes a header, with a new sync marker unless the marker is
+// fixed.
 func (w *Writer) writeHeader() error {
-	// The spec's avro.schema entry is the schema as JSON, and Java and
-	// fastavro both write the full schema, logical types and docs included.
-	// Not Canonical(), whose STRIP rule would cost the header its logical
-	// types. WithSchema overrides the text.
-	schemaBytes := []byte(w.schema.String())
-	if w.schemaJSON != "" {
-		schemaBytes = []byte(w.schemaJSON)
+	if !w.hasSync {
+		if _, err := randRead(w.sync[:]); err != nil {
+			return fmt.Errorf("ocf: generating sync marker: %w", err)
+		}
 	}
-	meta := []kv{{"avro.schema", schemaBytes}}
+	// Java and fastavro write the full schema too, not Canonical(), which has
+	// no logical types.
+	text := cmp.Or(w.schemaJSON, w.schema.String())
+	if len(text) > ocfSchemaSafetyLimit {
+		return fmt.Errorf("ocf: schema length %d exceeds the %d-byte limit", len(text), ocfSchemaSafetyLimit)
+	}
+	meta := []kv{{"avro.schema", []byte(text)}}
 	if name := w.codec.Name(); name != "null" {
 		meta = append(meta, kv{"avro.codec", []byte(name)})
 	}
-	meta = append(meta, w.userMeta...)
-
-	if len(schemaBytes) > ocfSchemaSafetyLimit {
-		return fmt.Errorf("ocf: schema length %d exceeds the %d-byte limit", len(schemaBytes), ocfSchemaSafetyLimit)
+	for _, k := range slices.Sorted(maps.Keys(w.meta)) {
+		meta = append(meta, kv{k, w.meta[k]})
 	}
-
-	var hdr []byte
-	hdr = append(hdr, magic[:]...)
-	hdr = encodeMap(hdr, meta)
+	hdr := encodeMap(magic[:], meta)
 	hdr = append(hdr, w.sync[:]...)
 	if err := writeFull(w.w, hdr); err != nil {
 		return fmt.Errorf("ocf: writing header: %w", err)
 	}
 	return nil
+}
+
+// usable returns nil if we can write to the Writer, or why not.
+func (w *Writer) usable() error {
+	if w.closed {
+		return errClosed
+	}
+	return w.err
 }
 
 // Encode serializes v and appends it to the current block. We flush the block
@@ -650,88 +595,63 @@ func (w *Writer) writeHeader() error {
 // After an I/O or compression error, where we cannot know the sink's state,
 // we poison the Writer: every subsequent call returns the same error.
 func (w *Writer) Encode(v any) error {
-	if w.closed {
-		return errClosed
+	if err := w.usable(); err != nil {
+		return err
 	}
-	if w.err != nil {
-		return w.err
-	}
-	// The previous datum's length is our guess at this datum's length.
-	w.reserve(w.lastLen)
-	// AppendEncode is append-only into w.buf: on error the first len(w.buf)
-	// bytes are still exactly the previously accepted datums, and the failed
-	// datum's partial bytes sit past them in the backing array (hidden by the
-	// unchanged length, overwritten by the next append). Not assigning the
-	// returned slice *is* the recovery.
+	// On an error, w.buf still has exactly the datums before this one, since
+	// AppendEncode only appends.
 	buf, err := w.schema.AppendEncode(w.buf, v)
+	if err == nil {
+		err = w.usable() // a CustomType can close us
+	}
 	if err != nil {
 		return err
 	}
-	w.lastLen = len(buf) - len(w.buf)
 	w.buf = buf
+	return w.added()
+}
+
+// added counts the datum that is now in the block, and flushes the block if it
+// is full.
+func (w *Writer) added() error {
 	w.count++
 	if w.shouldFlush() {
 		return w.flush()
 	}
+	// When one more datum of the average size would not fit, we grow the buffer
+	// to four times its length, or to a full block if that is smaller. Left to
+	// append, the block would be copied about 30 times until it is full. Every
+	// later block has the first one's buffer.
+	if n := len(w.buf); n+n/w.count > cap(w.buf) && cap(w.buf) < w.maxBytes {
+		size := w.maxBytes
+		if n < size/4 {
+			size = 4 * n
+		}
+		w.buf = append(make([]byte, 0, size+min(n/8, math.MaxInt-size)), w.buf...)
+	}
 	return nil
-}
-
-// reserve makes room in the block buffer for a datum of about n bytes. When
-// the buffer is out of room, append would move the buffer to a new array a
-// quarter larger, and a block that fills that way is copied about thirty
-// times. We instead move the buffer to four times what the block is about to
-// need, or to the size the block's datums predict for a whole block plus an
-// eighth, whichever is smaller. A datum too large for that size is left to
-// append. We keep the buffer from block to block and never pass the buffer to
-// the io.Writer, so the moves are a cost of a Writer's first block.
-func (w *Writer) reserve(n int) {
-	need := len(w.buf) + n
-	if need <= cap(w.buf) {
-		return
-	}
-	block := w.maxBytes
-	if avg := need / (w.count + 1); w.maxCount > 0 && avg < block/w.maxCount {
-		block = avg * w.maxCount
-	}
-	block += min(block/8, math.MaxInt-block)
-	if want := min(4*need, block); want >= need && want > cap(w.buf) {
-		w.buf = append(make([]byte, 0, want), w.buf...)
-	}
 }
 
 // Write appends pre-encoded Avro bytes as a single datum to the current
 // block. You must ensure p is exactly one datum encoded with the writer's
-// schema. We flush by the same rules as [Encode].
+// schema. We flush by the same rules as [Writer.Encode].
 func (w *Writer) Write(p []byte) (int, error) {
-	if w.closed {
-		return 0, errClosed
+	if err := w.usable(); err != nil {
+		return 0, err
 	}
-	if w.err != nil {
-		return 0, w.err
-	}
-	w.reserve(len(p))
 	w.buf = append(w.buf, p...)
-	w.count++
-	if w.shouldFlush() {
-		if err := w.flush(); err != nil {
-			return 0, err
-		}
+	if err := w.added(); err != nil {
+		return 0, err
 	}
 	return len(p), nil
 }
 
 // Flush writes any buffered items as a block. The Writer remains usable.
 func (w *Writer) Flush() error {
-	if w.closed {
-		return errClosed
+	if err := w.usable(); err != nil || w.count == 0 {
+		return err
 	}
-	if w.err != nil {
-		return w.err
-	}
-	if w.count > 0 {
-		return w.flush()
-	}
-	return nil
+	return w.flush()
 }
 
 // Close flushes any remaining items and closes the codec. We close the codec
@@ -745,85 +665,38 @@ func (w *Writer) Close() error {
 	if w.closed {
 		return nil
 	}
-	w.closed = true
-	var flushErr error
-	if w.err == nil && w.count > 0 {
-		flushErr = w.flush()
+	w.closed = true // first, since the io.Writer and the codec can call Close too
+	err := w.err
+	if err == nil && w.count > 0 {
+		err = w.flush()
 	}
-	closeErr := w.codec.Close()
-	switch {
-	case w.err != nil:
-		return w.err
-	case flushErr != nil:
-		return flushErr
-	default:
-		return closeErr
+	if closeErr := w.codec.Close(); err == nil {
+		err = closeErr
 	}
-}
-
-// blockHeaderMax is the most a block's two varints, its count and its data
-// length, can take.
-const blockHeaderMax = 2 * binary.MaxVarintLen64
-
-// zstdEncoderOf returns c's encoder when c is our zstd codec, as it is or
-// under [NopCloser], and nil for every other codec.
-func zstdEncoderOf(c Codec) *zstd.Encoder {
-	for {
-		nc, ok := c.(nopCloser)
-		if !ok {
-			break
-		}
-		c = nc.Codec
-	}
-	if z, ok := c.(*zstdCodec); ok {
-		return z.enc
-	}
-	return nil
+	return err
 }
 
 func (w *Writer) flush() error {
-	// We build the block in one fresh slice: room for the header, then the
-	// data, then the sync marker. The header's length is not known until the
-	// data's is, so we leave blockHeaderMax in front and write the header
-	// right-aligned against the data. The slice is new for every block, so a
-	// destination that keeps what it is handed still holds the right bytes.
-	var block []byte
-	if enc := zstdEncoderOf(w.codec); enc != nil {
-		// zstd appends to the slice it is given, so it compresses straight
-		// after the header's room. The capacity is the last block's data
-		// length. A writer's first block has no block before it: under 1 MiB
-		// the capacity is the uncompressed length, and from 1 MiB there is no
-		// room for the data, as zstd sizes its own output. append grows the
-		// slice when a block needs more.
-		hint := w.dataHint
-		if hint == 0 && len(w.buf) < 1<<20 {
-			hint = len(w.buf)
-		}
-		block = enc.EncodeAll(w.buf, make([]byte, blockHeaderMax, blockHeaderMax+hint+len(w.sync)))
-	} else {
-		data, err := w.codec.Compress(w.buf)
-		if err != nil {
-			w.err = fmt.Errorf("ocf: compressing block: %w", err)
-			return w.err
-		}
-		block = make([]byte, blockHeaderMax, blockHeaderMax+len(data)+len(w.sync))
-		block = append(block, data...)
-	}
-	n := len(block) - blockHeaderMax
-	var hdr [blockHeaderMax]byte
-	h := binary.AppendVarint(hdr[:0], int64(w.count))
-	h = binary.AppendVarint(h, int64(n))
-	start := blockHeaderMax - len(h)
-	copy(block[start:], h)
-	block = append(block, w.sync[:]...)
-	// The error stays if the io.Writer panics, as after any failed write.
+	// The error stays if the codec or the io.Writer panics, as after any failed
+	// write.
 	w.err = errWriterPanicked
-	if err := writeFull(w.w, block[start:]); err != nil {
+	data, err := w.codec.Compress(w.buf)
+	if err != nil {
+		w.err = fmt.Errorf("ocf: compressing block: %w", err)
+		return w.err
+	}
+	// The slice is new for every block, so a destination that keeps what it is
+	// given still has the right bytes.
+	block := make([]byte, 0, 2*binary.MaxVarintLen64+len(data)+len(w.sync))
+	block = binary.AppendVarint(block, int64(w.count))
+	block = binary.AppendVarint(block, int64(len(data)))
+	block = append(block, data...)
+	block = append(block, w.sync[:]...)
+	if err := writeFull(w.w, block); err != nil {
 		w.err = fmt.Errorf("ocf: writing block: %w", err)
 		return w.err
 	}
 	w.err = nil
-	w.dataHint = n
 	w.buf = w.buf[:0]
 	w.count = 0
 	return nil
@@ -853,17 +726,7 @@ func (w *Writer) Reset(dst io.Writer) error {
 	w.buf = w.buf[:0]
 	w.count = 0
 	w.err = errWriterPanicked
-	// The two steps below run *after* the sink has been repointed to dst. A
-	// failure here leaves the Writer half-reset (new sink, no header written),
-	// so we poison it: otherwise a caller that ignores the returned error and
-	// keeps writing emits a silent headerless stream onto dst. A later Reset
-	// clears w.err and recovers, matching the flush arm above.
-	if !w.hasSync {
-		if _, err := randRead(w.sync[:]); err != nil {
-			w.err = fmt.Errorf("ocf: generating sync marker: %w", err)
-			return w.err
-		}
-	}
+	// A failure from here on leaves dst without a header, so we keep the error.
 	w.err = w.writeHeader()
 	return w.err
 }
@@ -886,106 +749,61 @@ func (w *Writer) Reset(dst io.Writer) error {
 // fastavro's append mode behave the same. We likewise ignore any other
 // option.
 func NewAppendWriter(rws io.ReadWriteSeeker, opts ...WriterOpt) (ret *Writer, err error) {
-	var schemaOpts []avro.SchemaOpt
-	var customCodecs []Codec
-	adopted := -1
-	// The header names one codec, so every other supplied codec is an offer
-	// this constructor declines. Collected and deferred before the header read so
-	// a failure there, which adopts nothing, still closes all of them.
-	var codec Codec
-	defer func() { closeCodecs(customCodecs, adopted, codec, ret != nil) }()
+	var ropts []ReaderOpt
 	for _, o := range opts {
-		switch o := o.(type) {
-		case optSchemaOpts:
-			schemaOpts = append(schemaOpts, o...)
-		case optCodec:
-			customCodecs = append(customCodecs, o.c)
+		if o, ok := o.(ReaderOpt); ok {
+			ropts = append(ropts, o)
 		}
 	}
-	src := &checkedReader{r: rws}
-	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts, nil)
+	rd, err := NewReader(rws, ropts...)
 	if err != nil {
 		return nil, err
 	}
-
-	codecName := "null"
-	if c, ok := meta["avro.codec"]; ok {
-		codecName = string(c)
-	}
-	// The append-writer compresses new data and never decompresses untrusted
-	// blocks, so the read-side decompression cap does not apply here.
-	codec, adopted, err = resolveCodec(codecName, customCodecs)
-	if err != nil {
-		return nil, err
-	}
+	defer func() {
+		if ret == nil {
+			rd.Close()
+		}
+	}()
 
 	// A header ends with the marker too, so the file has at least one.
-	var last [len(sync)]byte
+	last := rd.sync
 	if _, err := rws.Seek(-int64(len(last)), io.SeekEnd); err != nil {
 		return nil, fmt.Errorf("ocf: seeking to the last sync marker: %w", err)
 	}
-	if _, err := io.ReadFull(src, last[:]); err != nil {
+	if _, err := io.ReadFull(&checkedReader{r: rws}, last[:]); err != nil {
 		return nil, fmt.Errorf("ocf: reading the last sync marker: %w", err)
 	}
-	if last != sync {
+	if last != rd.sync {
 		return nil, errors.New("ocf: cannot append: the file does not end with its sync marker, so its last block is incomplete or damaged")
 	}
 	if _, err := rws.Seek(0, io.SeekEnd); err != nil {
 		return nil, fmt.Errorf("ocf: seeking to end of file: %w", err)
 	}
 
-	wr := &Writer{
-		w:       rws,
-		schema:  schema,
-		codec:   codec,
-		sync:    sync,
-		hasSync: true,
-	}
 	// Reset writes a header of its own, with the metadata of this one.
-	for _, k := range slices.Sorted(maps.Keys(meta)) {
-		if !strings.HasPrefix(k, "avro.") {
-			wr.userMeta = append(wr.userMeta, kv{k, meta[k]})
-		}
-	}
-
-	for _, o := range opts {
-		switch o := o.(type) {
-		case optBlockCount:
-			wr.maxCount = o.n
-		case optBlockBytes:
-			wr.maxBytes = o.n
-		}
-	}
-	if wr.maxCount < 0 {
-		wr.maxCount = 0
-	}
-	if wr.maxBytes <= 0 {
-		wr.maxBytes = defaultBlockBytes
-	}
-	return wr, nil
+	maps.DeleteFunc(rd.meta, func(k string, _ []byte) bool { return strings.HasPrefix(k, "avro.") })
+	o := collect(opts)
+	return &Writer{
+		w:        rws,
+		schema:   rd.schema,
+		codec:    rd.codec,
+		sync:     rd.sync,
+		hasSync:  true,
+		maxCount: o.maxCount,
+		maxBytes: o.maxBytes,
+		meta:     rd.meta,
+	}, nil
 }
 
-// checkedReader converts an io.Reader contract violation, a count outside
-// [0, len(p)] with a nil error, into a named error before bufio's buffer
-// arithmetic panics on it. It also bounds a reader stuck returning (0, nil),
-// which bufio hands through verbatim on large direct reads.
+// checkedReader returns an error for a count outside [0, len(p)], on which
+// bufio panics, and io.ErrNoProgress for a reader that returns (0, nil) again
+// and again, which bufio does not check on a large read.
 type checkedReader struct {
 	r          io.Reader
 	emptyReads int
-
-	// read counts the bytes r has returned. fileSize is the size Stat
-	// reported for the regular file r reads, and left subtracts `read` from
-	// it, so that left calls Stat again only for a refresh. fileState is 0
-	// before we call Stat, 1 when fileSize is set, and -1 when Stat fails or
-	// returns nil or a file that is not regular.
-	read      int64
-	fileSize  int64
-	fileState int8
 }
 
-// maxConsecutiveEmptyReads mirrors bufio's bound before it reports
-// io.ErrNoProgress, applied here uniformly so every read path shares it.
+// maxConsecutiveEmptyReads is bufio's bound before io.ErrNoProgress.
 const maxConsecutiveEmptyReads = 100
 
 func (c *checkedReader) Read(p []byte) (int, error) {
@@ -1001,39 +819,11 @@ func (c *checkedReader) Read(p []byte) (int, error) {
 	} else {
 		c.emptyReads = 0
 	}
-	c.read += int64(n)
 	return n, err
 }
 
-// left reports how many bytes r still has to return, when r can say without
-// being read: one with a Len method, as bytes.Reader, bytes.Buffer, and
-// strings.Reader have, or a regular file, which Stat describes. We never Seek
-// r, so we count a file's size from its start: for a file the caller has
-// already read part of, we report more bytes than it has left. refresh calls
-// Stat again, since a file can grow.
-func (c *checkedReader) left(refresh bool) (int64, bool) {
-	switch src := c.r.(type) {
-	case interface{ Len() int }:
-		return int64(src.Len()), true
-	case interface{ Stat() (fs.FileInfo, error) }:
-		if c.fileState == 0 || refresh && c.fileState > 0 {
-			c.fileState = -1
-			if fi, err := src.Stat(); err == nil && fi != nil && fi.Mode().IsRegular() {
-				c.fileSize, c.fileState = fi.Size(), 1
-			}
-		}
-		if c.fileState > 0 {
-			return c.fileSize - c.read, true
-		}
-	}
-	return 0, false
-}
-
-// writeFull converts an io.Writer contract violation (a nil error with
-// n != len(p)) into an error. Trusting the lying count would silently
-// truncate the file, detectable only when a reader later hits the corruption.
-// A short count maps to io.ErrShortWrite, io.Copy's and bufio.Writer's
-// discipline; a count outside [0, len(p)] we name.
+// writeFull returns an error if w returns a nil error and a count other than
+// len(p), or we would write a truncated file and report no error.
 func writeFull(w io.Writer, p []byte) error {
 	n, err := w.Write(p)
 	if err != nil {
@@ -1049,11 +839,11 @@ func writeFull(w io.Writer, p []byte) error {
 }
 
 // Reader decodes Avro values from an OCF.
+//
+// Make one call at a time: code that a call runs, such as a CustomType, must not
+// use the Reader.
 type Reader struct {
-	r *bufio.Reader
-	// src wraps the caller's reader, which allocDeclared asks how many
-	// bytes it has left. We read only through r.
-	src             *checkedReader
+	r               *bufio.Reader
 	schema          *avro.Schema
 	codec           Codec
 	sync            [16]byte
@@ -1065,43 +855,17 @@ type Reader struct {
 	closed          bool
 	err             error // why the rest of r cannot be read: a block was cut or corrupt
 	// header is the schema from the file header, which the blocks are written
-	// with. readBlock asks it how many records fit in a block.
+	// with. readFrame asks how many of its records fit in a block.
 	header *avro.Schema
 	// decodeOpts are the caller's [WithDecodeOpts], already stripped of
 	// anything that would alias block.
 	decodeOpts []avro.Opt
 }
 
-// allocDeclared reports whether to allocate a declared size of n bytes in one
-// shot. A caller's reader src that can say how many bytes remain decides: one
-// shot when the bytes are there, incremental when they are not, so a
-// declared-but-absent size costs the bytes that are present. A reader that
-// cannot say gets one shot within ocfEagerBlockAllocLimit, and an incremental
-// read above it.
-//
-// The reader's answer only picks how we read. A reader that answers wrong
-// makes that read allocate more or copy more, and never changes the bytes we
-// return or whether the read fails.
-func allocDeclared(n int64, src *checkedReader, br *bufio.Reader) bool {
-	// br holds bytes it has read from src and not yet handed to us.
-	buffered := int64(br.Buffered())
-	left, known := src.left(false)
-	if known && n > left+buffered {
-		left, known = src.left(true)
-	}
-	if known {
-		return n <= left+buffered
-	}
-	return n <= ocfEagerBlockAllocLimit
-}
-
-// noEOF returns err with io.ErrUnexpectedEOF in the place of io.EOF. io.EOF is
-// Decode's end-of-stream sentinel, so it must be reachable only from the Peek
-// at the top of readBlock: the stdlib readers return bare io.EOF for any other
-// cut, and a %w wrap would make the idiomatic termination check read a
-// truncated file as complete. Every error that your code gives us (a reader, a
-// codec, a callback, a custom type) passes through here on its way out of
-// NewReader and Decode.
+// noEOF returns err with io.ErrUnexpectedEOF in the place of io.EOF. Decode
+// returns io.EOF only at a clean end, or your loop would read a truncated file
+// as complete. Every error of your code (a reader, a codec, a callback, a
+// custom type) goes through here on its way out of NewReader and Decode.
 func noEOF(err error) error {
 	switch {
 	case err == io.EOF:
@@ -1125,10 +889,9 @@ func (e *cutError) Is(target error) bool {
 
 func (e *cutError) As(target any) bool { return errors.As(e.err, target) }
 
-// readHeader never returns a bare io.EOF: NewReader has no end-of-stream
-// sentinel, since a stream that ends anywhere inside the header is truncated.
-// We normalize every read error through noEOF, for uniformity with readBlock.
-func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOpt, parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
+// readHeader never returns an error that matches io.EOF: a stream that ends
+// inside the header is truncated.
+func readHeader(br *bufio.Reader, o *options) (schema *avro.Schema, meta map[string][]byte, sync [16]byte, err error) {
 	var m [4]byte
 	if _, err = io.ReadFull(br, m[:]); err != nil {
 		return nil, nil, sync, fmt.Errorf("ocf: reading magic: %w", noEOF(err))
@@ -1137,10 +900,8 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 		return nil, nil, sync, fmt.Errorf("ocf: invalid magic %x", m)
 	}
 
-	meta, err = decodeMap(br, src)
+	meta, err = decodeMap(br)
 	if err != nil {
-		// Single normalization chokepoint for every stream read inside
-		// decodeMap (map counts, key/value lengths, key/value bytes).
 		return nil, nil, sync, fmt.Errorf("ocf: reading metadata: %w", noEOF(err))
 	}
 
@@ -1149,9 +910,9 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 		return nil, nil, sync, errors.New("ocf: missing avro.schema in metadata")
 	}
 	text := string(schemaBytes)
-	if parseSchema == nil {
-		schema, err = avro.Parse(text, schemaOpts...)
-	} else if schema, err = parseSchema(text, schemaOpts...); err == nil && (schema == nil || !headertext.Parsed(schema) || schema.String() != text) {
+	if o.parseSchema == nil {
+		schema, err = avro.Parse(text, o.schemaOpts...)
+	} else if schema, err = o.parseSchema(text, o.schemaOpts...); err == nil && (schema == nil || !headertext.Parsed(schema) || schema.String() != text) {
 		err = errors.New("WithParseSchema must return a schema that avro.Parse made from the header's text")
 	}
 	if err != nil {
@@ -1168,101 +929,34 @@ func readHeader(br *bufio.Reader, src *checkedReader, schemaOpts []avro.SchemaOp
 // NewReader creates a Reader that decodes an OCF from r. We read the header
 // immediately. Use [WithCodec] if the file uses a non-built-in codec.
 func NewReader(r io.Reader, opts ...ReaderOpt) (ret *Reader, err error) {
-	var customCodecs []Codec
-	var readerSchema *avro.Schema
-	var readerSchemaFn func(*Reader) (*avro.Schema, error)
-	var maxBlockBytes int64
-	var maxDecompressed int64
-	var schemaOpts []avro.SchemaOpt
-	var parseSchema func(string, ...avro.SchemaOpt) (*avro.Schema, error)
-	var decodeOpts []avro.Opt
-	adopted := -1
-	// The header names one codec; every other supplied codec is an offer this
-	// constructor declines. Registered before the option loop so it covers
-	// whatever the loop collected however the constructor exits, including the
-	// arms that return before a codec has been chosen at all (adopted is still
-	// -1 there, so all of them are closed).
-	var codec Codec
-	defer func() { closeCodecs(customCodecs, adopted, codec, ret != nil) }()
-	for _, o := range opts {
-		switch o := o.(type) {
-		case optCodec:
-			customCodecs = append(customCodecs, o.c)
-		case optReaderSchema:
-			readerSchema = o.s
-		case optReaderSchemaFunc:
-			readerSchemaFn = o.fn
-		case optMaxBlockBytes:
-			maxBlockBytes = o.n
-		case optMaxDecompressedBytes:
-			maxDecompressed = o.n
-		case optSchemaOpts:
-			schemaOpts = append(schemaOpts, o...)
-		case optParseSchema:
-			parseSchema = o.fn
-		case optDecodeOpts:
-			decodeOpts = append(decodeOpts, o...)
-		}
+	o := collect(opts)
+	rd := &Reader{
+		r:               bufio.NewReader(&checkedReader{r: r}),
+		maxBlockBytes:   o.maxBlockBytes,
+		maxDecompressed: o.maxDecompressed,
+		decodeOpts:      o.decodeOpts,
 	}
-	if readerSchema != nil && readerSchemaFn != nil {
+	defer func() { closeCodecs(o.codecs, rd.codec, ret != nil) }()
+	if o.readerSchema != nil && o.readerSchemaFn != nil {
 		return nil, errors.New("ocf: WithReaderSchema and WithReaderSchemaFunc are mutually exclusive")
 	}
-	if maxBlockBytes <= 0 {
-		maxBlockBytes = defaultMaxBlockBytes
-	}
-	if maxDecompressed <= 0 {
-		maxDecompressed = defaultMaxDecompressedBytes
-	}
-
-	src := &checkedReader{r: r}
-	br := bufio.NewReader(src)
-	schema, meta, sync, err := readHeader(br, src, schemaOpts, parseSchema)
-	if err != nil {
+	if rd.header, rd.meta, rd.sync, err = readHeader(rd.r, o); err != nil {
 		return nil, err
 	}
-
-	codecName := "null"
-	if c, ok := meta["avro.codec"]; ok {
-		codecName = string(c)
-	}
-	codec, adopted, err = resolveCodec(codecName, customCodecs)
-	if err != nil {
+	if rd.codec, err = resolveCodec(rd.meta, o.codecs); err != nil {
 		return nil, err
 	}
-
-	rd := &Reader{
-		r:               br,
-		src:             src,
-		schema:          schema,
-		header:          schema,
-		codec:           codec,
-		sync:            sync,
-		meta:            meta,
-		maxBlockBytes:   maxBlockBytes,
-		maxDecompressed: maxDecompressed,
-		decodeOpts:      decodeOpts,
-	}
-
-	// After the header parse, so the callback can inspect the writer schema
-	// and metadata through rd.
-	if readerSchemaFn != nil {
-		var chosen *avro.Schema
-		chosen, err = readerSchemaFn(rd)
-		if err != nil {
+	rd.schema = rd.header
+	if o.readerSchemaFn != nil {
+		if o.readerSchema, err = o.readerSchemaFn(rd); err != nil {
 			return nil, fmt.Errorf("ocf: reader schema func: %w", noEOF(err))
 		}
-		readerSchema = chosen
 	}
-
-	if readerSchema != nil {
-		var resolved *avro.Schema
-		resolved, err = avro.Resolve(schema, readerSchema)
-		if err != nil {
+	if o.readerSchema != nil {
+		if rd.schema, err = avro.Resolve(rd.header, o.readerSchema); err != nil {
 			return nil, fmt.Errorf("ocf: resolving reader schema: %w", err)
 		}
-		rd.schema = resolved
 	}
-
 	return rd, nil
 }
 
@@ -1293,8 +987,7 @@ func (rd *Reader) Decode(v any) error {
 	}
 	rest, err := rd.schema.Decode(rd.block, v, rd.decodeOpts...)
 	if err != nil {
-		// noEOF: a datum error matching io.EOF (e.g. a CustomType decode
-		// callback returning it) must not come back as the clean-end sentinel.
+		// A CustomType can return io.EOF, which must not read as the clean end.
 		return fmt.Errorf("ocf: decoding datum: %w", noEOF(err))
 	}
 	rd.block = rest
@@ -1326,10 +1019,10 @@ func (rd *Reader) Close() error {
 	return rd.codec.Close()
 }
 
-// readBlock advances to the next block containing at least one datum. We skip
-// validated count-0 blocks. io.EOF means the stream ends at a block boundary.
+// readBlock advances to the next block with a datum in it, past any block with
+// a count of 0. io.EOF means the stream ends at a block boundary.
 func (rd *Reader) readBlock() error {
-	for {
+	for rd.remain == 0 {
 		// Nothing of the next block is read yet, so we do not keep this
 		// error: a later Decode can read on, such as from a growing file. We
 		// compare with ==, because a reader that fails can wrap io.EOF.
@@ -1338,55 +1031,21 @@ func (rd *Reader) readBlock() error {
 		} else if err != nil {
 			return fmt.Errorf("ocf: reading block count: %w", noEOF(err))
 		}
-		// The error stays if the io.Reader or the codec panics, so that no later
-		// Decode reads on from the middle of the block or skips the block.
+		// This error stays if the io.Reader or the codec panics, so that no
+		// later Decode reads on from the middle of the block.
 		rd.err = errReaderPanicked
-		count, compressed, err := rd.readFrame()
-		if err != nil {
-			rd.err = err
-			return err
-		}
-		// A count=0 block still requires reading size, data and sync, per
-		// spec; bailing on count alone would accept a tail-truncated file as
-		// a clean end. We then skip the block, as fastavro does; Java never
-		// writes one. The skipped payload is consumed off the wire, bounded
-		// like any block, but never handed to the codec.
-		if count == 0 {
-			rd.err = nil
-			continue
-		}
-		// The codec's bounded path refuses an over-cap block, before
-		// allocating it except in zstd; every built-in implements
-		// BoundedDecompressor, and a custom codec that does not is unbounded.
-		var block []byte
-		if b, ok := rd.codec.(BoundedDecompressor); ok {
-			block, err = b.DecompressBounded(compressed, rd.maxDecompressed)
-		} else {
-			block, err = rd.codec.Decompress(compressed)
-		}
-		if err != nil {
-			// noEOF: a codec error matching io.EOF must not come back as
-			// Decode's clean-end sentinel (the user's failing Decompress would
-			// read as a silently shorter file).
-			rd.err = fmt.Errorf("ocf: decompressing block: %w", noEOF(err))
+		rd.remain, rd.block, rd.err = rd.readFrame()
+		if rd.err != nil {
 			return rd.err
 		}
-		// We refuse a count of more records than fit in the block before you
-		// loop over it. Java and fastavro leave the count uncapped.
-		if most := blockcount.Max(rd.header, len(block)); count > most {
-			rd.err = fmt.Errorf("ocf: block claims %d records, more than the %d that fit in a %d-byte block", count, most, len(block))
-			return rd.err
-		}
-		rd.err = nil
-		rd.block = block
-		rd.remain = count
-		return nil
 	}
+	return nil
 }
 
-// readFrame reads one block: its count, size, data, and sync marker. A stream
-// that ends here is truncated, so no error matches io.EOF.
-func (rd *Reader) readFrame() (count int64, compressed []byte, err error) {
+// readFrame reads one block, its count, size, data, and sync marker, and
+// decompresses the data. A stream that ends here is truncated, so no error
+// matches io.EOF.
+func (rd *Reader) readFrame() (count int64, block []byte, err error) {
 	if count, err = binary.ReadVarint(rd.r); err != nil {
 		return 0, nil, fmt.Errorf("ocf: reading block count: %w", noEOF(err))
 	}
@@ -1403,14 +1062,9 @@ func (rd *Reader) readFrame() (count int64, compressed []byte, err error) {
 	if size > rd.maxBlockBytes {
 		return 0, nil, fmt.Errorf("ocf: block size %d exceeds safety limit of %d (raise WithMaxBlockBytes)", size, rd.maxBlockBytes)
 	}
-	// Guard against int truncation on 32-bit even when the user-configured
-	// limit allows large values (e.g. larger than MaxInt32).
-	if size > math.MaxInt {
-		return 0, nil, fmt.Errorf("ocf: block size %d exceeds platform max int", size)
-	}
-	compressed, n, err := readDeclared(rd.r, rd.src, size)
+	compressed, err := readDeclared(rd.r, size)
 	if err != nil {
-		return 0, nil, fmt.Errorf("ocf: reading block data (%d of %d bytes): %w", n, size, noEOF(err))
+		return 0, nil, fmt.Errorf("ocf: reading block data (%d of %d bytes): %w", len(compressed), size, noEOF(err))
 	}
 	var sync [16]byte
 	if _, err := io.ReadFull(rd.r, sync[:]); err != nil {
@@ -1419,7 +1073,19 @@ func (rd *Reader) readFrame() (count int64, compressed []byte, err error) {
 	if sync != rd.sync {
 		return 0, nil, errors.New("ocf: sync marker mismatch")
 	}
-	return count, compressed, nil
+	// We read a block with a count of 0 like any other, since the file can be
+	// cut inside it, and never hand its data to the codec.
+	if count == 0 {
+		return 0, nil, nil
+	}
+	if block, err = decompress(rd.codec, compressed, rd.maxDecompressed); err != nil {
+		return 0, nil, fmt.Errorf("ocf: decompressing block: %w", noEOF(err))
+	}
+	// Java and fastavro leave the count uncapped.
+	if most := blockcount.Max(rd.header, len(block)); count > most {
+		return 0, nil, fmt.Errorf("ocf: block claims %d records, more than the %d that fit in a %d-byte block", count, most, len(block))
+	}
+	return count, block, nil
 }
 
 // maxOCFZeroByteSlack is how far a block's record count may exceed its length
@@ -1428,14 +1094,9 @@ const maxOCFZeroByteSlack = 4 << 10
 
 // ---------- codecs ----------
 
-// Memory bounds. WithMaxBlockBytes bounds the compressed size read off the
-// wire and WithMaxDecompressedBlockBytes bounds what that block inflates to.
-// Each built-in codec implements BoundedDecompressor and refuses an over-cap
-// block before allocating it: snappy through a DecodedLen pre-check, deflate
-// through an io.LimitReader, zstd through the sizes its frames declare, and
-// null by rejecting an over-cap raw block. A zstd block that declares no size
-// is decoded under a memory limit of at least zstdWindowFloor and checked
-// after. Java and fastavro leave the decompressed side unbounded.
+// Each built-in codec refuses a block over the cap without decompressing all of
+// it, except zstd, which can decode up to its decoder's memory limit before it
+// checks the size. Java and fastavro have no such cap.
 
 type nullCodec struct{}
 
@@ -1471,8 +1132,6 @@ type deflateWriter struct {
 	buf bytes.Buffer
 }
 
-func (d *deflateWriter) Write(p []byte) (int, error) { return d.buf.Write(p) }
-
 // deflateReader is a pooled flate reader that reads from br. DecompressBounded
 // empties br before it puts the reader back, so the pool never keeps the input.
 type deflateReader struct {
@@ -1491,9 +1150,9 @@ func (c deflateCodec) Compress(src []byte) ([]byte, error) {
 	d, _ := pool.Get().(*deflateWriter)
 	if d == nil {
 		d = new(deflateWriter)
-		d.w, _ = flate.NewWriter(d, c.level)
+		d.w, _ = flate.NewWriter(&d.buf, c.level)
 	} else {
-		d.w.Reset(d)
+		d.w.Reset(&d.buf)
 	}
 	// bytes.Buffer.Write never errors, so neither will flate's Write/Close.
 	d.w.Write(src)
@@ -1520,29 +1179,17 @@ func (deflateCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 		d.br.Reset(nil)
 		deflateReaders.Put(d)
 	}()
-	if max <= 0 {
-		// flate.NewReader streams without a header length, so io.ReadAll grows
-		// unbounded: a deflate "zip bomb" decompresses to arbitrary size. A
-		// Reader always has a limit, so only your own call reaches here.
-		return io.ReadAll(d.r)
-	}
-	// Read at most max+1 bytes: if the stream yields more, it exceeds the limit
-	// and we reject without materializing the whole bomb. We guard the +1
-	// against int64 overflow, since max == MaxInt64 ("effectively unlimited")
-	// would wrap to MinInt64, making io.LimitReader read zero bytes and
-	// silently truncate a valid block to empty.
-	limit := max
-	if limit < math.MaxInt64 {
-		limit++
+	// We read one byte past max, which shows that a block is over max without
+	// inflating the rest. For math.MaxInt64, max + 1 would overflow.
+	limit := int64(math.MaxInt64)
+	if max > 0 && max < limit {
+		limit = max + 1
 	}
 	out, err := io.ReadAll(io.LimitReader(d.r, limit))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(out)) > max {
+	if err == nil && max > 0 && int64(len(out)) > max {
 		return nil, fmt.Errorf("ocf: decompressed block exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", max)
 	}
-	return out, nil
+	return out, err
 }
 
 type snappyCodec struct{}
@@ -1568,16 +1215,10 @@ func (snappyCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 		return nil, errors.New("ocf: snappy data too short for CRC checksum")
 	}
 	body := src[:len(src)-4]
-	if max > 0 {
-		// snappy.Decode allocates the declared length up front; reject an
-		// over-limit declaration before that allocation happens.
-		n, err := snappy.DecodedLen(body)
-		if err != nil {
-			return nil, err
-		}
-		if int64(n) > max {
-			return nil, fmt.Errorf("ocf: decompressed block (%d bytes) exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", n, max)
-		}
+	// Decode allocates the declared length up front. A length that does not
+	// parse fails in Decode as well.
+	if n, err := snappy.DecodedLen(body); err == nil && max > 0 && int64(n) > max {
+		return nil, fmt.Errorf("ocf: decompressed block (%d bytes) exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes)", n, max)
 	}
 	decoded, err := snappy.Decode(nil, body)
 	if err != nil {
@@ -1591,6 +1232,7 @@ func (snappyCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 
 type zstdCodec struct {
 	enc   *zstd.Encoder
+	last  atomic.Int64 // the length of the last block we compressed
 	dopts []zstd.DOption
 
 	decOnce sync.Once
@@ -1601,36 +1243,33 @@ type zstdCodec struct {
 func (*zstdCodec) Name() string { return "zstandard" }
 
 func (c *zstdCodec) Compress(src []byte) ([]byte, error) {
-	return c.enc.EncodeAll(src, nil), nil
+	// We give zstd a buffer of the last block's compressed length. With no
+	// buffer, zstd allocates one as long as src, if src is under 1 MiB.
+	out := c.enc.EncodeAll(src, make([]byte, 0, c.last.Load()))
+	c.last.Store(int64(len(out)))
+	return out, nil
 }
 
 func (c *zstdCodec) Decompress(src []byte) ([]byte, error) {
 	return c.DecompressBounded(src, 0)
 }
 
-// zstdWindowFloor is the least memory limit we give a zstd decoder. The
-// decoder refuses a frame whose window is larger than its memory limit, and a
-// streaming zstd writer declares its level's window whatever the block's size:
-// 2 MiB at the reference library's default level, and up to 8 MiB through
-// level 19. Java writes such frames. A smaller limit would refuse those blocks
-// however small they are, so we check a block's size against max ourselves.
+// zstdWindowFloor is the least memory limit that we give a zstd decoder, which
+// refuses a frame with a larger window, however small the block. A streaming
+// writer declares its level's window, up to 8 MiB through level 19, as Java
+// does. We check the block's size against the cap ourselves.
 const zstdWindowFloor = 8 << 20
 
-// DecompressBounded lazily builds the decoder on first use, with
-// zstd.WithDecoderMaxMemory set to max, or to zstdWindowFloor if max is
-// smaller, unless c.dopts sets it. We cache and reuse the decoder, so only the
-// first call's max sets that limit. Every call refuses a block that decodes to
-// more than max bytes.
-func (c *zstdCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
+// DecompressBounded builds the decoder on the first call, with that call's
+// limit, but at least zstdWindowFloor, as the memory limit unless c.dopts sets
+// one. Every call refuses a block that decodes to more bytes than its own
+// limit.
+func (c *zstdCodec) DecompressBounded(src []byte, limit int64) ([]byte, error) {
 	c.decOnce.Do(func() {
 		// Our options come first, so an option in your dopts wins.
 		dopts := []zstd.DOption{zstd.WithDecoderConcurrency(1)}
-		if max > 0 {
-			m := uint64(max)
-			if m < zstdWindowFloor {
-				m = zstdWindowFloor
-			}
-			dopts = append(dopts, zstd.WithDecoderMaxMemory(m))
+		if limit > 0 {
+			dopts = append(dopts, zstd.WithDecoderMaxMemory(uint64(max(limit, zstdWindowFloor))))
 		}
 		c.dec, c.decErr = zstd.NewReader(nil, append(dopts, c.dopts...)...)
 	})
@@ -1639,8 +1278,8 @@ func (c *zstdCodec) DecompressBounded(src []byte, max int64) ([]byte, error) {
 	}
 	out, err := c.dec.DecodeAll(src, nil)
 	switch {
-	case err == nil && max > 0 && int64(len(out)) > max:
-		return nil, fmt.Errorf("ocf: decompressed block %d bytes exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes): %w", len(out), max, zstd.ErrDecoderSizeExceeded)
+	case err == nil && limit > 0 && int64(len(out)) > limit:
+		return nil, fmt.Errorf("ocf: decompressed block %d bytes exceeds limit of %d bytes (raise WithMaxDecompressedBlockBytes): %w", len(out), limit, zstd.ErrDecoderSizeExceeded)
 	case errors.Is(err, zstd.ErrDecoderSizeExceeded) || errors.Is(err, zstd.ErrWindowSizeExceeded):
 		raise := "WithMaxDecompressedBlockBytes"
 		if len(c.dopts) > 0 {
@@ -1659,86 +1298,40 @@ func (c *zstdCodec) Close() error {
 	return nil
 }
 
-// resolveCodec returns the codec named in the file header, along with the
-// index into custom that supplied it, or -1 when the name resolved to a
-// built-in. The decompression bound is not injected here; the reader passes
-// it at decode time through BoundedDecompressor, so it governs name-resolved
-// and WithCodec-supplied codecs alike. The index lets closeCodecs tell which
-// supplied codecs went unused.
-func resolveCodec(name string, custom []Codec) (Codec, int, error) {
-	for i, c := range custom {
-		// We skip a nil offer rather than ask its Name, since this scan runs
-		// over offers about to be declined. Both choosers ask isNilCodec, so
-		// a nil offer has one answer.
-		if isNilCodec(c) {
-			continue
-		}
+// resolveCodec returns the codec that the header's metadata names: the first
+// of custom with the name, or a built-in one.
+func resolveCodec(meta map[string][]byte, custom []Codec) (Codec, error) {
+	name := "null"
+	if c, ok := meta["avro.codec"]; ok {
+		name = string(c)
+	}
+	for _, c := range custom {
 		if c.Name() == name {
-			return c, i, nil
+			return c, nil
 		}
 	}
 	switch name {
 	case "null":
-		return nullCodec{}, -1, nil
+		return nullCodec{}, nil
 	case "deflate":
-		return deflateCodec{level: flate.DefaultCompression}, -1, nil
+		return deflateCodec{level: flate.DefaultCompression}, nil
 	case "snappy":
-		return snappyCodec{}, -1, nil
+		return snappyCodec{}, nil
 	case "zstandard":
-		c, err := ZstdCodec(nil, nil)
-		return c, -1, err
+		return ZstdCodec(nil, nil)
 	}
-	return nil, -1, fmt.Errorf("ocf: unknown codec %q", truncForError(name))
+	return nil, fmt.Errorf("ocf: unknown codec %q", truncForError(name))
 }
 
-// closeCodecs runs last in each constructor. It closes every codec you
-// supplied that the constructor did not adopt, since a dropped codec has no
-// owner and the inline WithCodec(MustZstdCodec(nil, nil)) form leaves no
-// handle. If the constructor returns nothing for you to close, after an error
-// or a panic in your code, it closes used, the codec in use, as well. If a
-// Close panics, the codecs after it stay open.
-//
-// adopted is the index of the taken offer, or -1. We skip the adopted codec by
-// identity rather than index, or WithCodec(c), WithCodec(c) would close c and
-// return a Writer using it, and we close each distinct codec once, since
-// Codec.Close is not documented to be idempotent. Nils are never closed and
-// stay out of the repeat bookkeeping. A comparable codec goes in a map; an
-// uncomparable one is matched by type, which is conservative in the safe
-// direction, since a skipped Close leaks where a wrong Close hands back a
-// Writer built on a released codec.
-func closeCodecs(supplied []Codec, adopted int, used Codec, returned bool) {
-	var decided map[Codec]bool      // comparable codecs already accounted for
-	var uncomparable []reflect.Type // the rest, tracked by type
-
-	// seen records c if it is new, so each distinct codec is decided once.
-	seen := func(c Codec) bool {
-		t := reflect.TypeOf(c)
-		if reflect.ValueOf(c).Comparable() {
-			if decided[c] {
-				return true
-			}
-			if decided == nil {
-				decided = make(map[Codec]bool, len(supplied))
-			}
-			decided[c] = true
-			return false
-		}
-		if slices.Contains(uncomparable, t) {
-			return true
-		}
-		uncomparable = append(uncomparable, t)
-		return false
-	}
-
-	// The adopted codec is accounted for first and never closed in the loop, so
-	// a later offer of it reads as a repeat. The nil test is unreachable today,
-	// since both choosers refuse to adopt a nil, but recording a nil would put
-	// its type in the seen list and leak a later real codec of that type.
-	if adopted >= 0 && !isNilCodec(supplied[adopted]) {
-		seen(supplied[adopted])
-	}
+// closeCodecs runs last in each constructor. It closes once each codec you
+// supplied, other than used, the codec in use: nothing else has a handle on a
+// codec written inline, as in WithCodec(MustZstdCodec(nil, nil)). If the
+// constructor returns nothing for you to close, after an error or a panic in
+// your code, it closes used as well.
+func closeCodecs(supplied []Codec, used Codec, returned bool) {
 	for i, c := range supplied {
-		if !isNilCodec(c) && i != adopted && !seen(c) {
+		same := func(o Codec) bool { return sameCodec(c, o) }
+		if !same(used) && !slices.ContainsFunc(supplied[:i], same) {
 			c.Close()
 		}
 	}
@@ -1747,10 +1340,19 @@ func closeCodecs(supplied []Codec, adopted int, used Codec, returned bool) {
 	}
 }
 
-// isNilCodec reports whether c holds nothing to call a method on: a non-nil
-// interface wrapping a nil pointer passes c != nil and panics at the first
-// method call. The kinds listed are those reflect.Value.IsNil accepts. Every
-// site that reaches into your offers asks this one function.
+// sameCodec reports whether a and b are one codec. Comparing two codecs with,
+// say, a map in them panics, so we count two of one type as one: a skipped
+// Close leaks, and a wrong one closes a codec in use.
+func sameCodec(a, b Codec) bool {
+	if reflect.TypeOf(a) != reflect.TypeOf(b) {
+		return false
+	}
+	ok := reflect.ValueOf(a).Comparable()
+	return ok == reflect.ValueOf(b).Comparable() && (!ok || a == b)
+}
+
+// isNilCodec reports whether c is nil, or a non-nil Codec with a nil value in
+// it, such as a nil pointer, which can panic at the first method call.
 func isNilCodec(c Codec) bool {
 	if c == nil {
 		return true
@@ -1766,9 +1368,7 @@ func isNilCodec(c Codec) bool {
 	return false
 }
 
-// truncForError caps a wire-derived string at 80 chars for error messages,
-// since a metadata value can be any length. It mirrors the root package's
-// unexported helper.
+// truncForError caps s at 80 chars for an error message.
 func truncForError(s string) string {
 	const max = 80
 	if len(s) <= max {
@@ -1802,22 +1402,30 @@ func encodeMap(dst []byte, entries []kv) []byte {
 // enforces the same bound, so a file we write is a file we can read.
 const ocfSchemaSafetyLimit = 1 << 26 // 64 MiB
 
-// readDeclared reads the size bytes that a block or a header value declares,
-// and returns how many it read. Where allocDeclared declines, we read
-// incrementally, so a declared-but-absent size fails after consuming what is
-// there rather than forcing an allocation.
-func readDeclared(r *bufio.Reader, src *checkedReader, size int64) ([]byte, int64, error) {
-	if allocDeclared(size, src, r) {
-		b := make([]byte, int(size))
-		n, err := io.ReadFull(r, b)
-		return b, int64(n), err
+// eagerBytes is the most we allocate for a declared size before its bytes
+// arrive.
+const eagerBytes = 512 << 10
+
+// readDeclared reads the size bytes that a block or a header value declares, or
+// as many as there are. A size whose bytes are not there costs at most
+// eagerBytes, or 128 times the bytes that are.
+func readDeclared(r io.Reader, size int64) ([]byte, error) {
+	if size > math.MaxInt { // on a 32-bit platform
+		return nil, fmt.Errorf("%d bytes exceed the platform's largest int", size)
 	}
-	var buf bytes.Buffer
-	n, err := io.CopyN(&buf, r, size)
-	return buf.Bytes(), n, err
+	b := make([]byte, min(size, eagerBytes))
+	for n := 0; ; {
+		m, err := io.ReadFull(r, b[n:])
+		n += m
+		if err != nil || int64(n) == size {
+			return b[:n], err
+		}
+		b = append(make([]byte, 0, min(size, 128*int64(n))), b...)
+		b = b[:cap(b)]
+	}
 }
 
-func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
+func decodeMap(r *bufio.Reader) (map[string][]byte, error) {
 	m := make(map[string][]byte)
 	for {
 		count, err := binary.ReadVarint(r)
@@ -1837,8 +1445,8 @@ func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
 				return nil, err
 			}
 		}
-		// Each entry takes at least two bytes, so the count is bounded by the
-		// header, and readDeclared allocates only the bytes that arrive.
+		// Each entry takes at least two bytes, so a count that is too high ends
+		// in an error, and readDeclared bounds what an entry allocates.
 		for range count {
 			keyLen, err := binary.ReadVarint(r)
 			if err != nil {
@@ -1847,7 +1455,7 @@ func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
 			if keyLen < 0 {
 				return nil, fmt.Errorf("map key length %d out of range", keyLen)
 			}
-			key, _, err := readDeclared(r, src, keyLen)
+			key, err := readDeclared(r, keyLen)
 			if err != nil {
 				return nil, err
 			}
@@ -1858,7 +1466,7 @@ func decodeMap(r *bufio.Reader, src *checkedReader) (map[string][]byte, error) {
 			if valLen < 0 || string(key) == "avro.schema" && valLen > ocfSchemaSafetyLimit {
 				return nil, fmt.Errorf("map value length %d out of range", valLen)
 			}
-			val, _, err := readDeclared(r, src, valLen)
+			val, err := readDeclared(r, valLen)
 			if err != nil {
 				return nil, err
 			}

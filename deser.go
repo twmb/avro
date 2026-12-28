@@ -1,6 +1,7 @@
 package avro
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,10 +21,20 @@ import (
 
 type deserfn func(src []byte, v reflect.Value, sl *slab) ([]byte, error)
 
-// readLength reads a length-prefixed varlong, validates that it is
-// non-negative and fits in the remaining buffer, then returns the narrowed
-// length and the advanced buffer. typeName populates ShortBufferError.Type,
-// so keep it short. We compare in int64 to keep the bound correct on 32-bit.
+// into decodes into v. A nil pointer on the way to the value stays nil when the
+// value fails.
+func (fn deserfn) into(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+	fresh := nilPointerOnPath(v)
+	src, err := fn(src, v, sl)
+	if err != nil && fresh.IsValid() {
+		fresh.SetZero()
+	}
+	return src, err
+}
+
+// readLength reads a length that is not negative and not past the end of src.
+// typeName is for the error. We compare as int64, which stays correct on a
+// 32-bit build.
 func readLength(src []byte, typeName string) (int, []byte, error) {
 	length, src, err := readVarlong(src)
 	if err != nil {
@@ -33,49 +44,29 @@ func readLength(src []byte, typeName string) (int, []byte, error) {
 		return 0, nil, fmt.Errorf("invalid negative %s length %d", typeName, length)
 	}
 	if length > int64(len(src)) {
-		return 0, nil, &ShortBufferError{Type: typeName, Need: int(length), Have: len(src)}
+		return 0, nil, shortBuffer(typeName, length, len(src))
 	}
 	return int(length), src, nil
 }
 
-// readBlockHeader reads an Avro array/map block header: a varlong count,
-// plus a varlong byte size when the count is negative. It returns
-// (count, byteSize, rest, false, nil) when a block follows, (0, 0, rest,
-// true, nil) at the terminator, and an error for a malformed header.
-// byteSize is 0 unless the wire used negative-count framing; skip paths use
-// it to skip the block, and validateByteSize bounds it against len(src) for
-// them.
-func readBlockHeader(src []byte, blockType string, validateByteSize bool) (absCount int64, byteSize int64, _ []byte, end bool, err error) {
-	count, src, err := readVarlong(src)
-	if err != nil {
-		return 0, 0, nil, false, err
+// readBlockHeader reads the header of a block of an array or a map: a count,
+// which is 0 at the end and which we return without its sign, and the block's
+// size in bytes, or 0 if it has none. The size is unchecked.
+func readBlockHeader(src []byte, kind string) (count, size int64, _ []byte, err error) {
+	if count, src, err = readVarlong(src); err != nil || count >= 0 {
+		return count, 0, src, err
 	}
-	if count == 0 {
-		return 0, 0, src, true, nil
+	if count = -count; count < 0 {
+		return 0, 0, nil, fmt.Errorf("invalid %s block count", kind)
 	}
-	if count < 0 {
-		count = -count
-		if count < 0 {
-			return 0, 0, nil, false, fmt.Errorf("invalid %s block count", blockType)
-		}
-		byteSize, src, err = readVarlong(src)
-		if err != nil {
-			return 0, 0, nil, false, err
-		}
-		if validateByteSize {
-			if byteSize < 0 || byteSize > int64(len(src)) {
-				return 0, 0, nil, false, &ShortBufferError{Type: blockType, Need: int(byteSize), Have: len(src)}
-			}
-		}
-	}
-	return count, byteSize, src, false, nil
+	size, src, err = readVarlong(src)
+	return count, size, src, err
 }
 
 var anyType = reflect.TypeFor[any]()
 
-// slab batches small string allocations into a single backing buffer.
-// Strings are immutable so sharing backing memory is safe. nums does the same
-// for numbers decoded into an any.
+// slab batches small allocations: strings, byte slices, and numbers decoded
+// into an any. It also has the state of one decode.
 type slab struct {
 	buf []byte
 	// nums is the rest of the current number slab. See boxNum.
@@ -84,37 +75,36 @@ type slab struct {
 	taggedUnions    bool
 	tagLogicalTypes bool
 	skipUnknown     bool
-	// alias replaces carving with pointing: string and bytes return a view of
-	// the decode input instead of a copy of it. See [AliasInput].
+	// alias is [AliasInput]: a string or bytes is a view of the input.
 	alias bool
-	// customMatches counts CustomType decoders that *matched* (returned a
-	// result rather than ErrSkipCustomType) during a decode. A custom-decoder
-	// wrapper saves it before probing and compares after. An unchanged count
-	// means no custom matched anywhere in the probed subtree, so the all-skip
-	// re-decode can bypass the chain for a single O(subtree) pass. See
+	// customMatches counts the custom decoders that returned a result and not
+	// ErrSkipCustomType. A wrapper compares it before and after a probe: no
+	// change means that the re-decode can set bypassCustom. See
 	// wrapDeserWithCustomDecoders.
 	customMatches int
-	// zeroByteItems counts the array items of zero bytes that this call has
-	// read; see maxZeroByteItems.
+	// zeroByteItems counts toward maxZeroByteItems.
 	zeroByteItems int64
-	// bypassCustom, when set, makes a custom-decoder wrapper skip its probe and
-	// chain and decode straight through its base deserializer. A no-match
-	// all-skip re-decode sets it so nested wrappers don't re-probe, keeping the
-	// re-decode O(subtree). Skipping the chain is faithful because no
-	// custom matched in the subtree.
+	// bypassCustom has custom-decoder wrappers use their base decoder without a
+	// probe, where a probe has shown that no custom matches in the subtree.
+	// Without it, nested wrappers would probe again at every level.
 	bypassCustom bool
+	// cells are the anys that a field of a map[string]any decodes into before
+	// the map gets it.
+	cells []*any
+	key   string // the key of a map's entry; see mapTarget
+	text  []byte // the text of a JSON string that had escapes; see consumeText
+	// promoted has the bytes of a number that a promotion rewrote, while the
+	// reader's decoder reads them.
+	promoted [8]byte
 }
 
-// slabSize is the slab batch: short decoded strings and byte slices are
-// sub-allocated from one shared buffer to amortize allocation. This is
-// perf-only, not a correctness or safety bound; a larger value batches more,
-// a smaller one less.
+// slabSize is how many bytes of short strings and byte slices share one
+// allocation. It is for speed alone.
 const slabSize = 1024
 
-// carve advances past what it returns: a handed-out region is never revisited,
-// which is what makes string's unsafe.String safe across a pooled slab. What
-// we carve keeps its whole slab alive, so a large value has its own allocation
-// and a short one you keep costs a share of a slab of short ones.
+// carve returns the next n bytes of the slab, and never the same byte twice, so
+// that string can use unsafe.String. A value you keep keeps its whole slab
+// alive, so a large one has its own allocation.
 func (s *slab) carve(n int) []byte {
 	if n > slabSize/4 {
 		return make([]byte, n)
@@ -127,9 +117,8 @@ func (s *slab) carve(n int) []byte {
 	return b
 }
 
-// numSlabLen is how many numbers decoded into an any share one allocation.
-// One number you keep keeps its whole slab alive, so the slab is small: 8
-// numbers is 64 bytes.
+// numSlabLen is how many numbers decoded into an any share one allocation. One
+// number you keep keeps all of them alive, so they are few.
 const numSlabLen = 8
 
 // eface is the layout of an interface value with no methods: a type word and
@@ -162,11 +151,10 @@ var numSlabOK = func() bool {
 	return boxed == any(want)
 }()
 
-// hasTarget reports whether an element of s is a target, as isTarget defines
-// it. The elements an earlier decode stored mostly have one type, so we
-// compare each element's type word with that of the last element whose type
-// is never a target, and ask isTarget only for an element of another type.
-// names are the envelope keys of a union with TaggedUnions, or nil.
+// hasTarget reports whether isTarget is true for an element of s. Most elements
+// have one type, so we ask isTarget only when the type word differs from that
+// of the last element whose type is never a target. names are a union's
+// envelope keys with TaggedUnions, or nil.
 func hasTarget(s []any, names []tagName) bool {
 	if !numSlabOK || names != nil {
 		for _, x := range s {
@@ -209,14 +197,10 @@ type numLike interface {
 	int32 | ~int64 | float32 | float64
 }
 
-// boxNum returns v in an any, as any(v) does. any(v) allocates for each
-// number. We take 8 bytes from the slab's number slab instead, so that
-// numSlabLen numbers share one allocation, and point the any's data word at
-// them. We never write a slot again after we hand it out, since the runtime
-// treats the value behind an any as immutable.
-//
-// Without a slab, or for a value whose bits are under 256, we use any(v): the
-// runtime boxes such a value with no allocation.
+// boxNum returns any(v), with v in the slab, so that numSlabLen numbers share
+// one allocation. We never write a slot again, since the runtime treats the
+// value behind an any as immutable. With no slab, or for a value whose bits are
+// under 256, which the runtime boxes with no allocation, we use any(v) itself.
 func boxNum[T numLike](sl *slab, v T) any {
 	var small bool
 	if unsafe.Sizeof(v) == 4 {
@@ -239,9 +223,24 @@ func boxNum[T numLike](sl *slab, v T) any {
 	return boxed
 }
 
-// aliases reports whether decoded strings and byte slices may point into the
-// decode input. Nil-safe for the arms that reach it off the slab-free path,
-// where no option was ever parsed. See [AliasInput].
+// cell returns a nil any to decode into, which putCell takes back.
+func (s *slab) cell() *any {
+	n := len(s.cells)
+	if n == 0 {
+		return new(any)
+	}
+	c := s.cells[n-1]
+	s.cells = s.cells[:n-1]
+	return c
+}
+
+func (s *slab) putCell(c *any) {
+	*c = nil
+	s.cells = append(s.cells, c)
+}
+
+// aliases reports whether a string or bytes may point into the input. s can be
+// nil, as setDecimalBytes passes it.
 func (s *slab) aliases() bool { return s != nil && s.alias }
 
 func (s *slab) string(src []byte, n int) string {
@@ -255,9 +254,7 @@ func (s *slab) string(src []byte, n int) string {
 
 func (s *slab) bytes(src []byte, n int) []byte {
 	if s == nil || n == 0 {
-		// n == 0 ahead of the alias arm, and not only for the nil slab: empty
-		// wire bytes must come back non-nil, and src[:0:0] over an exhausted
-		// input is nil.
+		// Empty bytes must not be nil, as carve(0) of a new slab is.
 		b := make([]byte, n)
 		copy(b, src[:n])
 		return b
@@ -272,25 +269,6 @@ func (s *slab) bytes(src []byte, n int) []byte {
 
 var slabPool = sync.Pool{New: func() any { return &slab{} }}
 
-// slabFreeKinds are the scalar leaf kinds whose desers never need the slab
-// for any logical type and any target: only string decodes use its string
-// buffer, only recursive dispatch bumps its depth, and only custom-decoder
-// wrappers write its remaining state. A number decoded into an any uses the
-// number slab when there is a slab, and boxes with any(v) when there is none.
-// "string" is absent; "bytes" is safe because a string target of a bytes
-// schema copies via string(b).
-var slabFreeKinds = map[string]bool{
-	"null":    true,
-	"boolean": true,
-	"int":     true,
-	"long":    true,
-	"float":   true,
-	"double":  true,
-	"bytes":   true,
-	"fixed":   true,
-	"enum":    true,
-}
-
 // put resets sl's per-call state and returns it to the pool. We keep buf and
 // nums so the next caller reuses their backing memory.
 func (sl *slab) put() {
@@ -302,6 +280,10 @@ func (sl *slab) put() {
 	sl.customMatches = 0
 	sl.zeroByteItems = 0
 	sl.bypassCustom = false
+	sl.key = "" // can be part of your src
+	if cap(sl.text) > 1<<16 {
+		sl.text = nil
+	}
 	slabPool.Put(sl)
 }
 
@@ -369,22 +351,6 @@ func (s *Schema) Decode(src []byte, v any, opts ...Opt) ([]byte, error) {
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return nil, errNonPointerTarget
 	}
-	// A nil pointer that v points at, and that the decode allocates before
-	// its value fails, stays nil.
-	fresh := nilPointerOnPath(rv.Elem())
-	// Slab-free schemas (scalar leaves, no custom wiring) never need the
-	// slab, so we skip the pool entirely. A nil slab keeps scalar decodes
-	// allocation-free even when GC has drained the pool. Opts only ever alter
-	// slab state, and they are inert outside union and record paths, which are
-	// never slab-free. So their mere presence takes the pooled path, keeping
-	// the nil-slab proof trivial.
-	if s.slabFree && len(opts) == 0 {
-		rest, err := s.deser(src, rv.Elem(), nil)
-		if err != nil && fresh.IsValid() {
-			fresh.SetZero()
-		}
-		return rest, err
-	}
 	sl := slabPool.Get().(*slab)
 	if len(opts) > 0 {
 		cfg := parseOpts(opts)
@@ -393,12 +359,12 @@ func (s *Schema) Decode(src []byte, v any, opts ...Opt) ([]byte, error) {
 		sl.skipUnknown = cfg.skipUnknown
 		sl.alias = cfg.alias
 	}
-	rest, err := s.deser(src, rv.Elem(), sl)
+	rest, err := s.deser.into(src, rv.Elem(), sl)
 	sl.put()
-	if err != nil && fresh.IsValid() {
-		fresh.SetZero()
+	if err != nil {
+		return nil, err
 	}
-	return rest, err
+	return rest, nil
 }
 
 ///////////
@@ -407,44 +373,34 @@ func (s *Schema) Decode(src []byte, v any, opts ...Opt) ([]byte, error) {
 
 type deserUnion struct {
 	fns []deserfn
-	// branchNames and logicalNames are the tags we emit, indexed by branch:
-	// the standard name and the same name qualified by any logical type. Both
-	// are always full length, a branch with no logical type or whose qualified
-	// spelling another branch owns repeating its standard name, since
-	// maybeWrap indexes without a length check.
+	// branchNames and logicalNames are the tags we write for each branch: its
+	// name, and its name with its logical type. A branch with no logical type,
+	// or whose logical name is another branch's name, has its plain name in
+	// both.
 	branchNames  []tagName
 	logicalNames []tagName
-	// noWrap disables maybeWrap. Set by resolveWriterUnion when the
-	// reader is non-union: wrapping there would leak the writer's branch
-	// name onto a target that has no union to dispatch through.
-	// Default (zero value, false) is the natural-union and
-	// resolveUnionUnion behavior: wrap when TaggedUnions is active
-	// and the target is *any (or compatible interface).
+	// noWrap disables maybeWrap. Resolve sets it where only the writer has a
+	// union: a tag would name a branch of a union that your schema lacks.
 	noWrap bool
 	// shape is what each branch decodes to in an any, which the `branch`
 	// method reads to apply the union rules.
 	shape unionShape
 }
 
-// unionShape says what each branch of a union decodes to in an any: a
-// map[string]any for a record or a map, a []any for an array, a *big.Rat for
-// a decimal, or a value with nothing to decode into. The shape serves two
-// rules about the value a target already has: a value with another branch's
-// type is replaced, and a union with two or more records or maps always
-// decodes one of them into a new map.
+// unionShape says what each branch decodes to in an any, for two rules about
+// the value a target already has: a value with another branch's type is
+// replaced, and a union with two or more records or maps always decodes one
+// into a new map.
 type unionShape struct {
 	class              []byte // per branch: 'm', 'a', 'r', 'n' for null, or 0
 	maps, arrays, rats int    // how many branches have each class
-	// customGo is the Go type each custom type on a branch declares for
-	// what its Decode returns.
+	// customGo has the GoType of each CustomType with a Decode on a branch.
 	customGo []reflect.Type
-	// names are the keys a TaggedUnions envelope of the union has: each
-	// branch's name and its logical name. A one-key map with another key
-	// is not an envelope.
+	// names are the keys of a TaggedUnions envelope. A one-key map with another
+	// key is no envelope.
 	names []tagName
 }
 
-// unionClass returns the unionShape class of one branch.
 func unionClass(n *schemaNode) byte {
 	if n == nil {
 		return 0
@@ -470,8 +426,7 @@ func newUnionShape(branches []*schemaNode, custom map[*schemaNode]*customWiring)
 	for i, b := range branches {
 		u.class[i] = unionClass(b)
 		if w := custom[b]; w != nil {
-			// We add each type once, so the list is as long as the custom
-			// types you registered and not as wide as the union.
+			// We add each type once, or a wide union would make a long list.
 			for _, t := range w.goTypes {
 				if !slices.Contains(u.customGo, t) {
 					u.customGo = append(u.customGo, t)
@@ -490,11 +445,9 @@ func newUnionShape(branches []*schemaNode, custom map[*schemaNode]*customWiring)
 	return u
 }
 
-// replaces reports whether a value of a branch with class c replaces x, the
-// value an any has, where a decode outside a union would decode into x or
-// return an error: x has the type of another branch. A Go map or an
-// ArrayRecord has the type of a record or map branch, and any other slice
-// has the type of an array branch.
+// replaces reports whether a value of a branch of class c replaces x, the value
+// of an any: x has the type of another branch, and a decode of c outside a
+// union would decode into x or fail.
 func (u *unionShape) replaces(x any, c byte) bool {
 	if x == nil {
 		return false
@@ -520,11 +473,10 @@ func (u *unionShape) replaces(x any, c byte) bool {
 	return false
 }
 
-// unionTarget says where the value of one branch of a union goes in a
-// target: straight into the target, or into a cell, a new value of slot's
-// type that starts from seed, which store puts in the target after a decode
-// that worked, so that a decode that fails or panics leaves the target as it
-// was.
+// unionTarget says where a branch's value goes: straight into the target, or
+// into a cell, a new value of slot's type that starts as seed. store puts the
+// cell in the target once the decode worked, so that one that fails or panics
+// leaves the target alone.
 type unionTarget struct {
 	slot   reflect.Value // the any or the map the value goes in
 	seed   any           // what the value decodes into: what slot has, or nil
@@ -532,19 +484,17 @@ type unionTarget struct {
 	inside any           // that pointer
 }
 
-// target applies the union rules to what the target v has, for a value of a
-// branch with class c, fills t with where the value goes, and reports whether
-// the value decodes straight into the target, at dst. tagged says a
-// TaggedUnions envelope goes around the value, so an any with the envelope of
-// an earlier decode stands for the value inside it.
+// target sets t to where a value of a branch of class c goes, given what v
+// already has, and reports whether it decodes straight into the target, at dst.
+// tagged is whether TaggedUnions wraps the value, in which case an envelope in
+// v stands for the value inside it.
 func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool) (direct bool) {
 	// A null decodes into no value, so it decodes straight into v.
 	if c == 'n' {
 		return true
 	}
 	direct = true
-	// We follow the pointers the decoders follow, a pointer and a pointer in
-	// an any, without allocating one.
+	// We follow the pointers that the decoders follow, and allocate none.
 	for ptrs := 0; followsIndirect(v, &ptrs); {
 		if v.Kind() == reflect.Pointer && !v.IsNil() {
 			v = v.Elem()
@@ -578,8 +528,7 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 		t.slot, t.seed = v, x
 		if replace {
 			t.seed, direct = nil, false
-			// A record gets new slots in an ArrayRecord, as a map gets a
-			// new map.
+			// A record gets a new row, as it gets a new map.
 			if _, ok := x.(ArrayRecord); ok && c == 'm' {
 				t.seed = ArrayRecord{}
 			}
@@ -588,11 +537,9 @@ func (u *unionShape) target(t *unionTarget, v reflect.Value, c byte, tagged bool
 	}
 	switch {
 	case (v.Kind() == reflect.Map || v.Type() == arrayRecordType) && c == 'm' && u.maps > 1 && !v.IsNil() && v.CanSet():
-		// The cell starts as a nil map or a nil ArrayRecord.
 		t.slot, direct = v, false
 	case t.env.IsValid():
-		// A value behind the pointer in the envelope that is not an any
-		// decodes through the pointer.
+		// A typed value behind the envelope's pointer decodes through it.
 		t.slot, t.seed, t.env = t.env, t.inside, reflect.Value{}
 	}
 	return direct
@@ -622,9 +569,8 @@ func (t *unionTarget) cell() reflect.Value {
 	return c
 }
 
-// store puts the value that cell c decoded into the target. An any whose
-// envelope had a pointer to slot gets the pointer back, for the caller to
-// wrap.
+// store puts the decoded c in the target, behind the pointer that an envelope
+// had, if any.
 func (t *unionTarget) store(c reflect.Value) {
 	t.slot.Set(c)
 	if t.env.IsValid() {
@@ -632,10 +578,9 @@ func (t *unionTarget) store(c reflect.Value) {
 	}
 }
 
-// wrapEnvelope puts the value of the any at v, or of the any that v's
-// pointers point at, in a TaggedUnions envelope named name. An interface with
-// methods, a nil any, and any other target keep the bare value: a
-// map[string]any does not have an interface's methods.
+// wrapEnvelope wraps the any at v, or behind v's pointers, in an envelope named
+// name. A nil any, an interface with methods, which a map[string]any lacks, and
+// any other target keep the bare value.
 func wrapEnvelope(v reflect.Value, name string) {
 	v = derefNoAlloc(v)
 	if v.Kind() != reflect.Interface || !v.Elem().IsValid() || !mapStringAnyType.AssignableTo(v.Type()) {
@@ -644,25 +589,21 @@ func wrapEnvelope(v reflect.Value, name string) {
 	v.Set(reflect.ValueOf(map[string]any{name: v.Elem().Interface()}))
 }
 
-// unionShapeOf returns the shape of the union node n, which Parse builds with
-// the union's tag tables. A hand-assembled node has none, and no rule applies
-// to it.
+// unionShapeOf returns n's shape as a union, which is empty for a reader that
+// is no union where the writer is one.
 func unionShapeOf(n *schemaNode) *unionShape {
-	if n.tags == nil {
+	if n.kind != "union" {
 		return new(unionShape)
 	}
 	return &n.tags.shape
 }
 
-// readerShape returns the shape a resolved decoder uses for the reader union
-// r, where custom is the reader's overlay: the counts are r's, and class has
-// the one class each entry of branches has, which are the reader branches the
-// writer's values decode as.
+// readerShape returns the shape of the reader union r for a resolved decoder.
+// branches are the reader branches that the writer's values decode as, and
+// custom is the reader's overlay.
 func readerShape(r *schemaNode, custom map[*schemaNode]*customWiring, branches ...*schemaNode) unionShape {
 	u := newUnionShape(r.branches, custom)
-	if r.tags != nil {
-		u.names = r.tags.shape.names
-	}
+	u.names = unionShapeOf(r).names
 	u.class = make([]byte, len(branches))
 	for i, b := range branches {
 		u.class[i] = unionClass(b)
@@ -685,8 +626,8 @@ func (s *deserUnion) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error
 // to the value v has, and TaggedUnions wraps the result.
 func (s *deserUnion) branch(src []byte, v reflect.Value, sl *slab, idx int, fn deserfn) ([]byte, error) {
 	var t unionTarget
+	var fresh reflect.Value // see nilPointerOnPath
 	dst, inCell := v, false
-	// A nil any has no value for the rules to apply to.
 	if v.Kind() != reflect.Interface || !v.IsNil() {
 		var c byte
 		if idx < len(s.shape.class) {
@@ -697,9 +638,13 @@ func (s *deserUnion) branch(src []byte, v reflect.Value, sl *slab, idx int, fn d
 		} else {
 			dst, inCell = t.cell(), true
 		}
+		fresh = nilPointerOnPath(dst)
 	}
 	src, err := fn(src, dst, sl)
 	if err != nil {
+		if fresh.IsValid() {
+			fresh.SetZero()
+		}
 		return src, err
 	}
 	if inCell {
@@ -709,8 +654,6 @@ func (s *deserUnion) branch(src []byte, v reflect.Value, sl *slab, idx int, fn d
 	return src, nil
 }
 
-// maybeWrap wraps a decoded union value with its branch name when TaggedUnions
-// is enabled.
 func (s *deserUnion) maybeWrap(v reflect.Value, sl *slab, idx int32) {
 	if s.noWrap || !sl.taggedUnions {
 		return
@@ -722,19 +665,14 @@ func (s *deserUnion) maybeWrap(v reflect.Value, sl *slab, idx int32) {
 	wrapEnvelope(v, name.text())
 }
 
-// deserNullUnion handles ["null", T] unions. The branch index is a varint:
-// 0x00 = index 0 (null), 0x02 = index 1 (T). Canonically that is one byte,
-// but we accept the non-canonical multi-byte spellings too; readNullUnionIndex
-// below is what reads them.
+// deserNullUnion decodes ["null", T].
 func deserNullUnion(u *deserUnion) deserfn { return deserNullUnionAt(u, 1, 0, 2) }
 
 func deserNullSecondUnion(u *deserUnion) deserfn { return deserNullUnionAt(u, 0, 2, 0) }
 
-// readNullUnionIndex decodes the wire-encoded branch index in a 2-branch
-// null-union. Avro encodes union indices as a zigzag varint, so a producer
-// may emit a non-canonical multi-byte form like 0x80 0x00 for 0, which
-// Java accepts; we fast-path the canonical byte and fall through to
-// readVarint. The reflect and unsafe null-union paths share it.
+// readNullUnionIndex reads the branch index of a 2-branch null union. It is a
+// varint, and we accept a longer spelling of it, such as 0x80 0x00, as Java
+// does.
 func readNullUnionIndex(src []byte, valIdx int, nullByte, valByte byte) (bool, []byte, error) {
 	if len(src) < 1 {
 		return false, nil, &ShortBufferError{Type: "union index"}
@@ -763,9 +701,8 @@ func readNullUnionIndex(src []byte, valIdx int, nullByte, valByte byte) (bool, [
 	}
 }
 
-// deserNullUnionAt is the shared implementation. valIdx is the index of T
-// in the union; nullByte and valByte are the canonical (single-byte)
-// wire-format bytes for the null and value branches.
+// deserNullUnionAt decodes a null union whose T is at valIdx. nullByte and
+// valByte are the one-byte indexes.
 func deserNullUnionAt(u *deserUnion, valIdx int, nullByte, valByte byte) deserfn {
 	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 		isVal, src, err := readNullUnionIndex(src, valIdx, nullByte, valByte)
@@ -776,18 +713,15 @@ func deserNullUnionAt(u *deserUnion, valIdx int, nullByte, valByte byte) deserfn
 			v.Set(reflect.Zero(v.Type()))
 			return src, nil
 		}
-		// We pass the un-indirected target to the branch fn and let it
-		// indirect itself, as deserUnion.deser does, so a CustomType.Decode
-		// returning a pointer goes into a *T target here as it does in a
-		// 3-branch union.
+		// fn follows v's pointers itself, so that a CustomType can return a
+		// pointer for a *T target.
 		return u.branch(src, v, sl, valIdx, u.fns[valIdx])
 	}
 }
 
-// deserNullUnionIface returns the iface-direct decoder of the ["null", T] or
-// [T, "null"] union that meta describes and fn decodes, or nil unless T is a
-// plain primitive. With TaggedUnions we decode through fn, so that maybeWrap
-// stays the one place that tags a value.
+// deserNullUnionIface returns the deserIfaceFn of a null union that fn decodes,
+// or nil unless its T is a plain primitive. With TaggedUnions it calls fn, so
+// that only maybeWrap tags a value.
 func deserNullUnionIface(meta *fieldMeta, fn deserfn) deserIfaceFn {
 	inner := ifaceFnForPrimitive(meta.inner)
 	if inner == nil {
@@ -825,12 +759,37 @@ func deserNullUnionIface(meta *fieldMeta, fn deserfn) deserIfaceFn {
 var deserPrimitive = map[string]deserfn{
 	"null":    deserNull,
 	"boolean": deserBoolean,
-	"int":     deserInt,
-	"long":    deserLong,
+	"int":     deserInteger[int32],
+	"long":    deserInteger[int64],
 	"float":   deserFloat,
 	"double":  deserDouble,
-	"bytes":   deserBytes,
-	"string":  deserString,
+	"bytes":   deserLen("bytes", setBytes("bytes")),
+	"string":  deserLen("string", setString),
+}
+
+// setter stores b, the content of a string, a bytes, or a fixed, in v as its
+// schema's type and logical type ask. b can be your input.
+type setter func(v reflect.Value, b []byte, sl *slab) error
+
+// deserLen decodes a string or a bytes, and deserSize a fixed of size bytes.
+// name is what an error calls it.
+func deserLen(name string, set setter) deserfn {
+	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+		n, src, err := readLength(src, name)
+		if err != nil {
+			return nil, err
+		}
+		return src[n:], set(v, src[:n], sl)
+	}
+}
+
+func deserSize(name string, size int, set setter) deserfn {
+	return func(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+		if err := needLen(src, size, name); err != nil {
+			return nil, err
+		}
+		return src[size:], set(v, src[:size], sl)
+	}
 }
 
 func deserNull(src []byte, v reflect.Value, _ *slab) ([]byte, error) {
@@ -842,63 +801,47 @@ func deserBoolean(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	if len(src) < 1 {
 		return nil, &ShortBufferError{Type: "boolean"}
 	}
-	// Not spec-exact (spec says 0 or 1), but matches Java reference:
-	// only 0x01 is true. Encoder is canonical 0/1.
+	// Only 1 is true, as in Java. The spec has 0 and 1.
 	b := src[0] == 1
-	v = indirectAlloc(v)
-	if v.Kind() == reflect.Interface {
-		return src[1:], setIface(v, reflect.ValueOf(b), "boolean")
-	}
-	if v.Kind() != reflect.Bool {
-		return nil, semErr(v, "boolean")
-	}
-	v.SetBool(b)
-	return src[1:], nil
+	return src[1:], setBool(indirectAlloc(v), b)
 }
 
-func deserInt(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarint(src)
-	if err != nil {
-		return nil, err
-	}
-	if v = indirectAlloc(v); v.Kind() == reflect.Interface {
-		return src, setIface(v, reflect.ValueOf(boxNum(sl, val)), "int")
-	}
-	return src, setIntValue(v, val)
-}
-
-func deserLong(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarlong(src)
-	if err != nil {
-		return nil, err
-	}
-	if v = indirectAlloc(v); v.Kind() == reflect.Interface {
-		return src, setIface(v, reflect.ValueOf(boxNum(sl, val)), "long")
-	}
-	return src, setLongValue(v, val)
-}
-
-// setFloat32WireValue stores a 32-bit "float" wire value into v. A float32
-// target takes the exact bit pattern, preserving signaling-NaN payloads as
-// Java does; SetFloat would round-trip through float64 and quiet them.
-// Other targets go through setFloatValue.
-func setFloat32WireValue(v reflect.Value, u uint32) error {
-	if v.Kind() == reflect.Float32 && v.CanAddr() {
-		*(*uint32)(unsafe.Pointer(v.UnsafeAddr())) = u
+func setBool(v reflect.Value, b bool) error {
+	switch v.Kind() {
+	case reflect.Interface:
+		return setIface(v, reflect.ValueOf(b), "boolean")
+	case reflect.Bool:
+		v.SetBool(b)
 		return nil
 	}
-	return setFloatValue(v, float64(math.Float32frombits(u)), "float", 32, nil)
+	return semErr(v, "boolean")
 }
 
+func deserInteger[W int32 | int64](src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+	n, src, err := readInt(src, int(unsafe.Sizeof(W(0))*8))
+	if err != nil {
+		return nil, err
+	}
+	avroType, _ := wireName[W]()
+	return src, setIntegerWire(indirectAlloc(v), W(n), avroType, sl)
+}
+
+// deserFloat stores a float32 as it is, since a signaling NaN does not survive
+// a float64.
 func deserFloat(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	u, src, err := readUint32(src)
 	if err != nil {
 		return nil, err
 	}
-	if v = indirectAlloc(v); v.Kind() == reflect.Interface {
-		return src, setIface(v, reflect.ValueOf(boxNum(sl, math.Float32frombits(u))), "float")
+	x := math.Float32frombits(u)
+	switch v = indirectAlloc(v); v.Kind() {
+	case reflect.Interface:
+		return src, setIface(v, reflect.ValueOf(boxNum(sl, x)), "float")
+	case reflect.Float32:
+		*(*float32)(unsafe.Pointer(v.UnsafeAddr())) = x
+		return src, nil
 	}
-	return src, setFloat32WireValue(v, u)
+	return src, setFloatValue(v, float64(x), "float", 32, sl)
 }
 
 func deserDouble(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
@@ -906,300 +849,264 @@ func deserDouble(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if v = indirectAlloc(v); v.Kind() == reflect.Interface {
-		return src, setIface(v, reflect.ValueOf(boxNum(sl, math.Float64frombits(u))), "double")
-	}
-	return src, setFloatValue(v, math.Float64frombits(u), "double", 64, nil)
-}
-
-func deserBytes(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "bytes")
-	if err != nil {
-		return nil, err
-	}
-	if err := setBytesValue(indirectAlloc(v), src[:n], "bytes", sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-func deserString(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "string")
-	if err != nil {
-		return nil, err
-	}
-	if err := setStringValue(indirectAlloc(v), src, n, sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
+	return src, setFloatValue(indirectAlloc(v), math.Float64frombits(u), "double", 64, sl)
 }
 
 /////////////
 // COMPLEX //
 /////////////
 
-// deserIfaceFn decodes a primitive Avro value and returns it as a Go `any`.
-// The record/map/array paths use it for interface targets to skip the
-// reflect.ValueOf alloc the generic deserfn pays boxing a primitive into a
-// reflect.Value of interface kind. It is nil for complex types
-// (record/array/map/union/logical-no-fast); the caller falls back to deserfn
-// for those.
+// deserIfaceFn decodes a primitive to an any, without the allocation that a
+// deserfn makes for a reflect.Value of an any. It is nil where there is none,
+// and you use the deserfn.
 type deserIfaceFn func(src []byte, sl *slab) (any, []byte, error)
 
 type deserRecordField struct {
 	name    string
-	nameVal reflect.Value // pre-computed reflect.ValueOf(name); avoids alloc per map lookup
 	fn      deserfn
 	fnIface deserIfaceFn // non-nil iff f.fn handles a primitive that benefits from iface-direct decode
-	meta    *fieldMeta
+	meta    *fieldMeta   // nil in a resolved record
+
+	// idx is the field's index in deserRecord.names. It is -1 for a writer's
+	// field that the reader lacks, whose value fn only skips.
+	idx int
 }
 
-// avroType names the field's Avro type, or "" when the field carries no
-// metadata to name it with. Decode twin of [serRecordField.avroType]; see
-// that comment for why the type is asked rather than copied.
-func (f *deserRecordField) avroType() string {
-	if f.meta == nil {
-		return ""
-	}
-	return f.meta.avroType
-}
-
+// deserRecord decodes a record. The fields are in wire order, and names is the
+// record's fields as a target has them, which differ in a resolved record.
 type deserRecord struct {
-	fields []deserRecordField
-	names  []string
-	cache  sync.Map // map[mappingKey]*cachedMapping
-	// fast is the compiled unsafe path per Go type, one map per SkipUnknown
-	// mode: map[reflect.Type]*fastRecordDeser. A reflect.Type key hashes as
-	// one pointer, and a mappingKey key hashes field by field.
-	fast [2]sync.Map
-	// fieldSkips compiles the per-field skippers [SkipUnknown] needs from node
-	// and skippers. skippers is the parse's, shared by every record it built.
-	node     *schemaNode
-	skippers *recordSkippers
-	skipOnce sync.Once
-	skips    []skipfn
-}
-
-// fieldSkips compiles one skipper per record field, once. A record that never
-// decodes into a partial struct never compiles any: the schema chooses how many
-// records exist, so this must stay off the unconditional build path.
-func (s *deserRecord) fieldSkips() []skipfn {
-	s.skipOnce.Do(func() {
-		s.skips = make([]skipfn, len(s.fields))
-		for i := range s.skips {
-			s.skips[i] = buildSkip(s.node.fields[i].node, s.skippers)
-		}
-	})
-	return s.skips
-}
-
-func (s *deserRecord) fastMap(skipUnknown bool) *sync.Map {
-	if skipUnknown {
-		return &s.fast[1]
-	}
-	return &s.fast[0]
-}
-
-// Sibling of [serRecord.fastFor]; see that comment.
-func (s *deserRecord) fastFor(t reflect.Type, skipUnknown bool) *fastRecordDeser {
-	if v, ok := s.fastMap(skipUnknown).Load(t); ok {
-		return v.(*fastRecordDeser)
-	}
-	return nil
-}
-
-// Sibling of [serRecord.loadOrCompileFast]; see that comment.
-func (s *deserRecord) loadOrCompileFast(t reflect.Type, skipUnknown bool) *fastRecordDeser {
-	if fast := s.fastFor(t, skipUnknown); fast != nil {
-		return fast
-	}
-	fast := compileFastDeser(s, t, skipUnknown)
-	if fast == nil {
-		return nil
-	}
-	actual, _ := s.fastMap(skipUnknown).LoadOrStore(t, fast)
-	return actual.(*fastRecordDeser)
+	fields  []deserRecordField
+	names   []string
+	mapped  [2]byType[*cachedMapping] // the second is for SkipUnknown
+	structs [2]byType[*structDeser]   // as mapped
+	skips   skipRecordFields          // for the fields that SkipUnknown skips
 }
 
 func (s *deserRecord) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+	v = indirectAlloc(v)
+	if v.Kind() == reflect.Struct {
+		if c := s.structFor(v.Type(), sl.skipUnknown); c != nil {
+			return deserStruct(src, c, unsafe.Pointer(v.UnsafeAddr()), sl)
+		}
+	}
 	if sl.depth >= maxDepth {
 		return nil, errTooDeep
 	}
+	var to recordTarget
+	err := s.target(&to, v, sl)
+	if err != nil {
+		return nil, err
+	}
 	sl.depth++
-	// While scratch is set, your any target v has a field's value and orig
-	// has yours. We put orig back on an error or a panic.
-	var orig any
-	scratch := false
-	defer func() {
-		sl.depth--
-		if scratch {
-			setAny(v, orig)
-		}
-	}()
-	v = indirectAlloc(v)
-	k := v.Kind()
-	if k == reflect.Interface {
-		if v.Type().NumMethod() != 0 && !mapStringAnyType.AssignableTo(v.Type()) {
-			return nil, semErr(v, "record")
-		}
-		// A map or slice that v has is a typed target. We decode into any
-		// other map or an ArrayRecord immediately, as into a typed target,
-		// and into a map[string]any, which is the streaming-decode pattern,
-		// in the field loop below. We take the map out of v rather than
-		// unwrap v in indirectAlloc, because what an interface has is not
-		// addressable, and a decoder that calls v.Set on it would panic.
-		m, typed, err := anyMap(v, "record")
-		if err != nil {
-			return nil, err
-		}
-		if m == nil && !typed.IsValid() {
-			m = make(map[string]any, len(s.fields))
-		}
-		if typed.IsValid() {
-			if typed.Kind() == reflect.Map {
-				return s.deserMapTarget(src, typed, sl)
-			}
-			row := reuseOrMakeArrayRecord(typed.Interface().(ArrayRecord), len(s.fields))
-			if src, err = s.deserArrayRecord(src, row, sl); err != nil {
-				return nil, err
-			}
-			v.Set(reflect.ValueOf(row))
-			return src, nil
-		}
-		// A field with no fnIface decodes into v itself, so we allocate no
-		// cell for it. From the first such field to the v.Set below, v has nil
-		// or a field's value: code in between must read orig, not v, for
-		// your value.
-		//
-		// A field decodes into the value m has for it, which only a map m
-		// had before this decode can have, when that value is a target.
-		// fnIface stores a new value without reading the old one, so a
-		// field whose old value is a target takes fn.
-		look := len(m) > 0
-		for i := range s.fields {
-			f := &s.fields[i]
-			var old any
-			if look {
-				if x := m[f.name]; isTarget(x) {
-					old = x
-				}
-			}
-			if f.fnIface != nil && old == nil {
-				var val any
-				val, src, err = f.fnIface(src, sl)
-				if err != nil {
-					return nil, recordFieldError(nil, f.name, err)
-				}
-				m[f.name] = val
-				continue
-			}
-			if !scratch {
-				orig, scratch = v.Interface(), true
-			}
-			setAny(v, old)
-			if src, err = f.fn(src, v, sl); err != nil {
-				return nil, recordFieldError(nil, f.name, err)
-			}
-			m[f.name] = v.Interface()
-		}
-		scratch = false
-		v.Set(reflect.ValueOf(m))
-		return src, nil
-	}
-	t := v.Type()
-	if t == arrayRecordType && v.CanAddr() {
-		target := (*ArrayRecord)(v.Addr().UnsafePointer())
-		row := reuseOrMakeArrayRecord(*target, len(s.fields))
-		src, err := s.deserArrayRecord(src, row, sl)
-		if err != nil {
-			return nil, err
-		}
-		*target = row
-		return src, nil
-	}
-	if k != reflect.Struct && (k != reflect.Map || t.Key().Kind() != reflect.String) {
-		return nil, semErr(v, "record")
-	}
-	if k == reflect.Map {
-		return s.deserMapTarget(src, v, sl)
-	}
-	if v.CanAddr() {
-		if fast := s.loadOrCompileFast(t, sl.skipUnknown); fast != nil {
-			return deserRecordFast(src, fast, v, sl)
-		}
-	}
-	// compileFastDeser returned nil because typeFieldMapping failed; we
-	// re-call to report the error.
-	_, err := typeFieldMappingSkip(s.names, &s.cache, t, sl.skipUnknown)
-	return nil, err
-}
-
-// deserMapTarget decodes the record's fields into v, a map target or a map
-// of your own type that an any has. A field decodes into the value v has for
-// it.
-func (s *deserRecord) deserMapTarget(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	t := v.Type()
-	if t.Key().Kind() != reflect.String {
-		return nil, &SemanticError{GoType: t, AvroType: "record"}
-	}
-	keyType := t.Key()
-	// A nil map target gets a new map only from a decode that worked.
-	m := v
-	if v.IsNil() {
-		m = reflect.MakeMapWithSize(t, len(s.fields))
-	}
-	look := m.Len() > 0 && reusesMapValue(t.Elem())
-	elem := reflect.New(t.Elem()).Elem()
-	var err error
-	for _, f := range s.fields {
-		if err := validateJSONNumberMapKey(f.name, keyType, "record"); err != nil {
-			return nil, err
-		}
-		key := mapKeyAs(t, f.nameVal)
-		if look {
-			mapValueInto(m, key, elem)
-		}
-		if src, err = f.fn(src, elem, sl); err != nil {
-			return nil, recordFieldError(nil, f.name, err)
-		}
-		m.SetMapIndex(key, elem)
-		elem.SetZero()
-	}
-	if v.IsNil() {
-		v.Set(m)
-	}
-	return src, nil
-}
-
-// deserArrayRecord decodes the record's fields into row, one per position.
-// row has one slot per field, and a field decodes into the value its slot
-// has. fnIface stores a new value without reading the old one, so a slot
-// whose old value is a target takes fn.
-func (s *deserRecord) deserArrayRecord(src []byte, row ArrayRecord, sl *slab) ([]byte, error) {
-	var err error
 	for i := range s.fields {
 		f := &s.fields[i]
-		if f.fnIface != nil && !isTarget(row[i]) {
-			val, rest, err := f.fnIface(src, sl)
-			if err != nil {
-				return nil, recordFieldError(arrayRecordType, f.name, err)
+		if f.idx < 0 {
+			if src, err = f.fn(src, reflect.Value{}, sl); err != nil {
+				sl.depth--
+				return nil, err
 			}
-			row[i], src = val, rest
 			continue
 		}
-		if src, err = f.fn(src, reflect.ValueOf(&row[i]).Elem(), sl); err != nil {
-			return nil, recordFieldError(arrayRecordType, f.name, err)
+		// fnIface gives a new value, so it is not for a field whose old value
+		// is a target. Only a target can have a pointer, which into is for.
+		if takesAny := to.takesAny(f.idx, f.name); takesAny && f.fnIface != nil {
+			var x any
+			if x, src, err = f.fnIface(src, sl); err == nil {
+				to.setAny(f.idx, f.name, x)
+			}
+		} else {
+			err = to.field(f.idx, f.name, func(v reflect.Value) (err error) {
+				if takesAny {
+					src, err = f.fn(src, v, sl)
+				} else {
+					src, err = f.fn.into(src, v, sl)
+				}
+				return err
+			})
+		}
+		if err != nil {
+			sl.depth--
+			return nil, recordFieldError(to.typ, f.name, err)
 		}
 	}
+	sl.depth--
+	to.done()
 	return src, nil
 }
 
-// reuseOrMakeArrayRecord returns n slots: row's own backing array when it has
-// the room, which is the streaming-decode pattern, and a new one otherwise.
-// Every record-into-ArrayRecord decoder uses it, so they agree on reuse. A slot
-// keeps its value, and a field decodes into it as into any other any. The
-// result is never nil, even for a record with no fields: a nil ArrayRecord is
-// null, and a record is not.
+// mapTarget is a map that Decode or DecodeJSON puts entries into.
+type mapTarget struct {
+	v     reflect.Value  // the target: a map, or an any
+	in    reflect.Value  // the map: the one that v has, or a new one
+	anys  bool           // the map is a map[string]any, which is m rather than in
+	m     map[string]any // see anys
+	made  bool           // the map is new, and v does not have it yet
+	reuse bool           // the map had entries, so a value can decode into the one it has
+	key   reflect.Value  // sl.key, as a key of in
+	elem  reflect.Value  // where a value decodes, except one for m
+	kind  string
+	sl    *slab
+}
+
+// init makes t the target in, which is the map of v, or a nil map.
+func (t *mapTarget) init(v, in reflect.Value, kind string, sl *slab) error {
+	t.v, t.in, t.kind, t.sl = v, in, kind, sl
+	typ := in.Type()
+	if t.anys = typ == mapStringAnyType; t.anys {
+		if !in.IsNil() {
+			t.m = in.Interface().(map[string]any)
+		}
+		t.reuse = len(t.m) > 0
+		return nil
+	}
+	if typ.Kind() != reflect.Map || typ.Key().Kind() != reflect.String {
+		return semErr(in, kind)
+	}
+	t.reuse = in.Len() > 0 && reusesMapValue(typ.Elem())
+	return nil
+}
+
+// grow makes the map, with room for n entries, if there is none.
+func (t *mapTarget) grow(n int) {
+	switch {
+	case t.anys && t.m == nil:
+		t.m, t.made = make(map[string]any, n), true
+	case !t.anys && t.in.IsNil():
+		t.in, t.made = reflect.MakeMapWithSize(t.in.Type(), n), true
+	}
+}
+
+// takesAny reports whether the value of key can go into the map as a new any:
+// the map takes one, and has nothing for the value to decode into.
+func (t *mapTarget) takesAny(key string) bool {
+	return t.anys && !(t.reuse && isTarget(t.m[key]))
+}
+
+// entry decodes the value of key with decode, which gets the value to decode
+// into, and stores it in the map.
+func (t *mapTarget) entry(key string, decode func(reflect.Value) error) error {
+	if t.anys {
+		cell := t.sl.cell()
+		if t.reuse {
+			if old := t.m[key]; isTarget(old) {
+				*cell = old
+			}
+		}
+		if err := decode(reflect.ValueOf(cell).Elem()); err != nil {
+			return err
+		}
+		t.m[key] = *cell
+		t.sl.putCell(cell)
+		return nil
+	}
+	if !t.elem.IsValid() {
+		typ := t.in.Type()
+		t.elem = reflect.New(typ.Elem()).Elem()
+		t.key = reflect.NewAt(typ.Key(), unsafe.Pointer(&t.sl.key)).Elem()
+	}
+	if err := validateJSONNumberMapKey(key, t.key.Type(), t.kind); err != nil {
+		return err
+	}
+	if t.reuse {
+		t.sl.key = key
+		if old := t.in.MapIndex(t.key); old.IsValid() {
+			t.elem.Set(old)
+		}
+	}
+	if err := decode(t.elem); err != nil {
+		return err
+	}
+	t.sl.key = key // a map in the value can have set it
+	t.in.SetMapIndex(t.key, t.elem)
+	t.elem.SetZero()
+	return nil
+}
+
+// done stores a new map in v, so that a nil map gets one only from a decode
+// that worked.
+func (t *mapTarget) done() {
+	t.grow(0)
+	switch {
+	case t.made && t.anys:
+		t.v.Set(reflect.ValueOf(t.m))
+	case t.made:
+		t.v.Set(t.in)
+	}
+}
+
+// recordTarget is what a record decodes into: a map, an ArrayRecord, or a
+// struct. Decode has structDeser for a struct.
+type recordTarget struct {
+	mapTarget
+	typ     reflect.Type // what the error of a field names, or nil for a map
+	row     ArrayRecord
+	mapping *cachedMapping // of a struct, which is in
+}
+
+// target makes t the target of a record in v, which is no pointer.
+func (s *deserRecord) target(t *recordTarget, v reflect.Value, sl *slab) (err error) {
+	in := v
+	if v.Kind() == reflect.Interface {
+		if in, err = anyTarget(v, "record", mapStringAnyType); err != nil {
+			return err
+		}
+	}
+	switch typ := in.Type(); {
+	case typ == arrayRecordType && (v.CanAddr() || v.Kind() == reflect.Interface):
+		t.typ, t.v, t.row = typ, v, reuseOrMakeArrayRecord(*(*ArrayRecord)(addressOf(in)), len(s.names))
+		return nil
+	case typ.Kind() == reflect.Struct:
+		t.typ, t.in = typ, in
+		t.mapping, err = s.mapping(typ, sl.skipUnknown)
+		return err
+	}
+	if err = t.init(v, in, "record", sl); err == nil {
+		t.grow(len(s.names))
+	}
+	return err
+}
+
+// takesAny and setAny are those of a mapTarget, for field i.
+func (t *recordTarget) takesAny(i int, name string) bool {
+	if t.row != nil {
+		return !isTarget(t.row[i])
+	}
+	return t.mapTarget.takesAny(name)
+}
+
+func (t *recordTarget) setAny(i int, name string, x any) {
+	if t.row != nil {
+		t.row[i] = x
+	} else {
+		t.m[name] = x
+	}
+}
+
+// field decodes field i of a map or an ArrayRecord with decode, which gets the
+// value to decode into.
+func (t *recordTarget) field(i int, name string, decode func(reflect.Value) error) error {
+	if t.row != nil {
+		return decode(reflect.ValueOf(&t.row[i]).Elem())
+	}
+	return t.entry(name, decode)
+}
+
+// done is that of a mapTarget.
+func (t *recordTarget) done() {
+	switch {
+	case t.row != nil && t.v.Kind() == reflect.Slice:
+		*(*ArrayRecord)(unsafe.Pointer(t.v.UnsafeAddr())) = t.row
+	case t.row != nil:
+		t.v.Set(reflect.ValueOf(t.row))
+	case t.mapping == nil:
+		t.mapTarget.done()
+	}
+}
+
+// reuseOrMakeArrayRecord returns n slots in row's backing array if they fit,
+// for you to decode a stream into one row, or in a new one. A slot keeps its
+// value, which its field decodes into. The result is never nil, even with no
+// fields, since a nil ArrayRecord is null.
 func reuseOrMakeArrayRecord(row ArrayRecord, n int) ArrayRecord {
 	if row == nil || cap(row) < n {
 		return make(ArrayRecord, n)
@@ -1209,8 +1116,7 @@ func reuseOrMakeArrayRecord(row ArrayRecord, n int) ArrayRecord {
 
 type deserEnum struct {
 	symbols []string
-	// boxed has each symbol in an any, so that a decode into an any does not
-	// allocate a string header for each value.
+	// boxed has each symbol in an any, so that boxing one never allocates.
 	boxed []any
 }
 
@@ -1222,39 +1128,21 @@ func newDeserEnum(symbols []string) *deserEnum {
 	return &deserEnum{symbols: symbols, boxed: boxed}
 }
 
-// setEnumTarget assigns the (idx, symbol) pair to v per the enum target
-// matrix: Interface->symbol-as-string; String->symbol; Int/Uint->ordinal;
-// TextUnmarshaler->UnmarshalText(symbol). Shared by deserEnum (binary),
-// resolveEnum (binary with symbol remap), and decodeEnum (JSON) so the
-// target arms agree on overflow checks and SemanticError shapes.
+// setEnumTarget stores an enum's symbol in v, or its index idx in an integer.
 func setEnumTarget(v reflect.Value, idx int, symbol string) error {
 	if v.Kind() == reflect.Interface {
 		return setIface(v, reflect.ValueOf(symbol), "enum")
 	}
-	// TextUnmarshaler before the String/int arms: an enum target receiving
-	// a symbol name uses its text parsing, mirroring serEnum (which matches
-	// by symbol name first). A plain int target with no UnmarshalText falls
-	// through to the ordinal arm below. The implements-check gates the
-	// []byte(symbol) allocation off the common string/int paths.
-	if v.CanAddr() && v.Addr().Type().Implements(textUnmarshalerType) {
-		_, err := tryTextUnmarshal(v, []byte(symbol))
-		return err
+	// A text method comes before the kind, as in serEnum. We ask for one before
+	// we convert symbol, which allocates.
+	if v.CanAddr() && implementsTextUnmarshaler(v.Type()) {
+		return tryTextUnmarshal(v, []byte(symbol))
 	}
 	switch {
 	case v.Kind() == reflect.String:
 		return setStringTarget(v, symbol, "enum")
-	case v.CanInt():
-		if v.OverflowInt(int64(idx)) {
-			return &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("ordinal %d overflows %s", idx, v.Type())}
-		}
-		v.SetInt(int64(idx))
-		return nil
-	case v.CanUint():
-		if v.OverflowUint(uint64(idx)) {
-			return &SemanticError{GoType: v.Type(), AvroType: "enum", Err: fmt.Errorf("ordinal %d overflows %s", idx, v.Type())}
-		}
-		v.SetUint(uint64(idx))
-		return nil
+	case v.CanInt() || v.CanUint():
+		return setInteger(v, int64(idx), "enum")
 	}
 	return semErrText(v, "enum", true)
 }
@@ -1267,56 +1155,17 @@ func (s *deserEnum) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error)
 	if idx < 0 || int(idx) >= len(s.symbols) {
 		return nil, fmt.Errorf("enum index %d out of range [0, %d)", idx, len(s.symbols))
 	}
-	// setEnumTarget's interface arm, with the symbol boxed at parse.
 	if v = indirectAlloc(v); v.Kind() == reflect.Interface {
 		return src, setIface(v, reflect.ValueOf(s.boxed[idx]), "enum")
 	}
 	return src, setEnumTarget(v, int(idx), s.symbols[idx])
 }
 
-type deserArray struct {
-	deserItem deserfn
-	fastLoop  func(src []byte, sliceVal reflect.Value, start, count int, sl *slab) ([]byte, error)
-	// nativeLoop decodes one block straight into the concrete Go slice
-	// (s[i]=v) when its dynamic type is exactly []V. Named slice/elem
-	// types get handled=false and fall back to fastLoop.
-	nativeLoop   func(sliceVal reflect.Value, src []byte, start, count int, sl *slab) (bool, []byte, error)
-	fastElemKind reflect.Kind
-	// fastIfaceLoop decodes one block of items directly into a []any,
-	// bypassing reflect. Selected at schema-build time based on the avro
-	// item type. nil for items with no iface-direct decoder; see ifaceFnFor.
-	fastIfaceLoop func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error)
-	// items is the items' node, whose union shape names the keys of a
-	// TaggedUnions envelope.
-	items *schemaNode
-	// rec is the items' record when deserItem is that record's own deser, with
-	// no custom type wrapped around it. A slice of structs or of single
-	// pointers to structs then decodes each block through the record's
-	// compiled fields, which we look up once per block.
-	rec *deserRecord
-	// itemMeta is the items' metadata, which a struct field compiles its
-	// unsafe decoder from. typedBlock reads elemFns for a block of primitive
-	// items that fastLoop did not take. It has, for each element type, the
-	// unsafe decoder of one item into one element, or a nil udeserfn where the
-	// unsafe path declines that type, one map per SkipUnknown mode:
-	// map[reflect.Type]udeserfn.
-	itemMeta *fieldMeta
-	elemFns  [2]sync.Map
-	// minItemBytes is the minimum wire bytes for one encoded item.
-	// Used to tightly bound block counts: count > len(src)/minItemBytes
-	// rejects DoS-sized counts. 0 means items can take 0 wire bytes
-	// (e.g. array<null>, array<EmptyRecord>); the maxZeroByteItems
-	// cap applies in that case.
-	minItemBytes int
-}
-
-// maxZeroByteItems caps the array items that take 0 wire bytes
-// (array<null>, array<EmptyRecord>, etc.) in one value, all its arrays
-// together. Without it a 10-byte input claiming 10 billion nulls would
-// allocate a 160 GiB []any, and an array of such arrays claims many items for
-// every two bytes. Encode, EncodeJSON, Decode, and DecodeJSON each count the
-// items of a value against it, so none writes a value another refuses. An OCF
-// reader caps a block of records that encode to no bytes at the same count.
+// maxZeroByteItems caps the array items that take no bytes in one value, all
+// its arrays together, or a 10-byte input could claim 10 billion nulls: a 160
+// GB []any. Both encoders and both decoders count toward it, so that none
+// writes a value that another refuses. An OCF reader caps a block of values
+// that take no bytes at it as well.
 const maxZeroByteItems = 1 << 20
 
 var errZeroByteItems = fmt.Errorf("the arrays of one value have more than %d zero-byte items", maxZeroByteItems)
@@ -1331,23 +1180,21 @@ func maxBlockRecords(s any, n int) int64 {
 	return maxZeroByteItems
 }
 
-// checkArrayBlockBounds validates a block's count against the
-// buffer-relative cap for non-zero-minimum items and the zero-byte item cap.
-// minItemBytes selects the rule, not only the magnitude, and neither rule
-// is uniformly looser, so a per-item minimum may never be rounded up.
-func checkArrayBlockBounds(count int64, srcLen int, minItemBytes int, sl *slab) error {
-	if minItemBytes > 0 {
-		if count > int64(srcLen)/int64(minItemBytes) {
-			return fmt.Errorf("array block count %d exceeds remaining buffer length %d (min %d byte/item): %w", count, srcLen, minItemBytes, &ShortBufferError{Type: "array block", Have: srcLen})
-		}
-		return nil
+// checkBlock refuses the count of a block that left bytes cannot have, where an
+// item takes at least min bytes. Items that can take none count toward
+// maxZeroByteItems instead, so min must never be rounded up.
+func checkBlock(kind string, count int64, left, min int, sl *slab) error {
+	if min <= 0 {
+		return sl.chargeZeroByteItems(count)
 	}
-	return sl.chargeZeroByteItems(count)
+	if count > int64(left)/int64(min) {
+		return fmt.Errorf("%s block count %d exceeds remaining buffer length %d (min %d byte/item): %w", kind, count, left, min, &ShortBufferError{Type: kind + " block", Have: left})
+	}
+	return nil
 }
 
-// chargeZeroByteItems counts count more zero-byte items against
-// maxZeroByteItems. We compare before we add, since a hostile count near
-// MaxInt64 would wrap the sum negative.
+// chargeZeroByteItems counts items toward maxZeroByteItems. We compare before
+// we add, since the sum could wrap.
 func (s *slab) chargeZeroByteItems(count int64) error {
 	if count > maxZeroByteItems-s.zeroByteItems {
 		return errZeroByteItems
@@ -1356,55 +1203,34 @@ func (s *slab) chargeZeroByteItems(count int64) error {
 	return nil
 }
 
-// checkMapBlockBounds bounds a map block's declared entry count against the
-// remaining buffer. A map entry's key is at least 1 byte (minEntryBytes >= 1),
-// so unlike arrays there is no zero-byte-item case. The bound is always
-// buffer-relative and never false-rejects a valid block. Shared by deserMap and
-// skipMap so the two block-bound checks cannot drift (the array path already
-// factored its bound into checkArrayBlockBounds).
-func checkMapBlockBounds(count int64, srcLen int, minEntryBytes int) error {
-	if count > int64(srcLen)/int64(minEntryBytes) {
-		return fmt.Errorf("map block count %d exceeds remaining buffer length %d (min %d byte/entry): %w", count, srcLen, minEntryBytes, &ShortBufferError{Type: "map block", Have: srcLen})
-	}
-	return nil
-}
-
-// decimalScaleLimit caps decimal/big-decimal scale so a hostile scale cannot
-// drive a 10^scale allocation. 10^(1<<14) is a ~6.8 KB big.Int. Java and
-// avro-rs never eagerly evaluate 10^scale; we materialize the magnitude at
-// decode time, so the cap has to live here.
+// decimalScaleLimit caps the scale of a decimal, so that hostile input cannot
+// make us compute a huge 10^scale. 10^(1<<14) is 6.8 KB. Java and avro-rs never
+// compute 10^scale, but a big.Rat needs it.
 const decimalScaleLimit = 1 << 14
 
-// maxRatInputLen caps the byte length boundedRatFromString routes through
-// big.Rat.SetString, which is quadratic in the input. Legitimate decimal
-// input is bounded by decimalScaleLimit, so twice that magnitude covers
-// every schema-conforming input.
+// maxRatInputLen caps what we give big.Rat.SetString, which is quadratic. A
+// decimal has at most maxDecimalPrecision digits, about 79,000.
 const maxRatInputLen = 1 << 17 // 128 KiB
 
-// maxDecimalUnscaledBytes caps a decimal unscaled value on decode and encode,
-// the orthogonal axis to decimalScaleLimit. Past it, materializing the big.Int
-// and base-converting is superlinear; Java, fastavro, and avro-rs never
-// base-convert.
+// maxDecimalUnscaledBytes caps an unscaled value, on decode and encode, since
+// converting it to base 10 is superlinear, which Java, fastavro, and avro-rs do
+// not do.
 const maxDecimalUnscaledBytes = 32 << 10
 
-// maxDecimalPrecision is the most digits a decimal's precision may name: the
-// digits of the longest unscaled value that maxDecimalUnscaledBytes allows,
-// so every value within a schema's precision decodes.
+// maxDecimalPrecision is the most digits that a precision may name: those of
+// the longest unscaled value that maxDecimalUnscaledBytes allows.
 var maxDecimalPrecision = maxDecimalDigits(maxDecimalUnscaledBytes)
 
-// checkDecimalUnscaledLen rejects an over-long decimal unscaled value before
-// the big.Int materialization it would drive. Every decimal decode and encode
-// path on both wire formats asks it or checkDecimalUnscaledSize, so encode
-// rejects exactly the payloads decode rejects and a wire we produce is a wire
-// we can read.
+// checkDecimalUnscaledLen returns an error for an unscaled value over the cap.
+// Every decimal path that can go over the cap calls it or
+// checkDecimalUnscaledSize, so that encode and decode refuse the same values.
 func checkDecimalUnscaledLen(b []byte) error {
 	return checkDecimalUnscaledSize(decimalSignificantLen(b))
 }
 
-// decimalSignificantLen returns the length of b, a big-endian two's complement
-// integer, without the leading bytes that only extend its sign, such as the
-// padding of a fixed. They cost nothing to convert. Every caller compares the
-// length with maxDecimalUnscaledBytes, so we return a b within it whole.
+// decimalSignificantLen returns the length of b without the leading bytes that
+// only extend its sign, such as the padding of a fixed, which cost nothing to
+// convert. For a b within the cap, we return len(b).
 func decimalSignificantLen(b []byte) int {
 	if len(b) <= maxDecimalUnscaledBytes {
 		return len(b)
@@ -1416,8 +1242,7 @@ func decimalSignificantLen(b []byte) int {
 	return len(b) - i
 }
 
-// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a caller that has the
-// length of the value rather than its bytes.
+// checkDecimalUnscaledSize is checkDecimalUnscaledLen for a length.
 func checkDecimalUnscaledSize(n int) error {
 	if n > maxDecimalUnscaledBytes {
 		return fmt.Errorf("decimal unscaled value of %d bytes exceeds %d byte limit", n, maxDecimalUnscaledBytes)
@@ -1425,12 +1250,9 @@ func checkDecimalUnscaledSize(n int) error {
 	return nil
 }
 
-// isJSONNumber reports whether s is a JSON number per RFC 8259. json.Valid
-// validates the grammar; the checks around it reject whitespace padding and
-// non-numeric JSON values. Only trailing whitespace needs its own test, since
-// no whitespace byte can start a number. boundedRatFromString needs this
-// gate because big.Rat.SetString accepts hex, binary, octal, underscores,
-// rationals and hex floats, none of which is a JSON number.
+// isJSONNumber reports whether s is a JSON number. big.Rat.SetString also takes
+// hex, underscores, and fractions, so we ask this first. json.Valid allows
+// whitespace around the number, which we do not.
 func isJSONNumber(s string) bool {
 	if len(s) == 0 {
 		return false
@@ -1442,8 +1264,7 @@ func isJSONNumber(s string) bool {
 	case ' ', '\t', '\n', '\r':
 		return false
 	}
-	// json.Valid is read-only; alias s's bytes to avoid the []byte(s) copy.
-	// Mirrors the parseUUID/parseUUIDBytes unsafe-slice pattern.
+	// json.Valid only reads, so we give it s's own bytes.
 	return json.Valid(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
@@ -1467,30 +1288,12 @@ func numberExponent(s string) (digits string, exp int64, err error) {
 	return s, exp, nil
 }
 
-// int64ExponentErr returns an error for a JSON number whose exponent alone says
-// it is no int64, which spares the power of ten that big.Rat computes for it.
-func int64ExponentErr(s string) error {
-	digits, exp, err := numberExponent(s)
-	switch {
-	case err != nil || strings.Trim(digits, "-0.") == "":
-		return nil
-	case exp > 18:
-		return fmt.Errorf("value %s overflows int64", s)
-	case exp < -int64(len(digits)):
-		return fmt.Errorf("value %s is not a whole number", s)
-	}
-	return nil
-}
-
-// boundedRatFromString parses s into a *big.Rat, gating on isJSONNumber and
-// rejecting decimal forms whose net exponent exceeds decimalScaleLimit,
-// since SetString materializes 10^|exp| eagerly. It returns (rat, true, nil)
-// on success, (nil, false, nil) when s is no number form at all so you may
-// fall back to raw bytes, and (nil, false, err) when s is number-shaped but
-// rejected. You must propagate that err, or hostile numeric-looking input
-// re-encodes as raw bytes.
+// boundedRatFromString parses the JSON number s. It returns false with no error
+// for an s that is no number, and an error for a number that is too long, is
+// invalid JSON, or has an exponent past decimalScaleLimit, since SetString
+// would compute 10^|exp|.
 func boundedRatFromString(s string) (*big.Rat, bool, error) {
-	s, ok, err := boundedNumber(s)
+	s, _, ok, err := boundedNumber(s)
 	if !ok {
 		return nil, false, err
 	}
@@ -1498,42 +1301,39 @@ func boundedRatFromString(s string) (*big.Rat, bool, error) {
 	return r, ok, nil
 }
 
-// boundedNumber checks s as boundedRatFromString does, without computing a
-// power of ten, and returns the same number for big.Rat.SetString.
-func boundedNumber(s string) (string, bool, error) {
+// boundedNumber checks s as boundedRatFromString does, and returns the same
+// number for big.Rat.SetString, with the smallest scale that can write it. It
+// reads only digits: a number of a few bytes can have a power of ten of 6.8 KB.
+func boundedNumber(s string) (num string, scale int, ok bool, err error) {
 	if len(s) > maxRatInputLen {
-		return "", false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
+		return "", 0, false, fmt.Errorf("decimal value exceeds %d byte length cap", maxRatInputLen)
 	}
 	if !isJSONNumber(s) {
-		// Numeric-looking but JSON-invalid input ("0x10", "+5", ".5") errors
-		// so the caller's typed path does not drop into the raw-bytes
-		// fallback. The predicate is broader than JSON's number start: '+'
-		// and '.' count as numeric-looking too.
+		// Input that looks like a number but is not one in JSON ("0x10", "+5",
+		// ".5") gets an error that says so.
 		if len(s) > 0 {
 			c := s[0]
 			if c == '-' || c == '+' || c == '.' || (c >= '0' && c <= '9') {
-				return "", false, fmt.Errorf("invalid JSON number %q", truncForError(s))
+				return "", 0, false, fmt.Errorf("invalid JSON number %q", truncForError(s))
 			}
 		}
-		return "", false, nil
+		return "", 0, false, nil
 	}
 	body, netExp, err := numberExponent(s)
 	if err != nil {
-		return "", false, err
+		return "", 0, false, err
 	}
 	if digits, exp := cancelZeros(body, netExp); exp != netExp {
 		s, netExp = digits+"e"+strconv.FormatInt(exp, 10), exp
 	}
 	if netExp > decimalScaleLimit || netExp < -decimalScaleLimit {
-		return "", false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
+		return "", 0, false, fmt.Errorf("decimal value 10^%d magnitude exceeds %d limit", netExp, decimalScaleLimit)
 	}
-	return s, true, nil
+	return s, max(0, int(-netExp)), true, nil
 }
 
-// cancelZeros returns digits and exp, as numberExponent does, with the zeros
-// that end digits taken against a negative exp. Both are the same number, but
-// the power of ten that SetString computes is only as large as the number
-// needs.
+// cancelZeros moves the zeros that end digits into a negative exp, so that
+// SetString computes no larger a power of ten than the number needs.
 func cancelZeros(digits string, exp int64) (string, int64) {
 	if strings.Trim(digits, "-0.") == "" {
 		return "0", 0
@@ -1549,28 +1349,20 @@ func cancelZeros(digits string, exp int64) (string, int64) {
 	return digits[:n], exp
 }
 
-// magnitudeWidestMultiplier is the largest constant factor this package
-// applies to a single schema-declared magnitude: bits per byte, in
-// maxDecimalDigits. maxSchemaMagnitude is chosen against it. A consumer
-// needing a wider factor belongs here, lowering the ceiling for everyone.
+// magnitudeWidestMultiplier is the largest factor that we multiply a schema's
+// number by: bits per byte, in maxDecimalDigits. A wider one must go here,
+// since maxSchemaMagnitude depends on it.
 const magnitudeWidestMultiplier = 8
 
-// maxSchemaMagnitude is the one ceiling every schema-declared magnitude is
-// saturated to before it enters arithmetic. A fixed size is the only
-// parse-time quantity not bounded by the length of the text declaring it,
-// so an unsaturated one is the one way arithmetic here leaves the int range.
-// 1<<27 is the largest power of two that survives
-// magnitudeWidestMultiplier inside a 32-bit int, and 128 MiB is far above
-// any fixed anyone declares. Clipping an absurd one only loosens a
-// buffer-relative block bound, so a count can fail at the element decode
-// instead; both reject.
+// maxSchemaMagnitude caps a fixed's size, and a sum in setMinBytes, so that
+// arithmetic cannot wrap: a short schema can make both huge. 1<<27 times
+// magnitudeWidestMultiplier fits a 32-bit int. Capping a huge fixed only
+// loosens a bound on a block's count, and the item then fails to decode.
 const maxSchemaMagnitude = 1 << 27
 
-// saturateSchemaMagnitude clamps a schema-declared magnitude into
-// [0, maxSchemaMagnitude] so arithmetic on the result cannot wrap. It is
-// total, so callers need not know whether theirs was validated upstream. It
-// bounds arithmetic range, not allocation size: a magnitude that becomes a
-// make length needs its own far tighter bound at the allocating site.
+// saturateSchemaMagnitude clamps n to [0, maxSchemaMagnitude]. That bounds
+// arithmetic, not an allocation: a length to make needs a far smaller bound of
+// its own.
 func saturateSchemaMagnitude(n int) int {
 	if n < 0 {
 		return 0
@@ -1582,30 +1374,23 @@ func saturateSchemaMagnitude(n int) int {
 }
 
 // setMinBytes stores on each node reachable from roots the least number of
-// bytes a value of the node encodes to. A node that has its minimum already
-// comes from an earlier parse through a SchemaCache: we read it and never write
-// it, since another goroutine may be reading that graph.
+// bytes that a value of it encodes to. We never write a node that has one: it
+// is from an earlier parse through a SchemaCache, and another goroutine may be
+// reading it.
 //
-// The minimum is the least solution of these rules: null is 0, a fixed is its
-// size, a float is 4, a double is 8, and every other primitive, an enum, an
-// array, and a map is 1, where a container's 1 is the count that ends an empty
-// one. A record is the sum of its fields, and a union is 1 plus its least
-// branch. Every rule is monotone and never below its inputs, so Knuth's
-// generalization of Dijkstra's algorithm is exact: a node leaves the heap with
-// its minimum, a union enters the heap when its first branch leaves, and a
-// record enters it once all of its fields have left. Sums saturate, as every
-// schema-declared magnitude does.
+// A record's minimum is the sum of its fields', and a union's is 1 plus that of
+// its least branch. An array or a map is 1, for the count that ends it. This is
+// Knuth's generalization of Dijkstra's algorithm: a node leaves the heap with
+// its minimum, a union enters it when its first branch leaves, and a record
+// when all of its fields have.
 //
-// sites has the copies of named nodes that siteNodeWith made, as
-// builder.sites does. A copy has the fields of the node it copies, so it
-// waits on that node alone: a schema that references a wide record many times
-// costs one step per reference rather than the record's width.
+// sites has the copies of a named node. A copy waits on its node alone, or a
+// schema with many references to a wide record would cost its width for each.
 //
 // A node with no finite value, such as a record that must contain itself, never
-// enters the heap. We store 1 for it and set noMinBytes: no wire decodes to
-// such a node, and a positive minimum keeps an array of it on the
-// buffer-relative block bound. A later parse keeps such a node out of the heap
-// too, so a union of it and a finite branch takes the finite branch.
+// enters the heap. It gets a minimum of 1, so that an array of it is bounded by
+// the bytes left, and noMinBytes, so that a later parse keeps it out of the
+// heap too.
 func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (steps int) {
 	copyOf := make(map[*schemaNode]*schemaNode)
 	for n, copies := range sites {
@@ -1646,14 +1431,11 @@ func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (step
 		add(n.values)
 	}
 
-	// A node's users are the records and unions that contain it, once per
-	// field or branch, and its copies: users has the first of them in waits,
-	// and each wait has the next, so the lists of every node share one slice.
-	// left counts what a node still waits on, and acc is the sum it has so
-	// far; the node enters the heap when left reaches 0. A union starts at its
-	// index byte and waits on one branch, since the first to leave the heap is
-	// its least, and its later branches take left below 0. A copy starts at 0
-	// and waits on the node it copies.
+	// A node's users are the records and unions that contain it, once per field
+	// or branch, and its copies. users has the first in waits, and each wait
+	// has the next. left is how many a node still waits on, and acc its sum so
+	// far; it enters the heap when left reaches 0. A union waits on one branch,
+	// the first to leave the heap, and its later ones take left below 0.
 	users := make([]int, len(nodes))
 	for i := range users {
 		users[i] = -1
@@ -1730,7 +1512,6 @@ func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (step
 	return steps
 }
 
-// minBytesHeap is setMinBytes' min-heap of node indexes by minimum.
 type minBytesHeap []struct{ minBytes, node int }
 
 func (h *minBytesHeap) push(minBytes, node int) {
@@ -1769,303 +1550,183 @@ func (h *minBytesHeap) pop() (minBytes, node int) {
 	return top.minBytes, top.node
 }
 
-// fastPathSafeForElem reports whether a primitive fast loop with expected
-// kind fastElemKind is safe for elements of type elemType. The string fast
-// loops bypass setStringValue, so they share stringFastPathEligibleDecode
-// with the unsafe struct gates. Evaluated once per decode call.
-func fastPathSafeForElem(elemType reflect.Type, fastElemKind reflect.Kind) bool {
-	if elemType.Kind() != fastElemKind {
-		return false
-	}
-	if fastElemKind == reflect.String {
-		return stringFastPathEligibleDecode(elemType)
-	}
-	return true
+// deserItems decodes the items of an array, or the values of a map.
+type deserItems struct {
+	deserItem deserfn
+	meta      *fieldMeta   // nil in a resolved schema
+	iface     deserIfaceFn // decodes one into an any, if it is not nil; see ifaceFnFor
+	elems     byType[*elemDeser]
+	items     *schemaNode // an array's items, for the envelopes of a union
+	// min is the least bytes of an item or an entry, for checkBlock.
+	min int
 }
 
-func (s *deserArray) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+// elemDeser decodes into an element of one Go type.
+type elemDeser struct {
+	deser  udeserfn
+	size   uintptr
+	native *native // the loops for the type, if it has them
+}
+
+func (s *deserItems) elem(t reflect.Type) *elemDeser {
+	if e := s.elems.get(t); e != nil {
+		return e.val
+	}
+	return s.elems.put(t, &elemDeser{compileDeser(s.meta, &s.deserItem, t), t.Size(), s.meta.nativeFor(t)})
+}
+
+func (s *deserItems) array(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	if sl.depth >= maxDepth {
 		return nil, errTooDeep
 	}
-	sl.depth++
-	// While at is set, the typed slice at it may have a new length, and the
-	// deferred call puts saved back when the decode fails or panics.
-	var saved sliceHeader
-	var at *sliceHeader
-	defer func() {
+	v = indirectAlloc(v)
+	if v.Kind() == reflect.Array {
+		sl.depth++
+		src, err := s.deserFixedArray(src, v, sl)
 		sl.depth--
-		if at != nil {
-			*at = saved
+		return src, err
+	}
+	to, t, err := sliceTarget(v)
+	if err != nil {
+		return nil, err
+	}
+	sl.depth++
+	src, err = s.deserSlice(src, to, t, sl)
+	sl.depth--
+	if err == nil && v.Kind() == reflect.Interface {
+		setBoxed(v, to, t)
+	}
+	return src, err
+}
+
+// deserSlice decodes an array into the slice to, a t.
+func (s *deserItems) deserSlice(src []byte, to *sliceHeader, t reflect.Type, sl *slab) ([]byte, error) {
+	// Your slice header stays as it was if the decode fails or panics.
+	saved, ok := *to, false
+	defer func() {
+		if !ok {
+			*to = saved
 		}
 	}()
-	v = indirectAlloc(v)
-	iface := v.Kind() == reflect.Interface
-	fixedArray := v.Kind() == reflect.Array
-	if (!iface && !fixedArray && v.Kind() != reflect.Slice) || v.Type() == arrayRecordType {
-		return nil, semErr(v, "array")
-	}
-	// Fixed-size Go arrays: we decode straight into the array elements and
-	// verify the wire holds exactly that many.
-	if fixedArray {
-		return s.deserFixedArray(src, v, sl)
-	}
-	// For an interface target we build a []any and box it once at the end,
-	// in the backing array of the []any v has, if v has one. A typed target
-	// is decoded in place through sliceVal.
-	var (
-		anys      []any
-		sliceVal  reflect.Value
-		sliceType reflect.Type
-	)
-	if !iface {
-		if v.CanAddr() {
-			at = (*sliceHeader)(unsafe.Pointer(v.UnsafeAddr()))
-			saved = *at
-		}
-		v.SetLen(0)
-		sliceVal = v
-		sliceType = v.Type()
-	} else if typed, err := anySlice(v, &anys); err != nil || typed.IsValid() {
-		return s.deserTypedInAny(src, v, typed, err, sl)
-	}
-	// Only the elements the old []any had can have something to decode into.
-	oldCap := cap(anys)
-	// For primitive item types with matching Go element types we use a
-	// specialized loop that avoids per-element function pointer calls.
-	// fastPathSafeForElem screens both the Kind match and the json.Number
-	// guard-bypass case; see its docstring.
-	useFast := !iface && s.fastLoop != nil && fastPathSafeForElem(sliceType.Elem(), s.fastElemKind)
-	// Native concrete path: write straight into []V. The unnamed-slice
-	// assertion in nativeLoop returns handled=false for named slice/elem
-	// types, which fall back to fastLoop.
-	useFastNative := useFast && s.nativeLoop != nil
-	// For interface targets with primitive avro items, use the iface
-	// fast loop that operates directly on []any. The loop stores each
-	// element without reading the old one, so a block whose old elements
-	// have a target takes the generic loop below.
-	useFastIface := iface && s.fastIfaceLoop != nil
-	// envNames are the envelope keys of a union of items with TaggedUnions.
-	var envNames []tagName
-	if useFastIface && sl.taggedUnions && s.items != nil && s.items.kind == "union" {
-		envNames = unionShapeOf(s.items).names
-	}
-	// Avro arrays are encoded as a series of blocks. Each block starts
-	// with a count. Positive means N elements follow, zero means end of
-	// array. Negative means |N| elements follow, and the next varint is
-	// the block's byte size, for skipping without decoding.
-	var err error
+	to.len = 0
+	elem := t.Elem()
 	for {
-		count, _, rest, end, headerErr := readBlockHeader(src, "array", false)
-		if headerErr != nil {
-			return nil, headerErr
+		count, _, rest, err := readBlockHeader(src, "array")
+		if err == nil {
+			err = checkBlock("array", count, len(rest), s.min, sl)
 		}
-		src = rest
-		if end {
-			if iface {
-				if anys == nil {
-					anys = []any{}
-				}
-				return src, setIface(v, reflect.ValueOf(anys), "array")
-			}
-			// An empty Avro array decodes to a non-nil empty slice, as on
-			// every other decode path, so you can tell it from an absent
-			// value.
-			if v.IsNil() {
-				v.Set(reflect.MakeSlice(sliceType, 0, 0))
-			}
-			at = nil
-			return src, nil
-		}
-		if err := checkArrayBlockBounds(count, len(src), s.minItemBytes, sl); err != nil {
+		if err != nil {
 			return nil, err
 		}
-		n := int(count)
-		start := len(anys)
-		if !iface {
-			start = sliceVal.Len()
+		src = rest
+		if count == 0 {
+			// An empty array gives you a non-nil empty slice, as on every
+			// other decode path, so you can tell it from an absent value.
+			if to.data == nil {
+				to.data = reflect.MakeSlice(t, 0, 0).UnsafePointer()
+			}
+			ok = true
+			return src, nil
 		}
-		if start > math.MaxInt-n {
-			return nil, fmt.Errorf("array length overflows int: start=%d count=%d", start, n)
-		}
-		// A block fills the room the slice has, in place, before it grows the
-		// slice for the rest, as DecodeJSON grows it one item at a time, so
-		// that a decode that fails has written the same items into your
-		// backing array on both decoders. Both arms grow as append does.
-		for n > 0 {
-			var k int
-			if iface {
-				if len(anys) == cap(anys) {
-					anys = slices.Grow(anys, n)
-				}
-				k = min(n, cap(anys)-start)
-				anys = anys[:start+k]
-			} else {
-				if sliceVal.Cap() == start {
-					sliceVal.Grow(n)
-				}
-				k = min(n, sliceVal.Cap()-start)
-				sliceVal.SetLen(start + k)
+		// We fill the room that the slice has before we grow it, as DecodeJSON
+		// does, so that a failed decode writes the same items into your backing
+		// array on both.
+		for n := int(count); n > 0; {
+			if to.len == to.cap {
+				reflect.NewAt(t, unsafe.Pointer(to)).Elem().Grow(n)
 			}
-			end := start + k
-			handled := false
-			if useFastNative {
-				var rest []byte
-				if handled, rest, err = s.nativeLoop(sliceVal, src, start, k, sl); handled {
-					src = rest
-				} else if err == nil {
-					useFastNative = false // named slice/elem type: fall back to fastLoop henceforth
-				}
-			}
-			if err == nil && !handled {
-				switch {
-				case useFast:
-					src, err = s.fastLoop(src, sliceVal, start, k, sl)
-				case useFastIface && (start >= oldCap || !hasTarget(anys[start:min(end, oldCap)], envNames)):
-					src, err = s.fastIfaceLoop(src, anys, start, k, sl)
-				case iface:
-					for i := start; i < end && err == nil; i++ {
-						src, err = s.deserItem(src, reflect.ValueOf(&anys[i]).Elem(), sl)
-					}
-				default:
-					// The block body is a function of its own so that
-					// deser keeps few enough returns for the compiler to
-					// open-code its defer.
-					src, err = s.typedBlock(src, sliceVal, start, k, sl)
-				}
-			}
-			if err != nil {
+			start, k := to.len, min(n, to.cap-to.len)
+			to.len += k
+			if src, err = s.block(src, to.data, elem, start, k, sl); err != nil {
 				return nil, err
 			}
-			start += k
 			n -= k
 		}
 	}
 }
 
-// deserTypedInAny finishes a decode into the interface v after anySlice
-// found an error, or found typed, a slice of a type other than []any, which
-// is a typed target. What an interface has is not addressable, so we decode
-// into a copy of the slice header, which reuses the backing array, and store
-// the copy. It takes anySlice's err, rather than deser returning it, so that
-// deser keeps few enough returns for the compiler to open-code its defer.
-func (s *deserArray) deserTypedInAny(src []byte, v, typed reflect.Value, err error, sl *slab) ([]byte, error) {
-	if err != nil {
-		return nil, err
-	}
-	tmp := reflect.New(typed.Type()).Elem()
-	tmp.Set(typed)
-	// The caller counted this array's depth already.
-	sl.depth--
-	src, err = s.deser(src, tmp, sl)
-	sl.depth++
-	if err != nil {
-		return nil, err
-	}
-	v.Set(tmp)
-	return src, nil
-}
-
-// elemFor returns the unsafe decoder a struct field of type t gets for one
-// item in mode skipUnknown, or nil where that path declines t.
-func (s *deserArray) elemFor(t reflect.Type, skipUnknown bool) udeserfn {
-	m := &s.elemFns[0]
-	if skipUnknown {
-		m = &s.elemFns[1]
-	}
-	if fn, ok := m.Load(t); ok {
-		return fn.(udeserfn)
-	}
-	fn := tryCompileFieldDeser(&deserRecordField{meta: s.itemMeta}, t, skipUnknown)
-	actual, _ := m.LoadOrStore(t, fn)
-	return actual.(udeserfn)
-}
-
-// typedBlock decodes items into slots [start, start+n) of the typed slice
-// sliceVal, whose length is at least start+n.
-func (s *deserArray) typedBlock(src []byte, sliceVal reflect.Value, start, n int, sl *slab) ([]byte, error) {
-	elemType := sliceVal.Type().Elem()
-	if s.rec != nil {
-		data := sliceVal.UnsafePointer()
-		switch {
-		case elemType.Kind() == reflect.Struct:
-			return udRecordBlock(src, s.rec, elemType, data, start, n, sl)
-		case elemType.Kind() == reflect.Pointer && elemType.Elem().Kind() == reflect.Struct:
-			ptrs := unsafe.Slice((*unsafe.Pointer)(data), start+n)[start:]
-			return udPtrRecordBlock(src, s.rec, elemType.Elem(), ptrs, sl)
+// block decodes n items into the elements from start on of the slice or array
+// of t at data.
+func (s *deserItems) block(src []byte, data unsafe.Pointer, t reflect.Type, start, n int, sl *slab) ([]byte, error) {
+	if s.iface != nil && t == anyType {
+		// iface makes a new element without reading the old one.
+		var envelopes []tagName
+		if sl.taggedUnions && s.items != nil && s.items.kind == "union" {
+			envelopes = s.items.tags.shape.names
 		}
-	}
-	// Primitive items reach here only when fastLoop did not take the block:
-	// the element's Go kind differs from the item's, as for an int from a
-	// long, or the element is a string type fastLoop must not write. Each
-	// element then decodes as a struct field of its type does.
-	if s.fastLoop != nil {
-		if fn := s.elemFor(elemType, sl.skipUnknown); fn != nil {
-			data := sliceVal.UnsafePointer()
-			size := elemType.Size()
-			var err error
-			for i := start; i < start+n; i++ {
-				src, err = fn(src, unsafe.Add(data, uintptr(i)*size), sl)
+		if anys := unsafe.Slice((*any)(data), start+n)[start:]; !hasTarget(anys, envelopes) {
+			for i := range anys {
+				x, rest, err := s.iface(src, sl)
 				if err != nil {
 					return nil, err
 				}
+				anys[i], src = x, rest
 			}
 			return src, nil
 		}
 	}
-	// We batch-allocate backing for nil pointer slots only and reuse any
-	// non-nil retained pointer, so an element aliased from a prior decode is
-	// updated in place. That matches the unsafe struct-field path
-	// (udArrayPtrRecord) and the documented pointer-reuse contract. A slice
-	// that grows keeps the pointers it had, since Grow copies them, so only
-	// the new slots get fresh backing. A slot gets its pointer just before
-	// its item decodes, and the deferred call gives it a nil back when the
-	// item fails or panics.
-	var backing reflect.Value
-	if elemType.Kind() == reflect.Pointer {
-		var need int
-		for i := range n {
-			if sliceVal.Index(start + i).IsNil() {
-				need++
-			}
-		}
-		if need > 0 {
-			backing = reflect.MakeSlice(reflect.SliceOf(elemType.Elem()), need, need)
-		}
+	e := s.elem(t)
+	if e.native != nil {
+		return e.native.deserItems(src, data, start, n, sl)
+	}
+	if t.Kind() == reflect.Pointer {
+		return s.pointerBlock(src, unsafe.Slice((*unsafe.Pointer)(data), start+n)[start:], t.Elem(), e.deser, sl)
 	}
 	var err error
-	var fresh reflect.Value // a slot that has a new pointer while its item decodes
-	defer func() {
-		if fresh.IsValid() {
-			fresh.SetZero()
-		}
-	}()
-	j := 0
 	for i := start; i < start+n; i++ {
-		slot := sliceVal.Index(i)
-		if backing.IsValid() && slot.IsNil() {
-			slot.Set(backing.Index(j).Addr())
-			j++
-			fresh = slot
-		}
-		if src, err = s.deserItem(src, slot, sl); err != nil {
+		if src, err = e.deser(src, unsafe.Add(data, uintptr(i)*e.size), sl); err != nil {
 			return nil, err
 		}
-		fresh = reflect.Value{}
 	}
 	return src, nil
 }
 
-func (s *deserArray) deserFixedArray(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+// pointerBlock decodes an item into each pointer to a t in ptrs. The nil ones
+// share one allocation, and get their part just before their item decodes. The
+// deferred call sets one back to nil if its item fails or panics.
+func (s *deserItems) pointerBlock(src []byte, ptrs []unsafe.Pointer, t reflect.Type, deser udeserfn, sl *slab) ([]byte, error) {
+	var need int
+	for _, p := range ptrs {
+		if p == nil {
+			need++
+		}
+	}
+	var backing unsafe.Pointer
+	if need > 0 {
+		backing = reflect.MakeSlice(reflect.SliceOf(t), need, need).UnsafePointer()
+	}
+	var err error
+	fresh := -1 // the index of a pointer that is new while its item decodes
+	defer func() {
+		if fresh >= 0 {
+			ptrs[fresh] = nil
+		}
+	}()
+	size, used := t.Size(), 0
+	for i := range ptrs {
+		if ptrs[i] == nil {
+			ptrs[i] = unsafe.Add(backing, uintptr(used)*size)
+			used++
+			fresh = i
+		}
+		if src, err = deser(src, unsafe.Pointer(&ptrs[i]), sl); err != nil {
+			return nil, err
+		}
+		fresh = -1
+	}
+	return src, nil
+}
+
+func (s *deserItems) deserFixedArray(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	arrLen := v.Len()
 	idx := 0
 	var err error
 	for {
-		count, _, rest, end, headerErr := readBlockHeader(src, "array", false)
-		if headerErr != nil {
-			return nil, headerErr
+		var count int64
+		if count, _, src, err = readBlockHeader(src, "array"); err != nil {
+			return nil, err
 		}
-		src = rest
-		if end {
+		if count == 0 {
 			if idx != arrLen {
 				return nil, &SemanticError{GoType: v.Type(), AvroType: "array", Err: fmt.Errorf("expected %d elements, got %d", arrLen, idx)}
 			}
@@ -2073,115 +1734,31 @@ func (s *deserArray) deserFixedArray(src []byte, v reflect.Value, sl *slab) ([]b
 		}
 		// DecodeJSON counts the items up to the array's length before it
 		// finds one too many, so we count those first too.
-		if s.minItemBytes == 0 {
+		if s.min == 0 {
 			if err := sl.chargeZeroByteItems(min(count, int64(arrLen-idx))); err != nil {
 				return nil, err
 			}
 		}
-		// Compare in int64-sized arithmetic before narrowing to int.
-		// idx+int(count) > arrLen wraps for huge count (e.g. count
-		// near MaxInt64), bypassing the bound and panicking on
-		// v.Index(idx) when idx exceeds arrLen. arrLen-idx is
-		// non-negative by loop invariant.
+		// idx+int(count) could wrap for a huge count, so we compare as int64.
 		if count > int64(arrLen-idx) {
 			return nil, &SemanticError{GoType: v.Type(), AvroType: "array", Err: fmt.Errorf("expected %d elements, got more", arrLen)}
 		}
 		n := int(count)
-		for range n {
-			// A nil pointer element whose item fails stays nil.
-			ev := v.Index(idx)
-			fresh := nilPointerOnPath(ev)
-			if src, err = s.deserItem(src, ev, sl); err != nil && fresh.IsValid() {
-				fresh.SetZero()
-			}
-			if err != nil {
-				return nil, err
-			}
-			idx++
+		if src, err = s.block(src, unsafe.Pointer(v.UnsafeAddr()), v.Type().Elem(), idx, n, sl); err != nil {
+			return nil, err
 		}
+		idx += n
 	}
 }
 
-// deserArrayLoop builds a per-primitive fast loop for typed slice targets.
-// readOne reads one wire element from src; set stores it into the slice slot
-// (sliceVal.Index(i)). One helper replaces six near-identical loops
-// (String/Boolean/Int/Long/Float/Double), and we pre-bind the package vars
-// below so schema build pays no allocation per array.
-func deserArrayLoop[T any](readOne func(src []byte, sl *slab) (T, []byte, error), set func(reflect.Value, T)) func(src []byte, sliceVal reflect.Value, start, count int, sl *slab) ([]byte, error) {
-	return func(src []byte, sliceVal reflect.Value, start, count int, sl *slab) ([]byte, error) {
-		for i := start; i < start+count; i++ {
-			v, rest, err := readOne(src, sl)
-			if err != nil {
-				return nil, err
-			}
-			set(sliceVal.Index(i), v)
-			src = rest
-		}
-		return src, nil
-	}
-}
-
-func deserArrayIfaceLoop[T any](readOne func(src []byte, sl *slab) (T, []byte, error)) func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-	return func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-		for i := start; i < start+count; i++ {
-			v, rest, err := readOne(src, sl)
-			if err != nil {
-				return nil, err
-			}
-			slice[i] = v
-			src = rest
-		}
-		return src, nil
-	}
-}
-
-// deserArrayFnIfaceLoop is deserArrayIfaceLoop for items that fn decodes.
-func deserArrayFnIfaceLoop(fn deserIfaceFn) func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-	return func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-		for i := start; i < start+count; i++ {
-			v, rest, err := fn(src, sl)
-			if err != nil {
-				return nil, err
-			}
-			slice[i], src = v, rest
-		}
-		return src, nil
-	}
-}
-
-// deserArrayNumIfaceLoop is deserArrayIfaceLoop for a number, which boxNum
-// boxes.
-func deserArrayNumIfaceLoop[T numLike](readOne func(src []byte, sl *slab) (T, []byte, error)) func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-	return func(src []byte, slice []any, start, count int, sl *slab) ([]byte, error) {
-		for i := start; i < start+count; i++ {
-			v, rest, err := readOne(src, sl)
-			if err != nil {
-				return nil, err
-			}
-			// boxNum makes the same check. We repeat the check here
-			// because boxNum is not inlined into this closure, and a
-			// small value would cost a second call.
-			var small bool
-			if unsafe.Sizeof(v) == 4 {
-				small = *(*uint32)(unsafe.Pointer(&v)) < 256
-			} else {
-				small = *(*uint64)(unsafe.Pointer(&v)) < 256
-			}
-			if small {
-				slice[i] = v
-			} else {
-				slice[i] = boxNum(sl, v)
-			}
-			src = rest
-		}
-		return src, nil
-	}
-}
-
-// Per-primitive readOne functions feed both the typed-slice and iface loops.
-// Each checks its own bounds, so a caller needs no guard of its own.
+// The readOne functions decode a plain primitive, and check src's length.
 func readOneString(src []byte, sl *slab) (string, []byte, error) {
-	n, src, err := readLength(src, "string")
+	return readText(src, sl, "string")
+}
+
+// readText decodes a string, which an error calls name.
+func readText(src []byte, sl *slab, name string) (string, []byte, error) {
+	n, src, err := readLength(src, name)
 	if err != nil {
 		return "", nil, err
 	}
@@ -2219,386 +1796,81 @@ func readOneDouble(src []byte, _ *slab) (float64, []byte, error) {
 	return math.Float64frombits(u), src, nil
 }
 
-var (
-	deserArrayStringLoop  = deserArrayLoop(readOneString, reflect.Value.SetString)
-	deserArrayBooleanLoop = deserArrayLoop(readOneBool, reflect.Value.SetBool)
-	deserArrayIntLoop     = deserArrayLoop(readOneInt, func(v reflect.Value, x int32) { v.SetInt(int64(x)) })
-	deserArrayLongLoop    = deserArrayLoop(readOneLong, reflect.Value.SetInt)
-	deserArrayFloatLoop   = deserArrayLoop(readOneFloat, func(v reflect.Value, x float32) { *(*uint32)(unsafe.Pointer(v.UnsafeAddr())) = math.Float32bits(x) })
-	deserArrayDoubleLoop  = deserArrayLoop(readOneDouble, reflect.Value.SetFloat)
-
-	deserArrayStringIfaceLoop  = deserArrayIfaceLoop(readOneString)
-	deserArrayBooleanIfaceLoop = deserArrayIfaceLoop(readOneBool)
-	deserArrayIntIfaceLoop     = deserArrayNumIfaceLoop(readOneInt)
-	deserArrayLongIfaceLoop    = deserArrayNumIfaceLoop(readOneLong)
-	deserArrayFloatIfaceLoop   = deserArrayNumIfaceLoop(readOneFloat)
-	deserArrayDoubleIfaceLoop  = deserArrayNumIfaceLoop(readOneDouble)
-)
-
-type deserMap struct {
-	deserItem deserfn
-	fastBlock func(src []byte, mapVal, keyVal, elemVal reflect.Value, count int, sl *slab) ([]byte, error)
-	// nativeBlock decodes one block straight into the concrete Go map
-	// (m[k]=v) when its dynamic type is exactly map[string]V. Named
-	// map types get handled=false and fall back to fastBlock.
-	nativeBlock  func(mapVal reflect.Value, src []byte, count int, sl *slab) (bool, []byte, error)
-	fastElemKind reflect.Kind
-	// fastIfaceVal decodes one value directly into a Go any, bypassing
-	// reflect; deserMapPrimitiveIfaceBlock drives the per-block loop. nil for
-	// values with no iface-direct decoder (see ifaceFnFor); the generic
-	// reflect path handles those.
-	fastIfaceVal deserIfaceFn
-	// rec is the values' record when deserItem is that record's own deser,
-	// with no custom type wrapped around it. A struct value then decodes
-	// through the record's compiled fields, which we look up once per block.
-	rec *deserRecord
-	// minEntryBytes is 1 (key length varint, >=1 byte for empty key)
-	// + the values' minimum. Used to bound block-count against
-	// remaining buffer length, preventing the same memory-amplification
-	// DoS shape that the array path's minItemBytes guards against.
-	minEntryBytes int
-}
-
-// maxMapPreAllocSize caps the size hint passed to reflect.MakeMapWithSize so
-// an attacker-controlled block count cannot drive bucket overhead
-// proportional to the wire count. Larger maps still grow dynamically.
+// maxMapPreAllocSize caps the size that a block's count gives a new map, which
+// can still grow.
 const maxMapPreAllocSize = 4 << 10
 
-func (s *deserMap) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+func (s *deserItems) entries(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
 	if sl.depth >= maxDepth {
 		return nil, errTooDeep
 	}
 	sl.depth++
 	defer func() { sl.depth-- }()
 	v = indirectAlloc(v)
-	iface := v.Kind() == reflect.Interface
-	// We populate mapVal lazily so we can size the map with the first block's
-	// count as a hint, avoiding a rehash on the typical single-block path. A
-	// map you pass, or the map[string]any your any has, is merged into as-is,
-	// with no hint.
-	var (
-		mapVal  reflect.Value
-		mapTyp  reflect.Type
-		elemTyp reflect.Type
-	)
-	if iface {
-		// A map v has is a typed target: we merge into a map[string]any
-		// here, and into a map of another type as into the typed target
-		// below.
-		m, typed, err := anyMap(v, "map")
-		if err != nil {
-			return nil, err
-		}
-		if typed.IsValid() {
-			v, iface = typed, false
-		} else if m != nil {
-			mapVal = reflect.ValueOf(m)
-		}
-	}
-	if iface {
-		mapTyp = mapStringAnyType
-		elemTyp = anyType
-	} else {
-		t := v.Type()
-		if t.Kind() != reflect.Map || t.Key().Kind() != reflect.String {
-			return nil, semErr(v, "map")
-		}
-		mapTyp = t
-		elemTyp = t.Elem()
-		if !v.IsNil() {
-			mapVal = v
-		}
-	}
-	// Primitive value types with matching Go element types reuse reflect
-	// containers to avoid per-entry allocations. A json.Number map key needs
-	// per-key validation the fast loops cannot perform, so it takes the slow
-	// path.
-	useFast := !iface && s.fastBlock != nil && fastPathSafeForElem(elemTyp, s.fastElemKind) && mapTyp.Key() != jsonNumberType
-	// Native concrete path: exact string key (so the unnamed map[string]V
-	// assertion can succeed) on top of the useFast eligibility. A named map
-	// or named key type returns handled=false and falls back to fastBlock.
-	useFastNative := useFast && s.nativeBlock != nil && mapTyp.Key() == stringType
-	// look reports whether a value decodes into the value the map has for its
-	// key: the map had entries before this decode, and a value of its type
-	// can hold something to reuse.
-	look := mapVal.IsValid() && mapVal.Len() > 0 && reusesMapValue(elemTyp)
-	// For interface targets with primitive avro values, use the
-	// iface-block fast path that operates directly on map[string]any.
-	useFastIface := iface && s.fastIfaceVal != nil
-	// The reflect loops below reuse one key and one elem container to avoid
-	// per-entry reflect.ValueOf / reflect.New allocations. keyVal gets your
-	// actual map key type (e.g. `type UserID string`); reusing this Value for
-	// SetMapIndex avoids the panic that plain reflect.ValueOf(s) would fire
-	// when the map's key is a named string subtype. We allocate both on the
-	// first block that needs them, because an empty map and the native and
-	// iface loops never use them.
-	var keyVal, elemVal reflect.Value
-	var err error
-	for {
-		count, _, rest, end, headerErr := readBlockHeader(src, "map", false)
-		if headerErr != nil {
-			return nil, headerErr
-		}
-		src = rest
-		if end {
-			// Empty map: allocate zero-sized backing if we never saw a block.
-			if !mapVal.IsValid() {
-				mapVal = reflect.MakeMap(mapTyp)
-			}
-			if iface {
-				return src, setIface(v, mapVal, "map")
-			}
-			// A nil map target gets the new map only from a decode that
-			// worked.
-			if v.IsNil() {
-				v.Set(mapVal)
-			}
-			return src, nil
-		}
-		if err := checkMapBlockBounds(count, len(src), s.minEntryBytes); err != nil {
-			return nil, err
-		}
-		// We lazy-allocate on the first block using its count as a size
-		// hint, capped to bound bucket-overhead amplification on hostile
-		// input. The block-count bound above admits valid wire shapes
-		// where many entries fit in few bytes (e.g. map<long> entries
-		// at the 2-byte minimum); without the cap the size hint would
-		// drive ~40x heap allocation per input byte for map[string]any.
-		if !mapVal.IsValid() {
-			hint := min(int(count), maxMapPreAllocSize)
-			mapVal = reflect.MakeMapWithSize(mapTyp, hint)
-		}
-		if useFastNative {
-			handled, rest, nerr := s.nativeBlock(mapVal, src, int(count), sl)
-			if nerr != nil {
-				return nil, nerr
-			}
-			if handled {
-				src = rest
-				continue
-			}
-			useFastNative = false // named map type: fall back to fastBlock henceforth
-		}
-		if !useFastIface && !keyVal.IsValid() {
-			keyVal = reflect.New(mapTyp.Key()).Elem()
-			elemVal = reflect.New(elemTyp).Elem()
-		}
-		if useFast {
-			src, err = s.fastBlock(src, mapVal, keyVal, elemVal, int(count), sl)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-		if useFastIface {
-			// mapVal wraps the same map[string]any header; mutating
-			// via the extracted Go map is visible through mapVal too,
-			// so the trailing setIface picks up all entries.
-			m := mapVal.Interface().(map[string]any)
-			src, err = deserMapPrimitiveIfaceBlock(src, m, int(count), sl, s.fastIfaceVal, look, s.deserItem)
-			if err != nil {
-				return nil, err
-			}
-			continue
-		}
-		keyType := mapTyp.Key()
-		// elemVal comes from one reflect.New, so its address stays the same
-		// for the whole decode.
-		var fast *fastRecordDeser
-		var elemP unsafe.Pointer
-		if s.rec != nil && elemTyp.Kind() == reflect.Struct {
-			if f := s.rec.fastFor(elemTyp, sl.skipUnknown); f != nil && f.allFast {
-				fast, elemP = f, unsafe.Pointer(elemVal.UnsafeAddr())
-			}
-		}
-		for range int(count) {
-			src, err = readMapKey(src, keyVal, sl)
-			if err != nil {
-				return nil, err
-			}
-			if err := validateJSONNumberMapKey(keyVal.String(), keyType, "map"); err != nil {
-				return nil, err
-			}
-			if look {
-				mapValueInto(mapVal, keyVal, elemVal)
-			}
-			if fast != nil {
-				src, err = deserRecordFastPtr(src, fast, elemP, sl)
-			} else {
-				src, err = s.deserItem(src, elemVal, sl)
-			}
-			if err != nil {
-				return nil, err
-			}
-			mapVal.SetMapIndex(keyVal, elemVal)
-			elemVal.SetZero()
-		}
-	}
-}
-
-// readMapKey reads an Avro map key from src into keyVal. We call it once per
-// map entry; the work inside (readVarlong, slab string copy) dominates the
-// call overhead.
-func readMapKey(src []byte, keyVal reflect.Value, sl *slab) ([]byte, error) {
-	key, src, err := readMapKeyString(src, sl)
-	if err != nil {
+	var to mapTarget
+	if err := to.initMap(v, sl); err != nil {
 		return nil, err
 	}
-	keyVal.SetString(key)
-	return src, nil
-}
-
-func readMapKeyString(src []byte, sl *slab) (string, []byte, error) {
-	n, src, err := readLength(src, "map key")
-	if err != nil {
-		return "", nil, err
-	}
-	return sl.string(src, n), src[n:], nil
-}
-
-// deserMapBlock decodes one map block (count entries) for a primitive value
-// type, filling mapVal via SetMapIndex with reusable keyVal/elemVal
-// containers. readOne returns the next wire value of T, set assigns it to
-// elemVal. One helper replaces six near-identical blocks
-// (String/Boolean/Int/Long/Float/Double).
-func deserMapBlock[T any](readOne func(src []byte, sl *slab) (T, []byte, error), set func(reflect.Value, T)) func(src []byte, mapVal, keyVal, elemVal reflect.Value, count int, sl *slab) ([]byte, error) {
-	return func(src []byte, mapVal, keyVal, elemVal reflect.Value, count int, sl *slab) ([]byte, error) {
-		var err error
-		for range count {
-			src, err = readMapKey(src, keyVal, sl)
-			if err != nil {
-				return nil, err
-			}
-			v, rest, err := readOne(src, sl)
-			if err != nil {
-				return nil, err
-			}
-			set(elemVal, v)
-			src = rest
-			mapVal.SetMapIndex(keyVal, elemVal)
+	typ := to.in.Type()
+	e := s.elem(typ.Elem())
+	for {
+		count, _, rest, err := readBlockHeader(src, "map")
+		if err == nil {
+			err = checkBlock("map", count, len(rest), s.min, sl)
 		}
-		return src, nil
-	}
-}
-
-var (
-	deserMapStringBlock  = deserMapBlock(readOneString, reflect.Value.SetString)
-	deserMapBooleanBlock = deserMapBlock(readOneBool, reflect.Value.SetBool)
-	deserMapIntBlock     = deserMapBlock(readOneInt, func(v reflect.Value, x int32) { v.SetInt(int64(x)) })
-	deserMapLongBlock    = deserMapBlock(readOneLong, reflect.Value.SetInt)
-	deserMapFloatBlock   = deserMapBlock(readOneFloat, func(v reflect.Value, x float32) { *(*uint32)(unsafe.Pointer(v.UnsafeAddr())) = math.Float32bits(x) })
-	deserMapDoubleBlock  = deserMapBlock(readOneDouble, reflect.Value.SetFloat)
-)
-
-// Native concrete decode: write directly into the Go map or slice, bypassing
-// reflect SetMapIndex and Index(i).Set. We select it at decode time when the
-// container's dynamic type is the unnamed map[string]V or []V; a named type
-// falls back to the reflect loop. The readOneX leaves are reused, so
-// coercion is identical, float32 raw bits included.
-
-func nativeMapBlockFor[V any](readOne func([]byte, *slab) (V, []byte, error)) func(reflect.Value, []byte, int, *slab) (bool, []byte, error) {
-	return func(mapVal reflect.Value, src []byte, count int, sl *slab) (bool, []byte, error) {
-		m, ok := mapVal.Interface().(map[string]V)
-		if !ok {
-			return false, src, nil
-		}
-		var err error
-		for range count {
-			var k string
-			k, src, err = readMapKeyString(src, sl)
-			if err != nil {
-				return true, nil, err
-			}
-			var val V
-			val, src, err = readOne(src, sl)
-			if err != nil {
-				return true, nil, err
-			}
-			m[k] = val
-		}
-		return true, src, nil
-	}
-}
-
-func nativeArrayLoopFor[V any](readOne func([]byte, *slab) (V, []byte, error)) func(reflect.Value, []byte, int, int, *slab) (bool, []byte, error) {
-	return func(sliceVal reflect.Value, src []byte, start, count int, sl *slab) (bool, []byte, error) {
-		s, ok := sliceOf[V](sliceVal)
-		if !ok {
-			return false, src, nil
-		}
-		var err error
-		for i := start; i < start+count; i++ {
-			var val V
-			val, src, err = readOne(src, sl)
-			if err != nil {
-				return true, nil, err
-			}
-			s[i] = val
-		}
-		return true, src, nil
-	}
-}
-
-var (
-	deserNativeMapStringBlock  = nativeMapBlockFor(readOneString)
-	deserNativeMapBooleanBlock = nativeMapBlockFor(readOneBool)
-	deserNativeMapIntBlock     = nativeMapBlockFor(readOneInt)
-	deserNativeMapLongBlock    = nativeMapBlockFor(readOneLong)
-	deserNativeMapFloatBlock   = nativeMapBlockFor(readOneFloat)
-	deserNativeMapDoubleBlock  = nativeMapBlockFor(readOneDouble)
-
-	deserNativeArrayStringLoop  = nativeArrayLoopFor(readOneString)
-	deserNativeArrayBooleanLoop = nativeArrayLoopFor(readOneBool)
-	deserNativeArrayIntLoop     = nativeArrayLoopFor(readOneInt)
-	deserNativeArrayLongLoop    = nativeArrayLoopFor(readOneLong)
-	deserNativeArrayFloatLoop   = nativeArrayLoopFor(readOneFloat)
-	deserNativeArrayDoubleLoop  = nativeArrayLoopFor(readOneDouble)
-)
-
-// The following iface-block functions decode map entries directly into a
-// map[string]any, bypassing reflect.Value containers for primitive value
-// types. They mirror the typed deserMap*Block helpers above, save for
-// reading into the native Go map. We select them at schema build time based
-// on the avro value type.
-
-// deserMapPrimitiveIfaceBlock decodes one block of count entries into m.
-// decodeVal stores a new value without reading the old one. When look is set,
-// m had entries before this decode, and a key whose old value is a target
-// takes item, which decodes into a pointer and returns the error of a typed
-// target for a map or slice.
-func deserMapPrimitiveIfaceBlock(src []byte, m map[string]any, count int, sl *slab, decodeVal deserIfaceFn, look bool, item deserfn) ([]byte, error) {
-	for range count {
-		key, rest, err := readMapKeyString(src, sl)
 		if err != nil {
 			return nil, err
 		}
-		if look {
-			if old := m[key]; isTarget(old) {
-				// cell is its own variable so that only this path
-				// allocates one.
-				cell := old
-				src = rest
-				if src, err = item(src, reflect.ValueOf(&cell).Elem(), sl); err != nil {
-					return nil, err
-				}
-				m[key] = cell
-				continue
-			}
-		}
-		val, rest, err := decodeVal(rest, sl)
-		if err != nil {
-			return nil, err
-		}
-		m[key] = val
 		src = rest
+		n := int(count)
+		if n == 0 {
+			to.done()
+			return src, nil
+		}
+		// We size a new map by the first block. Without the cap, each byte of
+		// input could allocate 40.
+		to.grow(min(n, maxMapPreAllocSize))
+		if e.native != nil && e.native.mapTyp == typ {
+			if src, err = e.native.deserMap(src, to.in, n, sl); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		for range n {
+			var key string
+			if key, src, err = readText(src, sl, "map key"); err != nil {
+				return nil, err
+			}
+			if s.iface != nil && to.takesAny(key) {
+				var x any
+				if x, src, err = s.iface(src, sl); err == nil {
+					to.m[key] = x
+				}
+			} else {
+				err = to.entry(key, func(v reflect.Value) (err error) {
+					src, err = e.deser(src, unsafe.Pointer(v.UnsafeAddr()), sl)
+					return err
+				})
+			}
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
-	return src, nil
 }
 
-// deserIface adapts a typed readOne into the (any, []byte, error)
-// deserIfaceFn shape: boxing T into any happens at the assignment, so each
-// primitive does not need its own near-identical wrapper. Every readOne
-// bounds-checks itself, so we add nothing here.
+// initMap makes t the target of a map in v, which is no pointer.
+func (t *mapTarget) initMap(v reflect.Value, sl *slab) (err error) {
+	in := v
+	if v.Kind() == reflect.Interface {
+		if in, err = anyTarget(v, "map", mapStringAnyType); err != nil {
+			return err
+		}
+	}
+	return t.init(v, in, "map", sl)
+}
+
+// deserIface returns readOne as a deserIfaceFn.
 func deserIface[T any](readOne func(src []byte, sl *slab) (T, []byte, error)) deserIfaceFn {
 	return func(src []byte, sl *slab) (any, []byte, error) {
 		v, src, err := readOne(src, sl)
@@ -2629,7 +1901,7 @@ var (
 	deserStringIface  = deserIface(readOneString)
 )
 
-// deserBytesIface is deserBytes into an any.
+// deserBytesIface decodes a bytes into an any.
 func deserBytesIface(src []byte, sl *slab) (any, []byte, error) {
 	n, src, err := readLength(src, "bytes")
 	if err != nil {
@@ -2647,19 +1919,15 @@ func ifaceFnFor(meta *fieldMeta) deserIfaceFn {
 	return ifaceFnForPrimitive(meta)
 }
 
-// ifaceFnForPrimitive returns the iface-direct decoder for a plain primitive
-// field, or nil where a logical type or custom decoder applies, or the kind
-// is not a primitive.
+// ifaceFnForPrimitive returns the deserIfaceFn of a plain primitive, or nil for
+// any other kind, a logical type, or a custom decoder.
 func ifaceFnForPrimitive(meta *fieldMeta) deserIfaceFn {
-	if meta == nil || meta.logical != "" || meta.hasCustomType {
+	if !meta.plain() {
 		return nil
 	}
 	return deserIfaceFnByKind[meta.avroType]
 }
 
-// deserIfaceFnByKind maps an Avro primitive kind name to its iface-direct
-// decoder. We build it from the deser*Iface vars above so a new primitive
-// gets wired in one place only.
 var deserIfaceFnByKind = map[string]deserIfaceFn{
 	"bytes":   deserBytesIface,
 	"boolean": deserBooleanIface,
@@ -2670,115 +1938,34 @@ var deserIfaceFnByKind = map[string]deserIfaceFn{
 	"string":  deserStringIface,
 }
 
-// deserFixedUUIDReflect decodes a fixed(16) UUID. Into any it returns
-// [16]byte; into [16]byte it copies the raw bytes; into string it
-// formats a hex-dash UUID string; into []byte it falls back to raw bytes.
-func deserFixedUUIDReflect(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if err := needLen(src, 16, "uuid"); err != nil {
-		return nil, err
-	}
-	b := [16]byte(src[:16])
+// setFixedUUID stores the 16 bytes of a UUID: as they are in an any, a
+// [16]byte, and a []byte, and as text in a string.
+func setFixedUUID(v reflect.Value, raw []byte, sl *slab) error {
 	v = indirectAlloc(v)
+	b := [16]byte(raw)
 	switch {
 	case v.Kind() == reflect.Interface:
-		if err := setIface(v, reflect.ValueOf(b), "fixed"); err != nil {
-			return nil, err
-		}
+		return setIface(v, reflect.ValueOf(b), "fixed")
 	case isUUIDType(v.Type()):
-		// [16]byte-shaped target trusts the raw bytes: no interface check and
-		// no UnmarshalText round trip; the bytes *are* the UUID. copyBytesToArray
-		// (not Set(reflect.ValueOf(b))) so a named byte element ([16]B, type B
-		// byte), Kind Uint8 but not assignable from [16]byte, does not panic.
-		copyBytesToArray(v, b[:])
-	case v.CanAddr() && v.Addr().Type().Implements(textUnmarshalerType):
-		// TextUnmarshaler before the String / []byte arms, parity with the
-		// string decoders and serFixedUUIDReflect's text-before-string-kind
-		// order. We pass the canonical hex-dash form so the same Go type
-		// can decode from either schema shape (fixed+uuid or string+uuid).
-		if _, err := tryTextUnmarshal(v, []byte(uuidToString(b))); err != nil {
-			return nil, err
-		}
+		// The bytes *are* the UUID, so we do not go through UnmarshalText.
+		copy(arrayBytes(v), b[:])
+		return nil
+	case v.CanAddr() && implementsTextUnmarshaler(v.Type()):
+		// We give it the hex-dash text, so that one Go type decodes from both a
+		// fixed and a string.
+		return tryTextUnmarshal(v, []byte(uuidToString(b)))
 	case v.Kind() == reflect.String:
-		if err := setStringTarget(v, uuidToString(b), "fixed"); err != nil {
-			return nil, err
-		}
-	case v.Type().Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8:
-		// Raw bytes, so the same rule as deserFixed's slice arm: alias only
-		// under AliasInput. Without it, SetBytes(src[:16]) would leave the
-		// decoded value at the mercy of a later overwrite of src.
-		if sl.aliases() {
-			v.SetBytes(sl.bytes(src, 16))
-			break
-		}
-		buf := make([]byte, 16)
-		copy(buf, src[:16])
-		v.SetBytes(buf)
-	default:
-		// setBytesValue refuses v, with the error that assignBytes returns
-		// for DecodeJSON.
-		if err := setBytesValue(v, src[:16], "fixed", sl); err != nil {
-			return nil, err
-		}
+		return setStringTarget(v, uuidToString(b), "fixed")
 	}
-	return src[16:], nil
-}
-
-type deserFixed struct {
-	n int
-}
-
-func (s *deserFixed) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if err := needLen(src, s.n, "fixed"); err != nil {
-		return nil, err
-	}
-	v = indirectAlloc(v)
-	if v.Kind() == reflect.Interface {
-		return src[s.n:], setIface(v, reflect.ValueOf(sl.bytes(src, s.n)), "fixed")
-	}
-	t := v.Type()
-	if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
-		// SetBytes, not Set(reflect.ValueOf(b)): a named byte-slice or
-		// named-byte-element slice (type B byte; []B) has element Kind Uint8 but
-		// is not assignable from []byte, so Set panics. SetBytes writes through
-		// the Kind. Mirrors setBytesValue's Slice arm.
-		v.SetBytes(sl.bytes(src, s.n))
-		return src[s.n:], nil
-	}
-	if t.Kind() == reflect.String {
-		// Mirror serSize's reflect.String arm: encoder accepts a
-		// string of the right length and writes raw bytes; decoder
-		// reads raw bytes and materializes them as a string. Same
-		// shape as deserBytes's reflect.String arm, alias branch included.
-		str := ""
-		if sl.aliases() {
-			str = sl.string(src, s.n)
-		} else {
-			str = string(src[:s.n])
-		}
-		if err := setStringTarget(v, str, "fixed"); err != nil {
-			return nil, err
-		}
-		return src[s.n:], nil
-	}
-	if t.Kind() != reflect.Array || t.Elem().Kind() != reflect.Uint8 {
-		return nil, &SemanticError{GoType: t, AvroType: "fixed"}
-	}
-	if t.Len() != s.n {
-		return nil, byteArrayLenError(t, "fixed", s.n)
-	}
-	copyBytesToArray(v, src[:s.n])
-	return src[s.n:], nil
+	return setBytesValue(v, raw, "fixed", sl)
 }
 
 ///////////////////////////////
 // LOGICAL TYPE DESERIALIZERS //
 ///////////////////////////////
 
-// rejectJSONNumberStringTarget reports a SemanticError when v is a
-// json.Number target receiving string-like wire content. json.Number's
-// contract requires a valid number literal, and json.Marshal would reject
-// the value later, far from the decode site. Mirrors appendAvroString's
-// encode-side reject.
+// rejectJSONNumberStringTarget returns an error if v is a json.Number, since
+// content is text. json.Marshal would refuse text in one later, far from here.
 func rejectJSONNumberStringTarget(v reflect.Value, content, avroType string) error {
 	if v.Type() != jsonNumberType {
 		return nil
@@ -2787,11 +1974,8 @@ func rejectJSONNumberStringTarget(v reflect.Value, content, avroType string) err
 		Err: fmt.Errorf("string-like value %q has no JSON number representation", truncForError(content))}
 }
 
-// setStringTarget is the combined "guard + SetString" applied at every
-// string-like-wire setter. Single entry point for the
-// rejectJSONNumberStringTarget + SetString pair across every setter site,
-// so a future setter can't accidentally call SetString without the guard.
-// v.Kind() must be reflect.String.
+// setStringTarget sets v, a target of the string kind, to the text s. Set text
+// only through setStringTarget, since it refuses a json.Number.
 func setStringTarget(v reflect.Value, s, avroType string) error {
 	if err := rejectJSONNumberStringTarget(v, s, avroType); err != nil {
 		return err
@@ -2800,11 +1984,9 @@ func setStringTarget(v reflect.Value, s, avroType string) error {
 	return nil
 }
 
-// validateJSONNumberMapKey is rejectJSONNumberStringTarget's key-axis
-// variant: when keyType is json.Number, key must be a valid JSON number
-// literal. It runs per key on both decode and encode, so every
-// map[json.Number]V key that encodes decodes back. Avro field names never
-// parse as numbers, so the record-as-map case fails on the first key.
+// validateJSONNumberMapKey returns an error if keyType is json.Number and key
+// is no JSON number. Encode and decode both call it, so that a key which
+// encodes also decodes.
 func validateJSONNumberMapKey(key string, keyType reflect.Type, avroType string) error {
 	if keyType != jsonNumberType {
 		return nil
@@ -2816,23 +1998,9 @@ func validateJSONNumberMapKey(key string, keyType reflect.Type, avroType string)
 	return nil
 }
 
-// formatToStringKindTarget formats content into v if v is a string-kind
-// target other than json.Number, whose contract arbitrary formatted content
-// would violate. A json.Number target falls through (wrote=false) so the
-// caller routes the numeric wire value through its integer or float arm.
-func formatToStringKindTarget(v reflect.Value, content, avroType string) (wrote bool, err error) {
-	if v.Kind() != reflect.String || v.Type() == jsonNumberType {
-		return false, nil
-	}
-	return true, setStringTarget(v, content, avroType)
-}
-
-// setFloatValue sets v to f, handling interface, float, whole-number integer,
-// and json.Number targets. bits is the source width, 32 or 64. Every
-// float-emitting deserializer shares it, so the target set stays uniform. We
-// reject non-finite floats for integer and json.Number targets, neither of
-// which can hold them; decode into a typed float if you need them. An
-// interface target gets the number boxed from sl, which may be nil.
+// setFloatValue sets v to f: an any, a float, a json.Number, or an integer for
+// a whole number. bits is the size on the wire. A NaN or an Inf is an error for
+// the last two, which have none.
 func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *slab) error {
 	if v.Kind() == reflect.Interface {
 		var boxed any
@@ -2850,45 +2018,25 @@ func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *sl
 		v.SetFloat(f)
 		return nil
 	}
-	// Reverse of the appendAvroFloat32/64 CanInt/CanUint encode arms:
-	// whole-number float values can be assigned to integer targets.
+	// The reverse of avroFloat: a whole number can go into an integer.
 	if v.CanInt() || v.CanUint() {
-		if math.IsNaN(f) || math.IsInf(f, 0) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("non-finite %g into integer target", f)}
-		}
-		if f != math.Trunc(f) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("non-whole %g into integer target", f)}
-		}
-		// Bound in float space before the integer conversion: Go's
-		// float-to-integer conversion is implementation-defined on overflow,
-		// and a round-trip check silently accepts 2^63 on saturating
-		// platforms. Mirrors the encode-side floatFitsInt64.
-		if v.CanInt() {
-			if f < -(1<<63) || f >= (1<<63) {
-				return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %g overflows %s", f, v.Type())}
-			}
-			n := int64(f)
-			if v.OverflowInt(n) {
-				return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %d overflows %s", n, v.Type())}
-			}
-			v.SetInt(n)
+		// We compare f as a float, since what an integer conversion that
+		// overflows gives depends on the platform.
+		why := "value %g overflows"
+		switch {
+		case math.IsNaN(f) || math.IsInf(f, 0):
+			why = "non-finite %g into"
+		case f != math.Trunc(f):
+			why = "non-whole %g into"
+		case f >= -(1<<63) && f < 1<<63:
+			return setInteger(v, int64(f), avroType)
+		case v.CanUint() && f > 0 && f < 1<<64 && !v.OverflowUint(uint64(f)):
+			v.SetUint(uint64(f))
 			return nil
 		}
-		// Unsigned target: uint64(f) is well-defined for f in [0, 2^64) on
-		// every platform; the full uint64 range is supported.
-		if f < 0 || f >= (1<<64) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %g overflows %s", f, v.Type())}
-		}
-		n := uint64(f)
-		if v.OverflowUint(n) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %d overflows %s", n, v.Type())}
-		}
-		v.SetUint(n)
-		return nil
+		return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf(why+" %s", f, v.Type())}
 	}
 	if v.Type() == jsonNumberType {
-		// Non-finite floats have no valid JSON number literal, which
-		// json.Number's contract requires.
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("non-finite %g has no JSON number representation", f)}
 		}
@@ -2898,17 +2046,17 @@ func setFloatValue(v reflect.Value, f float64, avroType string, bits int, sl *sl
 	return semErr(v, avroType)
 }
 
-// setBytesValue sets v to a fresh copy of b, handling interface, []byte,
-// [N]byte, and string targets. b may alias the wire buffer, so the slice and
-// interface arms allocate owned storage. Every bytes decode path, and every
-// fixed decode path other than deserFixed, shares it, so all agree on the
-// accepted targets and the never-alias rule.
+// setBytes returns the setter of a bytes or a fixed, as kind says.
+func setBytes(kind string) setter {
+	return func(v reflect.Value, b []byte, sl *slab) error { return setBytesValue(indirectAlloc(v), b, kind, sl) }
+}
+
+// setBytesValue sets v to b, which can be your input: to a copy of b, or with
+// [AliasInput] to a view of it.
 func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 	switch v.Kind() {
 	case reflect.Interface:
-		// Empty wire bytes must come back as a non-nil empty []byte. A nil
-		// result is nil-equivalent on re-encode, so the nil-first union
-		// dispatch would flip a decoded {"bytes": ""} onto the null branch.
+		// Empty bytes must not be nil, or they would encode as null in a union.
 		return setIface(v, reflect.ValueOf(sl.bytes(b, len(b))), avroType)
 	case reflect.Slice:
 		if v.Type().Elem().Kind() != reflect.Uint8 {
@@ -2922,11 +2070,10 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 		if v.Len() != len(b) {
 			return byteArrayLenError(v.Type(), avroType, len(b))
 		}
-		copyBytesToArray(v, b)
+		copy(arrayBytes(v), b)
 	case reflect.String:
-		// string(b) copies; the slab's string is the one that can alias. The
-		// branch keeps this arm off the slab entirely without AliasInput, which
-		// is what lets the bytes and fixed kinds decode with no slab at all.
+		// With AliasInput, b's string can be a view of your input. Without it,
+		// we need no slab.
 		if sl.aliases() {
 			return setStringTarget(v, sl.string(b, len(b)), avroType)
 		}
@@ -2937,65 +2084,40 @@ func setBytesValue(v reflect.Value, b []byte, avroType string, sl *slab) error {
 	return nil
 }
 
-// setStringValue sets v to the string view of src[:n] (or to a fresh copy when
-// the target borrows past the source buffer). Shared between natural
-// deserString and promoteBytesToString. Every arm but TextUnmarshaler carves
-// from the slab; that one allocates because it parses the bytes rather than
-// keeping them.
-func setStringValue(v reflect.Value, src []byte, n int, sl *slab) error {
+// setString stores the text of a string. A type with an UnmarshalText gets the
+// text from it, before its kind counts, as in appendAvroString and
+// encoding/json. This covers a named []byte type too, such as net.IP.
+func setString(v reflect.Value, b []byte, sl *slab) error {
+	v = indirectAlloc(v)
 	if v.Kind() == reflect.Interface {
-		return setIface(v, reflect.ValueOf(sl.string(src, n)), "string")
+		return setIface(v, reflect.ValueOf(sl.string(b, len(b))), "string")
 	}
-	// TextUnmarshaler wins over the string kind, as in appendAvroString and
-	// encoding/json; this also covers named []byte types like net.IP. The
-	// implements check gates the []byte allocation so the plain-string path
-	// stays alloc-free. json.Number has no UnmarshalText and falls through
-	// to setStringTarget's guard.
-	if v.CanAddr() && v.Addr().Type().Implements(textUnmarshalerType) {
-		b := make([]byte, n)
-		copy(b, src[:n])
-		_, err := tryTextUnmarshal(v, b)
-		return err
+	if v.CanAddr() && implementsTextUnmarshaler(v.Type()) {
+		return tryTextUnmarshal(v, append(make([]byte, 0, len(b)), b...))
 	}
 	if v.Kind() == reflect.String {
-		return setStringTarget(v, sl.string(src, n), "string")
+		return setStringTarget(v, sl.string(b, len(b)), "string")
 	}
 	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
-		v.SetBytes(sl.bytes(src, n))
+		v.SetBytes(sl.bytes(b, len(b)))
 		return nil
 	}
 	return semErrText(v, "string", true)
 }
 
-// setIntegerWire stores the wire integer into v, handling interface, int,
-// uint, float (whole-number with mantissa bound), and json.Number targets.
-// avroType is "int" or "long" for the SemanticError tag. Shared body of
-// setIntValue / setLongValue so the target-set dispatch and float-mantissa
-// bound live in one place.
-func setIntegerWire[T int32 | int64](v reflect.Value, val T, avroType string) error {
+// setIntegerWire stores an int or a long in v.
+func setIntegerWire[W int32 | int64](v reflect.Value, val W, avroType string, sl *slab) error {
 	if v.Kind() == reflect.Interface {
-		return setIface(v, reflect.ValueOf(val), avroType)
+		return setIface(v, reflect.ValueOf(boxNum(sl, val)), avroType)
 	}
 	v64 := int64(val)
-	if v.CanInt() {
-		if v.OverflowInt(v64) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %d overflows %s", val, v.Type())}
-		}
-		v.SetInt(v64)
-		return nil
-	}
-	if v.CanUint() {
-		if v64 < 0 || v.OverflowUint(uint64(v64)) {
-			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %d overflows %s", val, v.Type())}
-		}
-		v.SetUint(uint64(v64))
-		return nil
+	if v.CanInt() || v.CanUint() {
+		return setInteger(v, v64, avroType)
 	}
 	if v.CanFloat() {
-		// The natural decoder rejects a wire value the Go float target
-		// cannot hold exactly. The resolved-promotion path IEEE-rounds
-		// instead, because there the reader schema itself is float/double
-		// and you opted into that precision at the schema layer.
+		// A number past floatMantissaLimit is an error, since the float may not
+		// have it exactly. A promotion rounds instead, since there your schema
+		// asks for a float.
 		f, err := intFitsFloat(v64, v.Type().Bits())
 		if err != nil {
 			return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
@@ -3010,217 +2132,79 @@ func setIntegerWire[T int32 | int64](v reflect.Value, val T, avroType string) er
 	return semErr(v, avroType)
 }
 
-func setLongValue(v reflect.Value, val int64) error { return setIntegerWire(v, val, "long") }
-func setIntValue(v reflect.Value, val int32) error  { return setIntegerWire(v, val, "int") }
-
-// deserTimeAsLong is the shared decoder for the long-typed timestamp
-// logicals. It accepts time.Time and interface targets and falls back to
-// setLongValue for plain long targets. conv must be total.
-func deserTimeAsLong(src []byte, v reflect.Value, conv func(int64) time.Time) ([]byte, error) {
-	val, src, err := readVarlong(src)
-	if err != nil {
-		return nil, err
+// setInteger stores n in v, a Go integer, or returns an error if n does not
+// fit.
+func setInteger(v reflect.Value, n int64, avroType string) error {
+	switch {
+	case v.CanInt() && !v.OverflowInt(n):
+		v.SetInt(n)
+	case v.CanUint() && n >= 0 && !v.OverflowUint(uint64(n)):
+		v.SetUint(uint64(n))
+	default:
+		return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: fmt.Errorf("value %d overflows %s", n, v.Type())}
 	}
-	return src, setTimeAsLongTarget(indirectAlloc(v), val, conv)
+	return nil
 }
 
-// setTimeAsLongTarget applies the reader's logical-type conversion to a
-// long-typed wire value already read. Shared between the natural
-// long-time deserializers (deserTimeAsLong / deserDate's analogue) and
-// the promotion path (int->long with a long-logical reader). Factoring
-// here means a promoted int->long timestamp-millis decode hits the
-// *same* target-arm dispatch as a natural long+timestamp-millis decode.
-func setTimeAsLongTarget(v reflect.Value, val int64, conv func(int64) time.Time) error {
-	if v.Kind() == reflect.Interface {
-		return setIface(v, reflect.ValueOf(conv(val)), "long")
-	}
-	if v.Type() == timeType {
-		v.Set(reflect.ValueOf(conv(val)))
+func setDuration(v reflect.Value, b []byte, sl *slab) error {
+	switch v = indirectAlloc(v); {
+	case v.Kind() == reflect.Interface:
+		return setIface(v, reflect.ValueOf(DurationFromBytes(b)), "fixed")
+	case v.Type() == avroDurationType:
+		v.Set(reflect.ValueOf(DurationFromBytes(b)))
 		return nil
 	}
-	// A string target takes the formatted timestamp, as serTimeAsLong
-	// accepts one on encode; json.Number falls through to the raw integer.
-	if wrote, err := formatToStringKindTarget(v, conv(val).Format(time.RFC3339Nano), "long"); wrote {
-		return err
-	}
-	return setLongValue(v, val)
+	return setBytesValue(v, b, "fixed", sl)
 }
 
-func deserTimestampMillis(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	return deserTimeAsLong(src, v, timestampMillisToTime)
-}
-
-func deserTimestampMicros(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	return deserTimeAsLong(src, v, timestampMicrosToTime)
-}
-
-func deserTimestampNanos(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	return deserTimeAsLong(src, v, timestampNanosToTime)
-}
-
-func deserDate(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarint(src)
-	if err != nil {
-		return nil, err
-	}
-	v = indirectAlloc(v)
-	if v.Kind() == reflect.Interface {
-		return src, setIface(v, reflect.ValueOf(dateToTime(val)), "int")
-	}
-	if v.Type() == timeType {
-		v.Set(reflect.ValueOf(dateToTime(val)))
-		return src, nil
-	}
-	// String target mirrors serDate's tryParseDateString leniency
-	// (ser.go's date arm + JSON "int" date arm both accept a date
-	// string on encode); the decoder emits ISO 8601 date-only. json.Number
-	// targets are excluded so they get the raw days-since-epoch as a JSON
-	// number literal via setIntValue's json.Number arm.
-	if wrote, err := formatToStringKindTarget(v, dateToTime(val).Format(time.DateOnly), "int"); wrote {
-		return src, err
-	}
-	return src, setIntValue(v, val)
-}
-
-// setTimeMillisTarget assigns an int32 time-millis wire value to v per
-// the documented target matrix: Interface->Duration; durationType->Duration;
-// timeType->time.Time at epoch UTC via timeOfDayToTime; integer fallback
-// -> setIntValue. Shared by binary deserTimeMillis and JSON decodeInt's
-// time-millis arm (and udTimeMillisTime for the time-target unsafe path). An
-// interface target gets the Duration boxed from sl, which may be nil.
-func setTimeMillisTarget(v reflect.Value, val int32, sl *slab) error {
-	if v.Kind() == reflect.Interface {
-		return setIface(v, reflect.ValueOf(boxNum(sl, timeMillisToDuration(val))), "int")
-	}
-	if v.Type() == durationType {
-		v.Set(reflect.ValueOf(timeMillisToDuration(val)))
-		return nil
-	}
-	if v.Type() == timeType {
-		v.Set(reflect.ValueOf(timeOfDayToTime(timeMillisToDuration(val))))
-		return nil
-	}
-	return setIntValue(v, val)
-}
-
-// setTimeMicrosTarget mirrors setTimeMillisTarget for int64 time-micros.
-// The overflow guard lives in timeMicrosToDuration so every caller
-// (binary, unsafe, JSON-any, JSON-typed) rejects out-of-range uniformly.
-func setTimeMicrosTarget(v reflect.Value, val int64, sl *slab) error {
-	if v.Type() == durationType || v.Type() == timeType || v.Kind() == reflect.Interface {
-		d, err := timeMicrosToDuration(val)
-		if err != nil {
+// setDecimal returns the setter of a decimal on kind, a bytes or a fixed. A
+// decimal decodes in place into a *big.Rat that v has, which reuses the storage
+// of its numerator.
+//
+// A []byte or an array gets the bytes of the unscaled value. A string gets the
+// number, since Encode takes a string for a decimal only as a number.
+func setDecimal(kind string, scale int) setter {
+	return func(v reflect.Value, b []byte, sl *slab) error {
+		if err := checkDecimalUnscaledLen(b); err != nil {
 			return err
 		}
-		switch {
-		case v.Type() == durationType:
-			v.Set(reflect.ValueOf(d))
-		case v.Type() == timeType:
-			v.Set(reflect.ValueOf(timeOfDayToTime(d)))
-		default:
-			return setIface(v, reflect.ValueOf(boxNum(sl, d)), "long")
+		if r := ratTarget(v); r != nil {
+			setRat(r, b, scale)
+			return nil
 		}
-		return nil
+		v = indirectAlloc(v)
+		if ok, err := setDecimalRat(v, bytesToRat(b, scale), scale, kind); ok {
+			return err
+		}
+		return setDecimalBytes(v, b, kind, sl)
 	}
-	return setLongValue(v, val)
 }
 
-func deserTimeMillis(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarint(src)
-	if err != nil {
-		return nil, err
+// setDecimalBytes stores a copy of the bytes of a decimal or a big-decimal,
+// even with [AliasInput].
+func setDecimalBytes(v reflect.Value, b []byte, kind string, sl *slab) error {
+	if sl.aliases() {
+		sl = nil
 	}
-	return src, setTimeMillisTarget(indirectAlloc(v), val, sl)
-}
-
-func deserTimeMicros(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	val, src, err := readVarlong(src)
-	if err != nil {
-		return nil, err
-	}
-	return src, setTimeMicrosTarget(indirectAlloc(v), val, sl)
-}
-
-func deserDuration(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if err := needLen(src, 12, "duration"); err != nil {
-		return nil, err
-	}
-	v = indirectAlloc(v)
-	if v.Kind() == reflect.Interface {
-		return src[12:], setIface(v, reflect.ValueOf(DurationFromBytes(src[:12])), "fixed")
-	}
-	if v.Type() == avroDurationType {
-		v.Set(reflect.ValueOf(DurationFromBytes(src[:12])))
-		return src[12:], nil
-	}
-	// Fall back to [12]byte fixed.
-	return (&deserFixed{12}).deser(src, v, sl)
-}
-
-// setDecimalValue sets v from decimal bytes. Returns true if v was set,
-// false if v's Go type is not supported by the decimal decoder (caller
-// may fall back to the underlying bytes/fixed handler). avroType is the
-// decimal's Avro type, bytes or fixed, which an error names.
-func setDecimalValue(v reflect.Value, b []byte, scale int, avroType string) (bool, error) {
-	// Bound the unscaled length before bytesToRat materializes a big.Int and
-	// setDecimalRat base-converts it (see maxDecimalUnscaledBytes). Returning
-	// (true, err) makes the binary deserBytesDecimal / deserFixedDecimal and
-	// JSON assignBytes callers return the error instead of falling through to
-	// the opaque-bytes path.
-	if err := checkDecimalUnscaledLen(b); err != nil {
-		return true, err
-	}
-	return setDecimalRat(v, bytesToRat(b, scale), scale, avroType)
+	return setBytesValue(v, b, kind, sl)
 }
 
 // ratTarget returns the *big.Rat that a decimal decodes into in place: one
-// behind a pointer, such as a *big.Rat field or element, or the one an any
-// has. v is the target before indirectAlloc. A big.Rat stored by value is
-// not one, although we can address it: a copy of its struct shares its
-// storage, and a decode in place would change every copy you kept. That
-// includes the big.Rat of Decode(src, r) for an r of type *big.Rat, which we
-// cannot tell from the address of a field.
+// behind a pointer, or the one in an any. A big.Rat stored by value is not one,
+// since a copy of it shares its storage, and we would change every copy you
+// kept. The big.Rat of Decode(src, r) counts as one by value, since we cannot
+// tell it from a field. v is the target before indirectAlloc.
 func ratTarget(v reflect.Value) *big.Rat {
-	for ptrs := 0; followsIndirect(v, &ptrs); {
-		switch v.Kind() {
-		case reflect.Pointer:
-			if v.IsNil() || !v.CanInterface() {
-				return nil
-			}
-			if v.Type() == bigRatPtrType {
-				return v.Interface().(*big.Rat)
-			}
-			v = v.Elem()
-		case reflect.Interface:
-			if v.IsNil() {
-				return nil
-			}
-			v = v.Elem()
-		default:
-			return nil
+	for ptrs := 0; followsIndirect(v, &ptrs) && (v.Kind() == reflect.Pointer || v.Kind() == reflect.Interface) && !v.IsNil(); v = v.Elem() {
+		if v.Type() == bigRatPtrType && v.CanInterface() {
+			return v.Interface().(*big.Rat)
 		}
 	}
 	return nil
 }
 
-// decimalInPlace decodes the decimal b into the *big.Rat the target v has,
-// and reports whether v has one. That reuses the numerator's storage and
-// makes no new big.Rat.
-func decimalInPlace(v reflect.Value, b []byte, scale int) (bool, error) {
-	r := ratTarget(v)
-	if r == nil {
-		return false, nil
-	}
-	if err := checkDecimalUnscaledLen(b); err != nil {
-		return true, err
-	}
-	r.SetFrac(setSigned(r.Num(), b), pow10(scale))
-	return true, nil
-}
-
-// setDecimalRat is the rat-input variant of setDecimalValue; the JSON
-// bare-number form already has a parsed *big.Rat. Both share this so the
-// target set and the float overflow guards stay the same on both wires.
+// setDecimalRat stores a decimal's value into v, and reports false for a target
+// that takes the decimal's bytes instead.
 func setDecimalRat(v reflect.Value, r *big.Rat, scale int, avroType string) (bool, error) {
 	if v.Kind() == reflect.Interface {
 		return true, setIface(v, reflect.ValueOf(r), avroType)
@@ -3235,8 +2219,7 @@ func setDecimalRat(v reflect.Value, r *big.Rat, scale int, avroType string) (boo
 	}
 	if v.CanFloat() {
 		f, _ := r.Float64()
-		// big.Rat.Float64 returns +/-Inf when the rational is too large
-		// for float64; reject rather than write Inf.
+		// Float64 returns an Inf for a value too large for it.
 		if math.IsInf(f, 0) {
 			return true, &SemanticError{GoType: v.Type(), AvroType: "decimal", Err: fmt.Errorf("decimal value %s overflows %s", truncRatForError(r), v.Kind())}
 		}
@@ -3258,86 +2241,26 @@ func setDecimalRat(v reflect.Value, r *big.Rat, scale int, avroType string) (boo
 	return false, nil
 }
 
-type deserBytesDecimal struct {
-	scale int
-}
-
-func (s *deserBytesDecimal) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "decimal")
-	if err != nil {
-		return nil, err
-	}
-	b := src[:n]
-	src = src[n:]
-	if ok, err := decimalInPlace(v, b, s.scale); ok {
-		return src, err
-	}
+// setBigDecimal stores the number in the framing b, or b itself in a []byte or
+// an array.
+func setBigDecimal(v reflect.Value, b []byte, sl *slab) error {
 	v = indirectAlloc(v)
-	if ok, err := setDecimalValue(v, b, s.scale, "bytes"); ok {
-		return src, err
-	}
-	// Opaque-bytes pass-through for a []byte target, mirroring
-	// serBytesDecimal's fall-through to serBytes. A string target never gets
-	// here: setDecimalRat's string arm always reads the wire as numeric decimal
-	// text, and the encoder rejects a non-numeric string for a decimal. So
-	// string is numeric-text-only and []byte the sole opaque carrier,
-	// symmetric on both sides.
-	return src, setBytesValue(v, b, "bytes", sl)
-}
-
-type deserBigDecimal struct{}
-
-func (s *deserBigDecimal) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "big-decimal")
-	if err != nil {
-		return nil, err
-	}
-	if err := setBigDecimalTarget(v, src[:n], sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-// setBigDecimalTarget stores a big-decimal payload into v: the structured
-// decode where a target takes it, else the raw bytes for an opaque
-// pass-through target. The natural decode and the string-to-bytes
-// promotion share it.
-func setBigDecimalTarget(v reflect.Value, payload []byte, sl *slab) error {
-	v = indirectAlloc(v)
-	done, err := applyBigDecimalPayload(v, payload)
-	if !done {
-		err = setBytesValue(v, payload, "bytes", sl)
-	}
-	return err
-}
-
-// applyBigDecimalPayload tries the structured big-decimal decode first.
-// (true, nil) means the structured set succeeded; (true, err) is final, from
-// setDecimalRat or from a parse failure against a structured-only target;
-// (false, nil) means fall through to setBytesValue for the opaque-bytes
-// pass-through, because no structured target matched or the parse failed
-// against a byte-like target, where the framing is bypassed on purpose. The
-// binary, JSON and promotion paths share it.
-func applyBigDecimalPayload(v reflect.Value, payload []byte) (done bool, err error) {
-	r, displayScale, perr := parseBigDecimalPayload(payload)
-	if perr == nil {
-		if ok, serr := setDecimalRat(v, r, displayScale, "bytes"); ok {
-			return true, serr
+	r, scale, err := parseBigDecimalPayload(b)
+	if err == nil {
+		if ok, err := setDecimalRat(v, r, scale, "bytes"); ok {
+			return err
 		}
-		return false, nil
+	} else if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
+		// A string has a big-decimal's digits, as Encode requires of one, so
+		// it never gets the raw bytes.
+		return err
 	}
-	// A string has a big-decimal's digits, as Encode requires of one, so it
-	// never gets the raw bytes.
-	if v.Kind() != reflect.Slice && v.Kind() != reflect.Array {
-		return true, perr
-	}
-	return false, nil
+	return setDecimalBytes(v, b, "bytes", sl)
 }
 
-// parseBigDecimalPayload parses the big-decimal inner payload bytes
-// (length-prefixed unscaled || zigzag scale) into a *big.Rat and a
-// display scale for FloatString. Negative wire scale is accepted
-// (value = unscaled * 10^|scale|); displayScale clamps to 0.
+// parseBigDecimalPayload parses the framing of a big-decimal: a length, the
+// unscaled value, and a scale. A negative scale is 0 in the int we return,
+// which is for FloatString.
 func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 	uLen, p, err := readLength(payload, "big-decimal unscaled")
 	if err != nil {
@@ -3358,37 +2281,9 @@ func parseBigDecimalPayload(payload []byte) (*big.Rat, int, error) {
 	if scale > decimalScaleLimit || scale < -decimalScaleLimit {
 		return nil, 0, fmt.Errorf("big-decimal is too large: big-decimal scale %d exceeds %d limit", scale, decimalScaleLimit)
 	}
-	r := scaledRat(bytesToBigInt(uBytes), int(scale))
+	r := setRat(new(big.Rat), uBytes, int(scale))
 	displayScale := max(int(scale), 0)
 	return r, displayScale, nil
-}
-
-type deserFixedDecimal struct {
-	size  int
-	scale int
-}
-
-func (s *deserFixedDecimal) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	if err := needLen(src, s.size, "decimal"); err != nil {
-		return nil, err
-	}
-	b := src[:s.size]
-	src = src[s.size:]
-	if ok, err := decimalInPlace(v, b, s.scale); ok {
-		return src, err
-	}
-	v = indirectAlloc(v)
-	if ok, err := setDecimalValue(v, b, s.scale, "fixed"); ok {
-		return src, err
-	}
-	// Fall back to the opaque [N]byte or []byte fixed. The delegate gets a
-	// copy of only the payload, so the target never aliases your src, and we
-	// return the outer src advanced above rather than the delegate's
-	// remainder, which would drop every byte after this value.
-	if _, err := (&deserFixed{s.size}).deser(append(b[:0:0], b...), v, sl); err != nil {
-		return nil, err
-	}
-	return src, nil
 }
 
 // RatFromBytes converts Avro decimal bytes (big-endian two's complement) to a
@@ -3405,31 +2300,33 @@ func RatFromBytes(b []byte, scale int) *big.Rat {
 
 func bytesToRat(b []byte, scale int) *big.Rat {
 	if scale > decimalScaleLimit || scale < -decimalScaleLimit {
-		// Public-API safety: bound the public RatFromBytes entry
-		// against attacker-controlled scale. Internal callers pass
-		// schema-validated non-negative scale already bounded by
-		// validateLogical, so this guard only fires for direct
-		// RatFromBytes use with hostile input.
+		// Only RatFromBytes gets here: a parse refuses such a scale.
 		return new(big.Rat)
 	}
 	if decimalSignificantLen(b) > maxDecimalUnscaledBytes {
-		// Public-API safety: the decode paths reject an over-long unscaled
-		// value (via checkDecimalUnscaledLen) before reaching here, so this
-		// fires only for direct RatFromBytes use with hostile input. Return a
-		// zero rat rather than driving an unbounded base conversion, mirroring
-		// the scale guard above.
+		// Only RatFromBytes gets here: setDecimal checks the length first.
 		return new(big.Rat)
 	}
-	return scaledRat(bytesToBigInt(b), scale)
+	return setRat(new(big.Rat), b, scale)
 }
 
-func bytesToBigInt(b []byte) *big.Int { return setSigned(new(big.Int), b) }
+// setRat sets r to unscaled * 10^(-scale), in r's own storage, and returns r.
+// The scale of a big-decimal, or of a call to RatFromBytes, can be negative.
+func setRat(r *big.Rat, unscaled []byte, scale int) *big.Rat {
+	num := setSigned(r.Num(), unscaled)
+	if scale < 0 {
+		return r.SetInt(num.Mul(num, pow10(-scale)))
+	}
+	return r.SetFrac(num, pow10(scale))
+}
 
 // setSigned sets z to the two's complement big-endian integer b, in z's own
 // storage, and returns z.
 func setSigned(z *big.Int, b []byte) *big.Int {
 	if len(b) == 0 || b[0]&0x80 == 0 {
-		return z.SetBytes(b)
+		// Without the leading zeros, a decoded zero is the zero that
+		// big.NewRat gives, also to reflect.DeepEqual.
+		return z.SetBytes(bytes.TrimLeft(b, "\x00"))
 	}
 	// A negative value: its magnitude is the two's complement of b.
 	var stack [64]byte
@@ -3444,64 +2341,40 @@ func setSigned(z *big.Int, b []byte) *big.Int {
 	return z.Neg(z.SetBytes(mag))
 }
 
-// parseUUID parses an RFC 4122 hex-dash UUID string into a [16]byte. It is
-// alloc-free: we reinterpret the string as bytes for hex.Decode without
-// copying, and hex.Decode only reads from src.
+// parseUUID parses the hex-dash text of a UUID, and does not allocate.
 func parseUUID(s string) ([16]byte, error) {
 	return parseUUIDBytes(unsafe.Slice(unsafe.StringData(s), len(s)))
 }
 
-// parseUUIDBytes parses an RFC 4122 hex-dash UUID byte slice into a [16]byte.
-// hex.Decode does not retain or mutate src, so you may pass a borrowed slice
-// (e.g. directly from the wire buffer).
+// parseUUIDBytes is parseUUID for bytes, which it only reads.
 func parseUUIDBytes(s []byte) ([16]byte, error) {
 	var u [16]byte
 	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
 		return u, fmt.Errorf("invalid UUID %q", truncBytesForError(s))
 	}
-	if _, err := hex.Decode(u[0:4], s[0:8]); err != nil {
-		return u, fmt.Errorf("invalid UUID %q: %w", truncBytesForError(s), err)
-	}
-	if _, err := hex.Decode(u[4:6], s[9:13]); err != nil {
-		return u, fmt.Errorf("invalid UUID %q: %w", truncBytesForError(s), err)
-	}
-	if _, err := hex.Decode(u[6:8], s[14:18]); err != nil {
-		return u, fmt.Errorf("invalid UUID %q: %w", truncBytesForError(s), err)
-	}
-	if _, err := hex.Decode(u[8:10], s[19:23]); err != nil {
-		return u, fmt.Errorf("invalid UUID %q: %w", truncBytesForError(s), err)
-	}
-	if _, err := hex.Decode(u[10:16], s[24:36]); err != nil {
+	var digits [32]byte
+	copy(digits[:8], s)
+	copy(digits[8:12], s[9:])
+	copy(digits[12:16], s[14:])
+	copy(digits[16:20], s[19:])
+	copy(digits[20:], s[24:])
+	if _, err := hex.Decode(u[:], digits[:]); err != nil {
 		return u, fmt.Errorf("invalid UUID %q: %w", truncBytesForError(s), err)
 	}
 	return u, nil
 }
 
-func deserUUID(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
-	n, src, err := readLength(src, "string")
-	if err != nil {
-		return nil, err
-	}
-	if err := setUUIDTarget(v, src[:n], sl); err != nil {
-		return nil, err
-	}
-	return src[n:], nil
-}
-
-// setUUIDTarget stores the wire's UUID text s into v: parsed into a
-// [16]byte target, else through setStringValue's Interface / String /
-// TextUnmarshaler / []byte chain, since uuid-on-string is wire-equivalent
-// to plain string (serUUID falls through to serString on encode). The
-// natural decode and the bytes-to-string promotion share it.
-func setUUIDTarget(v reflect.Value, s []byte, sl *slab) error {
+// setUUID stores the text of a UUID, which only a [16]byte needs to be one: any
+// other type gets what a plain string gives it, as serUUID takes one.
+func setUUID(v reflect.Value, b []byte, sl *slab) error {
 	v = indirectAlloc(v)
-	if isUUIDType(v.Type()) {
-		u, err := parseUUIDBytes(s)
-		if err != nil {
-			return err
-		}
-		copyBytesToArray(v, u[:])
-		return nil
+	if !isUUIDType(v.Type()) {
+		return setString(v, b, sl)
 	}
-	return setStringValue(v, s, len(s), sl)
+	u, err := parseUUIDBytes(b)
+	if err != nil {
+		return err
+	}
+	copy(arrayBytes(v), u[:])
+	return nil
 }

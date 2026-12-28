@@ -348,17 +348,6 @@ func TestBuildUnionErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("union in union", func(t *testing.T) {
-		// Can't test this through JSON directly since `[["null","int"],"string"]`
-		// won't parse the inner union as a separate union element in the same way.
-		// But we can test via unionTypeName.
-		s := &aschema{union: []aschema{{primitive: "null"}}}
-		_, err := s.unionTypeName()
-		if err == nil {
-			t.Fatal("expected error for union containing union")
-		}
-	})
-
 	t.Run("duplicate named type", func(t *testing.T) {
 		// Two records with the same name in a union is a duplicate.
 		_, err := Parse(`[
@@ -403,28 +392,6 @@ func TestFinalizeUnknownRef(t *testing.T) {
 	_, err := Parse(`["null","neverDefined"]`)
 	if err == nil {
 		t.Fatal("expected error for unknown type reference in union")
-	}
-}
-
-func TestUnionTypeName(t *testing.T) {
-	// Array type in union returns ("array", nil).
-	s := &aschema{object: &aobject{Type: "array"}}
-	typ, err := s.unionTypeName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if typ != "array" {
-		t.Errorf("got %s", typ)
-	}
-
-	// Map type in union returns ("map", nil).
-	s = &aschema{object: &aobject{Type: "map"}}
-	typ, err = s.unionTypeName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if typ != "map" {
-		t.Errorf("got %s", typ)
 	}
 }
 
@@ -510,20 +477,16 @@ func TestDuplicateEnumSymbol(t *testing.T) {
 }
 
 func TestBuildNilSchema(t *testing.T) {
-	b := &builder{
-		named: new(nameTable[*namedType]),
-	}
-	err := b.build("", nil)
+	b := newBuilder(nil)
+	_, err := b.build("", nil)
 	if err == nil {
 		t.Fatal("expected error for nil schema")
 	}
 }
 
 func TestBuildEmptySchema(t *testing.T) {
-	b := &builder{
-		named: new(nameTable[*namedType]),
-	}
-	err := b.build("", &aschema{})
+	b := newBuilder(nil)
+	_, err := b.build("", &aschema{})
 	if err == nil {
 		t.Fatal("expected error for empty schema")
 	}
@@ -2182,7 +2145,7 @@ func TestRegression_SchemaNodeSchemaDeepAcyclicBounded(t *testing.T) {
 
 // The value channel (a Props value or a SchemaField.Default) is a separate
 // recursion from the structural node walk. Each value is handed to
-// jsonSerializableValue (jsonFixup) and then to
+// takeValue and then to
 // json.Marshal at Schema(), none of which bounds depth. So a value nested
 // deeply enough overflows the goroutine stack uncatchably; recover cannot
 // catch a stack overflow. That holds even when the node tree itself is one
@@ -2449,7 +2412,7 @@ func TestMatrix_SchemaNodeWalkDepthAllChannels(t *testing.T) {
 	// kind, not just the map[string]any/[]any shapes Root() emits. A
 	// hand-built node can store any Go value the map[string]any field
 	// accepts. Each kind deep enough must hit the value depth bound;
-	// removing its arm from valueWalkLimit lets json.Marshal
+	// removing its arm from takeValue lets json.Marshal
 	// stack-overflow on that shape.
 	type box struct{ X any }
 	kinds := map[string]func() any{
@@ -2768,7 +2731,7 @@ func TestMatrix_SchemaNodeSharedDAGExpansionBounded(t *testing.T) {
 				}
 				n = SchemaNode{Type: "record", Name: fmt.Sprintf("D%d", i), Fields: []SchemaField{{Name: "a", Type: xi(SchemaNode{Type: n.Name})}, {Name: "b", Type: xi(n)}}}
 			}
-			d, b := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}, newWalkBudget()
+			d, b := new(deduper), newWalkBudget()
 			n.toJSONDedup(d, &b)
 			if nodes, charged := len(genReach(&n)), maxSchemaJSONNodes-b.nodes; d.err != nil || charged > 8*nodes {
 				t.Errorf("%d levels: charged %d nodes for %d, err %v", k, charged, nodes, d.err)
@@ -3237,7 +3200,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 				ref.Props = map[string]any{huge: "v"}
 				return ref.Schema()
 			},
-			// Value leaves walked by valueWalkLimit (Props / Default channel).
+			// Value leaves walked by takeValue (Props / Default channel).
 			"value-string": func() (*Schema, error) { return (&SchemaNode{Type: "int", Props: map[string]any{"x": huge}}).Schema() },
 			"value-jsonNumber": func() (*Schema, error) {
 				return (&SchemaNode{Type: "int", Props: map[string]any{"x": json.Number(huge)}}).Schema()
@@ -3543,7 +3506,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			for i := range 40 {
 				cur = SchemaNode{Type: "record", Name: fmt.Sprintf("V%d", i), Fields: []SchemaField{{Name: "a", Type: cur}, {Name: "b", Type: cur}}}
 			}
-			d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
+			d := new(deduper)
 			b := newWalkBudget()
 			cur.toJSONDedup(d, &b)
 			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 16*40 {
@@ -3566,7 +3529,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 			for i := range 600 {
 				top.Fields = append(top.Fields, SchemaField{Name: fmt.Sprintf("r%d", i), Type: SchemaNode{Type: "array", Items: &cp}})
 			}
-			d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
+			d := new(deduper)
 			b := newWalkBudget()
 			top.toJSONDedup(d, &b)
 			if charged := maxSchemaJSONNodes - b.nodes; d.err != nil || charged > 4*(2000+600) {
@@ -3586,7 +3549,7 @@ func TestMatrix_SchemaNodeWalkBudgetBattery(t *testing.T) {
 				return &SchemaNode{Type: "record", Name: "Top", Fields: []SchemaField{{Name: name, Type: d()}, {Name: "b", Type: d()}}}
 			}
 			left := func(n *SchemaNode) (int, error) {
-				d := &deduper{defined: new(nameTable[*SchemaNode]), visited: map[*SchemaNode]int{}}
+				d := new(deduper)
 				b := newWalkBudget()
 				n.toJSONDedup(d, &b)
 				return b.bytes, d.err
@@ -3806,6 +3769,17 @@ func TestMatrix_SchemaNodeNullNamespaceRepeat(t *testing.T) {
 				{Name: "r", Type: SchemaNode{Type: "record", Name: "R", Namespace: "b", Fields: []SchemaField{{Name: "x", Type: SchemaNode{Type: "N"}}}}},
 				{Name: "a", Type: x(SchemaNode{Type: "b." + scope})},
 				{Name: "c", Type: x(SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1})}}}
+		}, ""},
+		// The same, with x from a Root tree where it names N. Where b's type
+		// is N as well, the walk must not write it at x.
+		{"orphan-stamped", func(scope string) *SchemaNode {
+			x := func(f SchemaNode) SchemaNode {
+				return SchemaNode{Type: "record", Name: "X", Namespace: "b", Fields: []SchemaField{{Name: "f", Type: f}}}
+			}
+			root := MustParse(tree).Root()
+			root.Fields = append(root.Fields, SchemaField{Name: "a", Type: x(SchemaNode{Type: "b." + scope})},
+				SchemaField{Name: "c", Type: x(SchemaNode{Type: "fixed", Name: scope, Namespace: "b", Size: 1})})
+			return root
 		}, ""},
 		// The record T extracted from a schema where T names N and then b.R,
 		// and b.R defines b's type and then N with a "namespace":"" escape.
@@ -4364,14 +4338,15 @@ func TestMatrix_SchemaNodeSameShortNameDistinctNamespaces(t *testing.T) {
 // mirrors parse()'s body after the unmarshal, so the front-end (old
 // json.Unmarshaler vs new parseSchemaTree) is the only variable.
 func buildFromAschema(schema string, orig *aschema) (*Schema, error) {
-	b := &builder{named: new(nameTable[*namedType])}
-	if err := b.build("", orig); err != nil {
+	b := newBuilder(nil)
+	root, err := b.build("", orig)
+	if err != nil {
 		return nil, err
 	}
-	if err := b.finalize(); err != nil {
+	if err := b.finalize(root.node); err != nil {
 		return nil, err
 	}
-	s := &Schema{ser: b.ser, deser: b.deser, c: b.canon, node: b.node, full: schema, custom: b.custom}
+	s := &Schema{ser: root.ser, deser: root.deser, node: root.node, full: schema, custom: b.custom}
 	// No SOE header here, matching parse(): the header is hashed on first
 	// use from c, which is already set.
 	return s, nil
@@ -4475,28 +4450,16 @@ func TestNodeKind(t *testing.T) {
 }
 
 func TestCheckCompatNilSchema(t *testing.T) {
-	seen := make(map[nodePair]bool)
-	err := checkCompat(nil, &schemaNode{kind: "int"}, nil, seen)
-	if err == nil {
-		t.Fatal("expected error for nil reader")
+	i := MustParse(`"int"`)
+	if CheckCompatibility(i, new(Schema)) == nil {
+		t.Fatal("expected error for an empty reader")
 	}
-	err = checkCompat(&schemaNode{kind: "int"}, nil, nil, seen)
-	if err == nil {
-		t.Fatal("expected error for nil writer")
+	if CheckCompatibility(new(Schema), i) == nil {
+		t.Fatal("expected error for an empty writer")
 	}
 }
 
 func TestCheckCompatCycleDetection(t *testing.T) {
-	// We pre-populate seen to trigger the cycle return.
-	r := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: nil}
-	w := &schemaNode{kind: "record", name: nameKey{short: "R"}, fields: nil}
-	seen := make(map[nodePair]bool)
-	seen[nodePair{r, w}] = true
-	err := checkCompat(r, w, nil, seen)
-	if err != nil {
-		t.Fatalf("expected nil for cycle, got %v", err)
-	}
-
 	// Two rings of records, each naming the next, pair up at every step for
 	// as many steps as the product of their lengths. A pair that nests past
 	// maxPathDepth is an error, where the recursion would end the process,
@@ -4621,8 +4584,8 @@ func unionTagCorpus() []string {
 		`["null",{"type":"map","values":"int"},{"type":"array","items":"int"}]`,
 		`[]`,
 		// Forward reference: buildUnion tables it under the as-written name and
-		// finalizeUnionNames rebuilds over the resolved node. The table the
-		// consumers hold has to be the rebuilt one.
+		// finalize rebuilds over the resolved node. The table the consumers
+		// have has to be the rebuilt one.
 		`{"type":"record","name":"Top","fields":[
 			{"name":"a","type":["null","Inner"]},
 			{"name":"b","type":{"type":"record","name":"Inner","fields":[{"name":"q","type":"int"}]}}]}`,
@@ -4721,26 +4684,6 @@ func TestInvariant_EnumSymbolIndexMatchesTheScan(t *testing.T) {
 	t.Logf("enums=%d probes=%d", enums, probes)
 }
 
-// resolveSynthesizedNode runs resolution at the node level, the only place the
-// synthesized nodes are observable. Resolve returns a Schema whose node field
-// is the reader's node and keeps only the resolved tree's deser closure
-// (resolve.go). So a check that walks Resolve's result walks the parse's
-// output. It would pass with every resolved node built bare, which is what a
-// neuter of the carry proved before this helper existed. Driving resolveNode
-// directly is what makes the assertion below about the nodes it names.
-func resolveSynthesizedNode(t *testing.T, writer, reader *Schema) *schemaNode {
-	t.Helper()
-	ctx := &resolveCtx{seen: make(map[nodePair]*schemaNode), custom: reader.custom}
-	nd, err := resolveNode(reader.node, writer.node, nil, ctx)
-	if err != nil {
-		t.Fatalf("resolveNode: %v", err)
-	}
-	if nd == reader.node {
-		t.Fatalf("resolution returned the reader's own node, so nothing was synthesized and this case checks the parse path")
-	}
-	return nd
-}
-
 // resolvedNodeCases are writer/reader pairs chosen so resolution synthesizes a
 // union or enum node on each of its paths: union-vs-union, union-vs-non-union,
 // and a symbol-remapping enum. Those nodes carry the reader's siblings, so they
@@ -4800,14 +4743,7 @@ func TestInvariant_EveryUnionNodeCarriesItsTagTable(t *testing.T) {
 				// stale table (one finalize never rebuilt) or one copied from a
 				// different union is present and wrong.
 				fresh := &unionTags{names: n.tags.names}
-				std := unionStandardNames(n.branches)
-				log := make([]tagName, len(n.branches))
-				for i, b := range n.branches {
-					if b != nil {
-						_, log[i] = unionBranchNames(b)
-					}
-				}
-				fillUnionTagTables(fresh, new(deserUnion), n.branches, nil, std, log)
+				fillUnionTagTables(fresh, new(deserUnion), n.branches, nil)
 				if len(fresh.byName) != len(n.tags.byName) {
 					t.Errorf("%s: union tag table holds %d names, a fresh build holds %d — the table is stale",
 						label, len(n.tags.byName), len(fresh.byName))
@@ -4857,43 +4793,8 @@ func TestInvariant_EveryUnionNodeCarriesItsTagTable(t *testing.T) {
 			if err := CheckCompatibility(w, r); err != nil {
 				t.Fatalf("the pair does not resolve, so the case drives nothing: %v", err)
 			}
-			check(t, "resolved "+tc.name, resolveSynthesizedNode(t, w, r))
+			check(t, "resolved "+tc.name, mustResolve(t, w, r).resolveJSON())
 		})
-	}
-}
-
-// TestRegression_ResolvedUnionCarriesTheReaderTagTable pins the same claim on
-// one shape: the node resolveUnionUnion builds around the reader's branch
-// slice. We assert on the table rather than a decoded value. Both answers are
-// identical either way and only the cost differs, which a value assertion
-// cannot see. The carry is defense in depth today, since Resolve keeps the
-// resolved tree's deser and no walker currently reaches this node. We pin it
-// because the invariant a consumer will rely on is "a node that carries
-// siblings carries their table".
-func TestRegression_ResolvedUnionCarriesTheReaderTagTable(t *testing.T) {
-	w := MustParse(`[{"type":"record","name":"a.R","fields":[{"name":"q","type":"int"}]},"null"]`)
-	r := MustParse(`["null",{"type":"record","name":"a.R","fields":[{"name":"q","type":"long"}]},"string"]`)
-	n := resolveSynthesizedNode(t, w, r)
-	if n.kind != "union" {
-		t.Fatalf("resolution produced a %q node, want a union — the probe is not reaching the synthesized node", n.kind)
-	}
-	if n.tags == nil {
-		t.Fatal("the resolved union carries the reader's branches without the reader's tag table")
-	}
-	// The table addresses the slice the node holds, so a name must land on the
-	// branch that slice has at that index.
-	idx, ok := n.tags.branchByName("a.R")
-	if !ok {
-		t.Fatal(`the resolved union's table does not resolve "a.R"`)
-	}
-	if idx < 0 || idx >= len(n.branches) {
-		t.Fatalf("table index %d is out of range for %d branches — the table belongs to a different union", idx, len(n.branches))
-	}
-	if got := n.branches[idx]; got == nil || got.fullname() != "a.R" {
-		t.Fatalf(`table sent "a.R" to branch %d, which is %s`, idx, nodeDesc(got))
-	}
-	if findUnionBranch(n, "a.R") != scanUnionBranch(n, "a.R") {
-		t.Error("the resolved union's table and the tier walk disagree")
 	}
 }
 
@@ -8060,7 +7961,7 @@ func TestMatrix_AliasResolutionCensus(t *testing.T) {
 	}
 
 	// Dotted-alias dot rule: aliases follow the names' rule
-	// (leadingDotName, the shared helper). A single leading dot with a
+	// as well. A single leading dot with a
 	// dotless remainder is the null-namespace escape. Any other dotted
 	// spelling is a fullname verbatim. Java's Name ctor nulls only an
 	// empty space, so ".a.b" keeps space ".a"; fastavro compares raw alias
@@ -8613,52 +8514,52 @@ func TestMatrix_ForwardRefFixupsLandOnTheirOwnRecord(t *testing.T) {
 // independently. Every row below whose receiver is a schemaNode is therefore a
 // deliberate exception and says why.
 //
-// The builder's own ser and deser share the spelling and are a different
-// thing: they are the current build step's output, rewritten freely as the
-// step narrows. applyCustomTypes is the case that proves the two must not be
-// confused. It re-points b.ser at a wrapped function while deliberately
-// leaving node.ser bare, so a cache-inherited named type hands out the
-// unwrapped form.
+// A built is what one build step returns, and its ser and deser share the
+// spelling. applyCustomTypes wraps those two and leaves node.ser bare, so a
+// cache-inherited named type hands out the unwrapped form.
 //
 // A new post-construction write to a schemaNode's wire fields would break the
 // registration invariant while looking exactly like a builder write.
 var wireFieldAssignments = map[string]string{
-	"buildPrimitive: b.ser":         "builder output",
-	"buildPrimitive: b.deser":       "builder output",
-	"buildUnion: b.ser":             "builder output",
-	"buildUnion: b.deser":           "builder output",
-	"buildPrimitiveObject: b.ser":   "builder output",
-	"buildPrimitiveObject: b.deser": "builder output",
-	"buildRecord: b.ser":            "builder output",
-	"buildRecord: b.deser":          "builder output",
-	"buildEnum: b.ser":              "builder output",
-	"buildEnum: b.deser":            "builder output",
-	"buildArray: b.ser":             "builder output",
-	"buildArray: b.deser":           "builder output",
-	"buildMap: b.ser":               "builder output",
-	"buildMap: b.deser":             "builder output",
-	"buildFixed: b.ser":             "builder output",
-	"buildFixed: b.deser":           "builder output",
-	"tryAssignNamedRef: b.ser":      "builder output, read back out of the referenced node",
-	"tryAssignNamedRef: b.deser":    "builder output, read back out of the referenced node",
-	"applyCustomTypes: b.ser":       "builder output; node.ser is deliberately left bare",
-	"applyCustomTypes: b.deser":     "builder output; node.deser is deliberately left bare",
+	"buildUnion: c.ser":         "built",
+	"buildUnion: c.deser":       "built",
+	"applyCustomTypes: c.ser":   "built; node.ser is deliberately left bare",
+	"applyCustomTypes: c.deser": "built; node.deser is deliberately left bare",
+
+	// fwdRef, not schemaNode: where bind writes what a forward reference
+	// resolves to.
+	"buildUnion: ref.ser":    "fwdRef",
+	"buildUnion: ref.deser":  "fwdRef",
+	"buildRecord: ref.ser":   "fwdRef",
+	"buildRecord: ref.deser": "fwdRef",
+	"buildItems: ref.ser":    "fwdRef",
+	"buildItems: ref.deser":  "fwdRef",
 
 	// fieldMeta, not schemaNode: the unsafe fast path's per-field record
-	// tables, wired when a forward reference resolves. The field entries are
-	// reached through the enclosing record's node, which is what holds the
-	// encode and decode tables.
-	"finalize: m.meta.serRecord":                                "fieldMeta",
-	"finalize: m.meta.deserRecord":                              "fieldMeta",
-	"finalize: m.nd.serRecord.fields[m.idx].meta.serRecord":     "fieldMeta",
-	"finalize: m.nd.deserRecord.fields[m.idx].meta.deserRecord": "fieldMeta",
+	// tables, wired when a forward reference resolves.
+	"bind: r.meta.serRecord":   "fieldMeta",
+	"bind: r.meta.deserRecord": "fieldMeta",
+
+	"buildEnum: nd.ser":           "schemaNode: allocated by the caller, which has not returned it yet",
+	"buildLeaf: nd.ser":           "schemaNode: allocated by the caller, which has not returned it yet",
+	"buildLeaf: nd.deser":         "schemaNode: allocated by the caller, which has not returned it yet",
+	"buildRecord: nd.serRecord":   "schemaNode: allocated on the line before, and not registered yet",
+	"buildRecord: nd.deserRecord": "schemaNode: allocated on the line before, and not registered yet",
 
 	// The only post-construction writes to a schemaNode's wire fields, both
-	// on nodes resolveNode allocated moments earlier and has not published.
-	"applyCustomToNode: nd.deser": "schemaNode: freshly allocated resolved node, not a registered one",
-	"jsonRecord: nd.serRecord":    "schemaNode: a copy of the reader's record, which nothing else has",
-	"jsonRecord: nd.deserRecord":  "schemaNode: a copy of the reader's record, which nothing else has",
-	"resolveNode: n.deser":        "schemaNode: cycle placeholder's trampoline, overwritten wholesale on unwind",
+	// on nodes that jsonRecord allocated and has not published.
+	"jsonRecord: nd.serRecord":   "schemaNode: a copy of the reader's record, which nothing else has",
+	"jsonRecord: nd.deserRecord": "schemaNode: a copy of the reader's record, which nothing else has",
+	"decoder: d.deser":           "resolved: the decoder of one pair, which no other goroutine has yet",
+	"compile: to.deser":          "structFieldDeser: a field's decoder in a structDeser that no other goroutine has yet",
+
+	// codec, not schemaNode: the pair that codecFor returns.
+	"stringCodec: c.ser":    "codec",
+	"stringCodec: c.deser":  "codec",
+	"recordCodec: c.ser":    "codec",
+	"recordCodec: c.deser":  "codec",
+	"pointerCodec: c.ser":   "codec",
+	"pointerCodec: c.deser": "codec",
 }
 
 // TestMatrix_NamedReferenceCompilesLikeItsDefinition pins that referencing a
@@ -8877,63 +8778,6 @@ func TestSingleObjectFingerprintMismatch(t *testing.T) {
 	_, err := b.DecodeSingleObject(encoded, &got)
 	if err == nil {
 		t.Fatal("expected fingerprint mismatch error")
-	}
-}
-
-// soeFieldReaders names the only functions allowed to touch the raw soe
-// field. Every other read must go through soeHeader, which is what makes the
-// first use race-free on a type documented safe for concurrent use.
-var soeFieldReaders = map[string]bool{"Schema.soeHeader": true, "Schema.hashSOEHeader": true}
-
-// TestSOEFieldIsReadOnlyThroughAccessor derives the set of functions that
-// mention the soe field from source. A new bare read then cannot be added
-// without either failing here or being rowed above deliberately. Fails in both
-// directions.
-func TestSOEFieldIsReadOnlyThroughAccessor(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatalf("reading package dir: %v", err)
-	}
-	fset := token.NewFileSet()
-	found := map[string]bool{}
-	for _, e := range entries {
-		n := e.Name()
-		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, n, nil, 0)
-		if err != nil {
-			t.Fatalf("parsing %s: %v", n, err)
-		}
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			name := fd.Name.Name
-			if fd.Recv != nil && len(fd.Recv.List) > 0 {
-				name = recvTypeName(fd.Recv.List[0].Type) + "." + name
-			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "soe" {
-					found[name] = true
-				}
-				return true
-			})
-		}
-	}
-	if len(found) == 0 {
-		t.Fatal("derivation found no soe field access; the walk is broken, not the package")
-	}
-	for name := range found {
-		if !soeFieldReaders[name] {
-			t.Errorf("%s reads the soe field directly; go through soeHeader or row it in soeFieldReaders", name)
-		}
-	}
-	for name := range soeFieldReaders {
-		if !found[name] {
-			t.Errorf("soeFieldReaders names %s, which no longer touches the soe field", name)
-		}
 	}
 }
 
@@ -9307,7 +9151,11 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 	if _, err := cache.Parse(`{"type":"record","name":"Out","fields":[{"name":"m","type":{"type":"record","name":"Mid","fields":[{"name":"i","type":{"type":"record","name":"In","fields":[{"name":"h","type":"Hash"}]}}]}}]}`); err != nil {
 		t.Fatal(err)
 	}
-	before := deepCopyTree(byFullname(cache.defs)).(map[string]any)
+	defs := new(nameTable[any])
+	for k, nt := range cache.named.all() {
+		defs.set(k, nt.def.m)
+	}
+	before := mapTree(byFullname(defs), func(leaf any) any { return leaf }).(map[string]any)
 	for i, order := range [][3]string{{"In", "Mid", "Out"}, {"Out", "Mid", "In"}} {
 		s, err := cache.Parse(fmt.Sprintf(`{"type":"record","name":"Use%d","fields":[{"name":"a","type":%q},{"name":"b","type":%q},{"name":"c","type":%q}]}`, i, order[0], order[1], order[2]))
 		if err != nil {
@@ -9317,7 +9165,7 @@ func TestSchemaCacheDiamondFixed(t *testing.T) {
 			t.Errorf("%v: the spliced text does not parse on its own: %v", order, err)
 		}
 		for name, def := range before {
-			if !reflect.DeepEqual(def, cache.defs.get(splitName(name))) {
+			if !reflect.DeepEqual(def, any(cache.named.get(splitName(name)).def.m)) {
 				t.Fatalf("%v: the splice changed the cache's definition of %s", order, name)
 			}
 		}
@@ -9714,14 +9562,11 @@ func TestMatrix_MetadataStrayKeySurfacedAsWritten(t *testing.T) {
 // "fields" body. Every cell above spells its elements one way, as a JSON
 // object with a "type" key. So the body-shape axis they cross says nothing
 // about what the walk does with the elements inside a body that passed the
-// shape check. walkNodeChildren routes each element to exactly one per-element
-// callback, and route is the callback's name. The axis is that callback set,
-// not a sample of element spellings.
+// shape check. The parse reads an element as one of the shapes that
+// strayFieldElementShape returns, and route is the shape.
 type strayFieldElementRoute struct {
-	// route names the nodeChildVisitor callback this element shape fires.
-	// TestInvariant_StrayFieldElementRoutesAreSpanned derives the callback
-	// set from the struct itself and requires a cell per member, so a new
-	// per-element route cannot ship unexercised.
+	// route names the shape. TestInvariant_StrayFieldElementRoutesAreSpanned
+	// checks it against the parse of elem, and requires a cell per shape.
 	route string
 	elem  string
 	// want is the as-written surface the element must produce. It is
@@ -9847,43 +9692,41 @@ func TestMatrix_StrayFieldElementRoutes(t *testing.T) {
 	})
 }
 
-// TestInvariant_StrayFieldElementRoutesAreSpanned derives the per-element
-// route set from nodeChildVisitor itself. A callback taking the element index
-// as its first argument is a per-element route; everything else fires once per
-// node. It then requires the matrix above to drive each one. It reds in both
-// directions: a route added to the visitor with no cell, and a cell naming a
-// route the visitor no longer has. That set is what the pins in this area kept
-// proving one member of at a time. Deriving it is the difference between a
-// suite that covers the routes it happens to know about and one that cannot
-// fall behind the code.
+// strayFieldElementShape returns how the parse read a field: with no type, with
+// a type of its own keys, or with the type under its "type" key.
+func strayFieldElementShape(f *afield) string {
+	switch {
+	case f.Type == nil:
+		return "fieldNoType"
+	case f.flat:
+		return "flatField"
+	}
+	return "field"
+}
+
+// TestInvariant_StrayFieldElementRoutesAreSpanned requires that the parse reads
+// each cell's element as the shape that the cell names, and that the cells name
+// every shape.
 func TestInvariant_StrayFieldElementRoutesAreSpanned(t *testing.T) {
 	t.Parallel()
-	vt := reflect.TypeOf(nodeChildVisitor{})
-	perElement := map[string]bool{}
-	for i := range vt.NumField() {
-		f := vt.Field(i)
-		if f.Type.Kind() != reflect.Func || f.Type.NumIn() == 0 {
-			continue
-		}
-		if f.Type.In(0).Kind() == reflect.Int {
-			perElement[f.Name] = true
-		}
-	}
-	if len(perElement) == 0 {
-		t.Fatal("no per-element callbacks found on nodeChildVisitor; the derivation rule (first argument is the element index) no longer holds, so this guard is watching nothing")
-	}
 	driven := map[string]bool{}
 	for _, c := range strayFieldElementRoutes {
+		v, err := decodeSchemaAny(c.elem)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f afield
+		if err := afieldFromAny(v, &f); err != nil {
+			t.Fatal(err)
+		}
+		if got := strayFieldElementShape(&f); got != c.route {
+			t.Errorf("the parse reads the element of cell %q as a %s", c.route, got)
+		}
 		driven[c.route] = true
 	}
-	for name := range perElement {
-		if !driven[name] {
-			t.Errorf("walkNodeChildren route %q has no cell in strayFieldElementRoutes; a stray fields element taking that route is walked by nothing the suite asserts", name)
-		}
-	}
-	for name := range driven {
-		if !perElement[name] {
-			t.Errorf("strayFieldElementRoutes drives %q, which is not a per-element callback on nodeChildVisitor; the cell names a route that no longer exists", name)
+	for _, f := range []afield{{}, {Type: new(aschema)}, {Type: new(aschema), flat: true}} {
+		if name := strayFieldElementShape(&f); !driven[name] {
+			t.Errorf("the shape %q has no cell in strayFieldElementRoutes; a stray fields element of that shape is walked by nothing the suite asserts", name)
 		}
 	}
 }
@@ -10465,7 +10308,7 @@ func TestDoSBattery_C10a_UnionTagBreadth(t *testing.T) {
 			return err
 		})
 		// A forward-referenced branch leaves buildUnion with an unbound node,
-		// so finalizeUnionNames rebuilds the tables over the resolved nodes:
+		// so finalize rebuilds the tables over the resolved nodes:
 		// a second full build of the same tables, through the same tiers.
 		fwd := `{"type":"record","name":"Top","fields":[` +
 			`{"name":"a","type":"a.Fwd"},` +
@@ -10552,126 +10395,6 @@ func breadthLongFields(prefix string, alias func(int) string, withDefault bool) 
 		}
 		sb.WriteString(`]}`)
 		return sb.String()
-	}
-}
-
-// enclosingFuncsCalling scans Go source for lines invoking ident and returns
-// the names of the functions those lines sit in.
-func enclosingFuncsCalling(src, ident string) []string {
-	var out []string
-	fn := ""
-	funcRe := regexp.MustCompile(`^func (?:\([^)]*\) )?([A-Za-z_][A-Za-z0-9_]*)\(`)
-	for line := range strings.SplitSeq(src, "\n") {
-		if m := funcRe.FindStringSubmatch(line); m != nil {
-			fn = m[1]
-			continue
-		}
-		trimmed := strings.TrimSpace(line)
-		if strings.Contains(line, ident+"(") && !strings.HasPrefix(trimmed, "//") &&
-			!strings.HasPrefix(line, "func ") && fn != "" && !slices.Contains(out, fn) {
-			out = append(out, fn)
-		}
-	}
-	return out
-}
-
-// breadthFieldLookupEntryPoints maps each site that builds a reader-field
-// lookup to the public entry point that reaches it. Building the lookup is
-// what costs O(fields); the queries against it are constant. We check the keys
-// against the builders found in source, so a third builder added later has no
-// entry point here and fails rather than shipping unmeasured.
-var breadthFieldLookupEntryPoints = map[string]string{
-	"resolveRecord":                "Resolve",
-	"checkRecordFieldClaimsUnique": "CheckCompatibility",
-}
-
-// TestInvariant_EveryFieldLookupBuilderHasABreadthCell derives the build sites
-// from source. A record's field count is set by the schema text, so every site
-// that walks a reader's fields to match a writer's carries a breadth cost. A
-// site with no cell is an unmeasured pass.
-func TestInvariant_EveryFieldLookupBuilderHasABreadthCell(t *testing.T) {
-	var builders []string
-	for _, f := range []string{"resolve.go", "compat.go"} {
-		src, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatalf("read %s: %v", f, err)
-		}
-		builders = append(builders, enclosingFuncsCalling(string(src), "newReaderFieldLookup")...)
-	}
-	if len(builders) == 0 {
-		t.Fatal("the scan found no builders of readerFieldLookup — the lookup moved or was renamed, and this guard is watching nothing")
-	}
-	for _, c := range builders {
-		if _, ok := breadthFieldLookupEntryPoints[c]; !ok {
-			t.Errorf("%s builds a readerFieldLookup but has no entry point in breadthFieldLookupEntryPoints.\n"+
-				"  Building one walks every reader field, so this site carries the same breadth cost as the\n"+
-				"  others. Name the public entry point that reaches it and give it a cell.", c)
-		}
-	}
-	for c := range breadthFieldLookupEntryPoints {
-		if !slices.Contains(builders, c) {
-			t.Errorf("breadthFieldLookupEntryPoints names %s, which no longer builds a readerFieldLookup — the cell is stale", c)
-		}
-	}
-	t.Logf("field-lookup builders derived from source: %v", builders)
-}
-
-// TestMatrix_ReaderFieldLookupPrefersNamesOverAliases pins the routing the
-// lookup's two maps exist to preserve: a writer name that is one reader
-// field's alias and a different reader field's name resolves to the name. A
-// single merged map resolves it to whichever entry was written last. That is a
-// silent reversal, with the writer's data landing in the wrong reader field.
-func TestMatrix_ReaderFieldLookupPrefersNamesOverAliases(t *testing.T) {
-	// Parse refuses a record whose field name collides with another
-	// field's alias, so the deciding shape cannot be reached through
-	// Parse. We build it directly. The ordering is the routing that the
-	// parse-time rejection is justified by, and it has to hold on its own
-	// terms rather than only because something upstream refuses the input.
-	long := &schemaNode{kind: "long"}
-	rec := func(fields ...fieldNode) *schemaNode {
-		return &schemaNode{kind: "record", fields: fields}
-	}
-	for _, tc := range []struct {
-		name  string
-		node  *schemaNode
-		query string
-		want  int
-	}{
-		{
-			// Field 0 is aliased "x"; field 1 is named "x". The
-			// name wins even though the alias appears first. This
-			// is the cell a merged map gets wrong. Inserting
-			// name-then-aliases per field in field order writes
-			// the alias entry first, and first-write-wins then
-			// routes "x" to field 0.
-			name:  "alias-before-name",
-			node:  rec(fieldNode{name: "a", aliases: []string{"x"}, node: long}, fieldNode{name: "x", node: long}),
-			query: "x",
-			want:  1,
-		},
-		{
-			name:  "name-before-alias",
-			node:  rec(fieldNode{name: "x", node: long}, fieldNode{name: "a", aliases: []string{"x"}, node: long}),
-			query: "x",
-			want:  0,
-		},
-		{
-			name:  "alias-only",
-			node:  rec(fieldNode{name: "a", node: long}, fieldNode{name: "b", aliases: []string{"x"}, node: long}),
-			query: "x",
-			want:  1,
-		},
-		{
-			name:  "no-match",
-			node:  rec(fieldNode{name: "a", node: long}, fieldNode{name: "b", node: long}),
-			query: "x",
-			want:  -1,
-		},
-	} {
-		lk := newReaderFieldLookup(tc.node)
-		if got := lk.index(tc.query); got != tc.want {
-			t.Errorf("%s: writer field %q resolved to reader field %d, want %d", tc.name, tc.query, got, tc.want)
-		}
 	}
 }
 
@@ -10806,6 +10529,26 @@ func TestDoSBattery_C10c_WideRecordSurfaces(t *testing.T) {
 	root := s.Root()
 	wantAccept(t, "SchemaNode.Schema/wide-record", func() error {
 		_, err := root.Schema()
+		return err
+	})
+
+	// As many unions, which each can have the wide record. Its fields are all
+	// one type, so it has many fields but only two nodes to look at.
+	var many strings.Builder
+	many.WriteString(`{"type":"record","name":"T","fields":[{"name":"e","type":["null",{"type":"enum","name":"E","symbols":["A"]}]},{"name":"w","type":["null",{"type":"record","name":"W","fields":[{"name":"x","type":"E"}`)
+	lists := map[string]any{"e": nil, "w": nil}
+	for i := range breadthN {
+		fmt.Fprintf(&many, `,{"name":"x%d","type":"E"}`, i)
+	}
+	many.WriteString(`]}]}`)
+	for i := range breadthN {
+		fmt.Fprintf(&many, `,{"name":"u%d","type":["int",{"type":"array","items":"W"}]}`, i)
+		lists[fmt.Sprintf("u%d", i)] = []any{}
+	}
+	many.WriteString(`]}`)
+	unions := mustParse(t, many.String())
+	wantAccept(t, "Encode/unions-of-a-wide-record", func() error {
+		_, err := unions.Encode(lists)
 		return err
 	})
 }
@@ -12115,7 +11858,7 @@ func TestInvariant_WideCyclicWalkReachesEveryEntryPoint(t *testing.T) {
 // TestInvariant_MetadataSurfacesBoundedByWidth is the measured half of an
 // immunity claim rather than a read of it. The SchemaNode->JSON walk carries
 // its own allowance, and the reason it has no width residue is structural. It
-// charges takeNode at the top of every entry, ahead of the cycle and dedup
+// charges takeNodes at the top of every entry, ahead of the cycle and dedup
 // checks that can return early. A child then costs a unit whether or not the
 // walk descends through it. A claim like that is worth no more than the probe
 // behind it, so we drive the same wide cyclic shape here.
@@ -12223,11 +11966,15 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "nodes + fields and branches, times log(nodes) per heap operation",
 		binds:         "the idx memo, so each node is collected once and pushed and popped at most once, and each field or branch updates its record or union once. MEASURED BY TestInvariant_CyclicWalkCostIsBoundedByWork, which counts the steps",
 		reachingPaths: "one: finalize, once per parse, after forward references are wired; Resolve and the skip compile read the stored minimums"},
-	{fn: "checkCompat", file: "compat.go", class: schemaDAG,
+	{fn: "match", file: "compat.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) node pairs x children-per-pair",
-		binds:         "the seen map[nodePair]bool memo, threaded from CheckCompatibility with no defer-delete, so each pair is walked once",
-		reachingPaths: "one: seen created in CheckCompatibility, threaded through the whole recursive check"},
-	{fn: "resolveNode", file: "resolve.go", class: schemaDAG,
+		binds:         "the parts map[nodePair][]int memo, which nothing deletes from, so each pair is walked once",
+		reachingPaths: "one: matchSchemas makes the memo, per CheckCompatibility or Resolve"},
+	{fn: "write", file: "schema_canonical.go", class: schemaDAG,
+		factors:       "definitions in the text x their children, plus one name per reference",
+		binds:         "canonWriter.seen: a named type's definition is written once and its name after that, and only a named type is shared or recursive",
+		reachingPaths: "two: canonicalBytes and canonChunks, each with its own seen"},
+	{fn: "decoder", file: "resolve.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) pairs x (children + per-container min-bytes)",
 		binds:         "ctx.seen pair memo (pairs); a container reads its writer element's stored minimum",
 		reachingPaths: "one: ctx created in Resolve, threaded through the whole resolution"},
@@ -12240,12 +11987,12 @@ var budgetedWalks = []budgetedWalk{
 		binds:         "the seen memo of bareCheck, so each value is looked at once per node and recordKeys; the maxDepth cap bounds the stack. MEASURED BY TestRegression_BareUnionJSONNoExponentialBacktrack, whose encoders do not return at depth 200 without it",
 		reachingPaths: "one: unionTags.pick, once the kinds, the keys, and the scalars of a value leave two branches; serUnion.ser, serNullUnionAt, and appendAvroJSONUnion call it"},
 	{fn: "flat", file: "ser.go", class: schemaDAG,
-		factors:       "branches x distinct nodes inside a branch",
-		binds:         "the seen memo, and a limit on the nodes in it, past which the branch counts as not flat; the limit falls with the number of branches",
+		factors:       "branches x nodes looked at inside a branch",
+		binds:         "the room budget, which each node looked at takes one of, also one that it has seen, and past which the branch counts as not flat; room falls with the number of branches. MEASURED BY TestDoSBattery_C10c_WideRecordSurfaces",
 		reachingPaths: "one: unionTags.newFacts, once for each union, on the first value that nests"},
 	{fn: "toJSONWalk", file: "schema_node.go", class: schemaDAG,
 		factors: "nodes emitted x bytes per node",
-		binds: "walkBudget (nodes + bytes), charged by takeNode at the TOP of every entry so a DAG re-descent still spends budget; visited is only cycle detection. " +
+		binds: "walkBudget (nodes + bytes), charged by takeNodes at the TOP of every entry so a DAG re-descent still spends budget; visited is only cycle detection. " +
 			"MEASURED BY TestMatrix_SchemaNodeWalkBudgetBattery / TestRegression_SchemaNodeDuplicateNamedDefinitionBounded / TestMatrix_SchemaForCustomSchemaBudgetAxes, which hand-build the trees Parse cannot express — " +
 			"a PARSED schema is deduped before it reaches this walk, so no parse-driven cell can red this bound, and one that claimed to was renamed",
 		reachingPaths: "one walkBudget per metadata-API call (toJSONDedup), from Root().Schema()/String()/Canonical(); each walks the whole tree, and walks it again on the same budget where only a repeat defines a name, or once more in key order on a fresh budget where the walk fails"},
@@ -12263,28 +12010,24 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "one: clone, after markCycles and sizeOf of the same expander"},
 	{fn: "collectLocalNames", file: "schema_node.go", class: schemaDAG,
 		factors:       "distinct nodes x names per node",
-		binds:         "the seen memo when non-nil, since a hand-built tree can reach a node along many paths or in a cycle. Root passes nil, structural: its tree is parsed, so each node has one parent, and a reference carries no children",
-		reachingPaths: "three: toJSONDedup and newExpander, each through collectTreeNames with one seen map over the tree and each definition outside it that a stamp names, and Root for the name-ref stamping (seen nil)"},
-	{fn: "stampNameRefs", file: "schema_node.go", class: schemaDAG,
-		factors:       "tree nodes",
-		binds:         "structural: Root stamps the tree it just built from parsed JSON, so each node has one parent and the walk is linear in that tree; it has no memo of its own",
-		reachingPaths: "one: the Root() name-ref stamping pass, over the tree Root built"},
-	{fn: "nodeFromJSON", file: "schema_node.go", class: textTree,
-		factors:       "JSON tree nodes, in step with the compiled node at each position",
-		binds:         "the parsed JSON is a TREE (each occurrence is its own text) that parse already bounded by its bracket-depth pre-scan; the compiled twin is read, never walked on its own",
-		reachingPaths: "one: per Root(), over s.full with s.node alongside"},
-	{fn: "nodeFromJSONObject", file: "schema_node.go", class: textTree,
-		factors:       "JSON object nodes, plus the flat-field lift's rebuilt map",
-		binds:         "the same JSON tree as nodeFromJSON; a flat field recurses once into the map the lift built from its own keys, so the lift adds no fan-out",
-		reachingPaths: "one: nodeFromJSON's object arm, per Root()"},
+		binds:         "the seen memo when non-nil, since a hand-built tree can reach a node along many paths or in a cycle. SchemaFor passes nil, structural: its tree is parsed, so each node has one parent, and a reference carries no children",
+		reachingPaths: "three: toJSONDedup and newExpander, each through collectTreeNames with one seen map over the tree and each definition outside it that a stamp names, and SchemaFor over the tree it inferred (seen nil)"},
+	{fn: "aschemaFromAny", file: "schema_parse.go", class: textTree,
+		factors:       "JSON tree nodes",
+		binds:         "the JSON is a TREE (each occurrence is its own text) that parse bounded by its bracket-depth pre-scan, or that Schema bounded by the walk budget and wrote; a flat field recurses once into the map the lift built from its own keys, so the lift adds no fan-out",
+		reachingPaths: "four: parse, Root over s.full, SchemaFor over the tree it inferred, and strayPresence over one property's value"},
+	{fn: "rootNode", file: "schema_node.go", class: textTree,
+		factors:       "parse tree nodes, in step with the compiled node at each position",
+		binds:         "the parse tree is a TREE that aschemaFromAny built; the compiled twin is read, never walked on its own",
+		reachingPaths: "two: nodeFromJSON per Root(), over s.full with s.node alongside, and over the tree SchemaFor inferred"},
 	{fn: "overlayInheritedCustom", file: "schema.go", class: schemaDAG,
 		factors:       "distinct nodes x custom lookups",
 		binds:         "the visited map[*schemaNode]bool memo (mark on entry, return on hit)",
 		reachingPaths: "one: b.overlayDone created per parse, walked at inherited-custom overlay (build/reference-time)"},
-	{fn: "findCustomTypeMatchInSubtreeWalk", file: "schema.go", class: schemaDAG,
+	{fn: "findCustomMatch", file: "schema.go", class: schemaDAG,
 		factors:       "distinct nodes x registered custom types",
 		binds:         "the visited map[*schemaNode]bool memo (mark on entry, return on hit)",
-		reachingPaths: "one: visited created per findCustomTypeMatchInSubtree call at build"},
+		reachingPaths: "one: visited created per customMatchInSubtree call at build"},
 	{fn: "hasZeroByteArray", file: "schema.go", class: schemaDAG,
 		factors:       "distinct definitions x children per definition",
 		binds:         "the seen memo (mark on entry, return on hit), which keys a record by its fields slice, so the copies that custom types make of a record for each reference count once",
@@ -12321,7 +12064,7 @@ var budgetedWalks = []budgetedWalk{
 		factors:       "input size: objectEnds reads each part of the document once, and each value is decoded as one container branch",
 		binds:         "the form of the object is known before its value is decoded, and a container branch that fails ends the decode",
 		reachingPaths: "one: per union object in the JSON input, following the input"},
-	{fn: "valueWalkLimit", file: "schema_node.go", class: valueTree,
+	{fn: "takeReflect", file: "schema_node.go", class: valueTree,
 		factors:       "value nodes x depth",
 		binds:         "walkBudget + the depthLeft cap",
 		reachingPaths: "one walkBudget per Props/value bounding pass (shared with toJSONWalk's budget)"},
@@ -12335,16 +12078,12 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "one: per SchemaNode.Schema or SchemaFor, after the parse"},
 	{fn: "lostNaN", file: "schema_node.go", class: valueTree,
 		factors:       "default value nodes",
-		binds:         "follows a default that valueWalkLimit bounded",
+		binds:         "follows a default that takeValue bounded",
 		reachingPaths: "one: checkNaNs, per field"},
-	{fn: "inlineTreeDefs", file: "cache.go", class: textTree,
-		factors:       "JSON tree nodes (each definition inlined once), in step with the compiled node at each position",
-		binds:         "the seen map[string]bool set: a definition splices only while its name is not in seen, and splicing it adds the name, so the output is linear in the definition set; the compiled twin is read, never walked on its own",
+	{fn: "spliceSchema", file: "cache.go", class: textTree,
+		factors:       "parse tree nodes (each definition written once), in step with the compiled node at each position",
+		binds:         "the seen set: a definition splices only while its name is not in seen, and splicing it adds the name, so the output is linear in the definition set; the compiled twin is read, never walked on its own",
 		reachingPaths: "one: a cacheSplice created per SchemaCache self-containment splice"},
-	{fn: "inlineNodeChildren", file: "cache.go", class: textTree,
-		factors:       "the child positions of one JSON object, plus a flat field's own children",
-		binds:         "the same JSON tree as inlineTreeDefs; a flat field recurses into its own field object, which is part of that tree",
-		reachingPaths: "one: inlineTreeDefs' object arm, per SchemaCache self-containment splice"},
 	{fn: "sameCompiledTypes", file: "cache.go", class: schemaDAG,
 		factors:       "distinct (codec, rebuild) node pairs x children-per-pair",
 		binds:         "the seen map[[2]*schemaNode]bool pair memo, so each pair is compared once",
@@ -12464,7 +12203,7 @@ func TestInvariant_BudgetedWalkCensus(t *testing.T) {
 	// Guard D, marker completeness: every graph-cost marker occurrence belongs
 	// to a rowed walk or an allow-listed non-walk datum. This catches a new walk
 	// that carries cost state (the dangerous case) even under mutual recursion
-	// the recursion scan cannot see (checkCompat, resolveNode).
+	// the recursion scan cannot see (decoder and build).
 	rowedFiles := make(map[string]bool)
 	for _, w := range budgetedWalks {
 		rowedFiles[w.file] = true
@@ -12507,7 +12246,7 @@ func attributed(code string, fileHostsRowedWalk bool, allow map[string]string) b
 // selfRecursiveSchemaWalks derives, from source, the set of functions that
 // take a *schemaNode or *SchemaNode and call themselves. Those are the
 // schema-graph walks a marker scan would miss if they carried no cost state.
-// Mutual-recursion walks (checkCompat, resolveNode) are caught by the marker
+// Mutual-recursion walks (decoder and build) are caught by the marker
 // guard instead.
 func selfRecursiveSchemaWalks(t *testing.T, files []string) []string {
 	t.Helper()
@@ -12628,7 +12367,7 @@ var costCells = []costCell{
 		// Named for what it drives, after we executed the old name and
 		// found it false. It does NOT measure the metadata walk's node
 		// budget: a parsed schema is deduped before it reaches that
-		// walk, so disabling takeNode entirely leaves this cell green.
+		// walk, so disabling takeNodes entirely leaves this cell green.
 		// What it exercises is the Root+Schema round trip, whose last
 		// step is a re-Parse of the rendered text, which puts
 		// setMinBytes on its path. The node budget's own cells
@@ -13075,7 +12814,7 @@ func testFuncBodies(src string, into map[string][2]string) {
 
 // ---------- walk_budget_marshal_test.go ----------
 
-// valueWalkLimit charges the shared walk budget by mirroring what json.Marshal
+// takeValue charges the shared walk budget by mirroring what json.Marshal
 // will emit for a Props value or a SchemaField.Default. Two emission routes
 // were not mirrored, so the budget could be bypassed entirely:
 //
@@ -13820,4 +13559,13 @@ func TestMatrix_UnionForwardRefDuplicateOrderIndependent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// presenceBitFor returns the presence bit of a SchemaNode field, by its name.
+func presenceBitFor(field string) (presenceSet, bool) {
+	b, ok := map[string]presenceSet{
+		"Doc": presDoc, "Name": presName, "Namespace": presNamespace, "Aliases": presAliases, "Symbols": presSymbols,
+		"Size": presSize, "Fields": presFields, "Items": presItems, "Values": presValues,
+	}[field]
+	return b, ok
 }

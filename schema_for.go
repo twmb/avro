@@ -21,28 +21,24 @@ type schemaOpts struct {
 	name      string
 	lax       bool // WithLaxNames may allow the name of a generic Go type
 
-	// inherited is the namespace that a type with no namespace attribute
-	// takes in the record we are inferring: that of the record's dotted name,
-	// or else namespace, or else what the record itself inherits.
+	// inherited is the namespace of the record around the type, which a type
+	// with no namespace of its own takes.
 	inherited string
 
-	// top is whether we are inferring T, or the type that a pointer T points
-	// to: the type that WithName names and that SchemaFor's own errors
-	// describe.
+	// top is whether the type is T, or what a pointer T points to: WithName
+	// names it.
 	top bool
 
-	// inRecord is whether a record is around the type we are inferring.
-	// fixedNamespace reads it to pick a fixed's namespace.
+	// inRecord is whether a record is around the type. See fixedNamespace.
 	inRecord bool
 
 	// treeNames is what the CustomType Schemas read of the whole tree.
 	treeNames *treeNames
 }
 
-// treeNames is what SchemaFor learns from inferring the whole tree, for the
-// CustomType Schemas in it. Another CustomType can define a type that a Schema
-// names, so where a node needs names, SchemaFor infers the tree again once it
-// knows them.
+// treeNames has the types of the whole tree. A CustomType's Schema can name a
+// type that another one defines, so where a node needs names, SchemaFor infers
+// the tree a second time.
 type treeNames struct {
 	around string // the namespace around the CustomType's Schema we write
 	again  bool   // whether a CustomType's Schema has a node that needs names
@@ -56,16 +52,13 @@ type treeNames struct {
 
 	applied appliedTypeAliases // the type-alias values of each type
 
-	// defined has each type that a CustomType's Schema defines, of the Schemas
-	// that this inference has written. inferField reads it for a type that no
-	// field has at its top.
+	// defined has each type that the CustomTypes' Schemas define.
 	defined map[string]bool
 
 	home string // the namespace that null-namespace types take; see deduper.home
 
 	// kept has the short names that a CustomType's Schema defines in home
-	// itself. homeRef reads it: home.N is not a null-namespace N that moved,
-	// unless moved has N too.
+	// itself, for homeRef.
 	kept map[string]bool
 
 	// moved has the short names of the null-namespace types that move to home,
@@ -73,8 +66,7 @@ type treeNames struct {
 	moved, stay map[string]bool
 
 	// same maps an N that moved and the null-namespace N to each other, unless
-	// an N that stays has another definition. Definitions that refer to either
-	// one are equal.
+	// an N that stays differs. References to the two are equal.
 	same map[nameKey]nameKey
 
 	// stays has deduper.stays for each CustomType's Schema that we wrote.
@@ -83,15 +75,10 @@ type treeNames struct {
 	// names has the types that the first inference defined, or is nil while we
 	// run it.
 	names *nameTable[*SchemaNode]
-
-	// conflict is the first conflict in one CustomType's Schema between copies
-	// that are equal unless another CustomType defines a type named union.
-	conflict error
 }
 
-// defines reports whether the whole tree defines the type that ref, in
-// namespace ns of a CustomType's Schema, names. A type that moved to home is in
-// the null namespace there. It reports false in the first inference.
+// defines reports whether the tree defines ref, a name in namespace ns of a
+// CustomType's Schema. It is false during the first inference.
 func (s *treeNames) defines(ref, ns string) bool {
 	return s.names != nil && (s.names.lookup(ref, ns) != nil || s.home != "" && s.names.get(nameKey{s.home, ref}) != nil)
 }
@@ -198,54 +185,40 @@ func schemaFor(t reflect.Type, opts ...SchemaOpt) (*Schema, error) {
 	}
 	o.treeNames = new(treeNames)
 	o.top = true
-	s, err := dedupNamedTypes(o.treeNames, func() (any, error) {
-		// applied is threaded globally alongside seen: type-alias dedup keys
-		// on a named type's fullname, and seen guarantees one definition per
-		// type across the whole inference, so a per-record map made identical
-		// aliases on a shared type spuriously reject from a second record.
+	tree, err := dedupNamedTypes(o.treeNames, func() (any, error) {
+		// applied is for the whole tree, as seen is, since a type is defined
+		// once.
 		o.treeNames.applied, o.treeNames.defined = make(appliedTypeAliases), nil
 		return inferType(t, "", [2]int{}, o, make(map[reflect.Type]seenForm), customTypes, o.treeNames.applied, nil, 0, ptrChain)
 	})
 	if err != nil {
 		return nil, err
 	}
-	b, err := json.Marshal(s)
-	if err != nil {
-		return nil, fmt.Errorf("avro: marshaling inferred schema: %w", err)
-	}
-	parsed, err := Parse(string(b), opts...)
-	if err == nil && writesNaN(b) {
-		err = checkNaNs(s, parsed.node)
-	}
-	if err != nil {
-		return nil, err
-	}
-	return parsed, nil
+	return parseTree(tree, "inferred schema", opts...)
 }
 
 // inferredNode returns the inferred schema tree v as the SchemaNode that a
 // parse of it has.
-func (s *treeNames) inferredNode(v any, err error) (SchemaNode, error) {
+func (s *treeNames) inferredNode(v any, err error) (*SchemaNode, error) {
 	if err != nil {
-		return SchemaNode{}, err
+		return nil, err
 	}
 	if v, err = asParsed(v, s.refProps); err != nil {
-		return SchemaNode{}, fmt.Errorf("avro: marshaling inferred schema: %w", err)
+		return nil, fmt.Errorf("avro: marshaling inferred schema: %w", err)
 	}
-	return nodeFromJSON(v, "", make(strayShapeMemo), nil), nil
+	return nodeFromJSON(v, nil), nil
 }
 
-// dedupNamedTypes returns the schema tree that infer returns, with each named
-// type defined once and repeated by name, as SchemaNode.Schema converts a tree,
-// so infer may define one type on many fields. It returns an error for two
-// different definitions of one name.
+// dedupNamedTypes returns the tree that infer returns with each named type
+// defined once and then referenced, so infer may define a type again on each
+// field. Two different definitions of a name are an error.
 func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, error) {
 	n, err := treeNames.inferredNode(infer())
 	if err == nil && (treeNames.again || treeNames.compare) {
 		b := newWalkBudget()
 		collect := func() {
 			treeNames.names = new(nameTable[*SchemaNode])
-			collectLocalNames(&n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
+			collectLocalNames(n, &namespaces{b: &b}, treeNames.names.set, nil, 0, nil)
 		}
 		if collect(); treeNames.again {
 			if n, err = treeNames.inferredNode(infer()); err == nil {
@@ -260,15 +233,12 @@ func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, erro
 		return nil, err
 	}
 	d, budget := &deduper{inferred: true, same: treeNames.same}, newWalkBudget()
-	collectLocalNames(&n, &namespaces{b: &budget}, func(k nameKey, def *SchemaNode) {
+	collectLocalNames(n, &namespaces{b: &budget}, func(k nameKey, def *SchemaNode) {
 		if a := treeNames.applied[k.fullname()]; len(a) > 0 && def.Props["aliases"] == nil {
 			def.Aliases = append(slices.Clip(def.Aliases), a...)
 		}
 	}, nil, 0, nil)
 	tree := n.toJSONDedup(d, &budget)
-	if d.err == nil {
-		d.err = treeNames.conflict
-	}
 	if conflict, ok := d.err.(conflictError); ok {
 		return nil, fmt.Errorf("avro: SchemaFor: the Avro name %q is produced by two different "+
 			"definitions (two Go types, or a logical and a plain form of one type, mapping to one "+
@@ -278,8 +248,7 @@ func dedupNamedTypes(treeNames *treeNames, infer func() (any, error)) (any, erro
 	return tree, d.err
 }
 
-// findSame sets s.same from s.names, the types of the whole tree. Definitions
-// that refer to other types that moved are equal only if those are.
+// findSame sets s.same from s.names.
 func (s *treeNames) findSame(b *walkBudget) {
 	s.same = make(map[nameKey]nameKey)
 	for short := range s.moved {
@@ -305,7 +274,8 @@ func (s *treeNames) findSame(b *walkBudget) {
 		}
 		x, xs := text(moved)
 		y, ys := text(stays)
-		// An array with no items reads as a type named array, but names no type.
+		// An array with no items reads as a type named array, but names no
+		// type.
 		if x == "" || x != y || len(xs) != len(ys) {
 			differ = append(differ, null)
 			continue
@@ -327,22 +297,22 @@ func (s *treeNames) findSame(b *walkBudget) {
 	}
 }
 
-// asParsed returns the schema tree v as a parse reads it, marshaled and decoded
-// again, except that each nanText and refProp stays one. refProps is whether v
-// can have a refProp.
+// asParsed returns v as a parse reads it. Each nanText and refProp stays.
+// refProps is whether v can have a refProp.
 func asParsed(v any, refProps bool) (any, error) {
 	b, err := marshalSchemaTree(v)
 	if err != nil {
 		return nil, err
 	}
-	parsed, _, err := decodeSchemaAny(string(b))
+	parsed, err := decodeSchemaAny(string(b))
 	if refProps || writesNaN(b) {
 		parsed = keepNaNs(v, parsed)
 	}
 	return parsed, err
 }
 
-// keepNaNs returns parsed, the JSON of v decoded, with a nanText where v has one.
+// keepNaNs returns parsed, the JSON of v decoded, with a nanText or a refProp
+// where v has one.
 func keepNaNs(v, parsed any) any {
 	switch v := v.(type) {
 	case nanText:
@@ -368,18 +338,14 @@ func keepNaNs(v, parsed any) any {
 	return parsed
 }
 
-// pinCustomSchemaScope pins the namespace scope of a CustomType.Schema
-// subtree about to be embedded inside a namespaced SchemaFor tree. The
-// subtree renders relative to the null namespace, so a named node with
-// neither a dotted name nor a namespace attribute would be captured into the
-// surrounding namespace, renaming your type. We inject the "namespace":""
-// escape on each such node and stop at the first named node on every path,
-// since everything below it renders relative to that node.
+// pinCustomSchemaScope gives each named node of a CustomType's Schema that has
+// no namespace the "namespace":"" of the null one, or it would take that of the
+// tree around it. We stop at the first named node on every path, since what is
+// inside takes its namespace from there.
 func pinCustomSchemaScope(v any) {
 	switch v := v.(type) {
 	case map[string]any:
-		// We descend only through the key the kind binds, since on any other
-		// kind the key is inert metadata Parse never name-binds.
+		// On another kind, items or values is only a property.
 		switch typ, _ := v["type"].(string); {
 		case typ == "array":
 			pinCustomSchemaScope(v["items"])
@@ -398,13 +364,10 @@ func pinCustomSchemaScope(v any) {
 	}
 }
 
-// renderCustomSchemaTree renders a CustomType.Schema subtree for embedding
-// into a SchemaFor tree. It uses the error-reporting walk so an over-budget
-// or unnamed-cyclic subtree fails the build by name rather than truncating
-// to a null prop. It returns the tree as its JSON decodes, since the
-// composition walkers write into the tree they are given, and a caller-typed
-// map would pass every walker type switch untouched while Parse binds its
-// marshal as structure.
+// renderCustomSchemaTree returns a CustomType's Schema as its JSON decodes, or
+// pinCustomSchemaScope would skip a map of your own Go type in Props, which
+// Parse reads as a schema. A Schema over the budgets, or with an unnamed cycle,
+// is an error.
 func renderCustomSchemaTree(n *SchemaNode, treeNames *treeNames) (any, error) {
 	write := func(stays map[string]bool) (*deduper, any) {
 		d, b := &deduper{qualify: true, treeNames: treeNames, home: treeNames.home, stays: stays}, newWalkBudget()
@@ -460,10 +423,8 @@ func MustSchemaFor[T any](opts ...SchemaOpt) *Schema {
 	return s
 }
 
-// avroFullName is the single identity a named type is registered under and
-// referenced by, so registration and references cannot drift once a
-// namespace is configured. A dotted name is a fullname already, and Parse
-// ignores the namespace beside it.
+// avroFullName returns the fullname of a type. A dotted name has its namespace
+// in it, and Parse ignores the one beside it.
 func avroFullName(namespace, name string) string {
 	if namespace == "" || strings.Contains(name, ".") {
 		return name
@@ -471,31 +432,25 @@ func avroFullName(namespace, name string) string {
 	return namespace + "." + name
 }
 
-// seenForm records, per visited type, the Avro name a type was registered
-// under and, for a [16]byte fixed, which form emitted it. The form bit lets
-// a [16]byte type whose name equals the uuid logical name ("uuid") be caught
-// as a name collision when used as both a ,uuid logical and a plain fixed,
-// rather than silently merged.
+// seenForm is the name that we gave a Go type, and whether a [16]byte was a
+// uuid there. A [16]byte type named "uuid" can be both a uuid and a plain
+// fixed, which is a conflict and not one type.
 type seenForm struct {
 	name     string
 	uuidForm bool // registered as the uuid-logical fixed form
 }
 
-// inferRecord builds a schema map for a struct type. The seen map tracks
-// visited types, so a repeat reference (recursive or shared) emits a named
-// reference instead of a duplicate definition. typeAlias holds the
-// type-alias values of the field that defines the record.
+// inferRecord returns the record of a struct, or its name where seen has it.
+// typeAlias is that of the field that defines the record.
 func inferRecord(t reflect.Type, name string, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases, typeAlias []string) (any, error) {
 	if sf, ok := seen[t]; ok {
 		return sf.name, nil
 	}
 
 	fullName := avroFullName(cmp.Or(o.namespace, o.inherited), name)
-	// Register the name before processing fields so that recursive
-	// references resolve to a name reference rather than re-entering here.
-	// A recursive reference with the same type-alias checks against the
-	// aliases we record here, since inferField adds them to the record only
-	// after we return.
+	// We set the name and the aliases first, for a field that refers to t and
+	// can repeat the type-alias. inferField sets the aliases only after we
+	// return.
 	seen[t] = seenForm{name: fullName}
 	if len(typeAlias) > 0 {
 		applied[fullName] = typeAlias
@@ -506,7 +461,7 @@ func inferRecord(t reflect.Type, name string, o schemaOpts, seen map[reflect.Typ
 		return nil, err
 	}
 
-	o.inherited, o.inRecord = namespaceOf(fullName), true
+	o.inherited, o.inRecord = splitName(fullName).ns, true
 	avroFields := make([]map[string]any, 0, len(fields))
 	for _, f := range fields {
 		af, err := inferField(f, o, seen, customTypes, applied)
@@ -527,9 +482,8 @@ func inferRecord(t reflect.Type, name string, o schemaOpts, seen map[reflect.Typ
 	return record, nil
 }
 
-// fixedNamespace returns the namespace of def, a fixed's definition. Inside a
-// record, def takes the record's namespace. With no record, we put
-// WithNamespace's namespace on def, as we do on a record.
+// fixedNamespace returns the namespace that def, a fixed, takes from its
+// record, or puts WithNamespace's on a fixed with no record around it.
 func (o schemaOpts) fixedNamespace(def map[string]any) string {
 	if o.inRecord || o.namespace == "" {
 		return o.inherited
@@ -550,11 +504,9 @@ type schemaField struct {
 	decimal   [2]int   // [precision, scale]; zero if not decimal
 }
 
-// collectFields returns root's Avro fields: the promoted set from
-// walkPromotedFields, resolved by resolvePromotedFields, with every tag
-// parsed. A name still ambiguous after the full walk rejects here, since
-// SchemaFor must emit every field; the runtime mapper instead defers that
-// error to a lookup of the name.
+// collectFields returns root's Avro fields with their tags parsed. An ambiguous
+// name is an error here, since a schema needs every field. The runtime mapper
+// returns that error only when a schema asks for the name.
 func collectFields(root reflect.Type, visited map[reflect.Type]bool) ([]schemaField, error) {
 	var raw []promotedField
 	var parsed []schemaField
@@ -584,11 +536,8 @@ func collectFields(root reflect.Type, visited map[reflect.Type]bool) ([]schemaFi
 	return out, nil
 }
 
-// checkSkipDirectiveExact rejects an avro tag that begins with "-" without
-// being exactly "-", such as "-,omitzero": you meant to skip but left
-// options attached, or you mean a field literally named "-", which a lax
-// validator would let through. walkPromotedFields asks it after its exact
-// "-" skip.
+// checkSkipDirectiveExact returns an error for a tag that starts with "-", such
+// as "-,omitzero" or "-name". The caller has skipped the tag "-" itself.
 func checkSkipDirectiveExact(fieldName, tag string) error {
 	if !strings.HasPrefix(tag, "-") {
 		return nil
@@ -600,7 +549,7 @@ func checkSkipDirectiveExact(fieldName, tag string) error {
 // splitTag splits a struct tag value on commas, respecting parentheses and
 // brackets: "name,decimal(10,2),alias=[a,b]" splits into ["name",
 // "decimal(10,2)", "alias=[a,b]"].
-func splitTag(tag string) ([]string, error) {
+func splitTag(tag string, list bool) ([]string, error) {
 	var parts []string
 	var stack []rune
 	start := 0
@@ -617,10 +566,9 @@ func splitTag(tag string) ([]string, error) {
 			if len(stack) == 0 {
 				parts = append(parts, tag[start:i])
 				start = i + 1
-				// default= consumes the rest of the tag verbatim, so its
-				// value may contain unbalanced brackets or commas; we stop
-				// splitting and bracket-checking here.
-				if strings.HasPrefix(tag[start:], "default=") {
+				// The rest is the default, which can have any commas and
+				// brackets.
+				if !list && strings.HasPrefix(tag[start:], "default=") {
 					parts = append(parts, tag[start:])
 					return parts, nil
 				}
@@ -634,18 +582,18 @@ func splitTag(tag string) ([]string, error) {
 	return parts, nil
 }
 
-// parseBracketedValues parses a tag value that is either a single value or a
-// bracket-delimited list: "foo" gives ["foo"], "[foo,bar]" gives ["foo",
-// "bar"]. An empty value or empty brackets is an error.
+// parseBracketedValues parses "foo" as ["foo"] and "[foo,bar]" as ["foo",
+// "bar"]. An empty value or list is an error.
 func parseBracketedValues(s string) ([]string, error) {
 	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
 		inner := s[1 : len(s)-1]
 		if inner == "" {
 			return nil, fmt.Errorf("empty brackets in %q", s)
 		}
-		// Simple comma split is safe: Avro names are [A-Za-z_][A-Za-z0-9_]*
-		// and cannot contain commas or brackets.
-		vals := strings.Split(inner, ",")
+		vals, err := splitTag(inner, true) // a generic type's name can have commas in its brackets
+		if err != nil {
+			return nil, err
+		}
 		if slices.Contains(vals, "") {
 			return nil, fmt.Errorf("empty element in %q", s)
 		}
@@ -686,17 +634,15 @@ func parseSchemaTag(sf reflect.StructField, parts []string, index []int) (schema
 			}
 			f.typeAlias = append(f.typeAlias, vals...)
 		case strings.HasPrefix(opt, "default="):
-			// default= must be the last option; take the rest of the tag.
 			rest := strings.Join(append([]string{opt[len("default="):]}, parts[i+2:]...), ",")
 			f.dflt = &rest
 			return f, nil
 		case strings.HasPrefix(opt, "decimal(") && strings.HasSuffix(opt, ")"):
 			inner := opt[len("decimal(") : len(opt)-1]
 			var p, s int
-			// The trailing %s captures any content after the two integers so
-			// decimal(9,2,3) / decimal(9,2x) / decimal(9,2e1) are rejected
-			// rather than silently truncated to decimal(9,2): "%d,%d" alone
-			// stops as soon as two integers match and ignores the rest.
+			// The %s finds what follows the integers, which Sscanf ignores
+			// without it: "decimal(9,2,3)" and "decimal(9,2x)" are errors, not
+			// decimal(9,2).
 			var extra string
 			if n, _ := fmt.Sscanf(inner, "%d,%d%s", &p, &s, &extra); n < 2 || extra != "" {
 				return f, fmt.Errorf("invalid decimal tag %q: want decimal(precision,scale)", opt)
@@ -717,34 +663,21 @@ var (
 	bigRatValueType = reflect.TypeFor[big.Rat]()
 )
 
-// appliedTypeAliases tracks type-alias values applied to each named type,
-// keyed by fullname, and holds nil for a type a field without type-alias
-// defined. We accept identical aliases on later fields referencing the same
-// type, and reject contradictory ones.
+// appliedTypeAliases has the type-alias values of each fullname, and nil for a
+// type whose field had none. A later field can repeat them, but not change
+// them.
 type appliedTypeAliases map[string][]string
 
-// tagDefaultValue reads a default= struct tag's raw text as a JSON value,
-// falling back to the text verbatim as a string. The fallback takes the whole
-// text, so "42 oops" is a string rather than the number 42 with the rest
-// dropped. Text nested past maxJSONValueNesting is JSON we refuse, not a
-// string, so we return the error. Numbers come back as their literal, so a
-// large long default does not round-trip through float64.
+// tagDefaultValue parses a default= as JSON, or returns the whole text as a
+// string if it is not JSON, so "42 oops" is a string. JSON nested past
+// maxJSONValueNesting is an error. A number stays its literal, so a large long
+// keeps its digits.
 func tagDefaultValue(raw string) (any, error) {
-	v, n, err := decodeSchemaAny(raw)
-	if errors.Is(err, errJSONValueTooDeep) {
-		return nil, err
-	}
-	if err != nil {
+	v, err := decodeSchemaAny(raw)
+	if err != nil && !errors.Is(err, errJSONValueTooDeep) {
 		return raw, nil
 	}
-	for ; n < len(raw); n++ {
-		switch raw[n] {
-		case ' ', '\t', '\n', '\r':
-		default:
-			return raw, nil
-		}
-	}
-	return v, nil
+	return v, err
 }
 
 func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases) (map[string]any, error) {
@@ -759,8 +692,9 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 	def, full := typeAliasTarget(schema, o.inherited)
 	prev, ok := applied[full]
 	if def == nil && len(f.typeAlias) > 0 {
-		// A CustomType's Schema can name the type by its short name, which binds
-		// the namespace around the field first, or by ".N" for a null-namespace N.
+		// A CustomType's Schema can name the type by its short name, which
+		// binds the namespace around the field first, or by ".N" for a
+		// null-namespace N.
 		short, dot := strings.CutPrefix(full, ".")
 		names := []string{avroFullName(o.inherited, short), short}
 		if dot {
@@ -783,10 +717,8 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 		// A reference may not have its final name yet. The second inference
 		// applies the aliases, or returns the error.
 	case len(f.typeAlias) == 0:
-		// An avro.Duration, a CustomType's Schema, or a Go type sharing an
-		// earlier type's name defines its type again on every field. Each
-		// copy takes the aliases an earlier field gave the type, so the
-		// copies compare equal.
+		// The nil makes a type-alias on a later field an error. Where an
+		// earlier field gave aliases, dedupNamedTypes adds them to def.
 		if def != nil && !ok {
 			applied[full] = nil
 		}
@@ -795,9 +727,7 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 	case ok && len(prev) == 0:
 		return nil, fmt.Errorf("type-alias on field %q has no effect: type %q was already defined on an earlier field without type-alias (move the type-alias there)", f.name, full)
 	case !ok && def == nil:
-		// We have no entry for a record whose defining field has not
-		// finished, which holds this field, or for the top record, which no
-		// field defines.
+		// applied lacks a record that we are still inside, and the top record.
 		return nil, fmt.Errorf("type-alias on field %q has no effect: the field references type %q; put the type-alias on the field that defines the type (the top record takes no type-alias from a field)", f.name, full)
 	case ok && !slices.Equal(prev, f.typeAlias):
 		return nil, fmt.Errorf("type-alias on field %q conflicts with type-alias already applied to type %q on an earlier field", f.name, full)
@@ -815,33 +745,24 @@ func inferField(f schemaField, o schemaOpts, seen map[reflect.Type]seenForm, cus
 			return nil, fmt.Errorf("default: %w", err)
 		}
 		fieldDef["default"] = v
-		// A narrow Go integer kind maps to a wider Avro type, so a default
-		// that is a valid Avro int but exceeds the Go field's range could
-		// never be filled back into the field; reject it here rather than
-		// at decode time.
+		// A decode could never store a default that overflows the Go field.
 		if err := checkIntDefaultFitsGoKind(v, f.goType); err != nil {
 			return nil, fmt.Errorf("default: %w", err)
 		}
 	} else if union, ok := schema.([]any); ok && len(union) > 0 && isNullBranchTree(union[0]) {
-		// Null-first unions (from *T or CustomType) default to null so
-		// the field is backward-compatible (readers can read data written
-		// before this field existed). Explicit default= overrides this.
+		// A null-first union defaults to null, so that a reader can read data
+		// written before the field existed.
 		fieldDef["default"] = nil
 	}
 	return fieldDef, nil
 }
 
-// checkIntDefaultFitsGoKind verifies a numeric default fits the Go field's
-// integer kind. It reads the default through defaultAsInt64, the same
-// lenient parser the wire fill uses, so "4e3" is caught here as the wire
-// would catch it. A value that parser cannot read is left to Parse.
+// checkIntDefaultFitsGoKind returns an error for a default that does not fit t,
+// an integer kind. It parses v as resolveDefault does, and leaves what does not
+// parse to Parse.
 func checkIntDefaultFitsGoKind(v any, t reflect.Type) error {
-	// Bound the peel so a cyclic pointer type (`type P *P`, whose Elem is
-	// itself) terminates instead of looping forever. This is reached only
-	// when a CustomType matched the field, so inferType returned before its
-	// own (now-bounded) recursion, and a default is present. Past the cap the
-	// type is still a pointer, which is no integer kind, so we defer to
-	// Parse. Mirrors indirect/indirectAlloc's maxIndirectDepth.
+	// A pointer type can contain itself (type P *P). At the bound, t is still a
+	// pointer, which is no integer.
 	for i := 0; i < maxIndirectDepth && t.Kind() == reflect.Pointer; i++ {
 		t = t.Elem()
 	}
@@ -849,7 +770,8 @@ func checkIntDefaultFitsGoKind(v any, t reflect.Type) error {
 	if t.Kind() == reflect.Uintptr || !z.CanInt() && !z.CanUint() {
 		return nil
 	}
-	n, err := defaultAsInt64(v)
+	num, _ := v.(json.Number)
+	n, err := parseIntLenient(string(num), 64)
 	switch {
 	case err != nil:
 		return nil
@@ -861,11 +783,9 @@ func checkIntDefaultFitsGoKind(v any, t reflect.Type) error {
 	return nil
 }
 
-// isNullBranchTree reports whether a union branch in a pre-Parse schema tree
-// is the "null" type in either spelling, bare "null" or an object whose
-// "type" is "null"; Props and a logicalType on a wrapped null are inert. It
-// is the any-tree mirror of aschema.isNullBranch, and the two must agree,
-// since this tree is handed straight to that parser.
+// isNullBranchTree is aschema.isNullBranch for a tree that is not parsed yet,
+// and must agree with it: "null", or an object whose type is "null", with any
+// properties.
 func isNullBranchTree(v any) bool {
 	switch v := v.(type) {
 	case string:
@@ -877,21 +797,17 @@ func isNullBranchTree(v any) bool {
 	return false
 }
 
-// typeAliasTarget returns the named type a type-alias struct tag applies to:
-// it walks through unions, arrays, and maps to the innermost named type, and
-// in a union the first branch that defines a named type wins, or else the
-// last reference. def is the definition, or nil for a reference, and full is
-// the type's fullname, or "" when the schema has no named type. A definition
-// with no namespace attribute inherits the namespace inherited. Reserved keys
-// are read by exact name, as Parse binds them.
+// typeAliasTarget returns the named type that a type-alias on a field with this
+// schema is for: the innermost one inside its arrays, maps, and unions. In a
+// union, the first definition wins, or else the last reference. def is the
+// definition, or nil for a reference. full is the fullname, or "" if there is
+// no named type.
 func typeAliasTarget(schema any, inherited string) (def map[string]any, full string) {
 	switch s := schema.(type) {
 	case map[string]any:
 		typ, _ := s["type"].(string)
 		switch {
 		case isNamedKind(typ):
-			// full is the same identity inferRecord registers and a later
-			// reference resolves to.
 			name, _ := s["name"].(string)
 			ns, ok := s["namespace"].(string)
 			if !ok {
@@ -916,9 +832,6 @@ func typeAliasTarget(schema any, inherited string) (def map[string]any, full str
 		}
 		return nil, full
 	case string:
-		// A string is either a primitive type name ("int", "long", ...)
-		// or a named type reference ("Inner"). Named references mean the
-		// type was already defined on an earlier field.
 		if _, prim := serPrimitive[s]; !prim {
 			return nil, s
 		}
@@ -926,55 +839,50 @@ func typeAliasTarget(schema any, inherited string) (def map[string]any, full str
 	return nil, ""
 }
 
-// baseTypeForLogical returns the underlying Avro type that a time logical type
-// requires per the Avro 1.12 spec, and "" for any other logical type.
-// SchemaFor's inferType uses it to produce schemas that validateLogical
-// (schema.go) will accept regardless of the Go source type's natural Avro
-// mapping: time-millis must annotate int even when the Go field is time.Time,
-// whose default mapping is long.
+// baseTypeForLogical returns the Avro type, int or long, that a time logical
+// type needs, whatever the Go type, or "" for any other logical type.
 func baseTypeForLogical(logical string) string {
-	switch logical {
-	case "date", "time-millis":
-		return "int"
-	case "time-micros",
-		"timestamp-millis", "timestamp-micros", "timestamp-nanos",
-		"local-timestamp-millis", "local-timestamp-micros", "local-timestamp-nanos":
-		return "long"
+	if l := timeLogicals[logical]; l != nil {
+		return l.kind
 	}
 	return ""
 }
 
-// integerWire returns the Avro type of a Go integer kind, or "" for a kind that
-// has none.
-func integerWire(k reflect.Kind) string {
-	switch k {
+// primitiveOf returns the primitive Avro type of the Go type t, or "" if t has
+// none.
+func primitiveOf(t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.Bool:
+		return "boolean"
 	case reflect.Int8, reflect.Int16, reflect.Int32, reflect.Uint8, reflect.Uint16:
 		return "int"
-	case reflect.Int, reflect.Int64, reflect.Uint32, reflect.Uint64, reflect.Uint:
+	case reflect.Int, reflect.Int64, reflect.Uint, reflect.Uint32, reflect.Uint64:
 		return "long"
+	case reflect.Float32:
+		return "float"
+	case reflect.Float64:
+		return "double"
+	case reflect.String:
+		return "string"
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.Uint8 {
+			return "bytes"
+		}
 	}
 	return ""
 }
 
-// inferType returns the Avro schema for a Go type. ptrChain is the number
-// of consecutive pointer levels already unwrapped to reach t, reset at every
-// field, item, and value boundary. The pointer arm caps it at
-// maxIndirectDepth, the codec's own limit, so we refuse a deeper chain at
-// build time rather than emit a schema the codec then rejects; this also
-// terminates a cyclic pointer type. typeAlias holds the type-alias values of
-// the field, for the record it defines.
+// inferType returns the schema of t. ptrChain counts the pointers directly
+// around t. We refuse more than the codec follows, which also ends a cyclic
+// pointer type. typeAlias is that of the field, for a record that t defines.
 func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, seen map[reflect.Type]seenForm, customTypes []CustomType, applied appliedTypeAliases, typeAlias []string, depth, ptrChain int) (any, error) {
 	top := o.top
 	o.top = false
 	// Check custom types before anything else (including pointer unwrapping).
 	for _, ct := range customTypes {
 		if ct.GoType != nil && ct.GoType == t {
-			// The custom supplies the field's schema, so a logical-type tag
-			// on the field has nothing to apply to. Accepting it would
-			// silently drop your tag, the lying-schema outcome the
-			// logical-tag strictness rejects everywhere else (the
-			// avro.Duration and uuid/decimal wrong-kind arms), so reject
-			// with the remedy: the logical type belongs on the CustomType.
+			// The CustomType has the whole schema, so your tag would do
+			// nothing. The logical type goes on the CustomType.
 			if logical != "" {
 				return nil, fmt.Errorf("avro: a CustomType is registered for %s and supplies the schema; the field's logical-type tag %q has no effect; remove the tag, or set LogicalType/Schema on the CustomType", t, logical)
 			}
@@ -1005,18 +913,11 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		}
 	}
 
-	// A pointer becomes a nullable union, and the codecs treat a pointer
-	// chain as a single nullable level. We recurse one level, so an
-	// intermediate pointer type can still match a CustomType, then collapse
-	// an inner null-first union rather than nest it, since Avro forbids a
-	// union directly inside a union.
+	// A pointer chain is one nullable union. We go in one pointer at a time,
+	// since a CustomType can match any of them, and return an inner null-first
+	// union as it is, since Avro allows no union in a union.
 	if t.Kind() == reflect.Pointer {
-		// The codec unwraps at most maxIndirectDepth consecutive pointer levels
-		// (indirect/indirectAlloc both accept a chain bottoming at a non-pointer
-		// base within that cap). A deeper chain would build a valid ["null",T]
-		// here but fail Encode of a non-nil value with errIndirectDeep, so refuse
-		// it at build time. Mirrors checkIntDefaultFitsGoKind's maxIndirectDepth
-		// pointer-peel bound.
+		// Encode would fail with errIndirectDeep for a non-nil value.
 		if ptrChain >= maxIndirectDepth {
 			return nil, fmt.Errorf("avro: %s: pointer chain nests deeper than the codec supports (it unwraps at most %d consecutive pointer levels); flatten the indirection, register a CustomType, or define the schema explicitly", t, maxIndirectDepth)
 		}
@@ -1030,10 +931,8 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return []any{"null", inner}, nil
 	}
 
-	// Logical types for known Go types. The base type is the logical's
-	// required underlying Avro type, not the Go type, so time.Time tagged
-	// time-millis emits int. Non-time logicals on time types reject rather
-	// than emit a schema Parse would soft-drop.
+	// A time logical type decides the Avro type: a time.Time tagged time-millis
+	// is an int. Any other logical type is an error, since Parse would drop it.
 	inferTimeLike := func(defaultLogical string) (any, error) {
 		lt := logical
 		if lt == "" {
@@ -1052,11 +951,8 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return inferTimeLike("time-millis")
 
 	case avroDurationType:
-		// avro.Duration is recognized by type, before the struct-to-record
-		// path would decompose it. The logical carries no parameters, so
-		// there is no tag; a non-empty logical here is a mis-attached tag and
-		// rejects. dedupNamedTypes rejects any other definition claiming the
-		// name "duration".
+		// We find avro.Duration by its type, or it would be a record. It takes
+		// no tag.
 		if logical != "" {
 			return nil, fmt.Errorf("avro: avro.Duration maps to the duration logical type (a fixed(12)); it does not support logical type %q; remove the tag", logical)
 		}
@@ -1070,9 +966,8 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return def, nil
 
 	case jsonNumberType:
-		// The Kind switch below would emit "string", the one type the codec
-		// rejects for json.Number, so reject up front. A registered
-		// CustomType still works, since that loop runs first.
+		// A json.Number would be a string by its kind, and Encode refuses one
+		// there.
 		return nil, fmt.Errorf("avro: json.Number has no single Avro type for SchemaFor; use a concrete Go numeric type (int32/int64/float64), string, or a CustomType")
 
 	case bigRatValueType:
@@ -1090,20 +985,14 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		}, nil
 	}
 
-	// decimal logical type requires *big.Rat or big.Rat (handled above). Any
-	// other Go type carrying ",decimal(p,s)" produces a schema that would not
-	// reflect your intent, the encoder for decimal-on-bytes expecting *big.Rat
-	// input rather than raw bytes / int / string, so reject at SchemaFor time
-	// rather than dropping the tag.
+	// Encode returns an error for an integer as a decimal, and writes a []byte
+	// as the unscaled value, so we refuse the tag on any other type.
 	if logical == "decimal" {
 		return nil, fmt.Errorf("avro: decimal logical type requires *big.Rat or big.Rat; got %s", t)
 	}
 
-	// UUID: spec wire form is either string or fixed(16). Accept Go string
-	// kind and text-marshaler types as string; [16]byte goes through the Array
-	// case below for fixed(16). Reject other Go types: they would produce a
-	// schema that lies about the field's Go type and cause Encode to fail at
-	// runtime far from here.
+	// A uuid is a string or a fixed(16). Encode would fail for another Go type,
+	// such as an int.
 	isText := implementsTextMarshaler(t) || implementsTextUnmarshaler(t)
 	uuidArr16 := logical == "uuid" && t.Kind() == reflect.Array && t.Elem().Kind() == reflect.Uint8 && t.Len() == 16
 	if logical == "uuid" && !uuidArr16 {
@@ -1113,29 +1002,25 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return nil, fmt.Errorf("avro: uuid logical type requires Go string, [16]byte, or a type with a text method; got %s", t)
 	}
 
-	// An integer-wire logical on a plain Go integer field: the Go field's
-	// natural wire type must match the logical's required wire, or the
-	// encoder would silently widen or narrow.
+	// A logical type on a plain integer must have the integer's own Avro type,
+	// or Encode would widen or narrow it.
 	if wire := baseTypeForLogical(logical); wire != "" {
-		if integerWire(t.Kind()) != wire {
+		if primitiveOf(t) != wire {
 			return nil, fmt.Errorf("avro: logical type %q requires a Go integer field whose natural Avro wire type is %q; got %s", logical, wire, t)
 		}
 		return map[string]any{"type": wire, "logicalType": logical}, nil
 	}
 
-	// A type with a text method is a string. A uuid-tagged [16]byte is a
-	// fixed(16) handled by the Array case, since the codec never consults a
-	// text method for it.
+	// A [16]byte tagged uuid is a fixed even with a text method, which the
+	// codec does not use for it.
 	if !uuidArr16 && isText {
 		return "string", nil
 	}
 
-	// inferArray emits the array schema for a non-byte slice/array element
-	// type. Shared by the Slice and Array arms below so the items-recursion
-	// + wrapping shape stays in one place.
+	// inferArray returns the array schema of a slice or an array with elements
+	// of type elem.
 	inferArray := func(elem reflect.Type) (any, error) {
-		// Array/slice element: the codec encodes each element with a fresh
-		// indirect call, so the pointer chain resets (ptrChain=0).
+		// The codec counts each element's pointers from 0.
 		items, err := inferType(elem, "", [2]int{}, o, seen, customTypes, applied, typeAlias, depth+1, 0)
 		if err != nil {
 			return nil, err
@@ -1143,42 +1028,25 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		return map[string]any{"type": "array", "items": items}, nil
 	}
 
-	// A recursive non-struct Go type (type S []S) has a cyclic type graph
-	// that registers no name in seen, so the recursion would overflow the
-	// stack. We bound the arrays and maps it nests at maxDepth, the levels
-	// Parse counts; depth resets at each field boundary, so only an unbroken
-	// non-struct chain accrues it.
+	// A Go type can contain itself with no struct (type S []S). seen has no
+	// such type, so we would overflow the stack. depth starts again at each
+	// field.
 	k := t.Kind()
 	if depth >= maxDepth && ((k == reflect.Slice || k == reflect.Array) && t.Elem().Kind() != reflect.Uint8 || k == reflect.Map) {
 		return nil, fmt.Errorf("avro: type %s nests too deeply or is recursive (exceeds depth %d); a recursive non-struct type such as `type T []T`, `*T`, or `map[string]T` has no Avro schema representation", t, maxDepth)
 	}
 
-	if wire := integerWire(k); wire != "" {
-		return wire, nil
+	if typ := primitiveOf(t); typ != "" {
+		return typ, nil
 	}
 	switch k {
-	case reflect.Bool:
-		return "boolean", nil
-	case reflect.Float32:
-		return "float", nil
-	case reflect.Float64:
-		return "double", nil
-	case reflect.String:
-		return "string", nil
-
 	case reflect.Slice:
-		if t.Elem().Kind() == reflect.Uint8 {
-			return "bytes", nil
-		}
 		return inferArray(t.Elem())
 
 	case reflect.Array:
 		if t.Elem().Kind() == reflect.Uint8 {
-			// The Avro name a byte array gets depends on the uuid tag, so
-			// one Go type can appear under two Avro names. seen[t] records
-			// the name and the form an earlier occurrence emitted; we emit a
-			// reference only for the same form, and the other form defines
-			// its own fixed.
+			// The uuid tag changes the name and the form of a [16]byte, so one
+			// Go type can be two Avro types.
 			name := t.Name()
 			if name == "" {
 				name = fmt.Sprintf("fixed_%d", t.Len())
@@ -1192,12 +1060,9 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 			if uuidArr16 {
 				def["logicalType"] = "uuid"
 			}
-			// Reference an earlier definition only for the same type in the same
-			// form (same Avro name and same logical-vs-plain form). When the form
-			// differs but the name coincides (a [16]byte named exactly "uuid" used
-			// both ,uuid and plain), emit this form's own definition;
-			// dedupNamedTypes then catches the name collision uniformly, rejecting
-			// any Avro name claimed by two different definitions.
+			// A [16]byte type named "uuid" can have one name in both forms. We
+			// define the second form too, and dedupNamedTypes returns the
+			// error.
 			if prev, ok := seen[t]; ok && prev.uuidForm == uuidArr16 {
 				return prev.name, nil
 			}
@@ -1210,8 +1075,6 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		if t.Key().Kind() != reflect.String {
 			return nil, fmt.Errorf("avro: map key must be string, got %s", t.Key())
 		}
-		// Map value: encoded with a fresh indirect call per entry, so the
-		// pointer chain resets (ptrChain=0).
 		values, err := inferType(t.Elem(), "", [2]int{}, o, seen, customTypes, applied, typeAlias, depth+1, 0)
 		if err != nil {
 			return nil, err
@@ -1229,8 +1092,7 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 		if name == "" {
 			return nil, fmt.Errorf("avro: anonymous struct types are not supported; use a named type")
 		}
-		// A recursive generic top type is in seen under the name WithName
-		// gave it.
+		// A generic T that refers to itself is in seen, as WithName named it.
 		if _, ok := seen[t]; !ok && isGenericName(name) && !o.lax {
 			if top {
 				return nil, fmt.Errorf("avro: SchemaFor: the generic type %s has no valid Avro name; name the record with WithName", t)
@@ -1244,10 +1106,8 @@ func inferType(t reflect.Type, logical string, decimal [2]int, o schemaOpts, see
 	}
 }
 
-// isGenericName reports whether name, from reflect.Type.Name, is the name of
-// an instantiated generic type, such as "Box[int32]". The brackets and the
-// package paths of the type arguments make no valid Avro name without
-// [WithLaxNames].
+// isGenericName reports whether name is that of an instantiated generic type,
+// such as "Box[int32]", which is only a valid name with [WithLaxNames].
 func isGenericName(name string) bool { return strings.Contains(name, "[") }
 
 func genericTypeError(t reflect.Type) error {
