@@ -4995,6 +4995,35 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 		_, err := c.Parse(wide.String(), noMatch)
 		return err
 	})
+
+	// Many references to a type from inside it, where a CustomType matches the
+	// type. Each reference has its own copy of the type's node, with the same
+	// fields, so a walk that goes through each copy takes refs*refs steps:
+	// 400 million here.
+	const refs = 20_000
+	var self strings.Builder
+	self.WriteString(`{"type":"record","name":"Self","fields":[{"name":"x","type":"int"}`)
+	for i := range refs {
+		fmt.Fprintf(&self, `,{"name":"r%d","type":["null","Self"]}`, i)
+	}
+	self.WriteString(`]}`)
+	record := CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}
+	if _, err := c.Parse(self.String(), record); err != nil {
+		t.Fatalf("cache parse of the type with references to itself: %v", err)
+	}
+	wantAccept(t, "SchemaCache.Parse/self-refs-custom", func() error {
+		_, err := c.Parse(`["null","Self"]`, record)
+		return err
+	})
+	wantReject(t, "SchemaCache.Parse/self-refs-no-match", func() error {
+		_, err := c.Parse(`["null","Self"]`, noMatch)
+		return err
+	})
+	w, r := mustParse(t, self.String(), record), mustParse(t, self.String(), record)
+	wantAccept(t, "Resolve/self-refs-custom", func() error {
+		_, err := Resolve(w, r)
+		return err
+	})
 }
 
 //////////////////////////////////////////////////////////////////////////////

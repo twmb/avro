@@ -343,6 +343,7 @@ func sameCompiledTypes(a, b *schemaNode, logical func(a, b *schemaNode) bool, se
 	if a == nil || b == nil {
 		return a == b
 	}
+	a, b = a.def(), b.def()
 	pair := [2]*schemaNode{a, b}
 	if seen[pair] {
 		return true

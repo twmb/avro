@@ -74,6 +74,7 @@ type recordSkippers struct {
 
 // skipRecord returns the skipper of the record w, made on the first call.
 func skipRecord(w *schemaNode, rs *recordSkippers) skipfn {
+	w = w.def()
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if skip := rs.skips[w]; skip != nil {

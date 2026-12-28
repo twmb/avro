@@ -12,11 +12,7 @@ type resolvedBranch struct{ union, branch *schemaNode }
 // jsonNode returns the node that decodes the writer's JSON: the reader's, with
 // the writer's field names and unions.
 func (ctx *resolveCtx) jsonNode(r, w *schemaNode) *schemaNode {
-	pair := nodePair{r, w}
-	if nd := ctx.json[pair]; nd != nil {
-		return nd
-	}
-	to := ctx.parts[pair]
+	to := ctx.parts[nodePair{r.def(), w.def()}]
 	switch {
 	case w.kind == "union":
 		nd := *w
@@ -44,7 +40,9 @@ func (ctx *resolveCtx) jsonNode(r, w *schemaNode) *schemaNode {
 	}
 	switch r.kind {
 	case "record":
-		return ctx.jsonRecord(r, w, to)
+		nd := *ctx.jsonRecord(r.def(), w.def(), to)
+		nd.decodeJSON = r.decodeJSON
+		return &nd
 	case "array":
 		nd := *r
 		nd.zeroByteItems, nd.items = w.zeroByteItems, ctx.jsonNode(r.items, w.items)
@@ -54,12 +52,9 @@ func (ctx *resolveCtx) jsonNode(r, w *schemaNode) *schemaNode {
 		nd.values = ctx.jsonNode(r.values, w.values)
 		return &nd
 	case "enum":
-		nd := r
-		if !slices.Equal(r.symbols, w.symbols) {
-			nd = ctx.jsonLeaf(r, w)
+		if !ctx.plain(r.def(), w.def()).same {
+			return ctx.jsonLeaf(r, w)
 		}
-		ctx.json[pair] = nd
-		return nd
 	case "bytes", "fixed":
 		// Only a node of the same decimal can decode a JSON number.
 		raw := r.decodeJSON != nil
@@ -94,34 +89,43 @@ func (ctx *resolveCtx) jsonBranch(wb, union, rb *schemaNode) *schemaNode {
 	return &nd
 }
 
+// jsonRecord is jsonNode for records, without the CustomType of r. A record can
+// be inside itself, so jsonNode can copy the node before its fields are done.
+// We make each slice and map of the node first, which the copy shares.
 func (ctx *resolveCtx) jsonRecord(r, w *schemaNode, to []int) *schemaNode {
+	pair := nodePair{r, w}
+	if nd := ctx.json[pair]; nd != nil {
+		return nd
+	}
 	nd := new(schemaNode)
 	*nd = *r
-	ctx.json[nodePair{r, w}] = nd
-	nd.fields = append([]fieldNode(nil), r.fields...)
-	nd.fieldIdx = make(map[string]int, len(w.fieldIdx))
-	nd.serRecord = &serRecord{fields: append([]serRecordField(nil), r.serRecord.fields...)}
-	nd.deserRecord = &deserRecord{names: r.deserRecord.names, fields: append([]deserRecordField(nil), r.deserRecord.fields...)}
-
-	idx := make([]int, len(w.fields)) // of the writer's fields in nd.fields
+	ctx.json[pair] = nd
+	nd.fields = slices.Clone(r.fields)
+	nd.serRecord = &serRecord{fields: slices.Clone(r.serRecord.fields)}
+	nd.deserRecord = &deserRecord{names: r.deserRecord.names, fields: slices.Clone(r.deserRecord.fields)}
+	idx := slices.Clone(to) // of the writer's fields in nd.fields
 	for i := range w.fields {
-		wf := &w.fields[i]
-		if idx[i] = to[i]; to[i] < 0 {
+		if to[i] < 0 {
 			idx[i] = len(nd.fields)
-			nd.fields = append(nd.fields, *wf)
+			nd.fields = append(nd.fields, w.fields[i])
 			nd.fields[idx[i]].dropped = true
+		}
+	}
+	nd.fieldIdx = make(map[string]int, len(w.fieldIdx))
+	for name, i := range w.fieldIdx {
+		nd.fieldIdx[name] = idx[i]
+	}
+	for i := range w.fields {
+		if to[i] < 0 {
 			continue
 		}
-		rf := &nd.fields[to[i]]
+		wf, rf := &w.fields[i], &nd.fields[to[i]]
 		// A field that the JSON lacks has the writer's default.
 		if rf.hasDefault = wf.hasDefault; wf.hasDefault {
 			nd.serRecord.fields[to[i]] = w.serRecord.fields[i]
 			nd.deserRecord.fields[to[i]].fn = ctx.decoder(rf.node, wf.node).deser
 		}
 		rf.node = ctx.jsonNode(rf.node, wf.node)
-	}
-	for name, i := range w.fieldIdx {
-		nd.fieldIdx[name] = idx[i]
 	}
 	return nd
 }

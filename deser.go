@@ -1384,20 +1384,14 @@ func saturateSchemaMagnitude(n int) int {
 // its minimum, a union enters it when its first branch leaves, and a record
 // when all of its fields have.
 //
-// sites has the copies of a named node. A copy waits on its node alone, or a
-// schema with many references to a wide record would cost its width for each.
+// A reference's copy of a type (see def) waits on the type alone, or a schema
+// with many references to a wide record would cost its width for each.
 //
 // A node with no finite value, such as a record that must contain itself, never
 // enters the heap. It gets a minimum of 1, so that an array of it is bounded by
 // the bytes left, and noMinBytes, so that a later parse keeps it out of the
 // heap too.
-func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (steps int) {
-	copyOf := make(map[*schemaNode]*schemaNode)
-	for n, copies := range sites {
-		for _, c := range copies {
-			copyOf[c] = n
-		}
-	}
+func setMinBytes(roots []*schemaNode) (steps int) {
 	idx := make(map[*schemaNode]int)
 	var nodes []*schemaNode
 	add := func(n *schemaNode) {
@@ -1415,8 +1409,8 @@ func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (step
 		if n.hasMinBytes {
 			continue // so does everything it reaches
 		}
-		if c := copyOf[n]; c != nil {
-			add(c)
+		if n.copyOf != nil {
+			add(n.copyOf)
 			edges++
 			continue
 		}
@@ -1457,8 +1451,8 @@ func setMinBytes(roots []*schemaNode, sites map[*schemaNode][]*schemaNode) (step
 			}
 			continue
 		}
-		if c := copyOf[n]; c != nil {
-			wait(i, c)
+		if n.copyOf != nil {
+			wait(i, n.copyOf)
 			left[i] = 1
 			continue
 		}

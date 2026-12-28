@@ -161,6 +161,10 @@ type schemaNode struct {
 	// full keeps the fullname once fullname builds it. A node with a nil full
 	// keeps none.
 	full *atomic.Pointer[string]
+
+	// copyOf is set on a reference's own copy of a named type's node, which
+	// siteNodeWith makes: it is the type's node. See def.
+	copyOf *schemaNode
 }
 
 // fullname returns n's fullname, building it on first use.
@@ -335,6 +339,18 @@ func parse(schema string, b *builder) (*Schema, error) {
 		s.zeroByteSkip = buildSkip(root.node, &recordSkippers{walk: true})
 	}
 	return s, nil
+}
+
+// def returns the node of n's type: the node that n is a reference's copy of,
+// or n. A walk that remembers where it has been remembers def, since a schema
+// can have a copy of a type for each reference to it. With a type of 1,000
+// fields and 1,000 references to it, a walk that remembers each copy instead
+// goes through 1,000,000 fields.
+func (n *schemaNode) def() *schemaNode {
+	if n.copyOf != nil {
+		return n.copyOf
+	}
+	return n
 }
 
 // children yields the nodes directly inside n.
@@ -789,8 +805,7 @@ type builder struct {
 	named *nameTable[*namedType]
 	// sites has, for each named node, the copies that siteNodeWith made of it
 	// for custom-typed references to it. Once a record's fields are built,
-	// buildRecord copies the record into the copies made so far, and
-	// setMinBytes gives each copy the minimum of the node it copies.
+	// buildRecord copies the record into the copies made so far.
 	sites map[*schemaNode][]*schemaNode
 
 	// What finalize completes. The references are in the order that we report
@@ -1231,7 +1246,7 @@ func (b *builder) finalize(root *schemaNode) error {
 	for _, c := range b.containers {
 		roots = append(roots, c.node.items, c.node.values)
 	}
-	setMinBytes(roots, b.sites)
+	setMinBytes(roots)
 	for _, c := range b.containers {
 		if c.node.kind == "map" {
 			c.deser.min = 1 + c.node.values.minBytes // the key's length has a byte
@@ -1508,7 +1523,7 @@ func (b *builder) siteNodeWith(node *schemaNode, w *customWiring) *schemaNode {
 		return node
 	}
 	site := *node
-	site.decodeJSON = fn
+	site.decodeJSON, site.copyOf = fn, node
 	if w != nil {
 		b.custom[&site] = w
 	}
@@ -1633,6 +1648,10 @@ func (b *builder) overlayInheritedCustom(node *schemaNode, def map[*schemaNode]*
 			b.custom[node] = w
 		}
 	}
+	if node.copyOf != nil {
+		b.overlayInheritedCustom(node.copyOf, def, visited) // which has the same children
+		return
+	}
 	for c := range node.children {
 		b.overlayInheritedCustom(c, def, visited)
 	}
@@ -1707,6 +1726,7 @@ func (m customMatchAt) location() string {
 // findCustomMatch is customMatchInSubtree for each node of its walk. visited
 // ends a cycle.
 func (b *builder) findCustomMatch(node *schemaNode, visited map[*schemaNode]bool) customMatchAt {
+	node = node.def()
 	if m, ok := b.customMatch[node]; ok || visited[node] {
 		return m
 	}
@@ -2312,7 +2332,7 @@ func (b *builder) buildRecord(o *aobject) (*built, error) {
 	for _, site := range b.sites[nd] {
 		fn := site.decodeJSON
 		*site = *nd
-		site.decodeJSON = fn
+		site.decodeJSON, site.copyOf = fn, nd
 	}
 	return &built{nd.ser, nd.deser, fieldMeta{avroType: "record", serRecord: sr, deserRecord: dr}, nd}, nil
 }

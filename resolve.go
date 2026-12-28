@@ -86,7 +86,7 @@ func Resolve(writer, reader *Schema) (*Schema, error) {
 type resolveCtx struct {
 	parts  map[nodePair][]int // schemaMatch.parts
 	seen   map[nodePair]*resolved
-	json   map[nodePair]*schemaNode // what jsonNode returns for a record or an enum
+	json   map[nodePair]*schemaNode // see jsonRecord
 	custom map[*schemaNode]*customWiring
 	// skippers has the skippers of dropped fields, and those of [SkipUnknown].
 	skippers *recordSkippers
@@ -100,26 +100,31 @@ type resolved struct {
 	same bool
 }
 
-// decoder returns the decoder of w read as r. A pair can be inside itself, as a
-// linked list's node is. We return a decoder there that calls the pair's own,
-// which is not built yet.
+// decoder returns the decoder of w read as r.
 func (ctx *resolveCtx) decoder(r, w *schemaNode) *resolved {
+	d := ctx.plain(r.def(), w.def())
+	if cw := ctx.custom[r]; cw != nil && len(cw.decoders) > 0 {
+		return &resolved{deser: customWrappedDeser(cw, d.deser)}
+	}
+	return d
+}
+
+// plain is decoder without the custom types of r, which can differ for each
+// reference to one type. A pair can be inside itself, as a linked list's node
+// is. We return a decoder there that calls the pair's own, which is not built
+// yet.
+func (ctx *resolveCtx) plain(r, w *schemaNode) *resolved {
 	pair := nodePair{r, w}
-	if d := ctx.seen[pair]; d != nil {
-		if d.deser == nil {
-			return &resolved{deser: func(src []byte, v reflect.Value, sl *slab) ([]byte, error) { return d.deser(src, v, sl) }}
+	d := ctx.seen[pair]
+	switch {
+	case d == nil:
+		d = new(resolved)
+		ctx.seen[pair] = d
+		if d.deser = ctx.build(r, w); d.deser == nil {
+			d.deser, d.same = r.deser, true
 		}
-		return d
-	}
-	d := new(resolved)
-	ctx.seen[pair] = d
-	d.deser = ctx.build(r, w)
-	if d.deser == nil {
-		d.deser, d.same = r.deser, true
-	}
-	// A union that only the writer has puts the custom type on each branch.
-	if cw := ctx.custom[r]; cw != nil && len(cw.decoders) > 0 && w.kind != "union" {
-		d.deser, d.same = customWrappedDeser(cw, d.deser), false
+	case d.deser == nil:
+		return &resolved{deser: func(src []byte, v reflect.Value, sl *slab) ([]byte, error) { return d.deser(src, v, sl) }}
 	}
 	return d
 }
@@ -155,7 +160,7 @@ func (ctx *resolveCtx) build(r, w *schemaNode) deserfn {
 		// the writer's branch on a value that you know no union for.
 		u := &deserUnion{noWrap: true}
 		for _, wb := range w.branches {
-			u.fns = append(u.fns, ctx.decoder(r, wb).deser)
+			u.fns = append(u.fns, ctx.plain(r, wb.def()).deser)
 		}
 		return u.deser
 	case r.kind != w.kind:

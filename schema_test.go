@@ -8550,7 +8550,7 @@ var wireFieldAssignments = map[string]string{
 	// on nodes that jsonRecord allocated and has not published.
 	"jsonRecord: nd.serRecord":   "schemaNode: a copy of the reader's record, which nothing else has",
 	"jsonRecord: nd.deserRecord": "schemaNode: a copy of the reader's record, which nothing else has",
-	"decoder: d.deser":           "resolved: the decoder of one pair, which no other goroutine has yet",
+	"plain: d.deser":             "resolved: the decoder of one pair, which no other goroutine has yet",
 	"compile: to.deser":          "structFieldDeser: a field's decoder in a structDeser that no other goroutine has yet",
 
 	// codec, not schemaNode: the pair that codecFor returns.
@@ -11734,11 +11734,6 @@ const dagWideLevels = 16
 // branches, so the pass may take at most one step per node and one per field or
 // branch, however the cycles run. Its answers must not change when it runs
 // again.
-//
-// A custom type gives each reference to a named type a copy of its node, with
-// the same fields. A wide record referenced once per field would then cost
-// its width squared, so the copies cost one step each, and the parse of such
-// a schema allocates in proportion to its size.
 func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -11758,7 +11753,7 @@ func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 				nd.hasMinBytes = false
 				work += len(nd.fields) + len(nd.branches)
 			}
-			steps := setMinBytes([]*schemaNode{s.node}, nil)
+			steps := setMinBytes([]*schemaNode{s.node})
 			if steps > work {
 				t.Errorf("%s=%d: %d steps for %d nodes, fields, and branches", c.name, n, steps, work)
 			}
@@ -11791,30 +11786,149 @@ func TestInvariant_CyclicWalkCostIsBoundedByWork(t *testing.T) {
 			}
 		}
 	}
+}
 
-	wildcard := CustomType{Decode: func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }}
-	references := func(n int) string {
+// TestMatrix_WideRecordReferenceCost drives a record of n fields that n places
+// refer to, in each way that a schema can, through each entry point. The cost
+// is in proportion to the text, so four times the size takes about four times
+// the memory, where a walk that goes through the record again for each
+// reference takes sixteen times. A CustomType gives each reference its own copy
+// of the record's node, which is where a walk can miss that it has been there.
+func TestMatrix_WideRecordReferenceCost(t *testing.T) {
+	keep := func(v any, _ *SchemaNode) (any, error) { return v, ErrSkipCustomType }
+	customs := []struct {
+		name string
+		opts []SchemaOpt
+	}{
+		{"none", nil},
+		{"wildcard", []SchemaOpt{CustomType{Decode: keep}}},
+		{"record", []SchemaOpt{CustomType{AvroType: "record", Decode: keep}}},
+		{"other", []SchemaOpt{CustomType{AvroType: "boolean", Decode: keep}}},
+	}
+	// Each refers to W, and i differs for each reference. json is a value with
+	// no W in it, whose binary is a zero byte. A value with a W is the bytes
+	// before, the W, and the bytes after.
+	shapes := []struct {
+		name          string
+		schema        func(i int) string
+		json          string
+		before, after string
+	}{
+		{"bare", func(int) string { return `["null","W"]` }, "null", "\x02", ""},
+		{"with props", func(i int) string { return fmt.Sprintf(`["null",{"type":"W","p":%d}]`, i) }, "null", "\x02", ""},
+		{"array", func(int) string { return `{"type":"array","items":"W"}` }, "[]", "\x02", "\x00"},
+		{"map", func(int) string { return `{"type":"map","values":"W"}` }, "{}", "\x02\x00", "\x00"},
+		{"union", func(int) string { return `["null","string","W",{"type":"map","values":"int"}]` }, "null", "\x04", ""},
+	}
+	fields := func(n int, typ func(i int) string) string {
 		var b strings.Builder
-		b.WriteString(`{"type":"record","name":"T","fields":[{"name":"w","type":{"type":"record","name":"W","fields":[`)
 		for i := range n {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			fmt.Fprintf(&b, `{"name":"f%d","type":"int"}`, i)
+			fmt.Fprintf(&b, `,{"name":"f%d","type":%s}`, i, typ(i))
 		}
-		b.WriteString(`]}}`)
-		for i := range n {
-			fmt.Fprintf(&b, `,{"name":"r%d","type":["null","W"]}`, i)
-		}
-		b.WriteString(`]}`)
 		return b.String()
 	}
-	parse := func(n int) uint64 {
-		text := references(n)
-		return allocatedBytes(func() { mustParse(t, text, wildcard) })
+	long := func(int) string { return `"long"` }
+	const (
+		w    = `{"type":"record","name":"W","fields":[{"name":"x","type":"int"}`
+		top  = `{"type":"record","name":"T","fields":[{"name":"x","type":"int"}`
+		more = `{"name":"added","type":"int","default":1},`
+	)
+	steps := []string{"Parse", "SchemaCache", "Root.Schema", "CheckCompatibility", "Resolve", "Decode", "DecodeJSON", "Skip", "SkipUnknown", "Encode", "EncodeJSON"}
+	// costs returns what each step allocates for n fields and n references,
+	// which are in W itself where self is set, and in a record beside W where
+	// it is not.
+	costs := func(t *testing.T, n, shape int, self bool, opts []SchemaOpt) map[string]uint64 {
+		ref, val := shapes[shape].schema, shapes[shape]
+		wide, all := w+fields(n, long)+`]}`, ""
+		if self {
+			wide = w + fields(n, ref) + `]}`
+			all = wide
+		} else {
+			all = top + `,{"name":"w","type":["null",` + wide + `]}` + fields(n, ref) + `]}`
+		}
+		cost := make(map[string]uint64)
+		step := func(name string, f func() error) {
+			cost[name] = allocatedBytes(func() {
+				if err := f(); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+			})
+		}
+		var s *Schema
+		step("Parse", func() (err error) { s, err = Parse(all, opts...); return })
+		step("SchemaCache", func() error {
+			var c SchemaCache
+			if _, err := c.Parse(all, opts...); err != nil {
+				return err
+			}
+			// Now a type of an earlier parse, with a CustomType here too.
+			_, err := c.Parse(`{"type":"record","name":"U","fields":[{"name":"x","type":"W"},{"name":"y","type":["null","W"]}]}`,
+				append(opts[:len(opts):len(opts)], CustomType{LogicalType: "none", AvroType: "string", Decode: keep})...)
+			return err
+		})
+		step("Root.Schema", func() error { _, err := s.Root().Schema(opts...); return err })
+		reader := mustParse(t, strings.ReplaceAll(all, `"fields":[`, `"fields":[`+more), opts...)
+		none := mustParse(t, `{"type":"record","name":"R","aliases":["T","W"],"fields":[]}`)
+		step("CheckCompatibility", func() error { return CheckCompatibility(s, reader) })
+		var rs *Schema
+		step("Resolve", func() (err error) { rs, err = Resolve(s, reader); return })
+		dropped := mustResolve(t, s, none)
+		empty := make([]byte, n+2)
+		full := []byte("\x00\x00" + strings.Repeat(val.before+strings.Repeat("\x00", n+1)+val.after, n))
+		js := []byte(`{"x":0`)
+		for i := range n {
+			js = fmt.Appendf(js, `,"f%d":%s`, i, val.json)
+		}
+		if !self {
+			js = append(js, `,"w":null`...)
+		}
+		js = append(js, '}')
+		step("Decode", func() error {
+			var v any
+			if _, err := rs.Decode(empty, &v); err != nil {
+				return err
+			}
+			_, err := s.Decode(empty, &v)
+			return err
+		})
+		step("DecodeJSON", func() error {
+			var v any
+			return errors.Join(rs.DecodeJSON(js, &v), s.DecodeJSON(js, &v))
+		})
+		if self {
+			full = full[1:] // W has no field w
+		}
+		step("Skip", func() error {
+			var v struct{}
+			_, err := dropped.Decode(full, &v)
+			return err
+		})
+		step("SkipUnknown", func() error {
+			var v struct{}
+			_, err := s.Decode(empty, &v, SkipUnknown())
+			return err
+		})
+		var v any
+		if _, err := s.Decode(empty, &v); err != nil {
+			t.Fatal(err)
+		}
+		step("Encode", func() error { _, err := s.Encode(v); return err })
+		step("EncodeJSON", func() error { _, err := s.EncodeJSON(v); return err })
+		return cost
 	}
-	if small, large := parse(1000), parse(4000); large > 8*small {
-		t.Errorf("a wide record referenced once per field: Parse allocated %d bytes at 1000 fields and %d at 4000", small, large)
+	for _, custom := range customs {
+		for i, shape := range shapes {
+			for _, self := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/self=%v", custom.name, shape.name, self), func(t *testing.T) {
+					small, large := costs(t, 150, i, self, custom.opts), costs(t, 600, i, self, custom.opts)
+					for _, step := range steps {
+						if large[step] > 6*small[step]+64<<10 {
+							t.Errorf("%s allocated %d bytes for 150 fields, and %d for 600", step, small[step], large[step])
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -11976,11 +12090,11 @@ var budgetedWalks = []budgetedWalk{
 		reachingPaths: "two: canonicalBytes and canonChunks, each with its own seen"},
 	{fn: "decoder", file: "resolve.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) pairs x (children + per-container min-bytes)",
-		binds:         "ctx.seen pair memo (pairs); a container reads its writer element's stored minimum",
+		binds:         "plain's ctx.seen memo of the pairs of types; a container reads its writer element's stored minimum",
 		reachingPaths: "one: ctx created in Resolve, threaded through the whole resolution"},
 	{fn: "jsonNode", file: "resolve_json.go", class: schemaDAG,
 		factors:       "distinct (reader,writer) pairs x children",
-		binds:         "ctx.json memo of the record and enum pairs, the only nodes that several references share",
+		binds:         "ctx.json memo of the record pairs, the only nodes that can be inside themselves",
 		reachingPaths: "one: Schema.resolveJSON, which runs once for each resolved schema"},
 	{fn: "refuses", file: "ser.go", class: schemaDAG,
 		factors:       "distinct (schema node, value that nests, recordKeys) triples x (keys + fields)",

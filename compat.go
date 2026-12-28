@@ -91,6 +91,7 @@ func (m *schemaMatch) match(r, w *schemaNode, path *schemaPath) error {
 	if r == nil || w == nil {
 		return compatErr(path, nodeKind(r), nodeKind(w), "nil schema")
 	}
+	r, w = r.def(), w.def()
 	pair := nodePair{r, w}
 	if _, seen := m.parts[pair]; seen {
 		return nil
