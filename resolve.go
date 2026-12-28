@@ -29,6 +29,9 @@ import (
 // precision/scale mismatch, for example), and such a pair would otherwise
 // silently rescale the decoded value.
 //
+// A decimal and a big-decimal are incompatible, since only a big-decimal has
+// its scale in its bytes.
+//
 // We do not convert between units of time: a long that the writer wrote as
 // timestamp-millis is a count of microseconds to a timestamp-micros reader.
 //

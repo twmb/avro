@@ -39,4 +39,5 @@ var known = []explained{
 	{"v1.11.0", regexp.MustCompile(`^CHANGES DecodeJSON \S*float\S* => \S*float\S* <- (\{"float":)?("NaN"|NaN|null)\}?: another &float64$`), "a NaN in JSON has no bits, and Resolve's schema gives the one that the reader alone gives"},
 	{"v1.11.0", regexp.MustCompile(`^REFUSES Encode(JSON)? \S*decimal\S* custom <- \*?(string|lib\.MyStr): .*(invalid (big-)?decimal string|invalid JSON number|cannot be represented at scale # without rounding)`), "where every CustomType skips a decimal, a string is the decimal's number rather than its bytes"},
 	{"v1.11.0", regexp.MustCompile(`^CHANGES Encode(JSON)? \S*decimal\S* custom <- \*?(string|lib\.MyStr): another (encoding|(big-)?decimal(-fixed)?( custom)?)$`), "where every CustomType skips a decimal, a string is the decimal's number rather than its bytes"},
+	{"v1.11.0", regexp.MustCompile(`^REFUSES (Parse|Decode(JSON)?) \S*decimal\S* => \S*decimal\S*( custom| skipped)? <- .*: reader (big-decimal vs writer decimal|decimal vs writer big-decimal): only a big-decimal has its scale in its bytes`), "Resolve refuses a decimal read as a big-decimal, and the reverse"},
 }

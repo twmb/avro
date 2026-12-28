@@ -12507,6 +12507,14 @@ func (m *rpMut) copy(w *rpType, inUnion bool) *rpType {
 	// A primitive.
 	t := &rpType{kind: w.kind, logical: w.logical}
 	if m.breakStep() {
+		switch w.logical {
+		case "decimal":
+			t.logical = "big-decimal"
+			return t
+		case "big-decimal":
+			t.logical = "decimal"
+			return t
+		}
 		for _, k := range rpPrims {
 			if k != w.kind && !slices.Contains(rpPromo[w.kind], k) {
 				t.kind, t.logical = k, ""

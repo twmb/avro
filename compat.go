@@ -166,6 +166,18 @@ func (m *schemaMatch) match(r, w *schemaNode, path *schemaPath) error {
 			return compatErr(path, fmt.Sprintf("fixed(%d)", r.size), fmt.Sprintf("fixed(%d)", w.size), "fixed sizes differ")
 		}
 	}
+	// We refuse to read a decimal as a big-decimal, or a big-decimal as a
+	// decimal. A big-decimal has its scale in its bytes and a decimal does not,
+	// so reading the bytes of one type as the other gives a wrong number. The
+	// spec has no rule for this.
+	//
+	// We could convert a decimal to a big-decimal later, since every decimal
+	// fits in a big-decimal. Both types have the same canonical form, so Resolve
+	// would have to stop returning the reader as-is for them, and
+	// DecodeSingleObject could not tell which type a message has.
+	if r.logical == "decimal" && w.logical == "big-decimal" || r.logical == "big-decimal" && w.logical == "decimal" {
+		return compatErr(path, r.logical, w.logical, "only a big-decimal has its scale in its bytes")
+	}
 	// The spec: decimals match if their precision and scale do.
 	if r.logical == "decimal" && w.logical == "decimal" && (r.precision != w.precision || r.scale != w.scale) {
 		return compatErr(path,

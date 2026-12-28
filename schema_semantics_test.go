@@ -15623,19 +15623,36 @@ func TestMatrix_CanonicalForwardRefAmbiguousShortName(t *testing.T) {
 // Resolve's canonical-equal fast path therefore accepted a pair
 // CheckCompatibility rejects, silently rescaling 3.14 to 0.314. Non-decimal
 // logical mismatches are canonical-equal too, but CheckCompatibility allows
-// them (reader-logical wins), so those must keep resolving.
+// them (reader-logical wins), so those must keep resolving. A decimal and a
+// big-decimal write different bytes, so neither resolves to the other.
 func TestMatrix_ResolveHonorsDecimalCompatibility(t *testing.T) {
 	dec := func(p, s int) *avro.Schema {
 		return avro.MustParse(fmt.Sprintf(`{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d}`, p, s))
 	}
+	const bigDec = `{"type":"bytes","logicalType":"big-decimal"}`
+	big := avro.MustParse(bigDec)
+	union := func(branches string) *avro.Schema { return avro.MustParse(`["null",` + branches + `]`) }
 	pairs := []struct {
 		name           string
 		writer, reader *avro.Schema
+		wantErr        bool
 	}{
-		{"scale-mismatch", dec(10, 2), dec(10, 3)},
-		{"precision-mismatch", dec(10, 2), dec(10, 5)},
-		{"identical-decimal", dec(10, 2), dec(10, 2)},
-		{"long-to-timestamp", avro.MustParse(`"long"`), avro.MustParse(`{"type":"long","logicalType":"timestamp-millis"}`)},
+		{"scale-mismatch", dec(10, 2), dec(10, 3), true},
+		{"precision-mismatch", dec(10, 2), dec(12, 2), true},
+		{"identical-decimal", dec(10, 2), dec(10, 2), false},
+		{"long-to-timestamp", avro.MustParse(`"long"`), avro.MustParse(`{"type":"long","logicalType":"timestamp-millis"}`), false},
+		{"decimal-to-big-decimal", dec(10, 2), big, true},
+		{"big-decimal-to-decimal", big, dec(10, 2), true},
+		{"decimal-to-big-decimal-in-unions", union(dec(10, 2).String()), union(bigDec), true},
+		{"big-decimal-to-decimal-in-reader-union", big, union(dec(10, 2).String()), true},
+		// The branch of the writer's own type wins over a promotion to string.
+		{"scale-mismatch-beside-a-string", dec(10, 2), union(dec(10, 3).String() + `,"string"`), true},
+		{"decimal-to-big-decimal-beside-a-string", dec(10, 2), union(bigDec + `,"string"`), true},
+		{"identical-big-decimal", big, big, false},
+		{"bytes-to-big-decimal", avro.MustParse(`"bytes"`), big, false},
+		{"big-decimal-to-bytes", big, avro.MustParse(`"bytes"`), false},
+		{"decimal-to-bytes", dec(10, 2), avro.MustParse(`"bytes"`), false},
+		{"string-to-big-decimal", avro.MustParse(`"string"`), big, false},
 	}
 	for _, p := range pairs {
 		t.Run(p.name, func(t *testing.T) {
@@ -15644,12 +15661,10 @@ func TestMatrix_ResolveHonorsDecimalCompatibility(t *testing.T) {
 			if (checkErr == nil) != (resolveErr == nil) {
 				t.Fatalf("Resolve and CheckCompatibility disagree: CheckCompatibility err=%v, Resolve err=%v", checkErr, resolveErr)
 			}
+			if (resolveErr != nil) != p.wantErr {
+				t.Fatalf("Resolve err=%v, want an error: %v", resolveErr, p.wantErr)
+			}
 		})
-	}
-
-	// The scale mismatch must be rejected, never silently rescaled.
-	if _, err := avro.Resolve(dec(10, 2), dec(10, 3)); err == nil {
-		t.Fatal("Resolve accepted a decimal scale mismatch that CheckCompatibility rejects (silent rescale)")
 	}
 }
 
