@@ -190,7 +190,7 @@ func isBareSpecialFloatStart(s *jsonScanner, p byte) bool {
 
 // decodeJSONFloat decodes a float or a double: a number, +/-Inf for one that
 // overflows (goavro writes 1e999), a quoted "NaN" or "Infinity" (Java and we
-// write them), a bare one (fastavro), or null for NaN (goavro).
+// write them), a bare one (fastavro before 1.14), or null for NaN (goavro).
 func (ctx *jsonDecoder) decodeJSONFloat(bitSize int, typ string) (float64, error) {
 	p := ctx.scanner.peek()
 	switch {

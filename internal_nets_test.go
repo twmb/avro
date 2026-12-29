@@ -4227,9 +4227,9 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 
 	// fixed: size is a schema integer with no upper bound at parse, and only
 	// negatives reject, as avro-rs does (its size parse is as_u64, rejecting
-	// negatives with no maximum; fastavro 1.12.2 is laxer still and parses even
-	// a negative size, observed). deserSize calls needLen before it copies, so
-	// a 2e9-size fixed against an empty wire rejects without allocating.
+	// negatives with no maximum; fastavro 1.15.0 refuses 0 as well, observed).
+	// deserSize calls needLen before it copies, so a 2e9-size fixed against an
+	// empty wire rejects without allocating.
 	// Sibling parse-time alloc bound:
 	// TestRegression_FixedLogicalProbeSizeBounded.
 	fixedHuge := MustParse(`{"type":"fixed","name":"F","size":2000000000}`)

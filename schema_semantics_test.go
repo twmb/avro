@@ -2351,10 +2351,9 @@ func TestRegression_CaseVariantTypeKeyRejects(t *testing.T) {
 // in TestMatrix_ReservedKeyDuplicateSpellings, alongside the exact-only
 // controls.
 //
-// Each row records the executed fastavro verdict. Two cells diverge for
-// reasons that predate and outlive the case rule: fastavro accepts a
-// fields-less record as zero fields, and a precision-less decimal by dropping
-// the logical. We require both.
+// Each row records the executed fastavro verdict. One cell diverges for a
+// reason that predates and outlives the case rule: fastavro accepts a
+// fields-less record as zero fields, and we require fields.
 type exactCaseVariantOnlyRow struct {
 	label   string
 	schema  string
@@ -2379,7 +2378,7 @@ func exactCaseVariantOnlyRows() []exactCaseVariantOnlyRow {
 		{label: "size/binding", schema: `{"type":"fixed","name":"F","SIZE":4}`, wantErr: "fixed is missing size"},
 		{label: "name/binding", schema: `{"type":"record","NAME":"R","fields":[{"name":"f","type":"int"}]}`, wantErr: `invalid record name ""`},
 		{label: "type/binding", schema: `{"TYPE":"int"}`, wantErr: `unknown primitive ""`},
-		{label: "precision/decimal", schema: `{"type":"fixed","name":"D","size":16,"logicalType":"decimal","PRECISION":6,"scale":2}`, wantErr: "decimal logical type requires precision", favroOK: true},
+		{label: "precision/decimal", schema: `{"type":"fixed","name":"D","size":16,"logicalType":"decimal","PRECISION":6,"scale":2}`, wantErr: "decimal logical type requires precision"},
 
 		// Optional attributes: absent leaves them unset, variant rides
 		// to Props.
@@ -2598,8 +2597,7 @@ func TestMatrix_FieldReservedKeyVariantOnly(t *testing.T) {
 // through fastavro's parser, and we assert the recorded verdict. fastavro
 // reads reserved keys by exact lowercase name, rejecting when a required one
 // is thereby absent and preserving the variant otherwise. So our verdicts
-// match, except for the two per-cell-documented laxities (fields-less record;
-// precision-less decimal).
+// match, except for the one laxity documented on its row (fields-less record).
 func TestDifferentialFastavroReservedExactCase(t *testing.T) {
 	o := startOracle(t)
 	for _, row := range exactCaseVariantOnlyRows() {
@@ -3466,9 +3464,9 @@ func TestMatrix_StrayPrecisionScaleFastavroPCF(t *testing.T) {
 		check(t, src)
 	}
 	// fastavro validates decimal parameters on any type-level object carrying
-	// logicalType "decimal", carrier kind or not. Its validation demands numeric
-	// values, and a truthiness gate skips falsy ones, which is why 0 and huge
-	// positive ints pass. Java instead drops the whole logical on a non-carrier
+	// logicalType "decimal", carrier kind or not. Its validation demands a
+	// positive integer precision, which the decimal-invalid cells' 0 is not, and
+	// a huge one passes. Java instead drops the whole logical on a non-carrier
 	// via fromSchemaIgnoreInvalid, never reading the params, so it accepts these
 	// spellings. We follow Java and the general unconsumed-is-inert rule. The
 	// divergence is pinned by direction: these cells must keep rejecting in
@@ -3484,7 +3482,7 @@ func TestMatrix_StrayPrecisionScaleFastavroPCF(t *testing.T) {
 		case "quoted", "float", "nonnum", "array":
 			return true
 		}
-		return false
+		return c.placement == "decimal-invalid" && c.body == "valid"
 	}
 	for _, level := range []string{"type", "field", "union-field"} {
 		for _, placement := range []string{"no-logical", "unknown-logical", "valid-logical", "decimal-valid", "decimal-invalid"} {
@@ -6582,10 +6580,9 @@ func mapKeys(m map[string]any) []string {
 //     drops the logical, leaving plain bytes. Silently dropping a decimal
 //     annotation is the hazard we declined to copy, so we reject loudly where
 //     Java soft-drops, but neither produces decimal(p,0).
-//   - fastavro 1.12.2 accepts these at parse and then fails every write
-//     against the result (executed). Its accept is not a usable accept, so the
-//     permissive lean has nothing to lean toward.
-//     TestDifferentialFastavroNullBodyIsNotUsable executes that calibration.
+//   - fastavro rejects these at parse since 1.15.0. Before, it accepted them
+//     and then failed every write against the result.
+//     TestDifferentialFastavroNullBody executes that calibration.
 //
 // The rule: a null body is a malformed body, never an absent one. It reaches
 // exactly the verdict its wrong-typed siblings reach at every key and
@@ -7478,65 +7475,25 @@ func TestMatrix_ReservedKeyBodyPresenceIsNotVacuous(t *testing.T) {
 	}
 }
 
-// TestDifferentialFastavroNullBodyIsNotUsable records the reference
-// calibration this posture rests on: fastavro accepts a null-bodied size or
-// decimal scale at parse, then fails every write against the result. Its
-// acceptance is not an acceptance the permissive lean can follow.
-func TestDifferentialFastavroNullBodyIsNotUsable(t *testing.T) {
+// TestDifferentialFastavroNullBody: fastavro refuses a null-bodied size or
+// decimal scale at parse, as we do, and accepts the same schema with a value
+// written in its place.
+func TestDifferentialFastavroNullBody(t *testing.T) {
 	o := startOracle(t)
-	cases := []struct {
-		name string
-		// nullSchema carries the null body; twinSchema is the same schema
-		// with a written value in its place. The twin runs the identical
-		// value plumbing, so a write that fails for both would be a broken
-		// probe rather than evidence about the null.
-		nullSchema string
-		twinSchema string
-		value      json.RawMessage
-		kind       string
-	}{
-		{
-			name:       "fixed-null-size",
-			nullSchema: `{"type":"fixed","name":"FNull","size":null}`,
-			twinSchema: `{"type":"fixed","name":"FNull","size":0}`,
-			value:      json.RawMessage(`""`), // base64 of zero bytes
-			kind:       "fixed",
-		},
-		{
-			name:       "decimal-null-scale",
-			nullSchema: `{"type":"bytes","logicalType":"decimal","precision":4,"scale":null}`,
-			twinSchema: `{"type":"bytes","logicalType":"decimal","precision":4,"scale":2}`,
-			value:      json.RawMessage(`"1.23"`),
-			kind:       "decimal",
-		},
-	}
-	for _, c := range cases {
+	for _, c := range []struct{ name, schema, value string }{
+		{"fixed-null-size", `{"type":"fixed","name":"FNull","size":%s}`, "4"},
+		{"decimal-null-scale", `{"type":"bytes","logicalType":"decimal","precision":4,"scale":%s}`, "2"},
+	} {
 		t.Run(c.name, func(t *testing.T) {
-			twin := o.call(oracleJob{Op: "encode", Schema: json.RawMessage(c.twinSchema),
-				Value: c.value, Kind: c.kind})
-			if !twin.OK {
-				t.Fatalf("fastavro could not write the written-value twin either (%s); the probe "+
-					"proves nothing about the null body", twin.Err)
-			}
-
-			parsed := o.call(oracleJob{Op: "parsedump", Schema: json.RawMessage(c.nullSchema)})
-			if !parsed.OK {
-				t.Logf("fastavro now rejects %s at parse (%s), which agrees with this package "+
-					"more closely than the recorded calibration", c.name, parsed.Err)
-			} else if enc := o.call(oracleJob{Op: "encode", Schema: json.RawMessage(c.nullSchema),
-				Value: c.value, Kind: c.kind}); enc.OK {
-				t.Errorf("fastavro now WRITES against a null-bodied attribute (hex %q); its accept "+
-					"has become a usable accept, which is new evidence for the permissive lean "+
-					"this package declined", enc.Hex)
-			}
-
-			// We reject at parse, which is the difference that matters: the
-			// caller learns before it holds a schema, not at the first write.
-			if _, err := avro.Parse(c.nullSchema); err == nil {
-				t.Errorf("twmb accepted %s at parse", c.name)
-			}
-			if _, err := avro.Parse(c.twinSchema); err != nil {
-				t.Errorf("twmb rejected the written-value twin: %v", err)
+			for _, body := range []string{"null", c.value} {
+				schema := fmt.Sprintf(c.schema, body)
+				wantOK := body != "null"
+				if resp := o.call(oracleJob{Op: "parse", Schema: json.RawMessage(schema)}); resp.OK != wantOK {
+					t.Errorf("fastavro ok=%v err=%q; want ok=%v\n%s", resp.OK, resp.Err, wantOK, schema)
+				}
+				if _, err := avro.Parse(schema); (err == nil) != wantOK {
+					t.Errorf("Parse err=%v; want ok=%v\n%s", err, wantOK, schema)
+				}
 			}
 		})
 	}
