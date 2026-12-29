@@ -2299,6 +2299,7 @@ func TestGoldenCorruptData(t *testing.T) {
 		{"snappy-invalid-data.avro", "decompressing"},
 		{"snappy-short-crc.avro", "too short"},
 		{"zstd-invalid-data.avro", "decompressing"},
+		{"zstd-invalid-huffman-table.avro", "decompressing"}, // GO-2026-6865: a panic in compress before v1.20.2
 	}
 	for _, tt := range tests {
 		t.Run(tt.file, func(t *testing.T) {

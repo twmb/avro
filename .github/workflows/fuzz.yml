@@ -53,10 +53,20 @@ jobs:
           go-version: "1.27"
       - run: go test -race ${{ matrix.tests }} ./...
 
+  # Fails if a published vulnerability is in code that we call.
+  vuln:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
   fuzz:
     runs-on: ubuntu-latest
     # Worst case per shard is every target failing and retrying:
-    # ceil(39/4) targets x 2 x fuzztime. Sized for the 120s default; a
+    # ceil(44/4) targets x 2 x fuzztime. Sized for the 120s default; a
     # hand-dispatched run with a much larger fuzztime needs this raised.
     timeout-minutes: 60
     strategy:
