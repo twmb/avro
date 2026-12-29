@@ -7986,8 +7986,9 @@ func TestParity_SchemaRejectionMatrix(t *testing.T) {
 		{"decimal scale past its limit", `{"type":"bytes","logicalType":"decimal","precision":20000,"scale":16385}`, "scale 16385 exceeds 16384 limit"},
 
 		// ── fixed size invariants ───────────────────────────────────
-		// NOTE: size 0 is accepted (spec: "an integer"; Java/fastavro/
-		// avro-rs all parse it), pinned in TestRegression_FixedSizeZero*.
+		// NOTE: size 0 is accepted (spec: "an integer"; Java and avro-rs
+		// parse it, and fastavro did before 1.15.0), pinned in
+		// TestRegression_FixedSizeZero*.
 		{"fixed without size", `{"type":"fixed","name":"F"}`, "size"},
 		{"fixed size negative", `{"type":"fixed","name":"F","size":-1}`, "size"},
 		{"fixed without name", `{"type":"fixed","size":4}`, "name"},
@@ -20480,6 +20481,9 @@ func TestDifferentialFastavroAliasDotRule(t *testing.T) {
 //	           Canonical(), extending the vendored vector oracle to every
 //	           schema the matrix can compose.
 //
+// fastavro refuses a fixed of size 0 since 1.15.0, so those cells assert only
+// the refusal. The Java differential compares them.
+//
 // Skips when fastavro is unavailable; CI provides AVRO_FASTAVRO_PYTHON.
 // ---------------------------------------------------------------------------
 
@@ -20504,6 +20508,12 @@ func TestDifferentialMatrix(t *testing.T) {
 					Schema: json.RawMessage(schemaJSON),
 					Hex:    hex.EncodeToString(w1),
 				})
+				if fr.label == "fixed0" {
+					if resp.OK {
+						t.Errorf("fastavro accepts a fixed of size 0, which 1.15.0 refused; compare the cell again\nschema: %s", schemaJSON)
+					}
+					return
+				}
 				if !resp.OK {
 					t.Fatalf("fastavro could not round-trip twmb's bytes: %s\nschema: %s\nwire: %x", resp.Err, schemaJSON, w1)
 				}

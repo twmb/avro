@@ -4172,33 +4172,33 @@ func TestMatrix_AcceptanceMutantsRejectLocally(t *testing.T) {
 
 // fastavroLaxMutants are mutator classes fastavro's parser does NOT validate,
 // deferring them to read time or skipping them. Missing/duplicate/empty-named
-// record fields and negative fixed sizes parse there in their plain form. The
-// laxness is class-level, not uniform: a specific cell can still reject when
-// the mutation collaterally trips an orthogonal validation. The differential
-// therefore requires an executed accept witness per lax class, rather than
-// skipping or asserting uniformly. A fastavro upgrade that starts validating a
-// class wholesale drops its witness count to zero and flips the calibration
-// loudly. Java enforces every class, asserted by the cisuite twin.
+// record fields parse there in their plain form. The laxness is class-level,
+// not uniform: a specific cell can still reject when the mutation collaterally
+// trips an orthogonal validation. The differential therefore requires an
+// executed accept witness per lax class, rather than skipping or asserting
+// uniformly. A fastavro upgrade that starts validating a class wholesale drops
+// its witness count to zero and flips the calibration loudly. Java enforces
+// every class, asserted by the cisuite twin.
 var fastavroLaxMutants = map[string]bool{
 	"record-missing-fields":   true,
 	"record-duplicate-field":  true,
 	"record-empty-field-name": true,
-	"fixed-negative-size":     true,
 }
 
 // TestDifferentialAcceptance: fastavro must agree on every cell (accept) and
-// must reject every mutant it validates (reject). Each documented-lax mutant
-// class must produce at least one observed fastavro accept across the sweep:
-// the executed fastavroLaxMutants calibration. We skip without the oracle
-// python.
+// must reject every mutant it validates (reject). The one exception is a cell
+// with a fixed of size 0, which fastavro refuses since 1.15.0. Each
+// documented-lax mutant class must produce at least one observed fastavro
+// accept across the sweep: the executed fastavroLaxMutants calibration. We skip
+// without the oracle python.
 func TestDifferentialAcceptance(t *testing.T) {
 	o := startOracle(t)
 	laxSeen := map[string]int{}
 	laxAccepted := map[string]int{}
 	for _, cell := range acceptanceCells() {
 		resp := o.call(oracleJob{Op: "parse", Schema: json.RawMessage(cell)})
-		if !resp.OK {
-			t.Fatalf("fastavro rejected a schema twmb accepts: %s\n%s", resp.Err, cell)
+		if wantOK := !strings.Contains(cell, `"size":0`); resp.OK != wantOK {
+			t.Fatalf("fastavro ok=%v err=%q for a schema twmb accepts; want ok=%v\n%s", resp.OK, resp.Err, wantOK, cell)
 		}
 		for _, m := range schemaMutants(cell) {
 			resp := o.call(oracleJob{Op: "parse", Schema: json.RawMessage(m.schema)})

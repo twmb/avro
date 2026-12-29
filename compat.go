@@ -199,8 +199,8 @@ func (m *schemaMatch) record(r, w *schemaNode, path *schemaPath) error {
 			to[i] = -1
 			continue
 		}
-		// Two writer fields would go into one reader field. Java refuses that
-		// as well, and fastavro drops the second.
+		// Two writer fields would go into one reader field. Java and fastavro
+		// refuse that as well.
 		if from[j] > 0 {
 			return compatErr(path, "record", "record",
 				fmt.Sprintf("writer fields %q and %q both resolve to reader field %q (via name + alias collision); rename the writer or drop the alias to disambiguate",
