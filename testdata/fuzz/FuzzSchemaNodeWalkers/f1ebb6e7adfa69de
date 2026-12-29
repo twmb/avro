@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('¿')
+uint64(41)
+[]byte("0000X\xcf0\xcf0\xcf\xcf")

@@ -3,152 +3,257 @@ package avro
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"time"
+	"unsafe"
 )
 
-// Logical type conversions. Each pair converts between the raw Avro-native
-// value and the enriched Go type. These are our single source of truth for
-// the formulas: every encode, decode, JSON encode, and JSON decode path goes
-// through them.
+// Every encoder and decoder converts a time through the functions here.
 
-func timestampMillisToTime(val int64) time.Time { return time.UnixMilli(val).UTC() }
+// timeLogical is a time logical type: a date or a timestamp, which is a
+// time.Time, or a time of day, which is a time.Duration or a time.Time.
+type timeLogical struct {
+	kind string // the Avro type that it annotates
+	name string // what an error calls a time that does not fit
 
-// timeToTimestampScaled converts t to (sec*scale + nsec/subScale) with int64
-// overflow protection. Pass subScale=1 for nanos, which need no sub-second
-// scaling. The seconds<0 && nanos>0 adjustment branch is required for inputs
-// Go normalizes via time.UnixMilli(MinInt64) and friends: sec=-maxSec-1 with
-// nsec in [1, 1e9) is below -maxSec under the symmetric form.
-func timeToTimestampScaled(t time.Time, scale, subScale int64, unit string) (int64, error) {
-	sec := t.Unix()
-	nsec := int64(t.Nanosecond())
-	maxSec := math.MaxInt64 / scale
-	if sec < 0 && nsec > 0 {
-		// Adjustment branch: scaled = (sec+1)*scale + (nsec/sub - scale).
-		// Both terms are <= 0; only underflow is possible.
-		if sec+1 < -maxSec {
-			return 0, fmt.Errorf("time %v overflows int64 %s since epoch", t, unit)
+	// A date or a timestamp has these two.
+	fromTime func(time.Time) (int64, error)
+	toTime   func(int64) time.Time
+
+	// A time of day has these two.
+	fromDuration func(time.Duration) (int64, error)
+	toDuration   func(int64) (time.Duration, error)
+
+	// layouts has the text that we take for a time. We write the first.
+	layouts []string
+}
+
+var (
+	timeLogicals = map[string]*timeLogical{
+		"date":        {kind: "int", name: "date", fromTime: timeToDate, toTime: dateToTime, layouts: []string{time.DateOnly, time.RFC3339Nano}},
+		"time-millis": {kind: "int", name: "time-millis", fromDuration: durationToTimeMillis, toDuration: timeMillisToDuration},
+		"time-micros": {kind: "long", name: "time-micros", fromDuration: durationToTimeMicros, toDuration: timeMicrosToDuration},
+
+		"timestamp-millis":       timestampOf(1e3, "milliseconds", false),
+		"timestamp-micros":       timestampOf(1e6, "microseconds", false),
+		"timestamp-nanos":        timestampOf(1e9, "nanoseconds", false),
+		"local-timestamp-millis": timestampOf(1e3, "milliseconds", true),
+		"local-timestamp-micros": timestampOf(1e6, "microseconds", true),
+		"local-timestamp-nanos":  timestampOf(1e9, "nanoseconds", true),
+	}
+)
+
+// goType returns the type that an any gets.
+func (l *timeLogical) goType() reflect.Type {
+	if l.toDuration != nil {
+		return durationType
+	}
+	return timeType
+}
+
+// wire returns the wire integer of t, and time returns the time of a wire
+// integer. A time of day is at epoch midnight, UTC.
+func (l *timeLogical) wire(t time.Time) (int64, error) {
+	if l.fromDuration != nil {
+		return l.fromDuration(timeOfDay(t))
+	}
+	return l.fromTime(t)
+}
+
+func (l *timeLogical) time(n int64) (time.Time, error) {
+	if l.toDuration != nil {
+		d, err := l.toDuration(n)
+		return timeOfDayToTime(d), err
+	}
+	return l.toTime(n), nil
+}
+
+func (l *timeLogical) ser(dst []byte, v reflect.Value, _ int) ([]byte, error) {
+	v, err := indirect(v)
+	if err != nil {
+		return nil, nilAs(err, l.kind)
+	}
+	n, err := l.integer(v)
+	if err != nil {
+		return nil, err
+	}
+	return appendVarlong(dst, n), nil
+}
+
+// integer returns the wire integer of v: a time.Time, a time.Duration, the text
+// of a time, or a number, which is what an int or a long writes for it.
+func (l *timeLogical) integer(v reflect.Value) (n int64, err error) {
+	t := v.Type()
+	switch {
+	case t == timeType:
+		n, err = l.wire(*(*time.Time)(addressOf(v)))
+	case t == durationType && l.fromDuration != nil:
+		n, err = l.fromDuration(time.Duration(v.Int()))
+	case t.Kind() == reflect.String && t != jsonNumberType && l.layouts != nil:
+		at, perr := l.parse(v.String())
+		if perr != nil {
+			return 0, semErr(v, l.kind)
 		}
-		scaled := (sec + 1) * scale
-		adjustment := nsec/subScale - scale
-		if adjustment < math.MinInt64-scaled {
-			return 0, fmt.Errorf("time %v overflows int64 %s since epoch", t, unit)
+		n, err = l.wire(at)
+	default:
+		return avroInteger(v, l.kind)
+	}
+	if err != nil {
+		return 0, semErrW(v, l.name, err)
+	}
+	return n, nil
+}
+
+func (l *timeLogical) parse(s string) (t time.Time, err error) {
+	for _, layout := range l.layouts {
+		if t, err = time.Parse(layout, s); err == nil {
+			break
 		}
-		return scaled + adjustment, nil
 	}
-	if sec > maxSec || sec < -maxSec {
-		return 0, fmt.Errorf("time %v overflows int64 %s since epoch", t, unit)
+	return t, err
+}
+
+func (l *timeLogical) read(src []byte) (int64, []byte, error) {
+	if l.kind == "int" {
+		n, src, err := readVarint(src)
+		return int64(n), src, err
 	}
-	total := sec * scale
-	sub := nsec / subScale
-	if sec == maxSec && sub > math.MaxInt64-total {
-		return 0, fmt.Errorf("time %v overflows int64 %s since epoch", t, unit)
+	return readVarlong(src)
+}
+
+func (l *timeLogical) deser(src []byte, v reflect.Value, sl *slab) ([]byte, error) {
+	n, src, err := l.read(src)
+	if err != nil {
+		return nil, err
 	}
-	return total + sub, nil
+	return src, l.set(indirectAlloc(v), n, sl)
 }
 
-func timeToTimestampMillis(t time.Time) (int64, error) {
-	return timeToTimestampScaled(t, 1_000, 1_000_000, "milliseconds")
-}
-
-func timestampMicrosToTime(val int64) time.Time { return time.UnixMicro(val).UTC() }
-
-func timeToTimestampMicros(t time.Time) (int64, error) {
-	return timeToTimestampScaled(t, 1_000_000, 1_000, "microseconds")
-}
-
-func timestampNanosToTime(val int64) time.Time { return time.Unix(val/1e9, val%1e9).UTC() }
-
-// The local-timestamp encoders read t's wall-clock fields as if UTC, whatever
-// t's location, matching Java's TimeConversions.LocalTimestamp*Conversion and
-// fastavro's tzinfo replace. Per the spec, local-timestamp-* "represents a
-// timestamp in a local timezone, regardless of what specific time zone is
-// considered local": the wire long encodes wall-clock components, not an
-// instant. Decode produces a UTC time.Time, which holds the same components, so
-// a Java-encoded value round-trips.
-
-func timeToLocalUTC(t time.Time) time.Time {
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
-}
-
-func timeToLocalTimestampMillis(t time.Time) (int64, error) {
-	return timeToTimestampMillis(timeToLocalUTC(t))
-}
-
-func timeToLocalTimestampMicros(t time.Time) (int64, error) {
-	return timeToTimestampMicros(timeToLocalUTC(t))
-}
-
-func timeToLocalTimestampNanos(t time.Time) (int64, error) {
-	return timeToTimestampNanos(timeToLocalUTC(t))
-}
-
-// timeToTimestampNanos passes subScale=1: the unit *is* nanoseconds, so
-// nsec/1 == nsec.
-//
-// We diverge from Java's TimestampNanosConversion.toLong, whose adjustment
-// branch subtracts nanos - 1_000_000 where the millis and micros branches
-// subtract the scale: an off-by-1000 that corrupts every negative-second
-// instant by about 999ms. We use the spec's sec*1e9 + nsec, the formula
-// Java's other branches use. fastavro has no timestamp-nanos and avro-rs
-// stores the raw int64, so neither corroborates either way.
-func timeToTimestampNanos(t time.Time) (int64, error) {
-	return timeToTimestampScaled(t, 1_000_000_000, 1, "nanoseconds")
-}
-
-// timeLogicalToInt64 returns nil if logical is not a long-typed time logical.
-// JSON encode's "long" arm asks it. The binary serializers name their
-// converter directly.
-func timeLogicalToInt64(logical string) func(time.Time) (int64, error) {
-	switch logical {
-	case "timestamp-millis":
-		return timeToTimestampMillis
-	case "timestamp-micros":
-		return timeToTimestampMicros
-	case "timestamp-nanos":
-		return timeToTimestampNanos
-	case "local-timestamp-millis":
-		return timeToLocalTimestampMillis
-	case "local-timestamp-micros":
-		return timeToLocalTimestampMicros
-	case "local-timestamp-nanos":
-		return timeToLocalTimestampNanos
+// set stores the integer n in v: as a time, as text in a string, or as n.
+func (l *timeLogical) set(v reflect.Value, n int64, sl *slab) error {
+	t := v.Type()
+	iface, text := v.Kind() == reflect.Interface, v.Kind() == reflect.String && t != jsonNumberType && l.layouts != nil
+	switch {
+	case l.toDuration != nil && (iface || t == durationType):
+		d, err := l.toDuration(n)
+		if err != nil {
+			return err
+		}
+		if iface {
+			return setIface(v, reflect.ValueOf(boxNum(sl, d)), l.kind)
+		}
+		v.SetInt(int64(d))
+		return nil
+	case !iface && !text && t != timeType:
+		return setIntegerWire(v, n, l.kind, sl)
 	}
+	at, err := l.time(n)
+	switch {
+	case err != nil:
+		return err
+	case iface:
+		return setIface(v, reflect.ValueOf(at), l.kind)
+	case text:
+		return setStringTarget(v, at.Format(l.layouts[0]), l.kind)
+	}
+	// v.Set(reflect.ValueOf(at)) would allocate a copy of at.
+	*(*time.Time)(unsafe.Pointer(v.UnsafeAddr())) = at
 	return nil
 }
 
-func dateToTime(val int32) time.Time { return time.Unix(int64(val)*86400, 0).UTC() }
+// codec returns the codec of a time.Time and of the time.Duration of a time of
+// day.
+func (l *timeLogical) codec(t reflect.Type) (c codec, ok bool) {
+	switch {
+	case t == timeType:
+		return timeCodec(l, l.wire, l.time), true
+	case t == durationType && l.toDuration != nil:
+		return timeCodec(l, l.fromDuration, l.toDuration), true
+	}
+	return c, false
+}
 
-// timeToDate converts t to epoch-days since 1970-01-01, taking its wall-clock
-// year/month/day in its own location and ignoring the zone offset. Java's
-// LocalDate.toEpochDay and fastavro's prepare_date are calendar-only the same
-// way.
+func timeCodec[T time.Time | time.Duration](l *timeLogical, wire func(T) (int64, error), from func(int64) (T, error)) codec {
+	return codec{
+		ser: func(dst []byte, p unsafe.Pointer, _ int) ([]byte, error) {
+			n, err := wire(*(*T)(p))
+			if err != nil {
+				return nil, &SemanticError{GoType: reflect.TypeFor[T](), AvroType: l.name, Err: err}
+			}
+			return appendVarlong(dst, n), nil
+		},
+		deser: func(src []byte, p unsafe.Pointer, _ *slab) ([]byte, error) {
+			n, src, err := l.read(src)
+			if err != nil {
+				return nil, err
+			}
+			t, err := from(n)
+			if err != nil {
+				return nil, err
+			}
+			*(*T)(p) = t
+			return src, nil
+		},
+	}
+}
+
+// timestampOf returns the timestamp that counts units, of which a second has
+// scale. A local one is a wall clock in no particular zone, and not an instant,
+// as in Java and fastavro: we write t's clock as if it were UTC, and decode it
+// in UTC, so it round trips.
 //
-// We error when the day count leaves int32 range, reachable for a year
-// outside roughly +/-5.8 million. Without the check, int32() truncation
-// silently corrupts the wire value.
-func timeToDate(t time.Time) (int32, error) {
+// We write the spec's sec*1e9 + nsec for nanos. Java's
+// TimestampNanosConversion.toLong subtracts 1_000_000 where it should subtract
+// 1e9, so its nanos before 1970 are wrong by about 999ms.
+func timestampOf(scale int64, units string, local bool) *timeLogical {
+	nsec := 1e9 / scale // in a unit
+	toTime := func(n int64) time.Time { return time.Unix(n/scale, n%scale*nsec).UTC() }
+	return &timeLogical{kind: "long", name: "long", layouts: []string{time.RFC3339Nano}, toTime: toTime,
+		fromTime: func(t time.Time) (int64, error) {
+			if local {
+				t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+			}
+			// If n overflows, it wraps by 2^64, and its second is another.
+			n := t.Unix()*scale + int64(t.Nanosecond())/nsec
+			if toTime(n).Unix() != t.Unix() {
+				return 0, fmt.Errorf("time %v overflows int64 %s since epoch", t, units)
+			}
+			return n, nil
+		},
+	}
+}
+
+func dateToTime(val int64) time.Time { return time.Unix(val*86400, 0).UTC() }
+
+// timeToDate returns t's calendar date as days since 1970-01-01, whatever t's
+// zone, as in Java and fastavro, or an error past an int32: a year past about
+// +/-5.8 million.
+func timeToDate(t time.Time) (int64, error) {
 	y, m, d := t.Date()
 	utc := time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 	days := utc.Unix() / 86400
 	if days < math.MinInt32 || days > math.MaxInt32 {
 		return 0, fmt.Errorf("date %v overflows int32 (days since epoch = %d)", t, days)
 	}
-	return int32(days), nil
+	return days, nil
 }
 
-func timeMillisToDuration(val int32) time.Duration { return time.Duration(val) * time.Millisecond }
-func durationToTimeMillis(d time.Duration) (int32, error) {
+func timeMillisToDuration(val int64) (time.Duration, error) {
+	return time.Duration(val) * time.Millisecond, nil
+}
+
+func durationToTimeMillis(d time.Duration) (int64, error) {
 	ms := d.Milliseconds()
 	if ms < math.MinInt32 || ms > math.MaxInt32 {
 		return 0, fmt.Errorf("duration %v overflows int32", d)
 	}
-	return int32(ms), nil
+	return ms, nil
 }
 
-// timeMicrosToDuration errors when val * time.Microsecond would wrap (|val| >
-// MaxInt64/Microsecond, about 9.2e15). The guard lives here so every caller
-// (binary, unsafe, JSON-any, JSON-typed) shares one check instead of each
-// remembering it.
+func durationToTimeMicros(d time.Duration) (int64, error) { return d.Microseconds(), nil }
+
+// timeMicrosToDuration returns an error for a val that overflows a
+// time.Duration.
 func timeMicrosToDuration(val int64) (time.Duration, error) {
 	if val > math.MaxInt64/int64(time.Microsecond) || val < math.MinInt64/int64(time.Microsecond) {
 		return 0, fmt.Errorf("time-micros value %d overflows time.Duration", val)
@@ -156,23 +261,14 @@ func timeMicrosToDuration(val int64) (time.Duration, error) {
 	return time.Duration(val) * time.Microsecond, nil
 }
 
-// timeOfDayToTime materializes a time-of-day duration as a time.Time at Unix
-// epoch midnight (UTC). Avro's time-millis and time-micros annotate an
-// int/long holding a time-of-day count. Go has no time-of-day type, so we
-// pair them with time.Duration canonically, and with time.Time when you want
-// the same target shape as date and timestamp-* (say a SchemaFor over a
-// `time.Time` field tagged time-millis).
-//
-// The base date is arbitrary, since the encoder strips date components from
-// any time.Time input, but it is stable: encoding then decoding a time.Time
-// preserves the time-of-day fields and zeroes the date.
+// timeOfDayToTime returns d on 1970-01-01 UTC, for a time-of-day in a
+// time.Time. Encode ignores the date, so the time of day round trips.
 func timeOfDayToTime(d time.Duration) time.Time {
 	return time.Unix(0, int64(d)).UTC()
 }
 
-// timeOfDay returns the time-of-day portion of t as a Duration since midnight
-// in t's wall-clock fields, ignoring date and zone offset, which the Avro
-// time-millis and time-micros wire forms cannot represent.
+// timeOfDay returns the time of day on t's wall clock, whatever its date and
+// zone.
 func timeOfDay(t time.Time) time.Duration {
 	return time.Duration(t.Hour())*time.Hour +
 		time.Duration(t.Minute())*time.Minute +

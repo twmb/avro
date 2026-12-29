@@ -1,18 +1,12 @@
 package avro
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
-	"unsafe"
-
-	"github.com/twmb/avro/internal/optmark"
 )
 
 // Opt configures encoding and decoding. Each option's doc says which functions
@@ -153,19 +147,6 @@ func (linkedinFloats) opt() {}
 // regardless.
 func LinkedinFloats() Opt { return linkedinFloats{} }
 
-// wireForm sets jsonDecoder.wire, for decodeJSONResolved only.
-type wireForm struct{}
-
-func (wireForm) opt() {}
-
-// wireBytes is what DecodeJSON under wireForm decodes a decimal's bytes to in
-// an any. Encode writes a wireBytes without the decimal size check:
-// decodeJSONResolved only carries it to the resolving Decode, which checks the
-// reader's decimal.
-type wireBytes []byte
-
-var wireBytesType = reflect.TypeFor[wireBytes]()
-
 type optConfig struct {
 	tagged      bool
 	tagLogical  bool
@@ -173,14 +154,11 @@ type optConfig struct {
 	skipUnknown bool
 	rejectKeys  bool
 	alias       bool
-	wire        bool
-	// inDefault is above zero while the JSON encoder writes a field's
-	// default; appendAvroJSONUnion reads it. Every encode builds its own
-	// optConfig, so only that encode's goroutine writes it.
+	// inDefault is above zero while we write a field's default, for
+	// appendAvroJSONUnion.
 	inDefault int
-	// zeroByteItems counts the items that the encode has written of arrays
-	// whose items encode to no bytes; AppendEncodeJSON refuses a value with
-	// more than maxZeroByteItems of them.
+	// zeroByteItems counts the array items that take no bytes in binary, for
+	// AppendEncodeJSON.
 	zeroByteItems int
 }
 
@@ -200,8 +178,6 @@ func parseOpts(opts []Opt) optConfig {
 			cfg.rejectKeys = true
 		case aliasInput:
 			cfg.alias = true
-		case wireForm:
-			cfg.wire = true
 		}
 	}
 	return cfg
@@ -249,7 +225,8 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 //
 // A bare number for a decimal decodes to its exact value, even if the schema
 // cannot carry it, such as 1.255 for a scale of 2. Note that [Schema.Encode]
-// never rounds, so it refuses that value.
+// never rounds, so it refuses that value. A []byte gets the bytes that Encode
+// writes for the number.
 //
 // We accept every input format: tagged and bare unions, the Java and goavro
 // NaN/Infinity conventions, and the linkedin/goavro union branch naming
@@ -271,24 +248,20 @@ func (s *Schema) AppendEncodeJSON(dst []byte, v any, opts ...Opt) ([]byte, error
 // producer using the writer schema would emit it. We apply full
 // writer-to-reader resolution: promotion, enum-symbol remapping to the reader
 // default, field add and drop, and aliases, matching Java's ResolvingDecoder
-// over a JsonDecoder. Note that this path decodes the writer's JSON and then
-// resolves through a binary decode, so it is slower than a plain DecodeJSON.
+// over a JsonDecoder.
 func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return errNonPointerTarget
 	}
-	if s.resolveWriter != nil {
-		return s.decodeJSONResolved(src, rv, opts...)
+	node := s.node
+	if s.resolveJSON != nil {
+		node = s.resolveJSON()
 	}
 	cfg := parseOpts(opts)
 	sl := slabPool.Get().(*slab)
-	// A record field filled from its schema default routes through the
-	// binary deser fn (applyFieldDefault), which reads the slab's
-	// taggedUnions and tagLogicalTypes flags, so we set them here as
-	// Schema.Decode does. Without this, a present union field wraps in its
-	// {branch: value} envelope but a default-filled one emits the bare
-	// value, a JSON-vs-binary and intra-call inconsistency on the option.
+	// A field's default decodes through the binary decoder, which reads the
+	// options from the slab.
 	sl.taggedUnions = cfg.tagged
 	sl.tagLogicalTypes = cfg.tagLogical
 	sl.skipUnknown = cfg.skipUnknown
@@ -296,19 +269,11 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 		scanner:    jsonScanner{data: src},
 		slab:       sl,
 		rejectKeys: cfg.rejectKeys,
-		wire:       cfg.wire,
 	}
-	// A nil pointer that v points at, and that the decode allocates before
-	// its value fails, stays nil.
-	fresh := nilPointerOnPath(rv.Elem())
-	err := ctx.decodeValue(rv.Elem(), s.node)
-	if err != nil && fresh.IsValid() {
-		fresh.SetZero()
-	}
+	err := ctx.decodeValue(rv.Elem(), node)
 	if err == nil {
-		// One DecodeJSON call decodes exactly one value and returns no
-		// offset, so we reject any trailing non-whitespace content,
-		// matching encoding/json.Unmarshal and fastavro.
+		// Decode returns the rest of src. We cannot, so anything after the
+		// value is an error, as in encoding/json.
 		ctx.scanner.skipWhitespace()
 		if ctx.scanner.pos < len(ctx.scanner.data) {
 			err = fmt.Errorf("avro json: unexpected trailing content at offset %d", ctx.scanner.pos)
@@ -318,110 +283,32 @@ func (s *Schema) DecodeJSON(src []byte, v any, opts ...Opt) error {
 	return err
 }
 
-// decodeJSONResolved composes already-validated paths: we decode the JSON with
-// the writer schema, re-encode that to writer binary, then run the resolving
-// binary decode. Java does the same, wrapping a JsonDecoder built with the
-// writer schema in a ResolvingDecoder. Resolution is not throughput-critical,
-// so reusing the binary resolver keeps the code small and correct by
-// construction.
-func (s *Schema) decodeJSONResolved(src []byte, rv reflect.Value, opts ...Opt) error {
-	w := s.resolveWriter
-	if s.resolveWriterRaw != nil {
-		raw, err := s.resolveWriterRaw()
-		if err != nil {
-			return err
-		}
-		w = raw
-	}
-	// The custom-free writer view: this is a wire-shape transform, so the
-	// intermediate must hold raw Avro-native values; the reader's customs
-	// and your opts apply only in the final resolving s.Decode. TaggedUnions
-	// on the intermediate keeps the branch envelope, the only carrier of the
-	// writer's branch choice: bare, the re-encode would re-derive the branch
-	// by first match and rewrite branch identity whenever a later branch's
-	// value also satisfies an earlier one.
-	//
-	// wireForm keeps each logical type's binary form in the intermediate,
-	// which w.Encode writes back unchanged. A decimal decoded to a *big.Rat
-	// would be encoded again in its shortest form, and Encode rejects one
-	// past its precision, which Decode accepts.
-	//
-	// src is in the writer's shape, so RejectUnknownKeys judges its keys
-	// against the writer's records.
-	interOpts := []Opt{TaggedUnions(), wireForm{}}
-	if parseOpts(opts).rejectKeys {
-		interOpts = append(interOpts, RejectUnknownKeys())
-	}
-	var inter any
-	if err := w.DecodeJSON(src, &inter, interOpts...); err != nil {
-		return err
-	}
-	wb, err := w.Encode(inter)
-	if err != nil {
-		return &causeError{"avro: re-encoding resolved JSON intermediate", err}
-	}
-	_, err = s.Decode(wb, rv.Interface(), dropAliasingOpts(opts)...)
-	return err
-}
-
-// dropAliasingOpts returns opts without any that would make decoded values
-// reference the decode input. The buffer this hands Decode is a re-encoded
-// intermediate, not your src, so honoring one here would point the result at
-// memory you never gave and DecodeJSON never promised. We return opts
-// untouched when there is nothing to drop, so the common call allocates
-// nothing.
-func dropAliasingOpts(opts []Opt) []Opt {
-	for i, o := range opts {
-		if _, ok := o.(optmark.AliasesInput); !ok {
-			continue
-		}
-		kept := make([]Opt, i, len(opts)-1)
-		copy(kept, opts[:i])
-		for _, o := range opts[i+1:] {
-			if _, ok := o.(optmark.AliasesInput); !ok {
-				kept = append(kept, o)
-			}
-		}
-		return kept
-	}
-	return opts
-}
-
 // kindNests reports whether a node of this kind counts a level against
 // maxDepth: a record, an array, or a map, the kinds that can recurse. The JSON
-// encoder and decoder charge only these, as the binary paths do. A leaf at the
-// limit ends the nesting and is not refused.
+// union decoders commit to the first such branch, since trying a later one on
+// the same value is 2^depth for a union that recurses.
 func kindNests(kind string) bool {
-	return unionBranchRecurses(kind)
+	return kind == "record" || kind == "array" || kind == "map"
 }
 
-// appendAvroJSON is the single-pass Avro JSON encoder: we walk the Go value and
-// the schema tree together, writing JSON directly with no intermediate binary
-// encoding step.
+// appendAvroJSON walks v and the schema together, and appends the JSON of v.
 func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
-	if depth >= maxDepth && kindNests(node.kind) {
+	if tooDeep(depth) && kindNests(node.kind) {
 		return nil, errTooDeep
 	}
 	if !v.IsValid() {
-		// A union without a null branch cannot represent nil, so we reject
-		// rather than emit null, as AppendEncode, Java, and fastavro do. A
-		// typed nil pointer never reaches here.
+		// Without a null branch, a nil is an error, as in AppendEncode.
 		if node.kind == "null" || unionBranchOfKind(node, "null") != nil {
 			return append(buf, "null"...), nil
 		}
 		return nil, nilEncodeError(node.kind)
 	}
-	// We dispatch unions before dereferencing and the custom hook, as the
-	// binary serUnion does: the branch encoders must receive the un-peeled
-	// value so a branch's custom encoder with a pointer GoType matches. A
-	// custom type never matches a union node itself.
+	// A union's branch, and a custom type with a pointer GoType below, must get
+	// v before we follow its pointers, as in the binary encoder.
 	if node.kind == "union" {
 		return appendAvroJSONUnion(buf, v, node, cfg, custom, depth)
 	}
-	// The custom encode conversion runs before dereferencing, so a custom
-	// type with a pointer GoType matches; customEncode peels and checks
-	// GoType at each level itself and returns either the encoded result or
-	// a pass-through value, as on the binary path.
+	// If no encoder takes v, w.encode returns what v's pointers lead to.
 	if w := custom[node]; w != nil && w.encode != nil {
 		var err error
 		v, err = w.encode(v)
@@ -429,466 +316,116 @@ func appendAvroJSON(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfi
 			return nil, err
 		}
 	}
-	// We dereference pointers and interfaces, capped at maxIndirectDepth
-	// pointers so a self-referential interface (var p any; p = &p)
-	// terminates.
-	for ptrs := 0; followsIndirect(v, &ptrs); {
-		if v.Kind() != reflect.Pointer && v.Kind() != reflect.Interface {
-			break
+	if node.kind == "null" {
+		if !isNilValue(v) {
+			return nil, errNonNil
 		}
-		if v.IsNil() {
-			// A nil pointer or interface layer inside a typed value: the
-			// "null" schema takes it as JSON null. A nil interface is an
-			// untyped nil, which every other kind rejects as it rejects nil
-			// above. A nil pointer gets the plain indirection sentinel the
-			// binary encoders return.
-			if node.kind == "null" {
-				return append(buf, "null"...), nil
-			}
-			if v.Kind() == reflect.Interface {
-				return nil, nilEncodeError(node.kind)
-			}
-			return nil, errIndirectNil
-		}
-		v = v.Elem()
+		return append(buf, "null"...), nil
 	}
-	// A value that is still a pointer is past the depth we follow, and gets the
-	// plain sentinel indirect returns for it on the binary wire. The "null"
-	// schema decides for itself below, as serNull does: a nil pointer at this
-	// layer is still null.
-	if node.kind != "null" && v.Kind() == reflect.Pointer {
-		return nil, errIndirectDeep
+	v, err := indirect(v)
+	if err != nil {
+		return nil, nilAs(err, node.kind)
 	}
 
 	switch node.kind {
-	case "null":
-		return appendAvroJSONNull(buf, v)
 	case "boolean":
-		if v.Kind() == reflect.Bool {
-			return strconv.AppendBool(buf, v.Bool()), nil
-		}
-		return nil, semErr(v, "boolean")
-
-	case "int":
-		return appendAvroJSONInt(buf, v, node)
-	case "long":
-		return appendAvroJSONLong(buf, v, node)
-	case "float":
-		f, err := jsonCoerceToFloat64(v, "float", 32)
+		b, err := avroBool(v)
 		if err != nil {
 			return nil, err
 		}
-		return appendJSONFloat(buf, f, 32, cfg), nil
-
-	case "double":
-		f, err := jsonCoerceToFloat64(v, "double", 64)
+		return strconv.AppendBool(buf, b), nil
+	case "int", "long":
+		var n int64
+		if node.time != nil {
+			n, err = node.time.integer(v)
+		} else {
+			n, err = avroInteger(v, node.kind)
+		}
 		if err != nil {
 			return nil, err
 		}
-		return appendJSONFloat(buf, f, 64, cfg), nil
-
+		return strconv.AppendInt(buf, n, 10), nil
+	case "float", "double":
+		bits := 64
+		if node.kind == "float" {
+			bits = 32
+		}
+		f, err := avroFloat(v, node.kind, bits)
+		if err != nil {
+			return nil, err
+		}
+		return appendJSONFloat(buf, f, bits, cfg.linkedin), nil
+	case "enum":
+		i, err := node.enumIndex(buf, v)
+		if err != nil {
+			return nil, err
+		}
+		return appendJSONString(buf, node.symbols[i]), nil
+	case "bytes", "fixed":
+		return appendJSONContent(buf, v, node)
 	case "string":
 		return appendAvroJSONStringValue(buf, v, node)
-	case "bytes":
-		return appendAvroJSONBytesValue(buf, v, node, custom)
-	case "fixed":
-		return appendAvroJSONFixed(buf, v, node, custom)
-	case "enum":
-		return appendAvroJSONEnum(buf, v, node)
 	case "array":
 		return appendAvroJSONArray(buf, v, node, cfg, custom, depth)
 	case "map":
 		return appendAvroJSONMap(buf, v, node, cfg, custom, depth)
 	case "record":
-		// depth unchanged: appendAvroJSON checked this node above.
 		return appendAvroJSONRecord(buf, v, node, cfg, custom, depth)
-
-	// "union" is dispatched before the peel loop above (un-peeled value).
 
 	default:
 		return nil, fmt.Errorf("avro json: unsupported schema kind %q", node.kind)
 	}
 }
 
-// The per-kind arms below take v already dereferenced and past the custom
-// encode hook; appendAvroJSON is the one dispatcher.
-
-func appendAvroJSONNull(buf []byte, v reflect.Value) ([]byte, error) {
-	// A non-nil value into a "null" schema gets errNonNil, as binary
-	// serNull returns for the same shapes.
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan, reflect.Func:
-		if !v.IsNil() {
-			return nil, errNonNil
-		}
-	default:
-		return nil, errNonNil
-	}
-	return append(buf, "null"...), nil
-}
-
-func appendAvroJSONInt(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
-	if v.Type() == timeType {
-		t := timeOf(v)
-		switch node.logical {
-		case "date":
-			d, err := timeToDate(t)
-			if err != nil {
-				// Same identity as serDate: a range failure of your
-				// value carries *SemanticError on both wires.
-				return nil, &SemanticError{GoType: timeType, AvroType: "date", Err: err}
-			}
-			return strconv.AppendInt(buf, int64(d), 10), nil
-		case "time-millis":
-			// Time-of-day ms (< 86.4M) never overflows int32.
-			return strconv.AppendInt(buf, timeOfDay(t).Milliseconds(), 10), nil
-		}
-	}
-	if v.Type() == durationType {
-		d := time.Duration(v.Int())
-		switch node.logical {
-		case "time-millis":
-			ms, err := durationToTimeMillis(d)
-			if err != nil {
-				// Same identity as serTimeMillis' duration arm.
-				return nil, &SemanticError{GoType: durationType, AvroType: "time-millis", Err: err}
-			}
-			return strconv.AppendInt(buf, int64(ms), 10), nil
-		}
-	}
-	if node.logical == "date" {
-		if t, ok := tryParseDateString(v); ok {
-			d, err := timeToDate(t)
-			if err != nil {
-				// Same identity as serDate's date-string arm. The
-				// 4-digit-year formats tryParseDateString accepts
-				// cannot express a date outside timeToDate's range,
-				// so this arm is not reachable today; it mirrors the
-				// binary twin so the two cannot drift.
-				return nil, semErrW(v, "date", err)
-			}
-			return strconv.AppendInt(buf, int64(d), 10), nil
-		}
-	}
-	n, err := jsonCoerceToInt32(v)
+// appendJSONContent appends v as the string of a bytes or a fixed. We write it
+// with the binary encoder, and then in its place the string of what the binary
+// encoder wrote.
+func appendJSONContent(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
+	n := len(buf)
+	out, err := node.ser(buf, v, 0)
 	if err != nil {
 		return nil, err
 	}
-	return strconv.AppendInt(buf, int64(n), 10), nil
+	b := out[n:]
+	if node.kind == "bytes" {
+		if _, b, err = readLength(b, "bytes"); err != nil {
+			return nil, err
+		}
+	}
+	// The string is no shorter than b, so we cannot write it over b.
+	end := len(out)
+	out = appendAvroJSONBytes(out, b)
+	return append(out[:n], out[end:]...), nil
 }
 
-func appendAvroJSONLong(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
-	if conv := timeLogicalToInt64(node.logical); conv != nil {
-		if t, ok := extractTime(v); ok {
-			n, err := conv(t)
-			if err != nil {
-				// Same identity as serTimeAsLong: a timestamp range
-				// failure carries *SemanticError on both wires.
-				return nil, semErrW(v, "long", err)
-			}
-			return strconv.AppendInt(buf, n, 10), nil
-		}
-	}
-	if node.logical == "time-micros" {
-		if v.Type() == timeType {
-			return strconv.AppendInt(buf, timeOfDay(timeOf(v)).Microseconds(), 10), nil
-		}
-		if v.Type() == durationType {
-			return strconv.AppendInt(buf, time.Duration(v.Int()).Microseconds(), 10), nil
-		}
-	}
-	n, err := jsonCoerceToInt64(v)
-	if err != nil {
-		return nil, err
-	}
-	return strconv.AppendInt(buf, n, 10), nil
-}
+// In the string, array, map, and record functions below, v is no pointer and is
+// past the custom types.
 
 func appendAvroJSONStringValue(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
-	// UUID logical type: [16]byte input canonicalizes to the RFC 4122
-	// hex-dash string, matching serUUID on the binary side.
+	// As in serUUID, a [16]byte is written as text.
 	if node.logical == "uuid" {
 		if u, ok := uuidBytes(v); ok {
 			return appendJSONString(buf, uuidToString(u)), nil
 		}
 	}
-	// appendAvroStringJSON keeps appendAvroString's precedence, so both
-	// encoders agree.
-	return appendAvroStringJSON(buf, v)
-}
-
-func appendAvroJSONBytesValue(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
-	// Decimal emits the spec form: the two's-complement big-endian
-	// unscaled integer as an Avro JSON byte string, as Java and fastavro
-	// do. No decimalRatFor match falls through to the generic targets
-	// below. We skip the decimal arm exactly when the binary build
-	// replaced the logical serializer with the base one, which is when a
-	// non-wildcard matching CustomType has an Encode (encodeSuppresses);
-	// the runtime proxy custom[node].encode != nil would wrongly skip it
-	// for a wildcard with Encode.
-	noCustomEnc := custom[node] == nil || !custom[node].encodeSuppresses
-	switch node.logical {
-	case "decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
-			if err != nil {
-				return nil, semErrW(v, "bytes", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "bytes", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, b), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serBytesDecimal path) rather than fall through to
-			// the opaque raw-bytes string arm below. []byte keeps the opaque
-			// fall-through; big-decimal (next case) stays opaque-symmetric.
-			if err := rejectNonNumericStructuredString(v, "bytes", "decimal"); err != nil {
-				return nil, err
-			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "decimal"); err != nil {
-				return nil, err
-			}
-		}
-	case "big-decimal":
-		if noCustomEnc {
-			r, ok, err := decimalRatFor(v)
-			if err != nil {
-				return nil, semErrW(v, "bytes", err)
-			}
-			if ok {
-				inner, err := buildBigDecimalPayload(r)
-				if err != nil {
-					return nil, semErrW(v, "bytes", err)
-				}
-				return appendAvroJSONBytes(buf, inner), nil
-			}
-			// A non-numeric string carrier is not a valid big-decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and the
-			// binary serBigDecimal path) rather than fall through to the
-			// opaque raw string arm below. A crafted string whose bytes form
-			// valid framing would otherwise decode to a different value.
-			// []byte keeps the opaque fall-through.
-			if err := rejectNonNumericStructuredString(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
-			if err := chargeOpaqueDecimalBytes(v, "bytes", "big-decimal"); err != nil {
-				return nil, err
-			}
-		}
-	}
-	if v.Kind() == reflect.String {
-		if err := rejectJSONNumberRawTarget(v, "bytes"); err != nil {
-			return nil, err
-		}
-		// A Go string is raw UTF-8 bytes, as in serBytes. Defaults never
-		// reach this arm, since resolveDefault already turned them
-		// into []byte. appendAvroJSONBytes iterates without retaining, so
-		// we alias the string data.
-		s := v.String()
-		return appendAvroJSONBytes(buf, unsafe.Slice(unsafe.StringData(s), len(s))), nil
-	}
-	if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
-		return appendAvroJSONBytes(buf, v.Bytes()), nil
-	}
-	if v.Kind() == reflect.Array && v.Type().Elem().Kind() == reflect.Uint8 {
-		// reflect.Value.Bytes() panics on Array kinds, so we materialize
-		// the bytes via byteArrayToSlice (element-agnostic so a named byte
-		// element [N]B does not panic). This mirrors the "fixed" arm below
-		// and serBytes, which takes Array alongside Slice.
-		return appendAvroJSONBytes(buf, byteArrayToSlice(v)), nil
-	}
-	return nil, semErr(v, "bytes")
-}
-
-func appendAvroJSONFixed(buf []byte, v reflect.Value, node *schemaNode, custom map[*schemaNode]*customWiring) ([]byte, error) {
-	// Decimal: the spec form padded and sign-extended to the schema size.
-	// UUID: a hex-dash string parses to 16 bytes, checked before the
-	// generic extraction so a 36-char string is not rejected as size
-	// != 16. We skip every logical arm exactly when the binary fixed
-	// build replaced the logical serializer with serSize, which is when
-	// a non-wildcard matching CustomType has an Encode (encodeSuppresses).
-	if custom[node] == nil || !custom[node].encodeSuppresses {
-		switch node.logical {
-		case "decimal":
-			r, ok, err := decimalRatFor(v)
-			if err != nil {
-				return nil, semErrW(v, "fixed", err)
-			}
-			if ok {
-				b, err := decimalUnscaledBytes(nil, r, node.scale, node.precision, "fixed", v.Type())
-				if err != nil {
-					return nil, err
-				}
-				padded, err := appendDecimalFixed(nil, b, node.size, v.Type())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, padded), nil
-			}
-			// A non-numeric string carrier is not a valid decimal, so we
-			// reject it (numeric-text-only, symmetric with decode and with
-			// the binary serFixedDecimal path) rather than fall through to
-			// the size-checked opaque raw arm below. []byte keeps the opaque
-			// fall-through.
-			if err := rejectNonNumericStructuredString(v, "fixed", "decimal"); err != nil {
-				return nil, err
-			}
-			if err := chargeOpaqueDecimalBytes(v, "fixed", "decimal"); err != nil {
-				return nil, err
-			}
-		case "duration":
-			// Duration.Bytes() always emits 12 bytes, so it is only correct
-			// for the spec-required size-12 fixed. A CustomType-resurrected
-			// wrong-size duration (mirroring the binary fixed build) falls
-			// through to the size-checked raw path below, so JSON encode stays
-			// raw and self-readable.
-			if node.size == 12 && v.Type() == avroDurationType {
-				raw := durationOf(v).Bytes()
-				return appendAvroJSONBytes(buf, raw[:]), nil
-			}
-		case "uuid":
-			// Only emit the 16-byte UUID form for the spec-required size-16
-			// fixed; a CustomType-resurrected wrong-size uuid (mirroring the
-			// binary fixed build) breaks to the size-checked raw path below,
-			// so JSON encode stays raw and self-readable.
-			if node.size != 16 {
-				break
-			}
-			// [16]byte trusts its bytes (uuidBytes-first, matching binary
-			// serFixedUUIDReflect): the raw 16 bytes are the wire form, with
-			// no MarshalText and parseUUID round trip. Without this, a
-			// [16]byte type that also implements TextMarshaler, such as
-			// google/uuid.UUID, diverged from the binary path.
-			if u, ok := uuidBytes(v); ok {
-				return appendAvroJSONBytes(buf, u[:]), nil
-			}
-			// TextMarshaler / AppendText before the reflect.String arm
-			// (parity with serFixedUUIDReflect). MarshalText must produce a
-			// UUID hex-dash string, which parseUUID validates into 16 bytes.
-			n := len(buf)
-			if out, ok, err := appendTextValue(buf, v, "fixed"); err != nil {
-				return nil, err
-			} else if ok {
-				u, err := parseUUIDBytes(out[n:])
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(out[:n], u[:]), nil
-			}
-			if v.Kind() == reflect.String {
-				if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
-					return nil, err
-				}
-				u, err := parseUUID(v.String())
-				if err != nil {
-					return nil, err
-				}
-				return appendAvroJSONBytes(buf, u[:]), nil
-			}
-		}
-	}
-	var raw []byte
-	if v.Kind() == reflect.String {
-		if err := rejectJSONNumberRawTarget(v, "fixed"); err != nil {
-			return nil, err
-		}
-		// A Go string is raw UTF-8 bytes here, matching serSize on
-		// the binary side. See the bytes-string arm above for the
-		// full rationale on why codepoint mapping was wrong here.
-		// We alias v's bytes; downstream consumers iterate read-only.
-		s := v.String()
-		raw = unsafe.Slice(unsafe.StringData(s), len(s))
-	} else if v.Kind() == reflect.Array && v.Type().Elem().Kind() == reflect.Uint8 {
-		raw = byteArrayToSlice(v)
-	} else if v.Kind() == reflect.Slice && v.Type().Elem().Kind() == reflect.Uint8 {
-		raw = v.Bytes()
-	} else {
-		return nil, semErr(v, "fixed")
-	}
-	if len(raw) != node.size {
-		return nil, fixedSizeError(v.Type(), len(raw), node.size)
-	}
-	return appendAvroJSONBytes(buf, raw), nil
-}
-
-func appendAvroJSONEnum(buf []byte, v reflect.Value, node *schemaNode) ([]byte, error) {
-	// Builtin string fast path, parity with serEnum: an unnamed string is
-	// text-less, so it *is* the symbol and we skip the appendTextValue probe.
-	// A named string type falls through to appendTextValue, so uniformity
-	// holds.
-	if v.Type() == stringType {
-		needle := v.String()
-		if _, ok := node.symbolIndex(needle); ok {
-			return appendJSONString(buf, needle), nil
-		}
-		// A value naming no symbol is the same user-value failure the
-		// binary encoder rejects (serEnum); both wires report it as an
-		// errors.As-able *SemanticError so you get one error identity per
-		// failure regardless of wire format. Decode-side wire-content
-		// errors, a bad ordinal or an unknown wire symbol, are plain on
-		// both wires, a separate family.
-		return nil, unknownSymbolError(v.Type(), needle)
-	}
-	// We try text-out first, for uniformity and name-based matching, then
-	// a named string without a text method, then the int-ordinal arm.
-	n := len(buf)
-	if out, ok, err := appendTextValue(buf, v, "enum"); err != nil {
-		return nil, err
-	} else if ok {
-		// The text is at out[n:], where the symbol we write goes, so we
-		// write the schema's copy of the symbol.
-		text := unsafe.String(unsafe.SliceData(out[n:]), len(out)-n)
-		if i, ok := node.symbolIndex(text); ok {
-			return appendJSONString(out[:n], node.symbols[i]), nil
-		}
-		return nil, unknownSymbolError(v.Type(), text)
-	}
-	if v.Kind() == reflect.String {
-		// See serEnum.ser: json.Number (Kind reflect.String) is a numeric
-		// carrier, and a stringy enum target is a type mismatch, rejected
-		// on both wire formats, symmetric with the decoder.
-		if err := rejectJSONNumberRawTarget(v, "enum"); err != nil {
-			return nil, err
-		}
-		needle := v.String()
-		if _, ok := node.symbolIndex(needle); ok {
-			return appendJSONString(buf, needle), nil
-		}
-		return nil, unknownSymbolError(v.Type(), needle)
-	}
-	if v.CanInt() || v.CanUint() {
-		n, err := enumOrdinalIndex(v, len(node.symbols))
-		if err != nil {
-			return nil, &SemanticError{GoType: v.Type(), AvroType: "enum", Err: err}
-		}
-		return appendJSONString(buf, node.symbols[n]), nil
-	}
-	return nil, semErrText(v, "enum", false)
+	return appendAvroString(buf, v, appendJSONString)
 }
 
 func appendAvroJSONArray(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
 	if (v.Kind() != reflect.Slice && v.Kind() != reflect.Array) || v.Type() == arrayRecordType {
 		return nil, semErr(v, "array")
 	}
-	// We refuse an array past the cap before we write any of its items, since a
-	// slice of zero-size Go values takes no memory however long it is. We count
-	// its items toward the total that AppendEncodeJSON checks.
+	// We refuse too many items that take no bytes before we write any, since a
+	// slice of zero-size Go values takes no memory.
 	if err := arrayZeroByteEncodeCompliance(node.zeroByteItems, v.Len()); err != nil {
 		return nil, err
 	}
 	if node.zeroByteItems {
 		cfg.zeroByteItems += v.Len()
 	}
-	// Native concrete fast path: a plain primitive item and an unnamed []V
-	// slice. We fall through for logical items, [N]T arrays and named slice
-	// or elem types.
-	if node.items.logical == "" && custom[node.items] == nil && v.Kind() == reflect.Slice && v.CanInterface() {
-		if out, ok := appendAvroJSONNativeArray(buf, v, node.items.kind, cfg); ok {
-			return out, nil
+	if node.items.logical == "" && custom[node.items] == nil && v.Kind() == reflect.Slice {
+		if n := nativeFor(node.items.kind, v.Type().Elem()); n != nil {
+			return append(n.jsonItems(append(buf, '['), v.UnsafePointer(), v.Len(), cfg.linkedin), ']'), nil
 		}
 	}
 	buf = append(buf, '[')
@@ -907,22 +444,12 @@ func appendAvroJSONArray(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 
 func appendAvroJSONMap(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
 	if v.Kind() != reflect.Map || v.Type().Key().Kind() != reflect.String {
-		// Avro spec: "Map keys are assumed to be strings."
-		// Without this guard, iter.Key().String() returns
-		// reflect's <int Value>-style placeholder for non-string
-		// keys, producing invalid Avro JSON. Mirrors
-		// serMapPreamble's check on the binary side.
+		// keyV.String() of another kind would be "<int Value>".
 		return nil, semErr(v, "map")
 	}
-	// Native concrete fast path: a plain, non-logical primitive value and
-	// an exactly-string key mean the whole map is a known unnamed type, so
-	// we assert it and emit natively, with no reflect.MapRange. We fall
-	// through to reflect for logical-typed values (date, time and uuid
-	// serialize specially), named map or value types, and non-interfaceable
-	// maps.
-	if node.values.logical == "" && custom[node.values] == nil && v.Type().Key() == stringType && v.CanInterface() {
-		if out, ok := appendAvroJSONNativeMap(buf, v, node.values.kind, cfg); ok {
-			return out, nil
+	if node.values.logical == "" && custom[node.values] == nil {
+		if n := nativeFor(node.values.kind, v.Type().Elem()); n != nil && n.mapTyp == v.Type() {
+			return append(n.jsonMap(append(buf, '{'), v, cfg.linkedin), '}'), nil
 		}
 	}
 	if v.Len() == 0 {
@@ -931,8 +458,7 @@ func appendAvroJSONMap(buf []byte, v reflect.Value, node *schemaNode, cfg *optCo
 	buf = append(buf, '{')
 	first := true
 	keyType := v.Type().Key()
-	// We reuse addressable Values to avoid the per-entry alloc of
-	// iter.Key() and iter.Value(); see appendMapPrimitive (ser.go).
+	// We copy each entry into the same key and value, as serMap does.
 	keyV := reflect.New(keyType).Elem()
 	valV := reflect.New(v.Type().Elem()).Elem()
 	iter := v.MapRange()
@@ -958,122 +484,10 @@ func appendAvroJSONMap(buf []byte, v reflect.Value, node *schemaNode, cfg *optCo
 	return append(buf, '}'), nil
 }
 
-// appendJSONNativeStringMap ranges a concrete map[string]V with no
-// reflect.MapRange and no per-entry Value. The native range dominates the win,
-// so emit's indirection is negligible here, cooler than binary, and it keeps
-// one loop shape for all value types.
-func appendJSONNativeStringMap[V any](buf []byte, m map[string]V, emit func([]byte, V) []byte) []byte {
-	buf = append(buf, '{')
-	first := true
-	for k, val := range m {
-		if !first {
-			buf = append(buf, ',')
-		}
-		first = false
-		buf = appendJSONString(buf, k)
-		buf = append(buf, ':')
-		buf = emit(buf, val)
-	}
-	return append(buf, '}')
-}
-
-// appendAvroJSONNativeMap emits a plain-primitive-valued map[string]V natively,
-// the same output appendAvroJSON would produce. ok is false, buf untouched,
-// when v's dynamic type isn't the unnamed map[string]V for kind, and the caller
-// falls back to reflect. We only reach it when node.values has no logical type
-// (logical values serialize specially) and no custom codec (custom values route
-// through the per-element path), and the key is exactly string.
-func appendAvroJSONNativeMap(buf []byte, v reflect.Value, kind string, cfg *optConfig) ([]byte, bool) {
-	switch et := v.Type().Elem(); {
-	case kind == "string" && et == stringType:
-		if m, ok := v.Interface().(map[string]string); ok {
-			return appendJSONNativeStringMap(buf, m, appendJSONString), true
-		}
-	case kind == "int" && et == int32Type:
-		if m, ok := v.Interface().(map[string]int32); ok {
-			return appendJSONNativeStringMap(buf, m, func(b []byte, x int32) []byte { return strconv.AppendInt(b, int64(x), 10) }), true
-		}
-	case kind == "long" && et == int64Type:
-		if m, ok := v.Interface().(map[string]int64); ok {
-			return appendJSONNativeStringMap(buf, m, func(b []byte, x int64) []byte { return strconv.AppendInt(b, x, 10) }), true
-		}
-	case kind == "long" && et == intType:
-		if m, ok := v.Interface().(map[string]int); ok {
-			return appendJSONNativeStringMap(buf, m, func(b []byte, x int) []byte { return strconv.AppendInt(b, int64(x), 10) }), true
-		}
-	case kind == "float" && et == float32Type:
-		if m, ok := v.Interface().(map[string]float32); ok {
-			return appendJSONNativeStringMap(buf, m, func(b []byte, x float32) []byte { return appendJSONFloat(b, float64(x), 32, cfg) }), true
-		}
-	case kind == "double" && et == float64Type:
-		if m, ok := v.Interface().(map[string]float64); ok {
-			return appendJSONNativeStringMap(buf, m, func(b []byte, x float64) []byte { return appendJSONFloat(b, x, 64, cfg) }), true
-		}
-	case kind == "boolean" && et == boolType:
-		if m, ok := v.Interface().(map[string]bool); ok {
-			return appendJSONNativeStringMap(buf, m, strconv.AppendBool), true
-		}
-	}
-	return buf, false
-}
-
-func appendJSONNativeSlice[V any](buf []byte, s []V, emit func([]byte, V) []byte) []byte {
-	buf = append(buf, '[')
-	for i, val := range s {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		buf = emit(buf, val)
-	}
-	return append(buf, ']')
-}
-
-// appendAvroJSONNativeArray is appendAvroJSONNativeMap's slice sibling. ok is
-// false, buf untouched, when v's dynamic type isn't the unnamed []V for kind.
-// We only reach it when node.items has no logical type and no custom codec,
-// and v is a slice, not [N]T.
-func appendAvroJSONNativeArray(buf []byte, v reflect.Value, kind string, cfg *optConfig) ([]byte, bool) {
-	switch et := v.Type().Elem(); {
-	case kind == "string" && et == stringType:
-		if s, ok := sliceOf[string](v); ok {
-			return appendJSONNativeSlice(buf, s, appendJSONString), true
-		}
-	case kind == "int" && et == int32Type:
-		if s, ok := sliceOf[int32](v); ok {
-			return appendJSONNativeSlice(buf, s, func(b []byte, x int32) []byte { return strconv.AppendInt(b, int64(x), 10) }), true
-		}
-	case kind == "long" && et == int64Type:
-		if s, ok := sliceOf[int64](v); ok {
-			return appendJSONNativeSlice(buf, s, func(b []byte, x int64) []byte { return strconv.AppendInt(b, x, 10) }), true
-		}
-	case kind == "long" && et == intType:
-		if s, ok := sliceOf[int](v); ok {
-			return appendJSONNativeSlice(buf, s, func(b []byte, x int) []byte { return strconv.AppendInt(b, int64(x), 10) }), true
-		}
-	case kind == "float" && et == float32Type:
-		if s, ok := sliceOf[float32](v); ok {
-			return appendJSONNativeSlice(buf, s, func(b []byte, x float32) []byte { return appendJSONFloat(b, float64(x), 32, cfg) }), true
-		}
-	case kind == "double" && et == float64Type:
-		if s, ok := sliceOf[float64](v); ok {
-			return appendJSONNativeSlice(buf, s, func(b []byte, x float64) []byte { return appendJSONFloat(b, x, 64, cfg) }), true
-		}
-	case kind == "boolean" && et == boolType:
-		if s, ok := sliceOf[bool](v); ok {
-			return appendJSONNativeSlice(buf, s, strconv.AppendBool), true
-		}
-	}
-	return buf, false
-}
-
-// appendJSONFieldDefault appends the default of node's missing field i, which
-// has one: JSON null for a nil defaultVal, otherwise recursive appendAvroJSON,
-// so encoder options apply to defaults too. Where Parse recorded that Encode
-// refuses the default (defaultErr), we refuse it with the same error. The
-// recursion passes a nil custom map, bypassing CustomType.Encode as the binary
-// encodeDefaultDepth does, since defaults are already Avro-native.
-// appendJSONFieldDefault also marks the encode as inside a default, so a union
-// at any depth of the default picks its branch as appendJSONDefaultUnion does.
+// appendJSONFieldDefault appends the default of field i, or the error for one
+// that Encode refuses. A default is Avro-native, so no CustomType runs, as in
+// encodeDefaultDepth. A union inside picks the branch that the binary default
+// has; see appendJSONDefaultUnion.
 func appendJSONFieldDefault(buf []byte, node *schemaNode, i int, cfg *optConfig, depth int) ([]byte, error) {
 	if err := node.serRecord.fields[i].defaultErr; err != nil {
 		return nil, err
@@ -1082,18 +496,15 @@ func appendJSONFieldDefault(buf []byte, node *schemaNode, i int, cfg *optConfig,
 	if f.defaultVal == nil {
 		return append(buf, "null"...), nil
 	}
-	// Binary's encodeDefaultDepth takes no custom parameter for the same
-	// reason; matching that keeps Encode/EncodeJSON parity for default-fill.
 	cfg.inDefault++
 	buf, err := appendAvroJSON(buf, reflect.ValueOf(f.defaultVal), f.node, cfg, nil, depth+1)
 	cfg.inDefault--
 	return buf, err
 }
 
-// appendJSONDefaultUnion encodes a union value that is part of a field's
-// default, in the branch that the binary default has. The runtime type-name
-// fast path would name a different one: a default "A" for [enum, string] is a
-// Go string, and a default for [fixed, bytes] is a []byte.
+// appendJSONDefaultUnion appends a union's value in a default as the branch
+// that the binary default has. By its Go type alone, the "A" of an [enum,
+// string] would be a string.
 func appendJSONDefaultUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, depth int) ([]byte, error) {
 	branch, val, err := pickedBranch(v.Interface(), node)
 	if err != nil {
@@ -1103,155 +514,40 @@ func appendJSONDefaultUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *
 }
 
 func appendAvroJSONRecord(buf []byte, v reflect.Value, node *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
-	buf = append(buf, '{')
-	if v.Type() == arrayRecordType {
-		row := arrayRecordOf(v)
-		if len(row) != len(node.fields) {
-			return nil, &SemanticError{GoType: v.Type(), AvroType: "record", Err: fmt.Errorf("record has %d fields, value has %d", len(node.fields), len(row))}
-		}
-		for i, f := range node.fields {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendJSONString(buf, f.name)
-			buf = append(buf, ':')
-			// A nil value is a zero any, as in the map arm below.
-			var rv reflect.Value
-			if value := row[i]; value != nil {
-				rv = reflect.ValueOf(value)
-			} else {
-				rv = reflect.Zero(anyType)
-			}
-			var err error
-			if buf, err = appendAvroJSON(buf, rv, f.node, cfg, custom, depth+1); err != nil {
-				return nil, recordFieldError(v.Type(), f.name, err)
-			}
-		}
-		return append(buf, '}'), nil
+	r, err := node.serRecord.open(v)
+	if err != nil {
+		return nil, err
 	}
-	if v.Kind() == reflect.Map {
-		if v.Type().Key().Kind() != reflect.String {
-			return nil, semErr(v, "record")
+	buf = append(buf, '{')
+	for i := range node.fields {
+		f := &node.fields[i]
+		if i > 0 {
+			buf = append(buf, ',')
 		}
-		// Input keys must match the schema's canonical field names.
-		// Aliases are a reader-side decode concept, not relevant on
-		// encode: we are the writer and our output uses our schema's
-		// canonical names. map[string]any fast path: MapIndex allocates
-		// via reflect.copyVal for each interface{} element, and we skip
-		// that with a direct lookup.
-		if v.Type() == mapStringAnyType {
-			m := v.Interface().(map[string]any)
-			for i, f := range node.fields {
-				if i > 0 {
-					buf = append(buf, ',')
-				}
-				buf = appendJSONString(buf, f.name)
-				buf = append(buf, ':')
-				value, exists := m[f.name]
-				var err error
-				if !exists {
-					if !f.hasDefault {
-						return nil, missingKeyError(v.Type(), f.name)
-					}
-					buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
-					if err != nil {
-						return nil, recordFieldError(v.Type(), f.name, err)
-					}
-				} else {
-					// A nil is the zero any, as in the binary map arm, so
-					// both wires read it, and refuse it, the same way.
-					var rv reflect.Value
-					if value != nil {
-						rv = reflect.ValueOf(value)
-					} else {
-						rv = reflect.Zero(anyType)
-					}
-					buf, err = appendAvroJSON(buf, rv, f.node, cfg, custom, depth+1)
-					if err != nil {
-						return nil, recordFieldError(v.Type(), f.name, err)
-					}
-				}
-			}
-			return append(buf, '}'), nil
-		}
-		mapType := v.Type()
-		keyType := mapType.Key()
-		for i, f := range node.fields {
-			if err := validateJSONNumberMapKey(f.name, keyType, "record"); err != nil {
-				return nil, err
-			}
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendJSONString(buf, f.name)
-			buf = append(buf, ':')
-			value := v.MapIndex(mapKeyAs(mapType, f.nameVal))
-			var err error
-			if !value.IsValid() {
-				if !f.hasDefault {
-					return nil, missingKeyError(v.Type(), f.name)
-				}
-				buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
-				if err != nil {
-					return nil, recordFieldError(v.Type(), f.name, err)
-				}
-			} else {
-				buf, err = appendAvroJSON(buf, value, f.node, cfg, custom, depth+1)
-				if err != nil {
-					return nil, recordFieldError(v.Type(), f.name, err)
-				}
-			}
-		}
-	} else if v.Kind() == reflect.Struct {
-		mapping, err := typeFieldMapping(node.serRecord.names, &node.serRecord.cache, v.Type())
+		buf = appendJSONString(buf, f.name)
+		buf = append(buf, ':')
+		fv, err := r.at(i)
 		if err != nil {
 			return nil, err
 		}
-		for i, f := range node.fields {
-			if i > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendJSONString(buf, f.name)
-			buf = append(buf, ':')
-			fv := fieldByIndexZero(v, mapping.indices[i])
-			// We honor omitzero through the shared omitzeroAction, the same
-			// decision ser.go's binary site makes. A zero or IsZero value
-			// emits the field's default, else JSON `null` for a nullable
-			// field, else nothing, falling through to encode the zero.
-			// avroType and hasDefault live on serRecord.fields[i],
-			// parallel-indexed to node.fields[i].
-			if mapping.omitzero[i] && valueIsZero(fv) {
-				switch node.serRecord.fields[i].omitzeroAction() {
-				case ozDefault:
-					buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
-					if err != nil {
-						return nil, recordFieldError(v.Type(), f.name, err)
-					}
-					continue
-				case ozNull:
-					buf = append(buf, "null"...)
-					continue
-				}
-				// ozNoop: fall through to the normal field encoder.
-			}
+		switch {
+		case fv.IsValid():
 			buf, err = appendAvroJSON(buf, fv, f.node, cfg, custom, depth+1)
-			if err != nil {
-				return nil, recordFieldError(v.Type(), f.name, err)
-			}
+		case f.hasDefault:
+			buf, err = appendJSONFieldDefault(buf, node, i, cfg, depth)
+		default:
+			buf = append(buf, "null"...)
 		}
-	} else {
-		return nil, semErr(v, "record")
+		if err != nil {
+			return nil, recordFieldError(v.Type(), f.name, err)
+		}
 	}
 	return append(buf, '}'), nil
 }
 
-// appendUnionBranch appends v encoded as branch, wrapped in the tagged form
-// {type_name: value} when cfg.tagged is set and the branch is non-null,
-// holding the "wrap iff non-null" rule in one place for every dispatcher
-// site. The spec defines a union null as bare null, as Java's
-// JsonEncoder.writeIndex does. We encode into buf itself; on an error the
-// caller still holds its buf, whose length a failed append never changes, and
-// can try the next branch on it.
+// appendUnionBranch appends v as branch, in {name: value} with cfg.tagged. A
+// null is always bare, as in the spec. On an error you can try the next branch
+// on your buf.
 func appendUnionBranch(buf []byte, v reflect.Value, union, branch *schemaNode, cfg *optConfig, custom map[*schemaNode]*customWiring, depth int) ([]byte, error) {
 	tagged := cfg.tagged && branch.kind != "null"
 	if tagged {
@@ -1276,109 +572,17 @@ func appendAvroJSONUnion(buf []byte, v reflect.Value, node *schemaNode, cfg *opt
 	if cfg.inDefault > 0 {
 		return appendJSONDefaultUnion(buf, v, node, cfg, depth)
 	}
-
-	// We peel pointer and interface layers for the tagged-map detection below,
-	// mirroring binary serUnion.tryUnwrapTagged. v itself stays un-peeled. The
-	// try-each loop then hands the original value to branch encoders, so a
-	// branch's custom encoder with a pointer GoType matches at the pointer
-	// level. isNilValue and unionTypeNameForValue peel internally on their own,
-	// so only the tagged-map check needs a peeled view here.
-	tv := v
-	for ptrs := 0; followsIndirect(tv, &ptrs); {
-		if tv.Kind() != reflect.Pointer && tv.Kind() != reflect.Interface {
-			break
-		}
-		if tv.IsNil() {
-			break
-		}
-		tv = tv.Elem()
-	}
-
-	// We accept tagged union maps, {"typeName": value}, matching the Avro JSON
-	// convention and what binary Encode does.
-	if tv.Kind() == reflect.Map && tv.Len() == 1 {
-		iter := tv.MapRange()
-		iter.Next()
-		key := iter.Key()
-		if key.Kind() == reflect.String {
-			if branch := findUnionBranch(node, key.String()); branch != nil {
-				out, err := appendUnionBranch(buf, iter.Value(), node, branch, cfg, custom, depth)
-				if err == nil {
-					return out, nil
-				}
-				if errors.Is(err, errTooDeep) {
-					return nil, err
-				}
-				// The branch the key names refused the value, so we go on
-				// as Encode does.
-			}
-		}
-	}
-
-	// Nil-first dispatch: a nil-equivalent v takes the null branch whatever
-	// the arity, as the binary serNullUnionAt and serUnion.ser do, so a nil
-	// []byte against ["null","bytes"] emits null rather than empty bytes.
+	// A nil takes the null branch however many branches there are, so a nil
+	// []byte is not empty bytes, as in the binary encoder.
 	if isNilValue(v) {
 		if branch := unionBranchOfKind(node, "null"); branch != nil {
 			return append(buf, "null"...), nil
 		}
 	}
 
-	// The branches that v's Go type is for, as in serUnion.ser.
-	if first, then, only := node.tags.prefer(v); first != nil || then != nil {
-		var lastErr error
-		for _, branches := range [...][]int{first, then} {
-			for _, idx := range branches {
-				out, err := appendUnionBranch(buf, v, node, node.branches[idx], cfg, custom, depth)
-				if err == nil || errors.Is(err, errTooDeep) {
-					return out, err
-				}
-				lastErr = branchErr(lastErr, err)
-			}
-		}
-		if only {
-			return nil, unionNoMatch(v, lastErr)
-		}
-	}
-
-	// We try each branch, mirroring serUnion.ser; v is non-nil here, since
-	// the nil-first dispatch ran. Null handling is arity-dependent so a
-	// wildcard custom encode hook fires the same number of times on both
-	// paths: the binary 2-branch fast path never trials null for a non-nil
-	// value, so we skip it too, while the N>=3 try-each does trial it. We
-	// keep an error as branchErr does, so the final message says why a
-	// branch refused v.
-	var lastErr error
-	for i, branch := range node.branches {
-		if len(node.branches) == 2 && branch.kind == "null" {
-			continue
-		}
-		if err := node.tags.misfit(i, v, depth); err != nil {
-			lastErr = branchErr(lastErr, err)
-			continue
-		}
-		out, err := appendUnionBranch(buf, v, node, branch, cfg, custom, depth)
-		if err == nil {
-			return out, nil
-		}
-		// We propagate too-deep without trying further branches. The trial
-		// loop would otherwise mask the recursion limit error behind a
-		// misleading "no branch matched".
-		if errors.Is(err, errTooDeep) {
-			return nil, err
-		}
-		lastErr = branchErr(lastErr, err)
-	}
-	// No-match identity mirrors the binary dispatch split: a 2-branch null
-	// union returns the value branch's own error unwrapped, as
-	// serNullUnionAt does, and every other shape wraps in the union's own
-	// *SemanticError, as serUnion.ser does.
-	if len(node.branches) == 2 &&
-		(node.branches[0].kind == "null" || node.branches[1].kind == "null") &&
-		lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, unionNoMatch(v, lastErr)
+	return node.tags.encode(buf, v, node.branches, depth, func(i int, v reflect.Value, depth int) ([]byte, error) {
+		return appendUnionBranch(buf, v, node, node.branches[i], cfg, custom, depth)
+	})
 }
 
 // tagName is a union tag: a branch's name or its logical qualifier. A named
@@ -1419,24 +623,21 @@ func isTag(names []tagName, s string) bool {
 	return false
 }
 
-// unionBranchName returns the Avro JSON type name for a union branch: a
-// named type answers to its declared name, everything else to its kind.
-// [branchIsNamedKind] is the one place that set of kinds is written down.
+// unionBranchName returns the tag of a branch: a named type's name, or the
+// kind.
 func unionBranchName(node *schemaNode) tagName {
-	if branchIsNamedKind(node) {
+	if isNamedKind(node.kind) {
 		return tagName{node: node}
 	}
 	return tagName{s: node.kind}
 }
 
-// unionBranchNames returns a branch's standard and logical names. The
-// "<kind>.<logicalType>" qualifier applies only to a primitive-backed
-// logical; a named fixed carrying a logical keeps its declared name as both,
-// as goavro and Java emit it.
+// unionBranchNames returns a branch's name and its logical name,
+// "<kind>.<logicalType>". A named fixed has its own name for both, as in goavro
+// and Java.
 func unionBranchNames(node *schemaNode) (standard, logical tagName) {
 	standard = unionBranchName(node)
-	// standard has a node exactly when the branch is a named type
-	// (record/enum/fixed), whose name supersedes any logical qualifier.
+	// A standard with a node is a named type's.
 	if node.logical != "" && standard.node == nil && !isComplexKind(node.kind) {
 		logical = tagName{s: node.kind + "." + node.logical}
 	} else {
@@ -1445,12 +646,10 @@ func unionBranchNames(node *schemaNode) (standard, logical tagName) {
 	return standard, logical
 }
 
-// unionLogicalTagOwnedElsewhere reports whether ln, the "<kind>.<logicalType>"
-// qualifier computed for branch i, is some other branch's exact name: a
-// fixed named "decimal" in namespace "bytes" has the fullname
-// "bytes.decimal". An exact branch name outranks a logical qualifier, so
-// emitting the qualifier would hand the decoder a tag it routes to the other
-// branch; the colliding branch falls back to its unqualified name instead.
+// unionLogicalTagOwnedElsewhere reports whether ln, the logical name of branch
+// i, is another branch's name, as the fullname "bytes.decimal" of a fixed can
+// be. A decoder would take ln as that branch, so branch i writes its plain
+// name.
 func unionLogicalTagOwnedElsewhere(standard []tagName, i int, ln tagName) bool {
 	for j, bn := range standard {
 		if j != i && bn.key() == ln.key() {
@@ -1460,20 +659,8 @@ func unionLogicalTagOwnedElsewhere(standard []tagName, i int, ln tagName) bool {
 	return false
 }
 
-func unionStandardNames(branches []*schemaNode) []tagName {
-	out := make([]tagName, len(branches))
-	for i, b := range branches {
-		if b != nil {
-			out[i] = unionBranchName(b)
-		}
-	}
-	return out
-}
-
-// unionEmitTag returns the tag branch emits inside union, under tagLogical.
-// fillUnionTagTables builds every branch's logical tag at parse, into the
-// union's tags and into deserUnion.logicalNames, so we read it there and a
-// value never builds "long.timestamp-millis".
+// unionEmitTag returns the tag that we write for branch. The parse builds the
+// logical ones, so that no value has to.
 func unionEmitTag(union, branch *schemaNode, tagLogical bool) tagName {
 	bn := unionBranchName(branch)
 	if !tagLogical || branch.logical == "" || bn.node != nil {
@@ -1487,44 +674,24 @@ func unionEmitTag(union, branch *schemaNode, tagLogical bool) tagName {
 	return bn
 }
 
-// unionTagTier is one tier of the union tag namespace: the rule by which a
-// tag you wrote names a branch. findUnionBranch resolves a name through the
-// tiers and fillUnionTagTables builds the binary tagged-map lookup through
-// them, so adding a tier here reaches both.
+// unionTagTier is one rule by which a tag names a branch. fillUnionTagTables
+// puts the names of every rule in the table that both encoders and the JSON
+// decoder look a tag up in.
 type unionTagTier struct {
 	name string
-	// guarded marks a tier where a name two branches could claim resolves
-	// *nowhere* instead of to the first of them. Silently picking one is a
-	// coin flip between two branches you may have meant either of.
+	// guarded has a name that two branches could claim name neither.
 	guarded bool
-	// sep joins head and tail into the claimed name. Splitting the name into
-	// pieces instead of returning it built is what keeps resolution
-	// allocation-free: matching compares the pieces in place, and only the
-	// parse-time table build ever joins them. Returning a built string, or
-	// appending into your buffer, both put an allocation on a per-value JSON
-	// path, the buffer because it escapes through this indirect call.
+	// sep joins head and tail into the name.
 	sep string
-	// claim reports the name this tier makes b answer to, as head+sep+tail,
-	// and whether the tier applies to b at all. The empty string is a legal
-	// branch name, an empty-named record under a [WithLaxNames] validator,
-	// so applicability cannot be signalled by an empty result.
+	// claim returns the name of b under this rule, as head+sep+tail, and
+	// whether it has one. An empty name is a valid one with [WithLaxNames].
 	claim func(b *schemaNode) (head, tail string, ok bool)
-}
-
-func tierMatches(tier unionTagTier, b *schemaNode, name string) bool {
-	head, tail, ok := tier.claim(b)
-	if !ok || len(name) != len(head)+len(tier.sep)+len(tail) {
-		return false
-	}
-	return name[:len(head)] == head &&
-		name[len(head):len(head)+len(tier.sep)] == tier.sep &&
-		name[len(head)+len(tier.sep):] == tail
 }
 
 // tierClaim builds b's claim under tier. Parse-time only. A claim of head
 // alone is head's own string, which unionNames numbers by its address.
 func tierClaim(tier unionTagTier, b *schemaNode) (nameKey, bool) {
-	if tier.name == unionTagTiers[0].name && branchIsNamedKind(b) {
+	if tier.name == unionTagTiers[0].name && isNamedKind(b.kind) {
 		return b.name, true // the fullname, unbuilt
 	}
 	head, tail, ok := tier.claim(b)
@@ -1540,21 +707,17 @@ func tierClaim(tier unionTagTier, b *schemaNode) (nameKey, bool) {
 // unionTagTiers is the tag namespace, most specific first.
 var unionTagTiers = []unionTagTier{
 	{
-		// The branch's own name: its fullname for a named type, its kind
-		// otherwise. Two branches cannot share one, since that is a
-		// duplicate union type and the parse refuses it, so first match
-		// is exact.
+		// This is a named type's fullname, or the kind. The parse refuses two
+		// branches with the same one.
 		name: "exact name",
 		claim: func(b *schemaNode) (string, string, bool) {
 			return unionBranchName(b).text(), "", true
 		},
 	},
 	{
-		// "<kind>.<logicalType>", the goavro spelling TagLogicalTypes emits
-		// for a primitive-backed logical. We accept it for a named fixed
-		// carrying a logical too. Matching the (kind, logicalType) pair
-		// rather than the kind alone keeps [long, {long, timestamp-millis}]
-		// from misrouting.
+		// TagLogicalTypes writes this, and we take it for a named fixed too.
+		// The kind and the logical type must both match, or a [long, {long,
+		// timestamp-millis}] would take the wrong branch.
 		name:    "logical qualifier",
 		guarded: true,
 		sep:     ".",
@@ -1570,15 +733,12 @@ var unionTagTiers = []unionTagTier{
 		},
 	},
 	{
-		// Unqualified short name for a namespaced named type, a leniency of
-		// ours for hand-written input; no reference emits or reads it.
-		// Only a named type has a short form of a name; the set is
-		// [branchIsNamedKind]'s, the same one the exact tier reaches
-		// through unionBranchName.
+		// This is a named type's name without its namespace, for JSON written
+		// by hand. No other implementation writes or reads it.
 		name:    "unqualified short name",
 		guarded: true,
 		claim: func(b *schemaNode) (string, string, bool) {
-			if !branchIsNamedKind(b) {
+			if !isNamedKind(b.kind) {
 				return "", "", false
 			}
 			return b.name.short, "", true
@@ -1586,78 +746,30 @@ var unionTagTiers = []unionTagTier{
 	},
 }
 
-// findUnionBranch finds a union branch by type name, accepting three tag
-// conventions in order: the exact fullname, which is what we emit and the
-// only form Java and fastavro read; goavro's "type.logicalType" form; and an
-// unqualified short name for a named type, a leniency of ours for
-// hand-written JSON, applied only when exactly one branch matches.
+// findUnionBranch returns the branch that name names by the first of
+// unionTagTiers that matches.
 func findUnionBranch(union *schemaNode, name string) *schemaNode {
-	// unionTags.byName is the tier walk below applied once at parse time,
-	// which keeps this constant per value. A hand-assembled node with no
-	// table falls through to the walk.
-	if union.tags != nil {
-		i, ok := union.tags.branchByName(name)
-		if !ok {
-			return nil
-		}
+	if i, ok := union.tags.branchByName(name); ok {
 		return union.branches[i]
 	}
-	return scanUnionBranch(union, name)
+	return nil
 }
 
 // unionBranchOfKind returns the union's first branch of the given Avro kind, or
-// nil. It reads the same table serUnion.ser dispatches through
-// (unionTags.byKind), so the two encoders route a Go value's canonical type
-// name to one branch; a table-less node takes the scan for the same answer.
+// nil. A node that is no union has none.
 func unionBranchOfKind(union *schemaNode, kind string) *schemaNode {
-	// Same shape as findUnionBranch: a table, when present, *is* the answer.
-	// A miss there is a miss, not a reason to scan.
 	if union.tags != nil {
-		i, ok := union.tags.branchByKind(kind)
-		if !ok {
-			return nil
-		}
-		return union.branches[i]
-	}
-	for _, b := range union.branches {
-		if b != nil && b.kind == kind {
-			return b
+		if i, ok := union.tags.branchByKind(kind); ok {
+			return union.branches[i]
 		}
 	}
 	return nil
 }
 
-// scanUnionBranch answers findUnionBranch's question by walking unionTagTiers
-// directly. It is the tier rule in executable form, the table
-// fillUnionTagTables builds being this walk's result, and it stays the fallback
-// for a table-less node.
-func scanUnionBranch(union *schemaNode, name string) *schemaNode {
-	for _, tier := range unionTagTiers {
-		var match *schemaNode
-		for _, b := range union.branches {
-			if b == nil || !tierMatches(tier, b, name) {
-				continue
-			}
-			if !tier.guarded {
-				return b
-			}
-			if match != nil {
-				return nil // ambiguous within this tier
-			}
-			match = b
-		}
-		if match != nil {
-			return match
-		}
-	}
-	return nil
-}
-
-// parseSpecialFloat parses the NaN and Infinity string forms: Java's exact
-// set of "NaN", "Infinity", "INF", "-Infinity" and "-INF", plus Go's "Inf"
-// and "-Inf". Every implementation rejects lowercase, and a lowercase 'n'
-// would collide with the JSON null literal in the union dispatcher. The
-// goavro conventions of null and +/-1e999 are handled in decodeJSONFloat.
+// parseSpecialFloat parses what Java takes, "NaN", "Infinity", "INF",
+// "-Infinity", and "-INF", and Go's "Inf" and "-Inf". A lowercase one is an
+// error everywhere, and an 'n' would start a null. decodeJSONFloat has goavro's
+// null and +/-1e999.
 func parseSpecialFloat(s string) (float64, error) {
 	switch s {
 	case "NaN":
@@ -1670,10 +782,8 @@ func parseSpecialFloat(s string) (float64, error) {
 	return 0, fmt.Errorf("avro json: unknown float value %q", truncForError(s))
 }
 
-// jsonEscapeShort returns the second byte of the 2-byte short JSON escape for
-// c, so '"' gives '"' and '\n' gives 'n', or 0 if no short escape applies.
-// appendAvroJSONBytes and appendJSONString share it so the two hot-path escape
-// switches can't drift on the set of short-form bytes the JSON spec defines.
+// jsonEscapeShort returns the byte after the backslash in the short escape of
+// c, or 0 if c has none.
 func jsonEscapeShort(c byte) byte {
 	switch c {
 	case '"', '\\':
@@ -1692,10 +802,8 @@ func jsonEscapeShort(c byte) byte {
 	return 0
 }
 
-// appendAvroJSONBytes encodes raw bytes as an Avro JSON string using ISO-8859-1
-// encoding, matching the Java canonical implementation. Printable ASCII bytes
-// (0x20-0x7E, except " and \) are written as literal characters; all other
-// bytes use \uXXXX escapes.
+// appendAvroJSONBytes appends b as a string with one character for each byte,
+// as in Java. A byte that is not printable ASCII is escaped.
 func appendAvroJSONBytes(buf []byte, b []byte) []byte {
 	buf = append(buf, '"')
 	for _, c := range b {
@@ -1712,8 +820,7 @@ func appendAvroJSONBytes(buf []byte, b []byte) []byte {
 
 const jsonHex = "0123456789abcdef"
 
-// appendJSONString appends a JSON-encoded string to buf, avoiding the
-// allocation a generic string-marshal call would need.
+// appendJSONString appends s as a JSON string.
 func appendJSONString(buf []byte, s string) []byte {
 	buf = append(buf, '"')
 	for i := 0; i < len(s); {
@@ -1731,10 +838,8 @@ func appendJSONString(buf []byte, s string) []byte {
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if r == utf8.RuneError && size == 1 {
-			// Replace an invalid byte with the raw U+FFFD bytes rather than
-			// the six-byte escape, so encode is idempotent: a re-decoded
-			// escape produces the U+FFFD codepoint, which would re-encode as
-			// raw UTF-8.
+			// We write U+FFFD raw, since its escape would decode and then
+			// encode as the raw one.
 			buf = utf8.AppendRune(buf, utf8.RuneError)
 			i++
 			continue
@@ -1751,12 +856,9 @@ func appendJSONString(buf []byte, s string) []byte {
 	return append(buf, '"')
 }
 
-// avroJSONBytesToBytes decodes an Avro JSON bytes string (\uXXXX per byte)
-// to raw bytes. Inverse pair with [bytesToAvroJSONString]: round-trip
-// `avroJSONBytesToBytes(bytesToAvroJSONString(b)) == b` for every []byte.
+// avroJSONBytesToBytes is the inverse of bytesToAvroJSONString.
 func avroJSONBytesToBytes(s string) ([]byte, error) {
-	// The string from json.Unmarshal has already decoded \uXXXX escapes
-	// to Unicode code points. Each code point 0-255 maps to a byte.
+	// The JSON decoder has resolved the escapes, so each character is one byte.
 	b := make([]byte, 0, len(s))
 	for _, r := range s {
 		if r > 255 {
@@ -1767,17 +869,10 @@ func avroJSONBytesToBytes(s string) ([]byte, error) {
 	return b, nil
 }
 
-// bytesToAvroJSONString encodes raw bytes into the Avro JSON codepoint form:
-// each byte becomes the rune at the same codepoint, so 0x80-0xFF become
-// 2-byte UTF-8 sequences. avroJSONBytesToBytes is the inverse for every
-// []byte. The metadata render uses it for []byte Props and Defaults, since
-// the base64 a generic marshal would produce re-reads as its ASCII bytes.
+// bytesToAvroJSONString returns b with one character for each byte. We write a
+// []byte in Props and in a default this way, since the base64 of encoding/json
+// would parse as other bytes.
 func bytesToAvroJSONString(b []byte) string {
-	// strings.Builder.WriteRune calls utf8.EncodeRune internally and
-	// uses unsafe to return the underlying buffer as a string without
-	// a final copy. Grow(len(b)) is the all-ASCII lower bound; bytes
-	// >= 0x80 take 2 UTF-8 bytes, so the worst-case output is 2*len(b),
-	// which append's geometric growth absorbs with at most one realloc.
 	var sb strings.Builder
 	sb.Grow(len(b))
 	for _, v := range b {
@@ -1786,103 +881,30 @@ func bytesToAvroJSONString(b []byte) string {
 	return sb.String()
 }
 
-// appendJSONFloat formats a float for JSON output. NaN and Infinity encode
-// as JSON strings, or as null and +/-1e999 with LinkedinFloats. When bits is
-// 32, a finite float64 past float32's range narrows to +/-Inf, as Java's
-// writeFloat does.
-func appendJSONFloat(buf []byte, f float64, bits int, cfg *optConfig) []byte {
+// appendJSONFloat appends f, as "NaN" or an infinity's name, or as null or
+// +/-1e999 with LinkedinFloats. A float64 past float32's range is an infinity
+// when bits is 32, as in Java.
+func appendJSONFloat(buf []byte, f float64, bits int, linkedin bool) []byte {
 	if bits == 32 {
 		f = float64(float32(f))
 	}
 	if math.IsNaN(f) {
-		if cfg.linkedin {
+		if linkedin {
 			return append(buf, "null"...)
 		}
 		return append(buf, `"NaN"`...)
 	}
 	if math.IsInf(f, 1) {
-		if cfg.linkedin {
+		if linkedin {
 			return append(buf, "1e999"...)
 		}
 		return append(buf, `"Infinity"`...)
 	}
 	if math.IsInf(f, -1) {
-		if cfg.linkedin {
+		if linkedin {
 			return append(buf, "-1e999"...)
 		}
 		return append(buf, `"-Infinity"`...)
 	}
 	return strconv.AppendFloat(buf, f, 'g', -1, bits)
-}
-
-// jsonCoerceToFloat64 converts a reflect.Value to float64, accepting float,
-// int, uint and json.Number. Encoding into a float schema is lossy by
-// destination, as in Java and fastavro. avroType tags failures as a
-// SemanticError carrying the field path, as the binary encoder does.
-func jsonCoerceToFloat64(v reflect.Value, avroType string, bitSize int) (float64, error) {
-	switch {
-	case v.CanFloat():
-		return v.Float(), nil
-	case v.CanInt():
-		return float64(v.Int()), nil
-	case v.CanUint():
-		return float64(v.Uint()), nil
-	case v.Type() == jsonNumberType:
-		// Route through the shared json.Number to float64 helper, the
-		// same predicate binary encode (jsonNumberToFloat) and
-		// schema-parse default validation (defaultAsFloat) use.
-		f, err := parseJSONNumberAsFloat(string(v.Interface().(json.Number)), bitSize)
-		if err != nil {
-			return 0, semErrW(v, avroType, err)
-		}
-		return f, nil
-	}
-	return 0, semErr(v, avroType)
-}
-
-// jsonCoerceInt converts a reflect.Value to an integer T with the overflow
-// and whole-number checks of serInt and serLong. hi bounds the signed range
-// and the CanInt path applies the symmetric -hi-1 low bound. avroType tags
-// failures as a SemanticError carrying the field path.
-func jsonCoerceInt[T int32 | int64](v reflect.Value, hi int64, avroType string,
-	floatFits func(float64, int) (T, error),
-	parseLenient func(string) (T, error),
-) (T, error) {
-	if v.CanInt() {
-		n := v.Int()
-		if n < -hi-1 || n > hi {
-			return 0, semErrW(v, avroType, fmt.Errorf("value %d overflows %T", n, T(0)))
-		}
-		return T(n), nil
-	}
-	if v.CanUint() {
-		n := v.Uint()
-		if n > uint64(hi) {
-			return 0, semErrW(v, avroType, fmt.Errorf("value %d overflows %T", n, T(0)))
-		}
-		return T(n), nil
-	}
-	if v.CanFloat() {
-		n, err := floatFits(v.Float(), v.Type().Bits())
-		if err != nil {
-			return 0, semErrW(v, avroType, err)
-		}
-		return n, nil
-	}
-	if v.Type() == jsonNumberType {
-		n, err := parseLenient(string(v.Interface().(json.Number)))
-		if err != nil {
-			return 0, semErrW(v, avroType, err)
-		}
-		return n, nil
-	}
-	return 0, semErr(v, avroType)
-}
-
-func jsonCoerceToInt32(v reflect.Value) (int32, error) {
-	return jsonCoerceInt(v, math.MaxInt32, "int", floatFitsInt32From, parseInt32Lenient)
-}
-
-func jsonCoerceToInt64(v reflect.Value) (int64, error) {
-	return jsonCoerceInt(v, math.MaxInt64, "long", floatFitsInt64From, parseInt64Lenient)
 }

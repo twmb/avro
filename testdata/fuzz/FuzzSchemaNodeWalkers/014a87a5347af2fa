@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('\v')
+uint64(35)
+[]byte("0")

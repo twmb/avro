@@ -1,18 +1,22 @@
 package avro
 
 import (
-	"bytes"
+	"encoding/json"
 	"fmt"
-	"math"
 	"unicode/utf8"
 	"unsafe"
 )
 
-// jsonScanner is a zero-allocation cursor over a []byte input. The
-// schema-guided decoder pulls tokens off it.
+// jsonScanner reads the JSON tokens of data in order.
 type jsonScanner struct {
 	data []byte
 	pos  int
+	// replaceUTF8 has consumeStringRaw return a string with invalid UTF-8 as
+	// one with escapes, and appendUnescaped then writes a U+FFFD for each
+	// invalid byte. Such a string is otherwise an error.
+	replaceUTF8 bool
+	// goNumbers has value return each number as normalizeJSONNumber has it.
+	goNumbers bool
 }
 
 func (s *jsonScanner) skipWhitespace() {
@@ -35,8 +39,7 @@ func (s *jsonScanner) peek() byte {
 	return s.data[s.pos]
 }
 
-// peekAt returns the byte n past the non-whitespace cursor, without consuming.
-// We use it to tell a negative number from a bare "-Infinity".
+// peekAt returns the byte n past the next token's start.
 func (s *jsonScanner) peekAt(n int) byte {
 	s.skipWhitespace()
 	if s.pos+n >= len(s.data) {
@@ -57,6 +60,24 @@ func (s *jsonScanner) expect(b byte) error {
 	return nil
 }
 
+// next moves to item i of the array or object that closer ends, or past closer,
+// where it returns false.
+func (s *jsonScanner) next(i int, closer byte) (bool, error) {
+	switch c := s.peek(); {
+	case c == closer:
+		s.pos++
+		return false, nil
+	case i == 0:
+		return true, nil
+	case c == ',':
+		s.pos++
+		return true, nil
+	case s.pos == len(s.data):
+		return false, s.expect(closer)
+	}
+	return false, fmt.Errorf("avro json: expected ',' or %q at offset %d", closer, s.pos)
+}
+
 func (s *jsonScanner) consumeNull() error {
 	s.skipWhitespace()
 	if s.pos+4 > len(s.data) || string(s.data[s.pos:s.pos+4]) != "null" {
@@ -66,10 +87,8 @@ func (s *jsonScanner) consumeNull() error {
 	return nil
 }
 
-// consumeBareSpecialFloat consumes an optional '-' plus an alphabetic run. We
-// hand the content to parseSpecialFloat verbatim, so the spellings we take
-// (NaN, and Infinity, INF, and Inf with or without a '-') are the same here
-// and on the quoted-string path in decodeFloat and decodeDouble.
+// consumeBareSpecialFloat consumes letters with an optional '-', for
+// parseSpecialFloat.
 func (s *jsonScanner) consumeBareSpecialFloat() string {
 	s.skipWhitespace()
 	start := s.pos
@@ -100,9 +119,8 @@ func (s *jsonScanner) consumeBool() (bool, error) {
 	return false, fmt.Errorf("avro json: expected boolean at offset %d", s.pos)
 }
 
-// consumeStringRaw returns start and end offsets into s.data for the content
-// between the quotes, escapes unresolved. Without escapes, the common case,
-// you can use s.data[start:end] directly.
+// consumeStringRaw returns where the string's content starts and ends in
+// s.data, with its escapes as they are.
 func (s *jsonScanner) consumeStringRaw() (start, end int, hasEscapes bool, err error) {
 	s.skipWhitespace()
 	if s.pos >= len(s.data) || s.data[s.pos] != '"' {
@@ -124,16 +142,17 @@ func (s *jsonScanner) consumeStringRaw() (start, end int, hasEscapes bool, err e
 		if b == '"' {
 			end = s.pos
 			s.pos++ // skip closing quote
-			// RFC 8259: JSON text is UTF-8, so we reject literal
-			// invalid byte sequences. sawHighByte gates the scan, so
-			// pure-ASCII content skips it; \uXXXX escapes are ASCII
-			// here and resolve to valid runes in walkJSONEscapes.
+			// JSON is UTF-8. We need not look at ASCII, nor at an escape, which
+			// walkJSONEscapes checks.
 			if sawHighByte && !utf8.Valid(s.data[start:end]) {
-				return 0, 0, false, fmt.Errorf("avro json: invalid UTF-8 in string at offset %d", start)
+				if !s.replaceUTF8 {
+					return 0, 0, false, fmt.Errorf("avro json: invalid UTF-8 in string at offset %d", start)
+				}
+				hasEscapes = true
 			}
 			return start, end, hasEscapes, nil
 		}
-		// RFC 8259 §7: control characters U+0000 to U+001F must be escaped.
+		// RFC 8259: U+0000 to U+001F must be escaped.
 		if b < 0x20 {
 			return 0, 0, false, fmt.Errorf("avro json: unescaped control character %#x in string at offset %d", b, s.pos)
 		}
@@ -145,9 +164,9 @@ func (s *jsonScanner) consumeStringRaw() (start, end int, hasEscapes bool, err e
 	return 0, 0, false, fmt.Errorf("avro json: unterminated string at offset %d", start-1)
 }
 
-// consumeStringZeroCopy returns a string backed by the scanner's input, valid
-// only during the current DecodeJSON call: you must *not* store it in output.
-// A string with escapes falls back to a copying path.
+// consumeStringZeroCopy returns a string backed by the scanner's input. You
+// can write to the input of DecodeJSON after it returns, so its decoder must
+// *not* store the string in output. A string with escapes is a copy.
 func (s *jsonScanner) consumeStringZeroCopy() (string, error) {
 	start, end, hasEscapes, err := s.consumeStringRaw()
 	if err != nil {
@@ -156,7 +175,8 @@ func (s *jsonScanner) consumeStringZeroCopy() (string, error) {
 	if !hasEscapes {
 		return unsafe.String(unsafe.SliceData(s.data[start:end]), end-start), nil
 	}
-	return resolveJSONEscapes(s.data[start:end])
+	text, err := appendUnescaped(nil, s.data[start:end])
+	return string(text), err
 }
 
 func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
@@ -168,9 +188,7 @@ func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
 	if s.pos >= len(s.data) || s.data[s.pos] < '0' || s.data[s.pos] > '9' {
 		return nil, fmt.Errorf("avro json: expected number at offset %d", start)
 	}
-	// Per RFC 8259, leading zeros are not permitted (except "0" itself or
-	// "0.xxx"). If the first digit is '0', the next must be '.' or the end
-	// of the number.
+	// RFC 8259: a number has no leading zero.
 	if s.data[s.pos] == '0' && s.pos+1 < len(s.data) {
 		next := s.data[s.pos+1]
 		if next >= '0' && next <= '9' {
@@ -188,246 +206,100 @@ func (s *jsonScanner) consumeNumberBytes() ([]byte, error) {
 	return s.data[start:s.pos], nil
 }
 
-// skipValue skips an entire JSON value, such as the value of an unknown record
-// field. We accept the same bare special-float tokens decodeJSONFloat does
-// (NaN, Infinity, -Infinity, and the INF and Inf spellings), since fastavro
-// before 1.14.0 wrote them bare and Java writes the quoted form the string
-// arm already skips. Both paths share isBareSpecialFloatStart and
-// parseSpecialFloat, so they cannot drift.
-//
-// We validate the value's full grammar, not merely delimit it. A
-// delimit-only skip would be a second, lax JSON parser accepting input the
-// value path (and Java, fastavro, encoding/json) rejects: 1.2.3, "\q", or
-// [1,2,]. We loop rather than recurse, keeping one byte for each array or
-// object we are in, so a skipped value of any depth costs no stack.
+// skipValue skips the next value, and checks its whole grammar, or an unknown
+// field could have what is an error elsewhere: 1.2.3, "\q", or [1,2,]. We take
+// the same bare NaN and infinities that decodeJSONFloat does. A loop, with one
+// byte for each open bracket, cannot overflow the stack.
 func (s *jsonScanner) skipValue() error {
-	var open []byte
-value:
+	var open []byte // the closer of each array and object we are in
+	n := 0          // 0 before the first item of the innermost one
 	for {
-		s.skipWhitespace()
-		if s.pos >= len(s.data) {
-			return fmt.Errorf("avro json: unexpected EOF")
-		}
-		var err error
-		switch p := s.data[s.pos]; p {
-		case '"':
-			err = s.skipStringStrict()
-		case 't', 'f':
-			_, err = s.consumeBool()
-		case 'n':
-			// Unambiguously the null literal: lowercase is not a bare-token
-			// start on either path.
-			err = s.consumeNull()
-		case '[', '{':
-			closer := byte(']')
-			if p == '{' {
-				closer = '}'
+		if len(open) > 0 {
+			closer := open[len(open)-1]
+			more, err := s.next(n, closer)
+			if err != nil {
+				return err
 			}
-			s.pos++
-			s.skipWhitespace()
-			if s.pos < len(s.data) && s.data[s.pos] == closer {
-				s.pos++
-				break
+			n = 1
+			if !more {
+				if open = open[:len(open)-1]; len(open) == 0 {
+					return nil
+				}
+				continue
 			}
-			open = append(open, p)
-			if p == '{' {
-				if err := s.skipObjectKey(); err != nil {
+			if closer == '}' {
+				if err := s.skipString(); err != nil {
+					return err
+				}
+				if err := s.expect(':'); err != nil {
 					return err
 				}
 			}
-			continue value
-		default:
-			// A bare NaN/Infinity token and a number share a first byte: '-'
-			// begins both -Infinity and every negative number.
-			if isBareSpecialFloatStart(s, p) {
-				_, err = parseSpecialFloat(s.consumeBareSpecialFloat())
-			} else {
-				err = s.skipNumberStrict()
-			}
 		}
-		if err != nil {
+		var err error
+		switch p := s.peek(); {
+		case p == '[' || p == '{':
+			s.pos++
+			open, n = append(open, p+2), 0 // ']' is '[' + 2, and '}' is '{' + 2
+			continue
+		case p == '"':
+			err = s.skipString()
+		case p == 't' || p == 'f':
+			_, err = s.consumeBool()
+		case p == 'n':
+			err = s.consumeNull()
+		case isBareSpecialFloatStart(s, p):
+			// A '-' starts both a number and -Infinity.
+			_, err = parseSpecialFloat(s.consumeBareSpecialFloat())
+		default:
+			_, err = s.consumeNumber()
+		}
+		if err != nil || len(open) == 0 {
 			return err
 		}
-		// A value ended. We close each array and object that ends after it,
-		// then go on to the next value of the innermost one still open.
-		for len(open) > 0 {
-			s.skipWhitespace()
-			inArray := open[len(open)-1] == '['
-			if s.pos >= len(s.data) {
-				if inArray {
-					return fmt.Errorf("avro json: unterminated array")
-				}
-				return fmt.Errorf("avro json: unterminated object")
-			}
-			switch c := s.data[s.pos]; {
-			case c == ',':
-				s.pos++
-				if !inArray {
-					if err := s.skipObjectKey(); err != nil {
-						return err
-					}
-				}
-				continue value
-			case inArray && c == ']', !inArray && c == '}':
-				s.pos++
-				open = open[:len(open)-1]
-			case inArray:
-				return fmt.Errorf("avro json: expected ',' or ']' in array at offset %d", s.pos)
-			default:
-				return fmt.Errorf("avro json: expected ',' or '}' in object at offset %d", s.pos)
-			}
-		}
-		return nil
 	}
 }
 
-// skipObjectKey skips an object's key and the colon after it.
-func (s *jsonScanner) skipObjectKey() error {
-	s.skipWhitespace()
-	if s.pos >= len(s.data) || s.data[s.pos] != '"' {
-		return fmt.Errorf("avro json: expected object key string at offset %d", s.pos)
-	}
-	if err := s.skipStringStrict(); err != nil {
-		return err
-	}
-	s.skipWhitespace()
-	if s.pos >= len(s.data) || s.data[s.pos] != ':' {
-		return fmt.Errorf("avro json: expected ':' after object key at offset %d", s.pos)
-	}
-	s.pos++
-	return nil
-}
-
-// skipStringStrict also *validates* the escapes. consumeStringRaw checks
-// control bytes and UTF-8 but delimits escapes blindly, so "\q"/"\x41" would
-// otherwise pass.
-func (s *jsonScanner) skipStringStrict() error {
+// skipString checks the escapes too, which consumeStringRaw does not.
+func (s *jsonScanner) skipString() error {
 	start, end, hasEscapes, err := s.consumeStringRaw()
-	if err != nil {
+	if err != nil || !hasEscapes {
 		return err
 	}
-	if hasEscapes {
-		return walkJSONEscapes(s.data[start:end], func(rune) error { return nil })
-	}
-	return nil
+	return walkJSONEscapes(s.data[start:end], func(rune) error { return nil })
 }
 
-// skipNumberStrict validates the RFC 8259 grammar through the same isJSONNumber
-// gate the value path uses (parseJSONNumberAsFloat, json.Number), so the two
-// cannot disagree on what a valid JSON number is. consumeNumberBytes only
-// delimits a [0-9.eE+-] run, so without this gate 1.2.3/1e/5. would pass.
-func (s *jsonScanner) skipNumberStrict() error {
+// consumeNumber returns the next number, which aliases the input, and checks
+// its grammar, which consumeNumberBytes does not.
+func (s *jsonScanner) consumeNumber() (json.Number, error) {
 	nb, err := s.consumeNumberBytes()
 	if err != nil {
-		return err
+		return "", err
 	}
-	if !isJSONNumber(unsafe.String(unsafe.SliceData(nb), len(nb))) {
-		return fmt.Errorf("avro json: invalid JSON number %q", truncForError(string(nb)))
+	n := unsafe.String(unsafe.SliceData(nb), len(nb))
+	if !isJSONNumber(n) {
+		return "", fmt.Errorf("avro json: invalid JSON number %q", truncForError(n))
 	}
-	return nil
+	return json.Number(n), nil
 }
 
-// parseJSONInt32 parses raw JSON number bytes directly as int32. Fractional
-// and exponent notation is accepted for an integral value; a non-integral
-// value or one out of int32 range is not.
-func parseJSONInt32(b []byte) (int32, error) {
-	n, err := parseJSONInt64(b)
-	if err != nil {
-		return 0, err
-	}
-	if n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, fmt.Errorf("avro json: value %d overflows int32", n)
-	}
-	return int32(n), nil
-}
-
-// parseJSONInt64 parses raw JSON number bytes directly as int64. Fractional
-// and exponent notation is accepted when the value is integral; we hand those
-// to parseJSONInt64Fraction, which refuses a literal past its length limit.
-func parseJSONInt64(b []byte) (int64, error) {
-	if len(b) == 0 {
-		return 0, fmt.Errorf("avro json: empty number")
-	}
-	neg := false
-	i := 0
-	if b[0] == '-' {
-		neg = true
-		i = 1
-	}
-	if i >= len(b) {
-		return 0, fmt.Errorf("avro json: invalid number %q", truncBytesForError(b))
-	}
-	// Per-digit pre-multiply guard. The naive "n*10+d wrapped if it went
-	// down" check has a gap once n nears 2^64/9: n*10+d can wrap mod 2^64
-	// to a value still >= prev, e.g. "20496382304121724020" ends at
-	// 2049638230412172404 with no post-multiply wrap visible. Java's
-	// JsonParser.getLongValue throws InputCoercionException and goavro
-	// uses strconv.ParseInt; we bound before the multiply instead.
-	//
-	// MaxInt64 = 9223372036854775807: cutoff 922337203685477580, last digit 7.
-	// |MinInt64| = 9223372036854775808: same cutoff, last digit 8.
-	const cutoff = uint64(math.MaxInt64) / 10
-	maxDigit := uint64(7)
-	if neg {
-		maxDigit = 8
-	}
-	var n uint64
-	for ; i < len(b); i++ {
-		c := b[i]
-		if c == '.' || c == 'e' || c == 'E' {
-			return parseJSONInt64Fraction(b)
-		}
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("avro json: invalid number %q", truncBytesForError(b))
-		}
-		d := uint64(c - '0')
-		if n > cutoff || (n == cutoff && d > maxDigit) {
-			// A mantissa past int64 is still an int64 when a fraction or
-			// exponent brings it back, as in "10000000000000000000e-1".
-			if bytes.ContainsAny(b[i:], ".eE") {
-				return parseJSONInt64Fraction(b)
-			}
-			return 0, fmt.Errorf("avro json: value %q overflows int64", truncBytesForError(b))
-		}
-		n = n*10 + d
-	}
-	if neg {
-		// -int64(1<<63) wraps to MinInt64 in two's complement, which
-		// is the correct value for the input "-9223372036854775808".
-		return -int64(n), nil
-	}
-	return int64(n), nil
-}
-
-// parseJSONInt64Fraction parses a number in fractional or exponent form at
-// arbitrary precision, so values near the int64 boundary are not truncated or
-// rejected by float64 rounding. "-9.2233720368547758e18" is the valid int64
-// -9223372036854775800 that float64 rounds to int64.Min, and its positive
-// twin rounds to int64.Max+1 and would be rejected.
-func parseJSONInt64Fraction(b []byte) (int64, error) {
-	// parseInt64Lenient and everything downstream treat s as read-only and
-	// do not retain it, so we alias b rather than copy it.
-	n, err := parseInt64Lenient(unsafe.String(unsafe.SliceData(b), len(b)))
+// parseJSONInt parses the JSON number b as an integer of size bits.
+func parseJSONInt(b []byte, bits int) (int64, error) {
+	n, err := parseIntLenient(unsafe.String(unsafe.SliceData(b), len(b)), bits)
 	if err != nil {
 		return 0, fmt.Errorf("avro json: %w", err)
 	}
 	return n, nil
 }
 
-// walkJSONEscapes decodes escapes and UTF-8 multi-byte sequences in raw string
-// content into runes, calling emit for each code point. resolveJSONEscapes
-// (Avro string) and scanAvroJSONBytes (Avro bytes/fixed) share it.
-//
-// The UTF-8 decoding is required for spec parity: "each character represents
-// one byte", with code points 0-255 mapping to byte values, and both Java and
-// fastavro decode to characters before mapping. A byte-by-byte walker emits
-// literal "é" as the two bytes [0xC3, 0xA9] instead of the correct [0xE9].
+// walkJSONEscapes calls emit for each character of raw, a string's content. An
+// Avro bytes has one byte for each character and not for each byte of UTF-8:
+// U+00E9 is the byte 0xE9.
 func walkJSONEscapes(raw []byte, emit func(r rune) error) error {
 	for i := 0; i < len(raw); {
 		if raw[i] != '\\' {
-			// We decode multi-byte UTF-8 as one rune so the round trip
-			// preserves the value. consumeStringRaw already rejected
-			// invalid UTF-8, so DecodeRune always advances a full rune.
+			// Invalid UTF-8, which only a schema's text can have here, is one
+			// utf8.RuneError for each byte.
 			r, size := utf8.DecodeRune(raw[i:])
 			if err := emit(r); err != nil {
 				return err
@@ -473,9 +345,7 @@ func walkJSONEscapes(raw []byte, emit func(r rune) error) error {
 				}
 			}
 		default:
-			// JSON defines eight escapes plus \uXXXX; anything else is
-			// malformed, and Java and fastavro reject it too. Dropping the
-			// backslash instead would corrupt content.
+			// Java and fastavro refuse any other escape too.
 			return fmt.Errorf("avro json: invalid escape sequence \\%c", raw[i])
 		}
 		if err := emit(r); err != nil {
@@ -486,16 +356,13 @@ func walkJSONEscapes(raw []byte, emit func(r rune) error) error {
 	return nil
 }
 
-func resolveJSONEscapes(raw []byte) (string, error) {
-	var buf []byte
+// appendUnescaped appends the text of raw, a string's content, to buf.
+func appendUnescaped(buf, raw []byte) ([]byte, error) {
 	err := walkJSONEscapes(raw, func(r rune) error {
 		buf = utf8.AppendRune(buf, r)
 		return nil
 	})
-	if err != nil {
-		return "", err
-	}
-	return string(buf), nil
+	return buf, err
 }
 
 // scanAvroJSONBytes resolves a raw JSON string content into Avro bytes.

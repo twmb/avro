@@ -76,6 +76,11 @@ type diff struct {
 	example string
 }
 
+const (
+	wasNulls = ", was a record of nulls"
+	wasBytes = ", was the bytes in a string"
+)
+
 // diffs has the differences of the cases that one goroutine ran.
 type diffs struct {
 	kinds          map[string]*diff
@@ -87,14 +92,21 @@ var (
 	contents = regexp.MustCompile(`\((?:"(?:[^"\\]|\\.)*"|[^()"]*)\)`)
 	tag      = regexp.MustCompile(`^(?:\{"f":)?\{"([^"]+)":`)
 	strs     = regexp.MustCompile(`\("((?:[^"\\]|\\.)*)"\)`)
+	texts    = regexp.MustCompile(`(?:string|MyStr)\("((?:[^"\\]|\\.)*)"\)`)
 	number   = regexp.MustCompile(`^(?:\{"[\w.]+":)?(-?\d[\d.eE+-]*)\}?$`)
+	// nulls is a value of the schema "recursive" with no field set, in either
+	// encoding, at any position and in any union.
+	nulls = regexp.MustCompile(`^(?:(?:\x02(?:\x02k)?)?[\x00-\x06]?\x00{2,3}|\[?(?:\{"[kfL]":)*\{"f":null,"next":null\}+\]?)$`)
 )
 
 // check compares the results of one case. A difference's key is what known
 // matches: PANICS, REFUSES, or CHANGES, the operation, the schema's name, the
 // input, and the error or the kind of each result. Where a document is a
 // number and every string that DecodeJSON now gives for it is that number, the
-// key ends in "exact". Accepting more is fine, so we only count that.
+// key ends in "exact". Where an error or another value replaces a record of nulls,
+// it ends in wasNulls. Where the schema has a big-decimal and the release gave a
+// string that is no number, or that is in the input as it is, it ends in wasBytes.
+// Accepting more is fine, so we only count that.
 func (d *diffs) check(op, class, input string, old, cur cur.Result, describe func() string) {
 	d.cases++
 	if old == cur {
@@ -121,16 +133,31 @@ func (d *diffs) check(op, class, input string, old, cur cur.Result, describe fun
 		key = "PANICS" + key + cur.Err
 	case old.Err == "" && cur.Err != "":
 		key = "REFUSES" + key + numbers.ReplaceAllString(cur.Err, "#")
+		if strings.HasPrefix(op, "Encode") && nulls.MatchString(old.Out) {
+			key += wasNulls
+		}
 	case old.Err != "" && cur.Err == "":
 		d.accepts++
 		return
 	case old.Err == "":
 		key = "CHANGES" + key + "another " + kind(op, class, cur.Out) + exact
+		// The nulls are the bytes of a zero time too.
+		if strings.HasPrefix(op, "Encode") && strings.HasPrefix(input, "map[") && nulls.MatchString(old.Out) {
+			key += wasNulls
+		}
 		if from, to := kind(op, class, old.Out), kind(op, class, cur.Out); from != to {
 			key = strings.Replace(key, "another "+to, from+" => "+to, 1)
 		}
 	default:
 		return
+	}
+	// Without an error, only a JSON string can have gone to another branch.
+	moved := strings.HasPrefix(input, `"`) && !strings.HasSuffix(class, " custom")
+	if strings.HasPrefix(op, "Decode") && strings.Contains(class, "big-decimal") && !strings.HasSuffix(key, wasNulls) && (cur.Err != "" || moved) {
+		m, in := texts.FindAllStringSubmatch(old.Out, -1), describe()
+		if len(m) > 0 && !slices.ContainsFunc(m, func(s []string) bool { return number.MatchString(s[1]) && !strings.Contains(in, s[1]) }) {
+			key += wasBytes
+		}
 	}
 	if d.kinds[key] == nil {
 		d.kinds[key] = &diff{example: fmt.Sprintf("%.400s\n\t\told: %.200q %.200s\n\t\tnew: %.200q %.200s", describe(), old.Out, old.Err, cur.Out, cur.Err)}
@@ -234,7 +261,15 @@ func (d *diffs) decode(class string, s both, opt int, only []int, pos string, in
 		if only != nil && !slices.Contains(only, i) {
 			continue
 		}
-		d.check(op, class, in.name, cur.Result(s.old.Decode(opt, olds[i], pos, data, asJSON)), s.cur.Decode(opt, curs[i], pos, data, asJSON), func() string {
+		was, is := cur.Result(s.old.Decode(opt, olds[i], pos, data, asJSON)), s.cur.Decode(opt, curs[i], pos, data, asJSON)
+		if asJSON && was.Err == "" && is.Err != "" {
+			// {} is a record of nulls, where it is a value at all.
+			empty := slices.Concat([]byte(before[pos]), []byte("{}"), []byte(after[pos]))
+			if was == cur.Result(s.old.Decode(opt, old.Targets()[i], pos, empty, asJSON)) {
+				is.Err += wasNulls
+			}
+		}
+		d.check(op, class, in.name, was, is, func() string {
 			return fmt.Sprintf("%s <- %q into %T at %q, lib.Opts[%d], lib.Customs[%d]", s.text, data, cur.Targets()[i], pos, opt, s.custom)
 		})
 	}

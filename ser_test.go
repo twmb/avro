@@ -24,25 +24,19 @@ import (
 // avroTypeReads names every expression in the package that reads an avroType
 // out of a fieldMeta, and says what is doing the reading.
 //
-// A record field does not store its Avro type. It asks its fieldMeta through
-// serRecordField.avroType / deserRecordField.avroType, which answer "" when
-// there is no meta to ask. That accessor is why the compilers can dispatch
-// before proving meta non-nil. A site that reaches around it and writes
-// f.meta.avroType faults exactly where the accessor declines, and the two
-// spellings differ by four characters.
-//
-// Reads off a bare *fieldMeta are a different thing, so we row them as such.
-// The walkers already hold the meta, and there is no field indirection to go
-// around.
+// A field that a CustomType or a reader's lack of the field leaves with no
+// fieldMeta has no Avro type to read, so a read through a field must first check
+// that the field has one. A read off a bare *fieldMeta has nothing to check, so
+// we row the two apart.
 var avroTypeReads = map[string]string{
-	"avroType: f.meta.avroType": "the encode accessor itself",
-	// The decode accessor's body is spelled identically and collapses into
-	// the row above. We name both here so a reader is not left hunting.
+	"omitsZero: f.meta.avroType": "behind a check that the field has a meta",
 
-	"ifaceFnForPrimitive: meta.avroType":                   "bare *fieldMeta",
-	"tryCompileFieldSer: inner.avroType":                   "bare *fieldMeta",
-	"tryCompileFieldDeser: inner.avroType":                 "bare *fieldMeta",
-	"finalize: m.nd.serRecord.fields[m.idx].meta.avroType": "names the resolved type on the fieldMeta the encode and decode entries share",
+	"ifaceFnForPrimitive: meta.avroType": "bare *fieldMeta",
+	"codecFor: meta.avroType":            "bare *fieldMeta",
+	"pointerCodec: meta.avroType":        "bare *fieldMeta",
+	"nativeFor: m.avroType":              "bare *fieldMeta",
+	"quick: m.avroType":                  "bare *fieldMeta, or the one inside a null union",
+	"bind: r.meta.avroType":              "names the resolved type on the fieldMeta the encode and decode entries share",
 }
 
 // TestAvroTypeReadsAreRowed derives from source every read of a fieldMeta's
@@ -93,7 +87,7 @@ func TestAvroTypeReadsAreRowed(t *testing.T) {
 	}
 	for site := range found {
 		if _, ok := avroTypeReads[site]; !ok {
-			t.Errorf("%s reads a fieldMeta's avroType; a record field must ask through its avroType() accessor, or row this as a bare-meta read", site)
+			t.Errorf("%s reads a fieldMeta's avroType; check that a record field has a meta, and row the site", site)
 		}
 	}
 	for site := range avroTypeReads {
@@ -427,7 +421,7 @@ func TestSerTaggedUnionNullSecondUnion(t *testing.T) {
 // union encoder peels Pointer/Interface chains before recognizing a
 // tagged-union map, matching the JSON encoder's entry-peel
 // (appendAvroJSON at json_codec.go) and isNilValue's loop (ser.go).
-// serUnion.tryUnwrapTagged must peel every Pointer and Interface layer:
+// unionTags.tagged must peel every Pointer and Interface layer:
 // &m and any(&m) wrapping a tagged-form map must encode identically to m
 // and any(m). We pin the binary encoder at top level, inside arrays of
 // unions, and inside record fields of union type, and the JSON encoder at
@@ -467,7 +461,7 @@ func TestMatrix_TaggedUnionEncodeIndirection(t *testing.T) {
 	t.Run("3-branch top-level", func(t *testing.T) {
 		s := MustParse(`["null","int","string"]`)
 		// 3-branch goes through the generic serUnion.ser path; 2-branch
-		// goes through serNullUnionAt. Both share tryUnwrapTagged, so a
+		// goes through serNullUnionAt. Both share tagged, so a
 		// single fix closes both. We lock both explicitly anyway.
 		bin, err := s.AppendEncode(nil, &m)
 		if err != nil {
@@ -751,7 +745,7 @@ func TestSerMapValueError(t *testing.T) {
 }
 
 func TestSerBytesNonAddressableValue(t *testing.T) {
-	// Pass byte array by value to exercise non-addressable doSerBytes path.
+	// Pass byte array by value to exercise bytesOf on a value with no address.
 	s := mustParse(t, `"bytes"`)
 	var v any = [3]byte{0xAA, 0xBB, 0xCC}
 	dst := mustAppendEncode(t, s, nil, v)
@@ -1083,11 +1077,10 @@ func TestSerFloat64CoercionLong(t *testing.T) {
 	}
 }
 
-// TestSerIntCoercionToFloatPrecision verifies the lossy-destination
-// policy for int-to-float encode: values within the target's mantissa
-// preserve precision exactly, values beyond silently IEEE-round. Matches
-// Java's Number.floatValue()/doubleValue() and fastavro's float()
-// coercion; see [appendAvroFloat32] / [appendAvroFloat64].
+// TestSerIntCoercionToFloatPrecision verifies the lossy-destination policy for
+// int-to-float encode: values within the target's mantissa preserve precision
+// exactly, values beyond silently IEEE-round. Matches Java's
+// Number.floatValue()/doubleValue() and fastavro's float() coercion.
 func TestSerIntCoercionToFloatPrecision(t *testing.T) {
 	sf := mustParse(t, `"float"`)
 	sd := mustParse(t, `"double"`)
@@ -2221,27 +2214,23 @@ var magnitudeSites = []magnitudeSite{
 			"saturateSchemaMagnitude, so the next addition starts in range. This is the wrap that reached a divisor",
 	},
 	{
-		where: "schema.go::builder.buildMap", count: 1, verdict: magSaturated,
-		reason: "`1 + values.minBytes`, a map entry's key length plus its value's saturated minimum, so the sum " +
-			"cannot wrap and checkMapBlockBounds' divisor is >= 1",
+		where: "schema.go::builder.finalize", count: 1, verdict: magSaturated,
+		reason: "`1 + c.node.values.minBytes`, a map entry's key length plus its value's saturated minimum, so the sum " +
+			"cannot wrap and checkBlock's divisor is >= 1",
 	},
 	{
-		where: "resolve.go::resolveMap", count: 1, verdict: magSaturated,
-		reason: "`1 + w.values.minBytes`; see builder.buildMap",
+		where: "resolve.go::resolveCtx.build", count: 1, verdict: magSaturated,
+		reason: "`1 + w.values.minBytes`; see builder.finalize",
 	},
 	{
 		where: "skip.go::skipMap", count: 1, verdict: magSaturated,
-		reason: "`1 + w.values.minBytes`; see builder.buildMap",
+		reason: "`1 + w.values.minBytes`; see builder.finalize",
 	},
 	{
-		where: "deser.go::checkMapBlockBounds", count: 1, verdict: magSaturated,
-		reason: "divides by minEntryBytes, which is `1 + a saturated minimum` at all three call sites, so it is >= 1. " +
-			"This is the division the wrap turned into a panic",
-	},
-	{
-		where: "deser.go::checkArrayBlockBounds", count: 1, verdict: magSaturated,
-		reason: "divides by minItemBytes only inside `if minItemBytes > 0`; the saturated producer also makes the " +
-			"non-positive branch mean what it says, since only a genuinely zero-byte element can reach it now",
+		where: "deser.go::checkBlock", count: 1, verdict: magSaturated,
+		reason: "divides by a minimum only where it is over 0. A map's is `1 + a saturated minimum`, so it is >= 1, " +
+			"and the saturated producer makes the other branch mean what it says, since only a genuinely " +
+			"zero-byte element can reach it. This is the division a wrap turned into a panic",
 	},
 	{
 		where: "deser.go::maxBlockRecords", count: 1, verdict: magSaturated,
@@ -2254,42 +2243,25 @@ var magnitudeSites = []magnitudeSite{
 			"ceiling of its own; magnitudeWidestMultiplier is this site's factor and is what the ceiling is chosen against",
 	},
 	{
-		where: "json_decode.go::jsonDecodeAppliesLogical", count: 1, verdict: magBoundedHere,
-		reason: "`make(_, probeLen)` is an ALLOCATION, not arithmetic: it needs a far tighter bound than the " +
-			"arithmetic ceiling, and caps at the largest length any fixed logical inspects. See the accessor's note " +
-			"on why allocation is a different question",
+		where: "schema_canonical.go::canonWriter.write", count: 1, verdict: magNotAMagnitude,
+		reason: "the bytes that the form has so far, against the 4 KiB of a piece",
 	},
 	{
-		where: "unsafe.go::udArrayDirect", count: 1, verdict: magNotAMagnitude,
-		reason: "elemSize is reflect.Type.Size() — a Go type's in-memory width, fixed by the compiler. The " +
+		where: "ser.go::serItems.array", count: 1, verdict: magNotAMagnitude,
+		reason: "e.size is reflect.Type.Size() — a Go type's in-memory width, fixed by the compiler. The " +
 			"derivation has no type information and reads the selector name as a schema size",
 	},
 	{
-		where: "unsafe.go::usArrayDirect", count: 1, verdict: magNotAMagnitude,
-		reason: "elemSize is reflect.Type.Size(); see udArrayDirect",
+		where: "deser.go::deserItems.block", count: 1, verdict: magNotAMagnitude,
+		reason: "e.size is reflect.Type.Size(); see serItems.array",
 	},
 	{
-		where: "unsafe.go::udPtrRecordBlock", count: 1, verdict: magNotAMagnitude,
-		reason: "innerSize is reflect.Type.Size(); see udArrayDirect",
+		where: "deser.go::deserItems.pointerBlock", count: 1, verdict: magNotAMagnitude,
+		reason: "size is reflect.Type.Size(); see serItems.array",
 	},
 	{
-		where: "unsafe.go::udRecordBlock", count: 1, verdict: magNotAMagnitude,
-		reason: "size is reflect.Type.Size(); see udArrayDirect",
-	},
-	{
-		where: "deser.go::deserArray.typedBlock", count: 1, verdict: magNotAMagnitude,
-		reason: "size is reflect.Type.Size(); see udArrayDirect",
-	},
-	{
-		where: "unsafe.go::usArrayRecord", count: 1, verdict: magNotAMagnitude,
-		reason: "elemSize is reflect.Type.Size(); see udArrayDirect",
-	},
-	{
-		where: "ser.go::appendDecimalWords", count: 11, verdict: magBoundedHere,
-		reason: "scale and precision only pick a power of ten here. The arithmetic is on word counts and word " +
-			"indexes of that power and of the numerator, and the gate `len(x)+len(y) > decimalStackWords` runs " +
-			"before any of it, so every index is below 8. A scale or precision past the 1025 shared powers " +
-			"returns before the gate",
+		where: "ser.go::decimalUnscaledBytes", count: 1, verdict: magBoundedHere,
+		reason: "3*precision, where a parse refuses a precision over maxDecimalPrecision, which is below 79,000",
 	},
 	{
 		where: "varint.go::appendVarlong", count: 1, verdict: magWrapIsTheContract,
@@ -2744,97 +2716,38 @@ func TestInvariant_UnionTagTierCountIsStated(t *testing.T) {
 	}
 }
 
-// funcBody returns the source of the named top-level function in file.
-func funcBody(t *testing.T, file, fn string) string {
-	t.Helper()
-	src, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatalf("read %s: %v", file, err)
+func tierMatches(tier unionTagTier, b *schemaNode, name string) bool {
+	head, tail, ok := tier.claim(b)
+	if !ok || len(name) != len(head)+len(tier.sep)+len(tail) {
+		return false
 	}
-	start := strings.Index(string(src), "\nfunc "+fn+"(")
-	if start < 0 {
-		t.Fatalf("%s: no top-level func %s", file, fn)
-	}
-	rest := string(src)[start+1:]
-	end := strings.Index(rest, "\n}\n")
-	if end < 0 {
-		t.Fatalf("%s: func %s has no terminator", file, fn)
-	}
-	return rest[:end]
+	return name[:len(head)] == head &&
+		name[len(head):len(head)+len(tier.sep)] == tier.sep &&
+		name[len(head)+len(tier.sep):] == tail
 }
 
-// TestInvariant_UnionTagTiersAreDerived is the source-level half: both
-// consumers must reach the tier set by walking it. A tier open-coded inside
-// either one is invisible to the other. That is the drift this whole
-// structure exists to remove, and it is exactly how the legacy
-// "<kind>.<logicalType>" spelling came to be honored by the resolver and not
-// by the lookup table.
-func TestInvariant_UnionTagTiersAreDerived(t *testing.T) {
-	resolver := funcBody(t, "json_codec.go", "scanUnionBranch")
-	if n := strings.Count(resolver, "range unionTagTiers"); n != 1 {
-		t.Errorf("scanUnionBranch walks the tier slice %d times, want exactly 1", n)
+// scanUnionBranch answers findUnionBranch's question by walking unionTagTiers
+// directly, to check the table that fillUnionTagTables builds.
+func scanUnionBranch(union *schemaNode, name string) *schemaNode {
+	for _, tier := range unionTagTiers {
+		var match *schemaNode
+		for _, b := range union.branches {
+			if b == nil || !tierMatches(tier, b, name) {
+				continue
+			}
+			if !tier.guarded {
+				return b
+			}
+			if match != nil {
+				return nil // ambiguous within this tier
+			}
+			match = b
+		}
+		if match != nil {
+			return match
+		}
 	}
-	// One scan over the branches, and it must be the one inside the tier walk.
-	// A second scan is a hand-written tier: it answers names the lookup table
-	// will never register.
-	if n := strings.Count(resolver, "range union.branches"); n != 1 {
-		t.Errorf("scanUnionBranch scans union.branches %d times, want exactly 1 (inside the tier walk).\n"+
-			"A scan outside the walk is a tier only the resolver knows about; move it into unionTagTiers "+
-			"so fillUnionTagTables honors it too.", n)
-	}
-	// The name a caller writes is resolved through the parse-time table, not
-	// by re-walking the tiers per value. A tier walk reappearing here is both
-	// a per-value cost linear in the branch count and a second place the tier
-	// rule could be stated.
-	lookup := funcBody(t, "json_codec.go", "findUnionBranch")
-	if n := strings.Count(lookup, "range unionTagTiers"); n != 0 {
-		t.Errorf("findUnionBranch walks the tier slice %d times, want 0 — it must ask the table the walk already built", n)
-	}
-	if !strings.Contains(lookup, "union.tags.branchByName(name)") {
-		t.Error("findUnionBranch no longer reads unionTags.byName; the per-value question has to be answered by the table")
-	}
-	builder := funcBody(t, "schema.go", "fillUnionTagTables")
-	if n := strings.Count(builder, "range unionTagTiers"); n != 1 {
-		t.Errorf("fillUnionTagTables walks the tier slice %d times, want exactly 1", n)
-	}
-	// The kind vocabulary the logical-qualifier tier is defined over must have
-	// exactly one copy, and it must live in the tier. A second copy is the
-	// same set written twice, which is how the two sides drifted before.
-	const kindList = `case "null", "boolean", "int", "long", "float", "double", "string", "bytes", "fixed":`
-	src, err := os.ReadFile("json_codec.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n := strings.Count(string(src), kindList); n != 1 {
-		t.Errorf("the logical-qualifier kind vocabulary appears %d times in json_codec.go, want 1", n)
-	}
-	if !strings.Contains(tierSource(t, "logical qualifier"), kindList) {
-		t.Errorf("the logical-qualifier kind vocabulary is not inside its own tier")
-	}
-}
-
-// tierSource returns the source text of the named tier's literal.
-func tierSource(t *testing.T, name string) string {
-	t.Helper()
-	src, err := os.ReadFile("json_codec.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := string(src)
-	i := strings.Index(s, "unionTagTiers = []unionTagTier{")
-	if i < 0 {
-		t.Fatal("no unionTagTiers literal")
-	}
-	j := strings.Index(s[i:], "\n}\n")
-	block := s[i : i+j]
-	k := strings.Index(block, "name:    "+`"`+name+`"`)
-	if k < 0 {
-		k = strings.Index(block, "name: "+`"`+name+`"`)
-	}
-	if k < 0 {
-		t.Fatalf("tier %q not found in the literal", name)
-	}
-	return block[k:]
+	return nil
 }
 
 // tierAnswering reports which tier resolves name against union, or -1.
@@ -3293,8 +3206,7 @@ func TestMapRecordEncodeIgnoresAliases(t *testing.T) {
 	})
 
 	t.Run("binary map[NK]int64 via alias key: missing-field error", func(t *testing.T) {
-		// Exercises the typed-map encode path with a named-string-key
-		// subtype (forces mapKeyAs.Convert).
+		// A map whose key is a named string type.
 		type NK string
 		if _, err := s.AppendEncode(nil, map[NK]int64{"old_name": 42}); err == nil {
 			t.Fatalf("expected missing-key error on named-key typed-map encode; encode accepted alias")

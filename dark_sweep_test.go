@@ -33,11 +33,9 @@ import (
 // ---------------------------------------------------------------------------
 // Timestamp scaling: the int64 overflow boundary on both sides.
 //
-// timeToTimestampScaled has three guards: the negative-second adjustment
-// branch's floor, that branch's residual-underflow check, and the positive
-// side's sub-second-carry check. Which one fires depends on the sign of the
-// second and on how much room the scale leaves at the extreme. So we cross
-// (unit) x (side) and compute the answer independently with math/big.
+// timestampOf finds an overflow by converting the wrapped number back. How much
+// room the scale leaves differs at each extreme, so we cross (unit) x (side)
+// and compute the answer independently with math/big.
 // ---------------------------------------------------------------------------
 
 func TestMatrix_TimestampScaledOverflowBoundaries(t *testing.T) {

@@ -236,7 +236,7 @@ Additional tag options for schema inference:
 | `timestamp-micros` | `avro:",timestamp-micros"` | Override logical type |
 | `decimal(p,s)` | `avro:",decimal(10,2)"` | Decimal logical type (requires `*big.Rat` or `big.Rat`) |
 | `uuid` | `avro:",uuid"` | UUID logical type (requires Go string, `[16]byte`, or a type with a text method) |
-| `date` | `avro:",date"` | Date logical type (requires `time.Time`, `time.Duration`, or an int8/16/32/uint8/uint16) |
+| `date` | `avro:",date"` | Date logical type (requires `time.Time` or an int8/16/32/uint8/uint16) |
 
 `alias` and `type-alias` serve different purposes in schema evolution. `alias`
 adds an alias to the **field**, letting a writer field with a different name
@@ -523,7 +523,9 @@ schema := avro.MustParse(raw, avro.CustomType{
 ```
 
 For property-based dispatch (e.g. Kafka Connect / Debezium types), use
-empty matching criteria with `ErrSkipCustomType`:
+empty matching criteria with `ErrSkipCustomType`. Such a type leaves the
+built-in logical types in place, so its callback receives a `time.Time` for a
+`timestamp-millis`:
 
 ```go
 avro.CustomType{
@@ -627,9 +629,9 @@ Built-in codecs: **null** (default, no compression), **deflate**
 You can supply your own codec with the `Codec` interface.
 
 The reader caps both the compressed block size it reads off the wire
-(`WithMaxBlockBytes`) and the size a block decompresses to
-(`WithMaxDecompressedBlockBytes`), each 64 MiB by default. The decompressed cap
-is applied before allocating, through the `BoundedDecompressor` interface,
+(`WithMaxBlockBytes`, 64 MiB by default) and the size a block decompresses to
+(`WithMaxDecompressedBlockBytes`, 256 MiB by default). The decompressed cap is
+applied before allocating, through the `BoundedDecompressor` interface,
 which all built-in codecs implement. The exception is zstandard, which can
 allocate up to 8 MiB under a smaller cap. A custom codec that does not implement
 `BoundedDecompressor` decompresses unbounded, so for untrusted input supply a
@@ -753,7 +755,9 @@ only use `AliasInput()` when you own the buffer and do not reuse the buffer.
 The encoder and decoder are mostly symmetric: any Go shape the encoder accepts
 as input is a Go shape the decoder accepts as a target, and an encode then
 decode round-trip through the same Go type yields the same value. The cases
-below are deliberate exceptions.
+below are deliberate exceptions. A type registered with `NewCustomType` is one
+more: a field that encodes a `Money` or its raw `int64` does not decode into an
+`int64`.
 
 ### Round-trips that lose data
 

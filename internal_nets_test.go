@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
 	"go/scanner"
 	"go/token"
 	"math"
@@ -68,30 +66,7 @@ type censusAnswerer struct {
 	site string // function or identifier, for the failure message
 	file string
 	note string
-	// placement states *where* the answer is computed, for a question whose
-	// rule ranges over a whole collected set rather than over one value. Two
-	// answerers can agree on the rule and disagree on where it runs. Nothing
-	// comparing answers can see that: at the outermost call both give the
-	// same verdict, and the divergence appears one level deeper. Empty means
-	// the rule is per-value.
-	//
-	// TestCensus_PlacementFactsMatchSource machine-checks this against source.
-	// placementWholeSet requires the site's function to NOT recurse,
-	// placementPerLevel requires that it does.
-	placement string
-	// walk names the recursion whose collected set the rule ranges over. The
-	// placement fact is meaningless without it. A rule may sit downstream of
-	// several recursions, and running once per level of a *different* one is
-	// often exactly right.
-	walk string
 }
-
-// The placement vocabulary. A whole-set rule evaluated per recursion level
-// decides on a *partial* set, which is a different rule wearing the same code.
-const (
-	placementWholeSet = "once, over the root's complete collected set (the site's function must not recurse)"
-	placementPerLevel = "once per recursion level, over that level's own set (the site's function recurses)"
-)
 
 // censusTell is a source substring whose every occurrence in non-test code
 // must be a registered site of the question. files lists the files it may
@@ -121,6 +96,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "as-written aschema", site: "aschema.isNullBranch", file: "schema.go"},
 			{repr: "pre-Parse any tree", site: "isNullBranchTree", file: "schema_for.go"},
+			{repr: "SchemaNode", site: "SchemaNode.liftAt", file: "schema_node.go"},
 			{
 				repr: "compiled schemaNode", site: "kind == \"null\" (json_codec.go, json_decode.go, resolve.go)", file: "json_codec.go",
 				note: "different-by-design: the BUILDER normalizes both spellings into schemaNode.kind, so by the time these sites run there is only one spelling left to compare. A shared predicate here would wrap a field read that is already canonical. The census driver is what proves the normalization actually holds — it asks these sites the same question as the two as-written predicates and requires the same answer.",
@@ -133,6 +109,7 @@ var censusRegistry = []censusQuestion{
 		tells: []censusTell{
 			{pattern: `unionBranchOfKind(node, "null")`, files: []string{
 				"json_codec.go",
+				"json_decode.go",
 			}},
 			{pattern: `branchByKind("null")`, files: []string{
 				"ser.go",
@@ -141,28 +118,22 @@ var censusRegistry = []censusQuestion{
 				"json_codec.go",
 				"json_decode.go",
 				"resolve.go",
+				"resolve_json.go",
 				"schema_for.go", // both inside isNullBranchTree
 				"schema.go",     // both inside isNullBranch
+				// Not an answerer of this question: jsonNullBody (Q18) matches
+				// the JSON literal of an attribute's body.
+				"schema_parse.go",
 			}},
 			{pattern: `!= "null"`, files: []string{
 				"json_codec.go",
+				"schema_node.go", // SchemaNode.liftAt, on the one spelling a SchemaNode has
 				// Not answerers of this question. We register them so the
 				// guard does not flag them: json_scan.go matches the four
 				// bytes of the JSON literal `null` in a *value* stream, and
 				// ocf.go compares a compression codec's name.
 				"json_scan.go",
 				"ocf/ocf.go",
-			}},
-			{pattern: `literal("null"`, files: []string{
-				// Not an answerer of this question. We register it so the site
-				// stays visible: schema_decode.go consumes the four bytes of
-				// the JSON literal `null` while tokenizing schema *text*,
-				// exactly as json_scan.go does for a value stream. It decides
-				// what a byte sequence is, not what a schema type is, so it
-				// classifies no union branch. A site spelling the word is still
-				// worth a row: the next one to appear here might be classifying
-				// rather than tokenizing.
-				"schema_decode.go",
 			}},
 		},
 	},
@@ -173,7 +144,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "as-written aschema => compiled schemaNode", site: "builder namespace qualification => scopeKey => schemaNode.name", file: "schema.go"},
 			{repr: "metadata SchemaNode", site: "namespaces.fullnameOf => scopeKey", file: "schema_node.go"},
-			{repr: "cache raw JSON tree", site: "treeScope => scopeKey", file: "cache.go"},
+			{repr: "cache definition", site: "aobject.key, which bindDefinitionName set", file: "cache.go"},
 			{
 				repr: "pre-Parse any tree", site: "SchemaFor's namespace joins", file: "schema_for.go",
 				note: "not driven by the census: SchemaFor COMPOSES a tree rather than reading one, so it has no definition in hand to ask about. Its output is checked instead by handing the emitted schema to Parse — the authority above — in the SchemaFor round-trip suites.",
@@ -197,34 +168,31 @@ var censusRegistry = []censusQuestion{
 			"executed per cell by TestMatrix_WalkBudgetMapKeyMatchesJSONKeyResolver, until the v2 " +
 			"implementation (Go 1.27) changed two of its arms: it names a string-kind key by its MarshalText " +
 			"where v1 used the raw string, and it formats a float-kind key where v1 refused it. A name that " +
-			"depends on the toolchain is no answer, so the package names every key itself, once, and both " +
-			"canonicalizing copies emit that name before json.Marshal sees the map. The matrix still executes " +
+			"depends on the toolchain is no answer, so the package names every key itself, once, and the " +
+			"canonicalizing copy emits that name before json.Marshal sees the map. The matrix still executes " +
 			"json.Marshal for every cell where the two implementations agree, and states the package's own " +
 			"rule for the two where they do not",
 		answerers: []censusAnswerer{
-			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit, through mapKeyName", file: "schema_node.go"},
-			{repr: "caller `any` tree, fixup walk", site: "applyJSONFixupKind, through mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, the walk that charges and converts", site: "takeMap, through mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, which maps to rewrite", site: "canonicalStringKeyMap", file: "schema_node.go",
+				repr: "caller `any` tree, which maps to rewrite", site: "takeMap, on the key kind", file: "schema_node.go",
 				note: "different-by-design: this predicate asks a NARROWER question, 'is this a map we rewrite into map[string]any', which is true only for the string KIND. A non-string-kind key's name comes from its MarshalText or integer formatting under both encoding/json implementations, so those maps stay marshal-opaque and are never rewritten; mapKeyName still charges their keys.",
 			},
 		},
 		tells: []censusTell{
 			{pattern: `.Key().Kind()`, files: []string{
-				"schema_node.go", // canonicalStringKeyMap
+				"schema_node.go", // takeMap
 				// Not answerers of this question: these decide the Go type of
 				// an Avro map's keys for encode/decode/resolve/SchemaFor.
 				// There the key form is Avro's own string wire, not a JSON
 				// object key.
 				"deser.go",
 				"json_codec.go",
-				"json_decode.go",
-				"resolve.go",
 				"schema_for.go",
 				"ser.go",
 			}},
 			{pattern: `mapKeyName(`, files: []string{
-				"schema_node.go", // the definition, the budget walk, the fixup walk
+				"schema_node.go", // the definition, the budget walk
 			}},
 		},
 	},
@@ -237,13 +205,13 @@ var censusRegistry = []censusQuestion{
 			"answerer set in the package: the schema-tree budget models json.Marshal's recursion, and " +
 			"anything it fails to model is emitted for free",
 		answerers: []censusAnswerer{
-			{repr: "caller `any` tree, budget walk", site: "valueWalkLimit + marshalEmitLen + mapKeyName", file: "schema_node.go"},
+			{repr: "caller `any` tree, budget walk", site: "takeReflect + takeMarshaled + mapKeyName", file: "schema_node.go"},
 			{
-				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / jsonEscapedLenBytes / asciiEscapedLen / avroCodepointEscapedLen / compactedEmitLen", file: "schema_node.go",
+				repr: "caller `any` tree, escaped-length scan", site: "jsonEscapedLen / asciiEscapedLens", file: "schema_node.go",
 				note: "RESTATES the authority rather than delegating, which this census otherwise treats as the bug. Permitted only because delegation is impossible for MEASUREMENT: asking the emitter how long its output is means producing that output, which is the allocation the budget exists to prevent. The licence is conditional on the executed differential over the authority's COMPLETE domain — every one of the 256 single-byte values, the multi-byte runes, invalid UTF-8, the HTML trio and the two-character escapes — derived from marshalSchemaTree, the package's own emitter, so a future SetEscapeHTML(false) moves the expectation and reds this until the restatement follows. Escaping below utf8.RuneSelf is byte-LOCAL, so per-byte totality is a proof over that part of the domain, not a sample of it.",
 			},
 			{
-				repr: "caller `any` tree, fixup detection", site: "treeValueMarshalOpaque / needsJSONFixupKind", file: "schema_node.go",
+				repr: "caller `any` tree, fixup detection", site: "jsonWrites", file: "schema_node.go",
 				note: "different-by-design: asks whether a value's JSON form is SELF-DEFINED (so the fixups must leave it alone), not how many bytes it costs. Same authority, different projection of it — a value can be opaque and cheap, or transparent and huge.",
 			},
 			{
@@ -272,14 +240,10 @@ var censusRegistry = []censusQuestion{
 	{
 		id:       "Q5",
 		question: "Does a field-level decimal lift CONSUME precision/scale — so a malformed body must reject rather than ride to Props?",
-		authority: "decimalConsumesPrecisionScale (schema_node.go) owns the carrier test and both sides delegate to it. " +
-			"What is answered TWICE is the NAVIGATION to the lift target: fieldDecimalLiftConsumesPrecisionScale " +
-			"computes the verdict, liftFieldLogicalIntoType performs the move, and the verdict's comment claims to " +
-			"mirror the lift. They drifted before, on the wrapped-null branch",
+		authority: "decimalConsumesPrecisionScale (schema_node.go) owns the carrier test, and liftFieldLogicalIntoType " +
+			"returns the type object it lifted onto, which the parse asks the carrier test about",
 		answerers: []censusAnswerer{
-			{repr: "as-written aschema, SHARED navigation", site: "liftTarget + liftEffectiveLogical", file: "schema.go"},
-			{repr: "as-written aschema, verdict", site: "fieldDecimalLiftConsumesPrecisionScale (reads through liftEffectiveLogical)", file: "schema.go"},
-			{repr: "as-written aschema, mutation", site: "liftFieldLogicalIntoType (moves through liftTarget)", file: "schema.go"},
+			{repr: "as-written aschema", site: "liftFieldLogicalIntoType (moves through liftTarget)", file: "schema.go"},
 			{
 				repr: "compiled schemaNode + metadata", site: "decimalConsumesPrecisionScale call sites", file: "schema_node.go",
 				note: "not a separate answerer: the shared carrier test, consulted by the render and Props routing. Registered so the guard watches its count — a new hand-rolled bytes/fixed check beside it would be the drift.",
@@ -289,7 +253,6 @@ var censusRegistry = []censusQuestion{
 			{pattern: `decimalConsumesPrecisionScale`, files: []string{
 				"schema_node.go",
 				"schema_parse.go",
-				"schema.go",
 			}},
 			// Rejected tell: `Logical == ""` has 6 hits in schema.go, three of
 			// them the lift's closer-to-the-type gates and three unrelated
@@ -311,8 +274,8 @@ var censusRegistry = []censusQuestion{
 			},
 			{repr: "JSON null arm + 2-branch short-circuit", site: "appendAvroJSON / appendAvroJSONUnion", file: "json_codec.go"},
 			{
-				repr: "unsafe struct fast path", site: "usNullUnionEnter / usArrayNullUnionPtr", file: "unsafe.go",
-				note: "different-by-design: it holds an unsafe.Pointer, not a reflect.Value, so it CANNOT call isNilValue. It tests only the outer pointer — which equals isNilValue exactly when the inner kind is not itself nilable — and its tryCompileFieldSer gate declines every isNilableKind inner to the reflect path. That is lockstep by exclusion rather than by sharing, and the struct-field driver is what proves the exclusion holds.",
+				repr: "unsafe struct fast path", site: "pointerCodec's null union", file: "unsafe.go",
+				note: "different-by-design: it holds an unsafe.Pointer, not a reflect.Value, so it CANNOT call isNilValue. It tests only the outer pointer — which equals isNilValue exactly when the inner kind is not itself nilable — and pointerCodec declines every isNilableKind inner to the reflect path. That is lockstep by exclusion rather than by sharing, and the struct-field driver is what proves the exclusion holds.",
 			},
 		},
 		tells: []censusTell{
@@ -357,9 +320,9 @@ var censusRegistry = []censusQuestion{
 			{pattern: `stringFastPathEligible`, files: []string{
 				"reflect.go",
 				"unsafe.go",
-				"deser.go",
 			}},
 			{pattern: `implementsTextMarshaler`, files: []string{
+				"ser.go", // a map with a text method can be a string in a union
 				"reflect.go",
 				"schema_for.go",
 				"errors.go",
@@ -381,14 +344,6 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "shared predicates", site: "isNamedKind / isRecordKind", file: "schema_node.go"},
 			{
-				repr: "node-kind predicate", site: "branchIsNamedKind", file: "compat.go",
-				note: "the *schemaNode twin of isNamedKind, classifying three spellings rather than four because the builder has already normalized \"error\" into \"record\" by the time a node exists. The union-tag sites in json_codec.go ask it rather than spelling the set again.",
-			},
-			{
-				repr: "compat literal set", site: `case "record", "enum", "fixed":`, file: "compat.go",
-				note: "different-by-design as a FORM, not as an answer: a switch arm cannot call a predicate and still be a switch arm. It owes the identical classification, which the driver checks through the property that defines it — whether a definition of that kind can be referenced by name. This arm is branchIsNamedKind's own body, and is now the last literal copy of the NAMED set.",
-			},
-			{
 				repr: "parse + build literal sets", site: `case "record", "error":`, file: "schema.go",
 				note: "same form-vs-answer split for the RECORD half: the build arms and the parse grammar spell the record kinds literally where a switch cannot call isRecordKind.",
 			},
@@ -399,26 +354,14 @@ var censusRegistry = []censusQuestion{
 		},
 		tells: []censusTell{
 			{pattern: `isNamedKind`, files: []string{
-				"cache.go", "schema_canonical.go", "schema_for.go",
-				"schema_node.go", "schema_parse.go", "schema_walk.go", "schema.go",
+				"cache.go", "compat.go", "json_codec.go", "schema_canonical.go", "schema_for.go",
+				"schema_node.go", "schema_parse.go", "schema.go",
 			}},
 			{pattern: `isRecordKind`, files: []string{
-				"schema_canonical.go", "schema_node.go",
-				"schema_parse.go", "schema_walk.go",
-			}},
-			// branchIsNamedKind is the *schemaNode twin of isNamedKind: by the
-			// time a node exists the builder has normalized "error" into
-			// "record", so it classifies three spellings where isNamedKind
-			// classifies four. It is its own tell because the union-tag sites
-			// in json_codec.go route through it rather than spell the set.
-			{pattern: `branchIsNamedKind`, files: []string{
-				"compat.go", "json_codec.go",
-			}},
-			{pattern: `"record", "enum", "fixed"`, files: []string{
-				"compat.go",
+				"schema_node.go", "schema_parse.go", "cache.go",
 			}},
 			{pattern: `"record", "error"`, files: []string{
-				"schema_parse.go", "schema.go",
+				"schema.go",
 			}},
 			// Rejected tell: `== "record"` also matches the recursion question
 			// (json_decode.go's `kind == "record" || kind == "array" || kind
@@ -456,25 +399,23 @@ var censusRegistry = []censusQuestion{
 	{
 		id:       "Q7",
 		question: "Is this field written in the FLAT (goavro-style) form, needing a lift into a nested type?",
-		authority: "flatFieldNeedsLift (schema_parse.go) is the one predicate, and THREE representations call " +
-			"it — the parser, the tree walker, the metadata renderer. Sharing makes the agreement structural, " +
-			"so what can still drift is the INPUT: a walker that reconstructs the field map differently reaches " +
-			"a different verdict from the same predicate",
+		authority: "flatFieldNeedsLift (schema_parse.go) is the one predicate, and only the parser calls it. The " +
+			"parse tree records the answer in afield.flat, which the metadata reader and the cache splice read",
 		answerers: []censusAnswerer{
-			{repr: "as-written parse", site: "flatFieldNeedsLift → liftFlatFieldType", file: "schema_parse.go"},
-			{repr: "cache / tree walker", site: "flatFieldNeedsLift → flatLiftTypeMap", file: "schema_walk.go"},
-			{repr: "metadata renderer", site: "flatFieldNeedsLift", file: "schema_node.go"},
+			{repr: "as-written parse", site: "flatFieldNeedsLift → flatLiftTypeMap", file: "schema_parse.go"},
+			{repr: "cache splice", site: "afield.flat", file: "cache.go"},
+			{repr: "metadata reader", site: "afield.flat", file: "schema_node.go"},
 		},
 		tells: []censusTell{
 			{pattern: `flatFieldNeedsLift`, files: []string{
-				"schema_parse.go", "schema_walk.go",
+				"schema_parse.go",
 			}},
 			{pattern: `flatLiftTypeMap`, files: []string{
+				"schema_parse.go",
+			}},
+			{pattern: `f.flat`, files: []string{
 				"schema_parse.go", "schema_node.go", "cache.go",
 			}},
-			// Rejected tell: `liftFlatFieldType` names the mutator, which only
-			// the parse path calls, so the walker and renderer sites (the ones
-			// that could reconstruct the map differently) would go unwatched.
 		},
 	},
 	{
@@ -497,10 +438,6 @@ var censusRegistry = []censusQuestion{
 				note: "not a fourth answerer but the ONE binding predicate the routing asks, which is what keeps the routing from enumerating the consumed keys as a hand-written list. An enumeration is a subset and a subset can be missing a member: the type-level \"default\" and \"order\" fell through such a list and were dropped, reaching neither a structural field nor Props.",
 			},
 			{repr: "cache splice merge", site: "schemaReservedKeyForObject (strayPresence verdict)", file: "cache.go"},
-			{
-				repr: "tree walker", site: "strayBodyShapeOK gating stray enumeration", file: "schema_walk.go",
-				note: "different-by-design and PINNED as an asymmetry (#63(e)): the binding-kind gate is walkNodeChildren's default, and only the METADATA walker opts into stray enumeration. Collect and inline keep the bound-only view deliberately, so this site answers a deliberately narrower question than the others.",
-			},
 		},
 		tells: []censusTell{
 			{pattern: `strayKeyBinds`, files: []string{
@@ -512,35 +449,26 @@ var censusRegistry = []censusQuestion{
 			{pattern: `schemaReservedKeyForObject`, files: []string{
 				"schema_node.go", "schema_parse.go", "cache.go",
 			}},
-			// Rejected tell: `strayBodyShapeOK` has 20 hits across three files,
-			// but it answers the *shape* question (does this body parse as the
-			// key's schema form), which is an input to the routing rather than
-			// the routing itself. Counting it would make the guard fire on
-			// shape-check refactors that do not touch reservedness.
+			// Rejected tell: `strayPresence` answers the *shape* question (does
+			// this body parse as the key's schema form), which is an input to
+			// the routing rather than the routing itself.
 		},
 	},
 	{
 		id:       "Q16",
 		question: "Does this node carry anything beyond its Type — i.e. is it structurally empty?",
-		authority: "nodeCarriesOnlyType (schema_node.go), DERIVED from SchemaNode's field set rather than " +
-			"written as a list. Two sites ask it — the primitive arm and the name-reference arm of toJSONWalk " +
-			"— and each previously held its OWN incomplete copy of the list, which is how a stray Symbols, " +
-			"Size or Aliases was silently dropped by the rebuild while a stray Name was caught by one copy only. " +
+		authority: "nodeCarriesOnlyType (schema_node.go). TestInvariant_BareEmissionCoversEverySchemaNodeField derives " +
+			"the fields from SchemaNode and requires it to notice each. toJSONWalk asks it once, for a primitive and for a name reference. " +
 			"The MEMBERS are classified rather than merely counted (bareEmissionFieldRules): Branches and " +
 			"EnumDefault exempt (no emitted form — Branches has no JSON key outside a union, EnumDefault has no " +
 			"carrier without HasEnumDefault); HasEnumDefault, Precision and Scale block but do not come back on " +
 			"their own field (precision/scale ride to Props per #71, \"default\" is dropped by the reserved-name " +
 			"routing the attribute-placement census pins); the remaining 11 block and round-trip on their own field",
 		answerers: []censusAnswerer{
-			{repr: "metadata render, primitive arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
-			{repr: "metadata render, name-reference arm", site: "nodeCarriesOnlyType", file: "schema_node.go"},
+			{repr: "metadata render, primitive or name reference", site: "nodeCarriesOnlyType", file: "schema_node.go"},
 			{
 				repr: "reference expansion, is this a bare reference", site: "nodeCarriesOnlyType", file: "schema_node.go",
 				note: "ExpandReferences asks the same question to decide what may be replaced by a definition. A reference carrying anything of its own must NOT be — Schema would collapse the expanded copy back to a reference and lose it — which is exactly this predicate's question, not a looser one.",
-			},
-			{
-				repr: "the shared field-set walk", site: "nodeCarriesNothingBut", file: "schema_node.go",
-				note: "not a second answerer but the ONE walk both questions run — Q16 and Q17 differ only in the exemption function they pass. Two structurally identical reflect loops is the shape this pair of questions was already burned by, so there is one loop and the difference is data.",
 			},
 		},
 		tells: []censusTell{
@@ -548,9 +476,6 @@ var censusRegistry = []censusQuestion{
 				// Definition, its three call sites, and three doc references
 				// (counted with grep -o; doc comments count, and reasoning
 				// about the number has been wrong every time).
-				"schema_node.go",
-			}},
-			{pattern: `bareEmissionExempt`, files: []string{
 				"schema_node.go",
 			}},
 			// Rejected tell: `len(n.Props) == 0` is the shape the old
@@ -571,8 +496,8 @@ var censusRegistry = []censusQuestion{
 	{
 		id:       "Q17",
 		question: "Is this node a pure NAME-REFERENCE SHAPE — may the definition it names be SPLICED in place of it?",
-		authority: "nodeIsNameRefShape (schema_node.go), derived from SchemaNode's field set through the same " +
-			"walk as Q16 with a different exemption set. The two questions are siblings, not one question: Q16 asks " +
+		authority: "nodeIsNameRefShape (schema_node.go), which allows a different set of " +
+			"fields than Q16. The two questions are siblings, not one question: Q16 asks " +
 			"whether a node may collapse to its bare type NAME, Q17 whether a stamped reference may be REPLACED by " +
 			"the definition it names — and a splice discards whatever the usage site carried. The exemption set is " +
 			"therefore the ADJUDICATED usage-site attributes and nothing else (nameRefSpliceFieldRules): Doc, " +
@@ -586,16 +511,13 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "metadata render, splice gate", site: "nodeIsNameRefShape", file: "schema_node.go"},
 			{
-				repr: "cache splice merge", site: "inlineTreeDefs's wrapper arm", file: "cache.go",
-				note: "different-by-design as a SITE: the cache splices a wrapped reference in the RAW JSON tree, before any SchemaNode exists, so it asks the question of a key map rather than of a field set. It answers the same policy — reserved usage-site keys drop, custom props merge definition-wins — and TestMatrix_SpliceWrapperReservedKeyMerge is what holds the two in step.",
+				repr: "cache splice merge", site: "cacheSplice.ref", file: "cache.go",
+				note: "different-by-design as a SITE: the cache splices a wrapped reference as JSON, before any SchemaNode exists, so it asks the question of a key map rather than of a field set. It answers the same policy — reserved usage-site keys drop, custom props merge definition-wins — and TestMatrix_SpliceWrapperReservedKeyMerge is what holds the two in step.",
 			},
 		},
 		tells: []censusTell{
 			{pattern: `nodeIsNameRefShape`, files: []string{
 				// Definition, its one call site, and one doc reference.
-				"schema_node.go",
-			}},
-			{pattern: `nameRefUsageSiteExempt`, files: []string{
 				"schema_node.go",
 			}},
 			// Rejected tell: `n.refTarget` marks the stamp, which is
@@ -626,12 +548,13 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "size, all three surfaces", site: "decodeLaxInt", file: "schema_parse.go"},
 			{repr: "precision/scale, type and field level", site: "intPtrFrom", file: "schema_parse.go"},
+			{repr: "a namespace or a name in Props", site: "marshaledString", file: "schema_node.go"},
 			{
 				repr: "enum-level default", site: "the token-type check before json.Unmarshal", file: "schema.go",
 				note: "different-by-design as a SITE: the default's body is kept as raw JSON, so the question is asked of the raw TOKEN (its first byte must be a quote) rather than of a decoded any. It is registered here because it is the same question and the same hazard — its own ruling records that the pre-fix membership check let the Unmarshal zero flow through — and because it is the shape the two decoded-value answerers were brought into line with.",
 			},
 			{
-				repr: "every assertion-read key", site: "getString / stringSliceFrom / the m[k].(T) arms", file: "schema_node.go",
+				repr: "every assertion-read key", site: "stringFrom / stringSliceFrom / propString / the m[k].(T) arms", file: "schema_parse.go",
 				note: "different-by-design as an ANSWER, not a site: a JSON null decodes to a nil any, which satisfies no type assertion and matches no case of a type switch, so these reads decline it exactly as they decline a wrong-typed body. They answer the question structurally and need no guard — which is why the hazard is confined to the two re-marshal-then-decode helpers. Registering them is what keeps a later refactor from turning one of them into a typed decode without noticing it has joined this question.",
 			},
 		},
@@ -641,6 +564,7 @@ var censusRegistry = []censusQuestion{
 				// decode helpers, and one doc reference from intPtrFrom, whose
 				// comment records what the guard restores.
 				"schema_parse.go",
+				"schema_node.go",
 			}},
 			// Rejected tell: `== nil` is the most common comparison in the
 			// package, answering "is this pointer/error/interface unset" almost
@@ -668,14 +592,13 @@ var censusRegistry = []censusQuestion{
 			"a bytes/decimal the payload IS the unscaled value, on a fixed/decimal it is the value WITHOUT the " +
 			"padding that only extends its sign, and on a big-decimal it is the length-prefixed INNER slice",
 		answerers: []censusAnswerer{
-			{repr: "bytes/fixed decimal, both wires, consume", site: "setDecimalValue", file: "deser.go"},
+			{repr: "bytes/fixed decimal, both wires, consume", site: "setDecimal", file: "deser.go"},
 			{repr: "big-decimal inner unscaled, both wires, consume", site: "parseBigDecimalPayload", file: "deser.go"},
-			{repr: "JSON codepoint payload, consume", site: "assignBytes + the into-any arm", file: "json_decode.go"},
 			{repr: "numeric carrier -> bytes/decimal, both wires, emit", site: "decimalUnscaledBytes", file: "ser.go"},
 			{repr: "numeric carrier -> fixed/decimal, both wires, emit", site: "decimalUnscaledBytes (the value's own bytes; appendDecimalFixed pads after)", file: "ser.go"},
 			{repr: "numeric carrier -> big-decimal, both wires, emit", site: "buildBigDecimalPayload (charges the INNER unscaled)", file: "ser.go"},
 			{
-				repr: "opaque []byte escape, both logicals, emit", site: "chargeOpaqueDecimalBytes", file: "ser.go",
+				repr: "opaque []byte escape, both logicals, emit", site: "chargeDecimalLeaf, from serDecimal", file: "ser.go",
 				note: "the arm that reaches the wire without any of the shared builders. It delegates the bound but must decide WHICH BYTES itself, because the caller-supplied payload is the framing on a big-decimal and the unscaled value on a decimal. A framing it cannot read is left alone deliberately: the decoder then fails on the framing, which is a different question than this bound.",
 			},
 			{
@@ -683,7 +606,7 @@ var censusRegistry = []censusQuestion{
 				note: "the only answerer whose verdict is RECORDED rather than raised: a default is pre-encoded at parse, and refusing it there would refuse the schema, which a reader that DROPS the field must still be able to parse. Four consumers read the pre-encoded bytes and each surfaces the verdict at the moment they would reach the wire (three splice sites via serRecordField.appendDefault, plus the compiled unsafe path's omitzeroErr). The JSON default arm is deliberately NOT here: it encodes the default VALUE through appendAvroJSON, so it is already charged as an ordinary emit.",
 			},
 			{
-				repr: "opaque escape -> fixed, binary and JSON, emit", site: "chargeOpaqueDecimalBytes, from serFixedDecimal.ser and the JSON fixed decimal arm", file: "ser.go + json_codec.go",
+				repr: "opaque escape -> fixed, binary and JSON, emit", site: "chargeDecimalLeaf, from serDecimal", file: "ser.go + json_codec.go",
 				note: "not a separate rule: the fixed's payload is charged without the padding that only extends its sign, as Decode charges it",
 			},
 		},
@@ -693,14 +616,13 @@ var censusRegistry = []censusQuestion{
 				// (one line names both, so it matches twice), the delegation
 				// line, two binary consume sites, and the RatFromBytes comment
 				// recording why that public entry keeps its own guard.
-				// ser.go: decimalUnscaledBytes, chargeOpaqueDecimalBytes,
+				// ser.go: decimalUnscaledBytes, chargeDecimalLeaf,
 				// buildBigDecimalPayload and chargeDecimalDefault, every emit
 				// route to the wire, plus decimalChargeLen's doc naming the
-				// function whose input it computes. The JSON emit arms ask
-				// chargeOpaqueDecimalBytes.
+				// function whose input it computes. JSON encodes a decimal with
+				// serDecimal too.
 				"deser.go",
 				"ser.go",
-				"json_decode.go",
 			}},
 			// Rejected tell: `maxDecimalUnscaledBytes` names the constant, not
 			// the question. A new emit path that hard-codes 32<<10 instead of
@@ -735,7 +657,7 @@ var censusRegistry = []censusQuestion{
 			"caller who only changes format finding errors.As change its answer is not",
 		answerers: []censusAnswerer{
 			{repr: "binary encode", site: "ser.go's SemanticError construction + semErr", file: "ser.go"},
-			{repr: "JSON encode", site: "json_codec.go's SemanticError construction + semErr", file: "json_codec.go"},
+			{repr: "JSON encode", site: "json_codec.go's semErr", file: "json_codec.go"},
 			{repr: "binary decode", site: "deser.go's SemanticError construction + semErr", file: "deser.go"},
 			{repr: "JSON decode", site: "json_decode.go's SemanticError construction + semErr", file: "json_decode.go"},
 			{
@@ -749,19 +671,19 @@ var censusRegistry = []censusQuestion{
 		},
 		tells: []censusTell{
 			{pattern: `&SemanticError{`, files: []string{
-				// ser.go and json_codec.go carry the decimal unscaled-length
-				// producer charges (Q19): the three shared builders and the
-				// fixed opaque arm on the binary side, the fixed opaque arm on
-				// the JSON side. They name the same identity as every other
+				// ser.go has the decimal unscaled-length charges (Q19) of both
+				// encoders. They name the same identity as every other
 				// encode-side user-value reject.
 				"ser.go",
-				"json_codec.go",
 				"deser.go",
 				"json_decode.go",
 				"unsafe.go",
 				"reflect.go",
 				"custom_type.go",
 				"errors.go",
+				// The codec of a time.Time or time.Duration field, which names
+				// the Go type as the reflect path does.
+				"logical.go",
 			}},
 			// Rejected tell: `semErr(` is the constructor most of these sites
 			// call, so counting it double-counts the same answerers and misses
@@ -784,7 +706,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{repr: "JSON encode envelope (EMIT)", site: "appendUnionBranch", file: "json_codec.go"},
 			{repr: "JSON decode tagged-map wrap (EMIT)", site: "wrapBranch", file: "json_decode.go"},
-			{repr: "resolved union wrap tables (EMIT)", site: "resolveReaderUnion / resolveUnionUnion", file: "resolve.go"},
+			{repr: "resolved union wrap tables (EMIT)", site: "unionOf", file: "resolve.go"},
 			{
 				repr: "compiled EMIT tables (binary decode wrap)",
 				site: "fillUnionTagTables, deser.logicalNames", file: "schema.go",
@@ -792,7 +714,7 @@ var censusRegistry = []censusQuestion{
 			},
 			{
 				repr: "the ACCEPT side, both wires", site: "unionTagTiers", file: "json_codec.go",
-				note: "the accept question is the INVERSE of the emit question — which branch does a caller-written tag name — and it has its own authority: the tier order in unionTagTiers. There is now ONE walk of it, in fillUnionTagTables, whose result is unionTags.byName; every consumer (the binary tagged-map encoder, the JSON encoder, the JSON decoder) asks that table, and findUnionBranch is the ask. So the accept-sets are equal by IDENTITY rather than by two walks agreeing. scanUnionBranch keeps the walk as the fallback for a node built without a table and as the net's oracle. Registered here because emitting a tag no consumer accepts, or accepting one on a single wire, are the same defect seen from two ends. Guarded by TestInvariant_UnionTagTiersAreDerived (source: the walk stays in one place and findUnionBranch may not re-open it), TestInvariant_EveryUnionTagTierIsReachable (a tier no corpus reaches ships unexercised), TestInvariant_UnionTagTableMatchesTheTierWalk (the table answers what the walk answers) and TestInvariant_EveryUnionNodeCarriesItsTagTable (a node holding branches without the table sends its consumers back to the walk, once per value).",
+				note: "the accept question is the INVERSE of the emit question — which branch does a caller-written tag name — and it has its own authority: the tier order in unionTagTiers. There is now ONE walk of it, in fillUnionTagTables, whose result is unionTags.byName; every consumer (the binary tagged-map encoder, the JSON encoder, the JSON decoder) asks that table, and findUnionBranch is the ask. So the accept-sets are equal by IDENTITY rather than by two walks agreeing. scanUnionBranch keeps the walk as the fallback for a node built without a table and as the net's oracle. Registered here because emitting a tag no consumer accepts, or accepting one on a single wire, are the same defect seen from two ends. Guarded by TestInvariant_EveryUnionTagTierIsReachable (a tier no corpus reaches ships unexercised), TestInvariant_UnionTagTableMatchesTheTierWalk (the table answers what the walk answers) and TestInvariant_EveryUnionNodeCarriesItsTagTable (a node holding branches without the table sends its consumers back to the walk, once per value).",
 			},
 		},
 		tells: []censusTell{
@@ -816,32 +738,21 @@ var censusRegistry = []censusQuestion{
 			"component under a caller-supplied WithLaxNames validator, so a name-valued slot cannot distinguish " +
 			"\"unclaimed\" from \"claimed by the field named \\\"\\\"\" — the guard then skips its own check for " +
 			"exactly one input and reports a collision as clean. Presence is a []bool; the claiming name is kept " +
-			"only to name the collision in the error message. All three sites answer the same question because " +
+			"only to name the collision in the error message. Both sites answer the same question because " +
 			"two writer fields (or two JSON keys) reaching one reader slot is the same misconfiguration on every " +
-			"wire, and compat.go must agree with resolve.go in particular: Resolve calls CheckCompatibility " +
-			"first, so a disagreement means a caller is told a schema pair is fine and then fails at Resolve",
+			"wire",
 		answerers: []censusAnswerer{
-			{repr: "CheckCompatibility, writer field to reader slot", site: "checkRecordFieldClaimsUnique", file: "compat.go"},
-			{repr: "Resolve, writer field to reader slot", site: "resolveRecord", file: "resolve.go"},
-			{repr: "JSON object decode, JSON key to reader slot", site: "iterateRecordFields", file: "json_decode.go"},
+			{repr: "CheckCompatibility and Resolve, writer field to reader slot", site: "record", file: "compat.go"},
+			{repr: "JSON object decode, JSON key to reader slot", site: "decodeRecord", file: "json_decode.go"},
 		},
 		tells: []censusTell{
 			{pattern: `make([]bool,`, files: []string{
-				"compat.go",      // claimed
-				"resolve.go",     // readerMatched
+				"resolve.go",     // added
 				"json_decode.go", // seen
 				// Not an answerer, registered so the guard does not flag it:
 				// this tracks which struct fields carry an omitzero directive,
 				// which is a property of the Go type and claims no slot.
 				"reflect.go",
-				// Not an answerer either, and a near miss worth naming: this
-				// one marks which union *branches* produced a tag claim while
-				// the tag tables are built. It is per-branch bookkeeping
-				// inside one walk, not a record of who claimed a reader
-				// *field* slot, and no second writer can contend for it. The
-				// tier's own ambiguity rule (Q20) resolves a duplicate claim
-				// there. That is a different question with a different remedy.
-				"schema.go",
 			}},
 		},
 	},
@@ -862,13 +773,6 @@ var censusRegistry = []censusQuestion{
 			{repr: "the accessor itself", site: "saturateSchemaMagnitude", file: "deser.go"},
 			{repr: "per-element wire minimum (fixed / union / record rules)", site: "setMinBytes", file: "deser.go"},
 			{repr: "decimal capacity for a fixed size", site: "maxDecimalDigits", file: "schema.go"},
-			{
-				repr: "probe-buffer allocation for a fixed logical", site: "jsonDecodeAppliesLogical", file: "json_decode.go",
-				note: "different-by-design, and the ONE place a different ceiling is correct: this magnitude becomes " +
-					"a make() length, and the arithmetic ceiling is a fine addend but a terrible allocation. It caps " +
-					"at the largest length any fixed logical inspects. The accessor's doc states why allocation is a " +
-					"separate question, so the reason lives in one place even though the number cannot.",
-			},
 		},
 		// The counts include doc mentions. The reason a ceiling has its value
 		// is part of what must not drift. A consumer added with a comment
@@ -899,8 +803,7 @@ var censusRegistry = []censusQuestion{
 		answerers: []censusAnswerer{
 			{
 				repr: "Go struct type, for the inferred schema and for the encode/decode field map alike", site: "resolvePromotedFields", file: "reflect.go",
-				placement: placementWholeSet, walk: "walkPromotedFields",
-				note: "one answerer by construction: SchemaFor's collectFields and typeFieldMapping both walk with walkPromotedFields and resolve with resolvePromotedFields, so a schema SchemaFor built is one Encode and Decode can use cell for cell. The placement is the half no verdict comparison can see: the resolution runs once over the root's complete set, outside the recursion.",
+				note: "one answerer by construction: SchemaFor's collectFields and typeFieldMapping both walk with walkPromotedFields and resolve with resolvePromotedFields, so a schema SchemaFor built is one Encode and Decode can use cell for cell.",
 			},
 		},
 		tells: []censusTell{
@@ -967,7 +870,7 @@ var censusOutstanding = []struct {
 }{
 	{
 		question:   "Does this BODY parse as the key's schema SHAPE?",
-		revealedBy: "strayBodyShapeOK / strayBodyShapeOKMemo — REJECTED as a Q4 tell because it answers the shape question that FEEDS routing, not reservedness itself; 20 hits across schema_parse.go, schema_node.go and schema_walk.go, and #63(b)'s capture-implies-verdict clause says the metadata captures must run the parser's own decodes, which is an agreement question of its own",
+		revealedBy: "aobject.read — it answers the shape question that FEEDS routing, not reservedness itself. The parse tree records the answer in aobject.present, and strayPresence asks it again of a property's value",
 	},
 	{
 		question:   "Which union BRANCH NAME does this Go value dispatch to?",
@@ -989,7 +892,7 @@ var censusDemoted = []struct {
 }{
 	{
 		question: "Does this kind RECURSE (can a union branch of it nest further nodes)?",
-		evidence: `the rule shape kind == "record" || "array" || "map" appears EXACTLY ONCE, in unionBranchRecurses (json_decode.go:1530); its three call sites (1626, 1653, 1786) all consume that one predicate, and no second representation asks the question. The per-kind ` + "`case \"array\":`" + ` switches elsewhere answer "how do I handle this kind", not "does it recurse". No external authority either: the rule is a DoS-motivated backtracking policy internal to the JSON union decoder (scalar branches keep their bounded backtrack; container branches would be 2^depth).`,
+		evidence: `the rule shape kind == "record" || "array" || "map" appears EXACTLY ONCE, in kindNests (json_codec.go), whose call sites all consume that one predicate, and no second representation asks the question. The per-kind ` + "`case \"array\":`" + ` switches elsewhere answer "how do I handle this kind", not "does it recurse". No external authority either: the rule is a DoS-motivated backtracking policy internal to the JSON union decoder (scalar branches keep their bounded backtrack; container branches would be 2^depth).`,
 	},
 }
 
@@ -1025,201 +928,6 @@ func TestCensus_OutstandingIsRecorded(t *testing.T) {
 	}
 	t.Logf("census: %d registered, %d outstanding, %d demoted, enumeration open",
 		len(censusRegistry), len(censusOutstanding), len(censusDemoted))
-}
-
-// perLevelRanges returns the source ranges in file whose code runs once per
-// recursion level: the body of every self-calling function, and the body of
-// every func literal called through the variable holding it. The second shape
-// is what a name-only scan misses, and it is the one that matters. A function
-// can declare a recursive closure and still run a rule outside it, which is
-// the correct arrangement. The question is not where a rule is written. It is
-// whether a body that repeats per level can reach it.
-//
-// repeatingBody locates the named walk's body and reports its byte range plus
-// the names it calls. We name the walk rather than derive it. Schema inference
-// recurses too, and a field collector running once per level of *that* walk is
-// correct, each level being a different record. Only the author knows which
-// recursion's collected set the rule ranges over.
-func repeatingBody(t *testing.T, file, walk string) (lo, hi int, calls map[string]bool) {
-	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, file, nil, 0)
-	if err != nil {
-		t.Fatalf("parsing %s: %v", file, err)
-	}
-	off := func(p token.Pos) int { return fset.Position(p).Offset }
-	calleeOf := func(ce *ast.CallExpr) string {
-		switch fn := ce.Fun.(type) {
-		case *ast.Ident:
-			return fn.Name
-		case *ast.SelectorExpr:
-			return fn.Sel.Name
-		}
-		return ""
-	}
-	collect := func(body ast.Node) map[string]bool {
-		out := map[string]bool{}
-		ast.Inspect(body, func(n ast.Node) bool {
-			if ce, ok := n.(*ast.CallExpr); ok {
-				if c := calleeOf(ce); c != "" {
-					out[c] = true
-				}
-			}
-			return true
-		})
-		return out
-	}
-
-	var body *ast.BlockStmt
-	// A func literal bound to `walk`...
-	ast.Inspect(f, func(n ast.Node) bool {
-		bind := func(names []ast.Expr, vals []ast.Expr) {
-			for i, v := range vals {
-				fl, ok := v.(*ast.FuncLit)
-				if !ok || i >= len(names) {
-					continue
-				}
-				if id, ok := names[i].(*ast.Ident); ok && id.Name == walk {
-					body = fl.Body
-				}
-			}
-		}
-		switch x := n.(type) {
-		case *ast.AssignStmt:
-			bind(x.Lhs, x.Rhs)
-		case *ast.ValueSpec:
-			names := make([]ast.Expr, len(x.Names))
-			for i, id := range x.Names {
-				names[i] = id
-			}
-			bind(names, x.Values)
-		}
-		return true
-	})
-	// ...or a declared function of that name.
-	if body == nil {
-		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil && fd.Name.Name == walk {
-				body = fd.Body
-			}
-		}
-	}
-	if body == nil {
-		t.Fatalf("%s: no function or bound closure named %q — the registered walk is not there", file, walk)
-	}
-	calls = collect(body)
-	if !calls[walk] {
-		t.Fatalf("%s: %q does not call itself, so it is not a repeating body and naming it as the walk is wrong",
-			file, walk)
-	}
-	return off(body.Pos()), off(body.End()), calls
-}
-
-// enclosingFunc names the declared function containing the given byte offset.
-func enclosingFunc(t *testing.T, file string, offset int) string {
-	t.Helper()
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, file, nil, 0)
-	if err != nil {
-		t.Fatalf("parsing %s: %v", file, err)
-	}
-	for _, d := range f.Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
-			continue
-		}
-		if lo, hi := fset.Position(fd.Pos()).Offset, fset.Position(fd.End()).Offset; offset >= lo && offset < hi {
-			return fd.Name.Name
-		}
-	}
-	return ""
-}
-
-// TestCensus_PlacementFactsMatchSource turns a registered placement into a
-// checked fact.
-//
-// Some questions are answered by a rule that ranges over a whole collected
-// set, not one value. Which promoted field owns a name cannot be decided from
-// one embedded struct's own fields, because a shallower field declared
-// anywhere above takes it. Such a rule has a second property besides its
-// content, namely *where* it runs. Nothing that compares answers can see a
-// difference there, because at the outermost call the two placements agree.
-//
-// So the registry states the placement, and here we assert it against source
-// in both directions, at the position of the question's own tell. A rule
-// claiming to run over the complete set must not sit inside a body that
-// repeats per level, and one claiming to run per level must.
-func TestCensus_PlacementFactsMatchSource(t *testing.T) {
-	stated := 0
-	for _, q := range censusRegistry {
-		for _, a := range q.answerers {
-			if a.placement == "" {
-				continue
-			}
-			stated++
-			if a.walk == "" {
-				t.Errorf("%s: %s states a placement but names no walk; the fact is uncheckable without the recursion whose set the rule ranges over",
-					q.id, a.site)
-				continue
-			}
-			lo, hi, walkCalls := repeatingBody(t, a.file, a.walk)
-
-			// The question's tell *is* the rule. Find where it sits.
-			b, err := os.ReadFile(a.file)
-			if err != nil {
-				t.Fatalf("reading %s: %v", a.file, err)
-			}
-			var offsets []int
-			for _, tell := range q.tells {
-				if i := bytes.Index(b, []byte(tell.pattern)); i >= 0 {
-					offsets = append(offsets, i)
-				}
-			}
-			if len(offsets) == 0 {
-				t.Errorf("%s: answerer %s (%s) states a placement but none of the question's tells appear in that file — the row has rotted",
-					q.id, a.site, a.file)
-				continue
-			}
-			for _, off := range offsets {
-				// Two ways the rule can run per level: written inside the
-				// walk, or called from it. Extracting it into its own
-				// function and calling it from the walk moves the text and
-				// changes nothing, so containment alone is not the check.
-				inside := off >= lo && off < hi
-				fn := enclosingFunc(t, a.file, off)
-				called := fn != "" && walkCalls[fn]
-				perLevel := inside || called
-
-				switch a.placement {
-				case placementWholeSet:
-					if perLevel {
-						how := "is written inside " + a.walk
-						if !inside {
-							how = "is in " + fn + ", which " + a.walk + " calls"
-						}
-						t.Errorf("%s: %s (%s) is registered as running ONCE over the root's complete set, but the rule %s.\n"+
-							"  Run per level, a whole-set rule decides on a PARTIAL set — a collision below the root is settled before the level that resolves it has been read — and any index path it resolves is in the root's coordinate space while its receiver is the nested type.\n"+
-							"  Either take it back out of the walk, or change the placement fact and say why the rule is now per-level.",
-							q.id, a.site, a.file, how)
-					}
-				case placementPerLevel:
-					if !perLevel {
-						t.Errorf("%s: %s (%s) is registered as running per level of %s, but %s neither contains nor calls it — the fact describes code that is no longer there",
-							q.id, a.site, a.file, a.walk, a.walk)
-					}
-				default:
-					t.Errorf("%s: %s carries an unrecognized placement %q; use placementWholeSet or placementPerLevel so the fact is checkable",
-						q.id, a.site, a.placement)
-				}
-			}
-		}
-	}
-	// Anti-rot in the other direction: with nothing stating a placement this
-	// guard is watching an empty set and would pass forever.
-	if stated == 0 {
-		t.Fatal("no answerer states a placement, so this guard is checking nothing")
-	}
-	t.Logf("checked %d placement facts against source", stated)
 }
 
 // censusSourceFiles returns every non-test .go file the census scans, as
@@ -1516,16 +1224,16 @@ func TestCensus_Q2_DefinitionFullnameAgreement(t *testing.T) {
 			root := s.Root()
 			metadata := nodeFullname(&root.Fields[0].Type)
 
-			var tree any
-			if err := json.Unmarshal([]byte(inner), &tree); err != nil {
-				t.Fatalf("inner is not valid JSON: %v", err)
+			b := newBuilder(opts)
+			if _, err := parse(text, b); err != nil {
+				t.Fatal(err)
 			}
-			cacheTree := treeScope(tree.(map[string]any), "ns").fullname()
+			parseTree := b.tree.object.Fields[0].Type.object.key.fullname()
 
 			got := map[string]string{
 				"compiled schemaNode (authority)": compiled,
 				"metadata SchemaNode":             metadata,
-				"cache raw JSON tree":             cacheTree,
+				"parse tree":                      parseTree,
 			}
 			for repr, v := range got {
 				if v != cell.want {
@@ -1571,10 +1279,21 @@ func chargedBytes(t *testing.T, v any) int {
 	t.Helper()
 	b := newWalkBudget()
 	before := b.bytes
-	if r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, &b); r != valueWalkOK {
-		t.Fatalf("walk did not complete over %T (code %d) — the corpus cell must fit the budget", v, r)
+	if _, r := b.takeValue(v, maxSchemaJSONDepth); r != nil {
+		t.Fatalf("walk did not complete over %T (%v) — the corpus cell must fit the budget", v, r)
 	}
 	return before - b.bytes
+}
+
+// serializable returns v as Schema gives it to json.Marshal.
+func serializable(t *testing.T, v any) any {
+	t.Helper()
+	b := newWalkBudget()
+	out, err := b.takeValue(v, maxSchemaJSONDepth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 // emissionRouteCell is one route by which content reaches json.Marshal's
@@ -1656,17 +1375,17 @@ func TestCensus_Q9_EmissionRouteChargeTracksJSON(t *testing.T) {
 	for _, cell := range emissionRouteCorpus() {
 		t.Run(cell.name, func(t *testing.T) {
 			// The authority is json.Marshal of what the pipeline actually
-			// hands it. boundedSerializableValue charges the budget and then
-			// returns jsonSerializableValue(v), so the fixups (a []byte
+			// hands it. boundedSerializableValue charges the budget and
+			// converts the value, so the fixups (a []byte
 			// becoming the Avro codepoint string, ±Inf becoming a literal)
 			// are part of the emission the budget is supposed to bound. If we
 			// marshaled the raw value instead we would compare against bytes
 			// this package never emits.
-			smallOut, err := json.Marshal(jsonSerializableValue(cell.small))
+			smallOut, err := json.Marshal(serializable(t, cell.small))
 			if err != nil {
 				t.Fatalf("authority could not marshal the small twin: %v", err)
 			}
-			largeOut, err := json.Marshal(jsonSerializableValue(cell.large))
+			largeOut, err := json.Marshal(serializable(t, cell.large))
 			if err != nil {
 				t.Fatalf("authority could not marshal the large twin: %v", err)
 			}
@@ -1984,9 +1703,6 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOverEveryByte(t *testing.T) {
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("byte 0x%02x: jsonEscapedLen=%d, emitter wrote %d", v, got, want)
 		}
-		if got := jsonEscapedLenBytes([]byte{byte(v)}, noLimit); got != want {
-			t.Errorf("byte 0x%02x: jsonEscapedLenBytes=%d, emitter wrote %d", v, got, want)
-		}
 	}
 }
 
@@ -2013,25 +1729,21 @@ func TestCensus_Q9_EscapedLenMatchesEmitterOnMultiByte(t *testing.T) {
 		if got := jsonEscapedLen(s, noLimit); got != want {
 			t.Errorf("%q: jsonEscapedLen=%d, emitter wrote %d", s, got, want)
 		}
-		if got := jsonEscapedLenBytes([]byte(s), noLimit); got != want {
-			t.Errorf("%q: jsonEscapedLenBytes=%d, emitter wrote %d", s, got, want)
-		}
 	}
 }
 
 // The []byte arm charges the value's json-facing image, the Avro codepoint
 // string the fixup produces, so its differential runs through that fixup.
 func TestCensus_Q9_CodepointEscapedLenMatchesEmitterOverEveryByte(t *testing.T) {
-	const noLimit = 1 << 30
 	for v := 0; v < 256; v++ {
 		raw := []byte{byte(v)}
-		fixed, ok := jsonSerializableValue(raw).(string)
+		fixed, ok := serializable(t, raw).(string)
 		if !ok {
 			t.Fatalf("byte 0x%02x: the fixup did not produce a string", v)
 		}
 		want := emittedContentLen(t, fixed)
-		if got := avroCodepointEscapedLen(reflect.ValueOf(raw), noLimit); got != want {
-			t.Errorf("byte 0x%02x: avroCodepointEscapedLen=%d, emitter wrote %d for the codepoint form", v, got, want)
+		if got := chargedBytes(t, raw); got != want {
+			t.Errorf("byte 0x%02x: charge=%d, emitter wrote %d for the codepoint form", v, got, want)
 		}
 	}
 }
@@ -2059,8 +1771,8 @@ func TestCensus_Q9_EscapedLenScanIsBoundedByTheLimit(t *testing.T) {
 	// same verdict, since the scan abandons it rather than measuring it.
 	huge := strings.Repeat("\x01", 32<<20) // 32 MiB of 6x-escaping content
 	b := newWalkBudget()
-	if r := valueWalkLimit(reflect.ValueOf(huge), maxSchemaJSONDepth, &b); r != valueWalkTooLarge {
-		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got code %d", r)
+	if _, r := b.takeValue(huge, maxSchemaJSONDepth); r != errValueTooLarge {
+		t.Fatalf("a 32 MiB control-byte string must bust the byte budget, got %v", r)
 	}
 }
 
@@ -2130,7 +1842,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 			runtimeAns := ct.matches(c.nodeKind, c.nodeLog)
 
 			b := &builder{customTypes: []CustomType{ct}}
-			buildAns := b.hasMatchingCustomTypeCond(c.nodeKind, c.nodeLog, false)
+			buildAns := b.hasMatchingCustomType(c.nodeKind, c.nodeLog)
 
 			isWildcard := c.ctAvro == "" && c.ctLogical == ""
 			if isWildcard {
@@ -2143,7 +1855,7 @@ func TestCensus_Q14_CustomTypeMatchAgreesAcrossAnswerers(t *testing.T) {
 				return
 			}
 			if runtimeAns != buildAns {
-				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomTypeCond=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
+				t.Errorf("the two answerers disagree: CustomType.matches=%v, hasMatchingCustomType=%v.\n  The base rule (empty means any, set must equal) is implemented twice; a node reaching one answer at build time and the other at runtime is wired to a codec that does not handle it.",
 					runtimeAns, buildAns)
 			}
 		})
@@ -2175,9 +1887,9 @@ func TestCensus_Q14_CorpusIsNotVacuous(t *testing.T) {
 // ---------------------------------------------------------------------
 
 // Two answerers navigate the field's type to find where a field-level
-// logicalType lands. fieldDecimalLiftConsumesPrecisionScale decides whether
-// the pair is consumed, which makes a malformed body reject loudly instead of
-// riding to Props. liftFieldLogicalIntoType decides where the annotation goes.
+// logicalType lands. One decides whether the pair is consumed, which makes a
+// malformed body reject loudly instead of riding to Props.
+// liftFieldLogicalIntoType decides where the annotation goes.
 // The verdict's own comment says it mirrors the lift, and that is a claim.
 // They have drifted before, when one skipped a wrapped null branch and the
 // other did not. Both run inside parseSchemaTree, so neither is callable on a
@@ -2418,10 +2130,11 @@ func TestCensus_Q10_NilEquivalenceAgreesAcrossDispatchSites(t *testing.T) {
 			if predicate != cell.isNil {
 				t.Fatalf("isNilValue = %v, want %v — the corpus and the predicate disagree before any dispatch site is asked", predicate, cell.isNil)
 			}
-			// untypedNil picks the error for a value that no union branch
+			// unionNoMatch picks the error for a value that no union branch
 			// takes. Of the corpus, only nil itself is an untyped nil.
-			if v := cell.value(); untypedNil(reflect.ValueOf(v)) != (v == nil) {
-				t.Errorf("untypedNil = %v, want %v", v != nil, v == nil)
+			v := cell.value()
+			if err := unionNoMatch(reflect.ValueOf(v), nil); errors.Is(err, errEncodeNil) != (v == nil) {
+				t.Errorf("unionNoMatch: got %v for a value that is an untyped nil: %v", err, v == nil)
 			}
 
 			sites := map[string]bool{}
@@ -3419,7 +3132,7 @@ func TestCensus_Q4_CorpusIsNotVacuous(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Q17 driver: the splice question has two answerers on two representations.
 // The metadata splice (toJSONWalk, gated by nodeIsNameRefShape) works on a
-// SchemaNode tree. The cache splice (inlineTreeDefs's wrapper arm) works on
+// SchemaNode tree. The cache splice (cacheSplice.ref) works on
 // the raw JSON tree before any SchemaNode exists. Neither can call the other, so
 // the only thing keeping them in step is that they answer the same policy: a
 // reserved usage-site key cannot survive onto the definition, a custom property
@@ -4003,16 +3716,19 @@ func TestDoSBattery_C1_DeepNesting(t *testing.T) {
 	// parameter (ser.go).
 	cyc := map[string]any{"value": int32(1)}
 	cyc["next"] = cyc
-	wantRejectIs(t, "Encode/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncode(nil, cyc)
-		return err
-	})
-	wantRejectIs(t, "EncodeJSON/cyclic-value", errTooDeep, func() error {
-		_, err := s.AppendEncodeJSON(nil, cyc)
-		return err
-	})
-	// Struct fast-path encode bypasses serRecord.ser; the bound lives on
-	// serRecordFastPtr itself (unsafe.go).
+	// Leaf takes the value too, without its next, but comes second.
+	either := MustParse(`[` + recursiveNodeSchema + `,{"type":"record","name":"Leaf","fields":[{"name":"value","type":"int"}]}]`)
+	for name, s := range map[string]*Schema{"cyclic-value": s, "cyclic-value-in-a-union": either} {
+		wantRejectIs(t, "Encode/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncode(nil, cyc)
+			return err
+		})
+		wantRejectIs(t, "EncodeJSON/"+name, errTooDeep, func() error {
+			_, err := s.AppendEncodeJSON(nil, cyc)
+			return err
+		})
+	}
+	// A struct encodes through serStruct, which has its own bound (unsafe.go).
 	type cyclicStructNode struct {
 		Value int32             `avro:"value"`
 		Next  *cyclicStructNode `avro:"next"`
@@ -4449,7 +4165,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 			return nil
 		}
 	})
-	// array<int>: minItemBytes=1, so checkArrayBlockBounds rejects any count
+	// array<int>: minItemBytes=1, so checkBlock rejects any count
 	// past the remaining buffer (overflow-safe division form).
 	arrInt := MustParse(`{"type":"array","items":"int"}`)
 	arrIntWire := append(hugeBlockCount(), 0x02, 0x00)
@@ -4466,7 +4182,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		})
 	}
 	// Skip path (reader drops a writer array field) routes through the same
-	// checkArrayBlockBounds.
+	// checkBlock.
 	arrRec := MustParse(`{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"array","items":"int"}},{"name":"keep","type":"int"}]}`)
 	arrRecReader := MustParse(`{"type":"record","name":"R","fields":[{"name":"keep","type":"int"}]}`)
 	skipArr := mustResolve(t, arrRec, arrRecReader)
@@ -4478,7 +4194,7 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 		return err
 	})
 
-	// map<int>: minEntryBytes>=1 (a key is at least 1 byte), checkMapBlockBounds
+	// map<int>: minEntryBytes>=1 (a key is at least 1 byte), checkBlock
 	// is always buffer-relative. Extreme: TestRegression_MapDecodeBucketAmplificationDoS.
 	mapInt := MustParse(`{"type":"map","values":"int"}`)
 	mapWire := append(hugeBlockCount(), 0x02, 0x00)
@@ -4511,10 +4227,10 @@ func TestDoSBattery_C2_LargeCountLength(t *testing.T) {
 
 	// fixed: size is a schema integer with no upper bound at parse, and only
 	// negatives reject, as avro-rs does (its size parse is as_u64, rejecting
-	// negatives with no maximum; fastavro 1.12.2 is laxer still and parses
-	// even a negative size, observed). deserFixed.deser calls needLen before
-	// make([]byte, size), so a 2e9-size fixed against an empty wire rejects
-	// without allocating. Sibling parse-time alloc bound:
+	// negatives with no maximum; fastavro 1.12.2 is laxer still and parses even
+	// a negative size, observed). deserSize calls needLen before it copies, so
+	// a 2e9-size fixed against an empty wire rejects without allocating.
+	// Sibling parse-time alloc bound:
 	// TestRegression_FixedLogicalProbeSizeBounded.
 	fixedHuge := MustParse(`{"type":"fixed","name":"F","size":2000000000}`)
 	wantReject(t, "Decode/fixed-huge-size-short-wire", func() error {
@@ -4539,21 +4255,40 @@ func TestDoSBattery_C3_NumberCPU(t *testing.T) {
 		var v any
 		return maxScale.DecodeJSON([]byte("["+strings.Repeat("1,", 30_000)+"1]"), &v)
 	})
-	// Short numbers finer than the largest scale, for a schema from Resolve,
-	// which refuses them, in a union that takes them as doubles: the digits show
-	// that each fails the decimal, so we compute no power of ten before we try
-	// the double.
-	finerUnion := func(more string) *Schema {
-		return MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"%s]}`, decimalScaleLimit, decimalScaleLimit-1, more))
-	}
-	finer, err := Resolve(finerUnion(""), finerUnion(`,"string"`))
+	// Short numbers finer than the largest scale, in a union that a reader from
+	// Resolve does not have: we find each branch without a power of ten.
+	finer, err := Resolve(
+		MustParse(fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"]}}]}`, decimalScaleLimit, decimalScaleLimit-1)),
+		MustParse(`{"type":"record","name":"R","fields":[]}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantTerminate(t, "DecodeJSON/finer-numbers-in-a-union", func() error {
 		var v any
-		return finer.DecodeJSON([]byte("["+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 50_000)+"1]"), &v)
+		return finer.DecodeJSON([]byte(`{"x":[`+strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 200_000)+"1]}"), &v)
 	})
+	// A union that both schemas have: we compute a number's power of ten once, to
+	// decode the number, and not to pick its branch as well.
+	finerUnion := func(more string) *Schema {
+		return MustParse(fmt.Sprintf(`{"type":"array","items":[{"type":"bytes","logicalType":"decimal","precision":%d,"scale":%d},"double"%s]}`, decimalScaleLimit, decimalScaleLimit-1, more))
+	}
+	parsed := finerUnion(`,"string"`)
+	resolved, err := Resolve(finerUnion(""), parsed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := []byte("[" + strings.Repeat(fmt.Sprintf("1e-%d,", decimalScaleLimit), 200) + "1]")
+	decode := func(s *Schema) uint64 {
+		return allocatedBytes(func() {
+			var v any
+			if err := s.DecodeJSON(doc, &v); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if got, want := decode(resolved), decode(parsed); got > want*3/2 {
+		t.Errorf("DecodeJSON of 200 numbers into a union allocated %d bytes for a schema from Resolve, and %d for one from Parse", got, want)
+	}
 	bigDec := MustParse(`{"type":"record","name":"R","fields":[{"name":"x","type":{"type":"array","items":{"type":"bytes","logicalType":"big-decimal"}}}]}`)
 	scales := []byte(`{"x":[1`)
 	for i := len(pow10Cache); i < decimalScaleLimit; i++ {
@@ -4664,7 +4399,7 @@ func TestDoSBattery_C6_MetadataWalk(t *testing.T) {
 	// reach through Parse at all (deep values inside Props, duplicate named
 	// definitions) and stay pinned by the dedicated battery in
 	// schema_node_test.go. Bounds: maxSchemaJSONNodes + maxSchemaJSONBytes (one
-	// shared walkBudget), valueWalkLimit, toJSONShared. This cell exercises
+	// shared walkBudget), takeValue, toJSONShared. This cell exercises
 	// the public round trip.
 	s := MustParse(`{"type":"record","name":"R","doc":"d","x":{"a":[1,2,3],"b":"y"},"fields":[
 		{"name":"e","type":{"type":"enum","name":"E","symbols":["A","B","C"]},"default":"A"},
@@ -5260,6 +4995,35 @@ func TestDoSBattery_C9_CustomTypeParseCost(t *testing.T) {
 		_, err := c.Parse(wide.String(), noMatch)
 		return err
 	})
+
+	// Many references to a type from inside it, where a CustomType matches the
+	// type. Each reference has its own copy of the type's node, with the same
+	// fields, so a walk that goes through each copy takes refs*refs steps:
+	// 400 million here.
+	const refs = 20_000
+	var self strings.Builder
+	self.WriteString(`{"type":"record","name":"Self","fields":[{"name":"x","type":"int"}`)
+	for i := range refs {
+		fmt.Fprintf(&self, `,{"name":"r%d","type":["null","Self"]}`, i)
+	}
+	self.WriteString(`]}`)
+	record := CustomType{AvroType: "record", Decode: func(v any, _ *SchemaNode) (any, error) { return v, nil }}
+	if _, err := c.Parse(self.String(), record); err != nil {
+		t.Fatalf("cache parse of the type with references to itself: %v", err)
+	}
+	wantAccept(t, "SchemaCache.Parse/self-refs-custom", func() error {
+		_, err := c.Parse(`["null","Self"]`, record)
+		return err
+	})
+	wantReject(t, "SchemaCache.Parse/self-refs-no-match", func() error {
+		_, err := c.Parse(`["null","Self"]`, noMatch)
+		return err
+	})
+	w, r := mustParse(t, self.String(), record), mustParse(t, self.String(), record)
+	wantAccept(t, "Resolve/self-refs-custom", func() error {
+		_, err := Resolve(w, r)
+		return err
+	})
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -5475,6 +5239,24 @@ func TestDoSBattery_C13_DefaultExpansion(t *testing.T) {
 		t.Errorf("the error of too many steps says the default is wrong: %v", stepsErr)
 	}
 	wantAccept(t, "Parse/items-of-a-wide-enum", func() error { _, err := Parse(checked(100_000, enum, `"last"`)); return err })
+	// Each branch but the last reads the text of a, and then refuses b.
+	reread := func(branches int, typ, a string) func() error {
+		all := make([]string, branches)
+		for i := range all {
+			all[i] = fmt.Sprintf(`{"type":"record","name":"U%d","fields":[{"name":"a","type":%s},{"name":"b","type":"int"}]}`, i, typ)
+		}
+		return func() error {
+			_, err := Parse(`{"type":"record","name":"T","fields":[{"name":"w","type":[` + strings.Join(all, ",") +
+				`,{"type":"map","values":["boolean",` + typ + `]}],"default":{"a":` + a + `,"b":true}}]}`)
+			return err
+		}
+	}
+	number := "1." + strings.Repeat("0", 994)
+	numbers := `[` + strings.Repeat(number+",", 99) + number + `]`
+	wantAccept(t, "Parse/numbers-of-a-wide-union", reread(100, `{"type":"array","items":"double"}`, numbers))
+	wantReject(t, "Parse/numbers-of-a-wider-union", reread(2500, `{"type":"array","items":"double"}`, numbers))
+	wantAccept(t, "Parse/bytes-of-a-wide-union", reread(20, `"bytes"`, `"`+strings.Repeat("s", 1<<20)+`"`))
+	wantReject(t, "Parse/bytes-of-a-wider-union", reread(300, `"bytes"`, `"`+strings.Repeat("s", 1<<20)+`"`))
 	// The steps have an edge as the bytes do. Each of the 4096 strings takes
 	// a step for the union and one for each of its 4128 branches, and the
 	// array one more, so these defaults take exactly maxDefaultWork plus
@@ -5806,8 +5588,8 @@ var raceRelaxations = []raceRelaxation{
 		why: "TestKeptMemory measures what stays allocated. Under the race detector sync.Pool drops a part of what it is given, so decodes keep more slabs than they do otherwise, and the measure says nothing about us"},
 	{file: "internal_nets_test.go", sites: 5, kind: "authority, one case size, and the bridge to avro_test",
 		why: "TestDoSBattery_C12_LargeSchemas builds schemas of 1,000 parts rather than 12,000 under the race detector, which slows each walk; every shape still meets every operation. RaceEnabledForTest gives the answer to package avro_test. Otherwise the race_bounds section is the whole set: raceRelaxed and raceInflated — the two forms of the rule and the only place either number appears — plus the invariant that asserts neither ever tightens. No cell asserts a wall-clock BUDGET any more, so what the rule now widens is liveness: the DoS watchdog's deadline, the schema-node hang deadline, and the one hang probe in package avro_test that reaches raceRelaxed through the export bridge"},
-	{file: "schema_node_gen_test.go", sites: 1, kind: "case count",
-		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. Its hang deadline asks raceInflated"},
+	{file: "schema_node_gen_test.go", sites: 3, kind: "case count",
+		why: "TestGenerative_SchemaNodeWalkers runs its first 200 seeds rather than 2000 under the race detector, which slows each case; each seed's walks and checks are the same either way. So few seeds do not have every shape, so it asks for each shape only without the detector. Its hang deadline asks raceInflated. TestGenerative_SchemaNodeSharedShortNames runs its first 2,000 graphs rather than 20,000, on one goroutine"},
 	{file: "schema_semantics_test.go", sites: 1, kind: "skip",
 		why: "TestMatrix_CapProducerCompliance does not drive maxZeroByteItems under the race detector. Each cell counts a million items on one goroutine, which has no race to find. The 386 job runs the row without the detector"},
 }
@@ -6112,7 +5894,7 @@ func TestCoverage_RatFromBytesHostileScale(t *testing.T) {
 		}
 	}
 	// A within-bounds scale still works (control).
-	if r := RatFromBytes([]byte{0x01}, 2); r.Cmp(scaledRat(bytesToBigInt([]byte{0x01}), 2)) != 0 {
+	if r := RatFromBytes([]byte{0x01}, 2); r.Cmp(big.NewRat(1, 100)) != 0 {
 		t.Fatalf("RatFromBytes within bounds diverged: %v", r)
 	}
 }
@@ -6167,7 +5949,7 @@ type fuzzNamedBytes []byte
 type fuzzNamedFloat float64
 
 // fuzzTextThing implements encoding.TextUnmarshaler / TextMarshaler so
-// setStringValue's TextUnmarshaler-on-Addr branch fires.
+// setString's TextUnmarshaler branch fires.
 type fuzzTextThing struct{ S string }
 
 func (t *fuzzTextThing) UnmarshalText(b []byte) error { t.S = string(b); return nil }
@@ -6219,7 +6001,7 @@ func init() {
 		`{"type":"map","values":"long"}`,
 		`{"type":"map","values":"float"}`,
 		`{"type":"map","values":"double"}`,
-		// 27: fixed(16) UUID, exercising the deserFixedUUIDReflect path
+		// 27: fixed(16) UUID
 		`{"type":"fixed","name":"UUID","size":16,"logicalType":"uuid"}`,
 		// 28: record with nullable fields (exercises implicit null default)
 		`{"type":"record","name":"N","fields":[
@@ -8056,14 +7838,15 @@ func FuzzDepthBounds(f *testing.F) {
 	})
 }
 
-// fuzzPromoteLogicalPairs enumerates the (writer wire kind, reader logical-typed
-// schema) cells that promotionDeserForLogical wraps. The driver picks one by
-// index, encodes arbitrary input against the writer, then resolves
-// writer-to-reader and decodes into several Go target shapes. That locks the
-// int-to-long+timestamp-*, int-to-long+time-micros, string-to-bytes+decimal,
-// string-to-bytes+big-decimal and bytes-to-string+uuid paths under fuzz input,
-// where the regression tests pin specific values. Without the wrap the decode
-// produces the raw wire type instead of the logical-typed result.
+// fuzzPromoteLogicalPairs enumerates the (writer wire kind, reader
+// logical-typed schema) cells of a promotion whose reader has a logical type.
+// The driver picks one by index, encodes arbitrary input against the writer,
+// then resolves writer-to-reader and decodes into several Go target shapes.
+// That locks the int-to-long+timestamp-*, int-to-long+time-micros,
+// string-to-bytes+decimal, string-to-bytes+big-decimal and bytes-to-string+uuid
+// paths under fuzz input, where the regression tests pin specific values. A
+// promotion that ignores the logical type produces the raw wire type instead of
+// the logical-typed result.
 var fuzzPromoteLogicalPairs = []struct {
 	writer    string
 	reader    string
@@ -8474,12 +8257,12 @@ func FuzzSetValueTargets(f *testing.F) {
 			var v **string
 			return &v
 		case 12:
-			// uint64, exercising setLongValue overflow / setFloatValue's
+			// uint64, exercising setInteger's overflow check / setFloatValue's
 			// CanUint arm.
 			var v uint64
 			return &v
 		case 13:
-			// Map keyed by a named string, exercising mapKeyAs.
+			// Map keyed by a named string.
 			var v map[fuzzNamedString]string
 			return &v
 		}
@@ -8673,14 +8456,14 @@ func FuzzUnionBranchErrorWrapping(f *testing.F) {
 	})
 }
 
-// FuzzResolveUnionUnionTags exercises resolveUnionUnion's reader-side
-// branch-name path under TaggedUnions: Resolve(["null","int"] ->
-// ["null","long"]) decoded into *any must emit {"long":42}, the reader-side
-// branch name, not {"int":42}. The fuzz drives Resolve across writer×reader
-// union pairs, encodes against the writer, resolves and decodes with
-// TaggedUnions, and verifies the tagged map's key names a reader-side branch
-// (or one of the documented short-name fallbacks). Bug surfaces: a tag key
-// matching no reader branch, or a non-map return.
+// FuzzResolveUnionUnionTags exercises the reader-side branch names of a
+// resolved union under TaggedUnions: Resolve(["null","int"] -> ["null","long"])
+// decoded into *any must emit {"long":42}, the reader-side branch name, not
+// {"int":42}. The fuzz drives Resolve across writer×reader union pairs, encodes
+// against the writer, resolves and decodes with TaggedUnions, and verifies the
+// tagged map's key names a reader-side branch (or one of the documented
+// short-name fallbacks). Bug surfaces: a tag key matching no reader branch, or
+// a non-map return.
 func FuzzResolveUnionUnionTags(f *testing.F) {
 	type seed struct {
 		writer, reader string
@@ -9527,8 +9310,7 @@ func BenchmarkEncodeJSON_UnionTryEach(b *testing.B) {
 
 // ---------- bench_perf_test.go ----------
 
-// Benchmarks targeting the deserString TextUnmarshaler/[]byte/UUID
-// allocation paths.
+// Benchmarks targeting the string TextUnmarshaler/[]byte/UUID allocation paths.
 
 type benchTextUnmarshaler struct{ s string }
 
@@ -10066,4 +9848,14 @@ func TestVarlongShapesAgree(t *testing.T) {
 			t.Fatalf("stdlib differs from loop for %d: loop=%x stdlib=%x", x, want, gotStd)
 		}
 	}
+}
+
+// strayRoutedKeys are the keys that strayKeyBit has a bit for.
+var strayRoutedKeys = []string{"name", "namespace", "aliases", "symbols", "size", "fields", "items", "values"}
+
+func canonicalStrayKey(k string) string {
+	if _, stray := strayKeyBit(k); stray {
+		return k
+	}
+	return ""
 }

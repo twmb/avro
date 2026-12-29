@@ -575,16 +575,16 @@ func TestTrailingBytesInBlock(t *testing.T) {
 	block = append(block, itemData...)
 	block = append(block, sync...)
 
-	data := append(hdr, block...)
+	// A good block follows, which no later Decode reads.
+	good := append([]byte{2, 2, 6}, sync...)
+	data := slices.Concat(hdr, block, good)
 
 	r := mustNewReader(t, bytes.NewReader(data))
 	var v int32
-	err := r.Decode(&v)
-	if err == nil {
-		t.Fatal("expected trailing bytes error")
-	}
-	if !strings.Contains(err.Error(), "trailing bytes") {
-		t.Fatalf("unexpected error: %v", err)
+	for range 3 {
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "trailing bytes") {
+			t.Fatalf("got error %v, want one about trailing bytes from every Decode", err)
+		}
 	}
 }
 
@@ -608,7 +608,7 @@ func TestEncodeMapEmpty(t *testing.T) {
 		t.Fatalf("expected [0], got %v", data)
 	}
 	r := bufio.NewReader(bytes.NewReader(data))
-	m, err := decodeMap(r, &checkedReader{})
+	m, err := decodeMap(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,33 +806,13 @@ func TestDecodeMapNegativeCount(t *testing.T) {
 	data = append(data, 0) // terminating zero-count block
 
 	r := bufio.NewReader(bytes.NewReader(data))
-	m, err := decodeMap(r, &checkedReader{})
+	m, err := decodeMap(r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(m["a"]) != "b" || string(m["c"]) != "d" {
 		t.Fatalf("unexpected map: %v", m)
 	}
-}
-
-func TestOptMarkerMethods(t *testing.T) {
-	// Cover the unexported interface marker methods.
-	var wo WriterOpt
-	wo = WithCodec(nullCodec{})
-	wo.(Opt).writerOpt()
-	wo = WithBlockCount(1)
-	wo.(optBlockCount).writerOpt()
-	wo = WithBlockBytes(1)
-	wo.(optBlockBytes).writerOpt()
-	wo = WithMetadata(map[string][]byte{"k": nil})
-	wo.(optMetadata).writerOpt()
-	wo = WithSyncMarker([16]byte{})
-	wo.(optSyncMarker).writerOpt()
-	wo = WithSchema("")
-	wo.(optSchema).writerOpt()
-	var ro ReaderOpt
-	ro = WithCodec(nullCodec{})
-	ro.(Opt).readerOpt()
 }
 
 func TestHeaderWriteError(t *testing.T) {
@@ -849,7 +829,7 @@ func TestDecodeMapTruncatedNegCountSize(t *testing.T) {
 	data = binary.AppendVarint(data, -2) // negative count
 	// No byte-size follows: truncated.
 	r := bufio.NewReader(bytes.NewReader(data))
-	_, err := decodeMap(r, &checkedReader{})
+	_, err := decodeMap(r)
 	if err == nil {
 		t.Fatal("expected error for truncated negative count byte-size")
 	}
@@ -861,7 +841,7 @@ func TestDecodeMapTruncatedKeyLen(t *testing.T) {
 	data = binary.AppendVarint(data, 1) // 1 entry
 	// No key length: truncated.
 	r := bufio.NewReader(bytes.NewReader(data))
-	_, err := decodeMap(r, &checkedReader{})
+	_, err := decodeMap(r)
 	if err == nil {
 		t.Fatal("expected error for truncated key length")
 	}
@@ -873,7 +853,7 @@ func TestDecodeMapTruncatedKeyData(t *testing.T) {
 	data = binary.AppendVarint(data, 10) // key length = 10
 	data = append(data, 'a')             // only 1 byte of key, need 10
 	r := bufio.NewReader(bytes.NewReader(data))
-	_, err := decodeMap(r, &checkedReader{})
+	_, err := decodeMap(r)
 	if err == nil {
 		t.Fatal("expected error for truncated key data")
 	}
@@ -886,7 +866,7 @@ func TestDecodeMapTruncatedValLen(t *testing.T) {
 	data = append(data, 'k')            // key
 	// No value length: truncated.
 	r := bufio.NewReader(bytes.NewReader(data))
-	_, err := decodeMap(r, &checkedReader{})
+	_, err := decodeMap(r)
 	if err == nil {
 		t.Fatal("expected error for truncated value length")
 	}
@@ -900,7 +880,7 @@ func TestDecodeMapTruncatedValData(t *testing.T) {
 	data = binary.AppendVarint(data, 10) // val length = 10
 	data = append(data, 'v')             // only 1 byte of val, need 10
 	r := bufio.NewReader(bytes.NewReader(data))
-	_, err := decodeMap(r, &checkedReader{})
+	_, err := decodeMap(r)
 	if err == nil {
 		t.Fatal("expected error for truncated value data")
 	}
@@ -1301,6 +1281,52 @@ func TestAppendWriter(t *testing.T) {
 	want := []int32{0, 1, 2, 3, 4, 5}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+// TestAppendWriterCutFile cuts a file at each byte after its header. An append
+// to what is left reads back whole where the cut is between two blocks. Any
+// other cut is an error, and the file stays as it was.
+func TestAppendWriterCutFile(t *testing.T) {
+	var buf bytes.Buffer
+	w := mustNewWriter(t, &buf, avro.MustParse(`"int"`), WithBlockCount(2))
+	ends := map[int]int{buf.Len(): 0} // file length after each block, to its count of items
+	header := buf.Len()
+	for i := range 6 {
+		v := int32(i)
+		if err := w.Encode(&v); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			ends[buf.Len()] = i + 1
+		}
+	}
+	mustClose(t, w)
+	if len(ends) != 4 {
+		t.Fatalf("the file has block ends %v, want 4", ends)
+	}
+	for cut := header; cut <= buf.Len(); cut++ {
+		f := newMemFile(buf.Bytes()[:cut])
+		aw, err := NewAppendWriter(f)
+		n, whole := ends[cut]
+		if whole != (err == nil) {
+			t.Fatalf("cut to %d bytes, the end of a block: %v, got error %v", cut, whole, err)
+		}
+		if !whole {
+			if !bytes.Equal(f.data, buf.Bytes()[:cut]) {
+				t.Fatalf("cut to %d bytes: the failed append changed the file", cut)
+			}
+			continue
+		}
+		v := int32(99)
+		if err := aw.Encode(&v); err != nil {
+			t.Fatal(err)
+		}
+		mustClose(t, aw)
+		got := drainAll[int32](t, mustNewReader(t, bytes.NewReader(f.data)))
+		if want := append([]int32{0, 1, 2, 3, 4, 5}[:n:n], 99); !slices.Equal(got, want) {
+			t.Fatalf("cut to %d bytes, then an append: got %v, want %v", cut, got, want)
+		}
 	}
 }
 
@@ -2239,18 +2265,24 @@ func TestDecodeMapLengthOutOfRange(t *testing.T) {
 	// A count, a key length, or a value length past the bytes that follow
 	// fails when the bytes run out, without an allocation of that size, and a
 	// negative length fails immediately.
+	past := "EOF"
+	if math.MaxInt == math.MaxInt32 {
+		past = "exceed the platform's largest int"
+	}
 	for _, c := range []struct {
 		name string
 		data []byte
 		want string
 	}{
 		{"count past the bytes", binary.AppendVarint(nil, 1<<40), "EOF"},
-		{"key length past the bytes", binary.AppendVarint([]byte{2}, 1<<40), "EOF"},
-		{"value length past the bytes", binary.AppendVarint([]byte{2, 2, 'k'}, 1<<40), "EOF"},
+		{"key length past the bytes", binary.AppendVarint([]byte{2}, 1<<30), "EOF"},
+		{"value length past the bytes", binary.AppendVarint([]byte{2, 2, 'k'}, 1<<30), "EOF"},
+		{"key length past 32 bits", binary.AppendVarint([]byte{2}, 1<<40), past},
+		{"value length past 32 bits", binary.AppendVarint([]byte{2, 2, 'k'}, 1<<40), past},
 		{"key length negative", binary.AppendVarint([]byte{2}, -1), "key length"},
 		{"value length negative", binary.AppendVarint([]byte{2, 2, 'k'}, -1), "value length"},
 	} {
-		_, err := decodeMap(bufio.NewReader(bytes.NewReader(c.data)), &checkedReader{})
+		_, err := decodeMap(bufio.NewReader(bytes.NewReader(c.data)))
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Fatalf("%s: expected %s error, got %v", c.name, c.want, err)
 		}
@@ -2315,13 +2347,6 @@ func TestReservedMetadataKey(t *testing.T) {
 			t.Fatalf("want the error to name avro.a, got %v", err)
 		}
 	}
-}
-
-func TestOptReaderSchemaMarker(t *testing.T) {
-	// Cover the optReaderSchema.readerOpt marker method.
-	s := avro.MustParse(`"int"`)
-	var ro ReaderOpt = WithReaderSchema(s)
-	ro.(optReaderSchema).readerOpt()
 }
 
 // TestWithReaderSchemaFuncReturnsNil pins that returning (nil, nil) from the
@@ -3086,6 +3111,108 @@ func TestRegression_ReaderRejectsUseAfterCloseAndClosesCodecOnce(t *testing.T) {
 	}
 }
 
+// hookIO calls f before each read or write.
+type hookIO struct {
+	w io.Writer
+	r io.Reader
+	f func()
+}
+
+func (h hookIO) Write(p []byte) (int, error) { h.f(); return h.w.Write(p) }
+func (h hookIO) Read(p []byte) (int, error)  { h.f(); return h.r.Read(p) }
+
+// hookCodec calls run in Compress and Decompress, and closing in Close.
+type hookCodec struct {
+	closes       *int
+	run, closing func()
+}
+
+func (hookCodec) Name() string                          { return "null" }
+func (c hookCodec) Compress(src []byte) ([]byte, error) { c.run(); return src, nil }
+func (c hookCodec) Decompress(src []byte) ([]byte, error) {
+	c.run()
+	return slices.Clone(src), nil
+}
+func (c hookCodec) Close() error { *c.closes++; c.closing(); return nil }
+
+// TestMatrix_CloseDuringACall closes a Writer or a Reader from inside one of its
+// own calls, from each place where it runs code of the caller's. The codec is
+// closed once, and every later call returns an error.
+func TestMatrix_CloseDuringACall(t *testing.T) {
+	var file bytes.Buffer
+	fw := mustNewWriter(t, &file, avrotest.MustParse(t, `"int"`), WithBlockCount(2))
+	for i := range 6 {
+		if err := fw.Encode(i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustClose(t, fw)
+	custom := func(f func()) avro.CustomType {
+		return avro.CustomType{AvroType: "int",
+			Encode: func(v any, _ *avro.SchemaNode) (any, error) { f(); return v, nil },
+			Decode: func(v any, _ *avro.SchemaNode) (any, error) { f(); return v, nil }}
+	}
+	for _, from := range []string{"io", "codec", "codec close", "custom type"} {
+		t.Run(from, func(t *testing.T) {
+			var w *Writer
+			var r *Reader
+			var on bool // set once the constructors are done
+			var closes int
+			hook := func(at string) func() {
+				return func() {
+					switch {
+					case at == "codec close" && closes > 3: // this recurses where Close does not see that it runs
+					case at != from || !on:
+					case w != nil:
+						w.Close()
+					default:
+						r.Close()
+					}
+				}
+			}
+			codec := hookCodec{&closes, hook("codec"), hook("codec close")}
+			s := avrotest.MustParse(t, `"int"`, custom(hook("custom type")))
+
+			var out bytes.Buffer
+			w = mustNewWriter(t, hookIO{&out, nil, hook("io")}, s, WithBlockCount(3), WithCodec(codec))
+			var want, back []int
+			for i := range 4 {
+				on = i >= 2 // the third fills the block
+				if w.Encode(i) == nil {
+					want = append(want, i)
+				}
+			}
+			w.Close()
+			blocks, err := bytes.Count(out.Bytes(), w.sync[:])-1, error(nil)
+			for fr, v := mustNewReader(t, &out), 0; err == nil; back = append(back, v) {
+				if err = fr.Decode(&v); err != nil {
+					break
+				}
+			}
+			if err != io.EOF || !slices.Equal(back, want) || blocks != (len(want)+2)/3 {
+				t.Errorf("Writer: the file has %v (%v) in %d blocks, and Encode took %v", back, err, blocks, want)
+			}
+			if err := w.Encode(2); err != errClosed || closes != 1 {
+				t.Errorf("Writer: Encode after Close returned %v, and the codec was closed %d times", err, closes)
+			}
+
+			w, on, closes = nil, false, 0
+			r = mustNewReader(t, hookIO{nil, iotest.OneByteReader(bytes.NewReader(file.Bytes())), hook("io")}, WithCodec(codec), WithSchemaOpts(custom(hook("custom type"))))
+			on = true
+			var got int32
+			err = r.Decode(&got)
+			if from == "codec close" {
+				r.Close()
+			} else if err != nil {
+				t.Errorf("Reader: the Decode that closes: %v", err)
+			}
+			if err := r.Decode(&got); err != errClosed || closes != 1 {
+				t.Errorf("Reader: Decode after Close returned %v, and the codec was closed %d times", err, closes)
+			}
+		})
+	}
+}
+
 // NewAppendWriter never rewrites the existing file's header. The schema, sync
 // marker, and metadata always come from the file, so we accept and ignore
 // WithSchema, WithSyncMarker, and WithMetadata on append. The references behave
@@ -3197,14 +3324,10 @@ func parseOCF(t testing.TB, file []byte) parsedOCF {
 	br := bufio.NewReader(bytes.NewReader(file))
 	var p parsedOCF
 	var err error
-	if p.schema, p.meta, p.sync, err = readHeader(br, &checkedReader{}, nil, nil); err != nil {
+	if p.schema, p.meta, p.sync, err = readHeader(br, new(options)); err != nil {
 		t.Fatalf("parse header: %v", err)
 	}
-	name := "null"
-	if c, ok := p.meta["avro.codec"]; ok {
-		name = string(c)
-	}
-	codec, _, err := resolveCodec(name, nil)
+	codec, err := resolveCodec(p.meta, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3497,6 +3620,8 @@ func (e *contractCodec) Decompress(src []byte) ([]byte, error) {
 		return src[:1], nil
 	case "pad":
 		return append(append([]byte(nil), src...), make([]byte, 1024)...), nil
+	case "panic":
+		panic("dec boom")
 	case "error":
 		return []byte("usable"), errors.New("dec boom")
 	}
@@ -3655,6 +3780,101 @@ func TestMatrix_CodecDecompressReturnShapes(t *testing.T) {
 			t.Fatalf("post-error Decode = %v, want the Decompress error again", err)
 		}
 	})
+	t.Run("panic-does-not-skip", func(t *testing.T) {
+		r := mustNewReader(t, bytes.NewReader(file), WithCodec(&contractCodec{decMode: "panic"}))
+		var v map[string]any
+		func() {
+			defer func() { _ = recover() }()
+			t.Errorf("Decode returned %v, want the codec's panic", r.Decode(&v))
+		}()
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("Decode after the panic = %v, want an error about the block", err)
+		}
+	})
+}
+
+// panicWriter panics in one Write, after n bytes of it.
+type panicWriter struct {
+	bytes.Buffer
+	n int // less than 0 for never
+}
+
+func (w *panicWriter) Write(p []byte) (int, error) {
+	if w.n >= 0 {
+		w.Buffer.Write(p[:min(w.n, len(p))])
+		w.n = -1
+		panic("sink")
+	}
+	return w.Buffer.Write(p)
+}
+
+// panicReader panics once, when at bytes of r are read.
+type panicReader struct {
+	r  *bytes.Reader
+	at int64
+}
+
+func (r *panicReader) Read(p []byte) (int, error) {
+	if at := r.r.Size() - int64(r.r.Len()); at == r.at {
+		r.at = -1
+		panic("source")
+	} else if r.at > at {
+		p = p[:min(int64(len(p)), r.at-at)]
+	}
+	return r.r.Read(p)
+}
+
+// TestPanicInYourIO has an io.Writer and an io.Reader panic, which you recover,
+// at each byte of a block or a header. What was read or written of the block is
+// lost, so each later call returns an error. A codec's panic is in
+// TestRegression_CodecContractViolations.
+func TestPanicInYourIO(t *testing.T) {
+	recovered := func(f func()) (panicked bool) {
+		defer func() { panicked = recover() != nil }()
+		f()
+		return
+	}
+	var sink bytes.Buffer
+	s := avro.MustParse(`"string"`)
+	w := mustNewWriter(t, &sink, s)
+	header := sink.Len()
+	for range 2 {
+		if err := errors.Join(w.Encode("a value"), w.Flush()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := sink.Bytes()
+	block := (len(file) - header) / 2
+
+	for _, reset := range []bool{false, true} {
+		for n := range map[bool]int{false: block, true: header}[reset] + 1 {
+			sink := &panicWriter{n: -1}
+			w := mustNewWriter(t, sink, s)
+			to := sink
+			call := func() { _ = errors.Join(w.Encode("a value"), w.Flush()) }
+			if reset {
+				to = new(panicWriter)
+				call = func() { _ = w.Reset(to) }
+			}
+			if to.n = n; !recovered(call) {
+				t.Fatalf("reset %v, byte %d: no panic", reset, n)
+			}
+			if e1, e2, e3 := w.Encode("b"), w.Flush(), w.Close(); e1 == nil || e2 == nil || e3 == nil {
+				t.Errorf("reset %v, a panic after %d bytes: then Encode gives %v, Flush %v, Close %v; want errors", reset, n, e1, e2, e3)
+			}
+		}
+	}
+
+	for at := header + 1; at < header+block; at++ {
+		r := mustNewReader(t, &panicReader{bytes.NewReader(file), int64(at)})
+		var v string
+		if !recovered(func() { _ = r.Decode(&v) }) {
+			t.Fatalf("byte %d: no panic", at)
+		}
+		if err := r.Decode(&v); err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Errorf("a panic at byte %d: then Decode gives %q, %v; want an error", at, v, err)
+		}
+	}
 }
 
 // invalidCountReader returns Read counts outside [0, len(p)] with a nil error:
@@ -3958,10 +4178,14 @@ func TestMatrix_WithParseSchema(t *testing.T) {
 		text    = `{"type":"record","name":"R","fields":[{"name":"a","type":{"type":"int","logicalType":"money"}},{"name":"b","type":"int"}]}`
 		swapped = `{"type":"record","name":"R","fields":[{"name":"b","type":"int"},{"name":"a","type":{"type":"int","logicalType":"money"}}]}`
 		lax     = `{"type":"record","name":"R","fields":[{"name":"a-1","type":"int"},{"name":"b","type":"int"}]}`
-		// No text can define both types where this refers to them, so a SchemaCache
-		// keeps the text as it is, and Parse refuses it.
-		dangling = `{"type":"record","name":"R","fields":[{"name":"p","type":".T"},{"name":"b","type":"a.T"}]}`
 	)
+	// A SchemaCache cannot write T's definition into this text, which would
+	// nest past the depth limit with it. It keeps the text as it is, and Parse
+	// refuses it.
+	nested := func(depth int, elem string) string {
+		return strings.Repeat(`{"type":"array","items":`, depth) + elem + strings.Repeat("}", depth)
+	}
+	dangling := `{"type":"record","name":"R","fields":[{"name":"p","type":` + nested(600, `"T"`) + `},{"name":"b","type":"int"}]}`
 	type opts = []avro.SchemaOpt
 	options := map[string]opts{
 		"no options": nil,
@@ -4007,10 +4231,8 @@ func TestMatrix_WithParseSchema(t *testing.T) {
 		"SchemaCache, its type by name": func(o opts) (*avro.Schema, error) { return cache.Parse(`"In"`, o...) },
 		"SchemaCache, types its text cannot define": func(o opts) (*avro.Schema, error) {
 			var c avro.SchemaCache
-			for _, def := range []string{`{"type":"fixed","name":"T","size":1}`, `{"type":"record","name":"T","namespace":"a","fields":[{"name":"g","type":".T"}]}`} {
-				if _, err := c.Parse(def, o...); err != nil {
-					return nil, err
-				}
+			if _, err := c.Parse(`{"type":"record","name":"T","fields":[{"name":"g","type":`+nested(600, `"int"`)+`}]}`, o...); err != nil {
+				return nil, err
 			}
 			return c.Parse(dangling, o...)
 		},
@@ -4025,10 +4247,20 @@ func TestMatrix_WithParseSchema(t *testing.T) {
 	// Every header that a source can have the text of, and those that do not
 	// parse: two name types that they do not define, and one is empty.
 	headers := map[string]bool{text: true, swapped: true, lax: true, dangling: true, `"In"`: true, "": true}
-	for _, source := range sources {
+	for name, source := range sources {
 		for _, o := range options {
-			if s, err := source(o); err == nil && s != nil {
-				headers[s.String()] = true
+			s, err := source(o)
+			if err != nil || s == nil {
+				continue
+			}
+			headers[s.String()] = true
+			if s.String() == "" {
+				continue // the zero Schema, which encodes nothing
+			}
+			// A Writer refuses a schema whose text no Reader could parse.
+			_, perr := avro.Parse(s.String(), avro.WithLaxNames(nil))
+			if _, werr := NewWriter(new(bytes.Buffer), s); (werr == nil) != (perr == nil) {
+				t.Errorf("%s: NewWriter = %v, and Parse of the schema's text = %v", name, werr, perr)
 			}
 		}
 	}
@@ -5061,141 +5293,6 @@ func TestRegression_NilCodecOfferUnknownCodecRatherThanPanic(t *testing.T) {
 	}
 }
 
-// TestInvariant_NilCodecAskedThroughOnePredicate is the source-level half. The
-// behavioral matrix proves the constructors agree today; this keeps them
-// agreeing by construction. Derived, not listed: every non-test function that
-// reaches into a []Codec, ranging over one or indexing one, is handling
-// caller-supplied offers and must consult isNilCodec. The set comes from the
-// declared type, so a function added later is caught by taking offers rather
-// than by being remembered.
-//
-// Indexing counts, not just ranging. The site whose missing check split the
-// constructors was NewWriter's adoption, which walks the offers backwards by
-// index, so a derivation seeing only `range` would have reported full coverage
-// of the exact class it exists to catch. Functions that merely append to such a
-// slice and hand it on are correctly outside. Scope is decided by the type, not
-// by a name, so a function handed a single Codec is outside it.
-func TestInvariant_NilCodecAskedThroughOnePredicate(t *testing.T) {
-	files, names := parsePackageFiles(t, false)
-
-	var ranging []string
-	for fi, f := range files {
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			// Identifiers in this function declared as []Codec, whether as a
-			// parameter or as a local var.
-			slices := map[string]bool{}
-			collect := func(fl *ast.FieldList) {
-				if fl == nil {
-					return
-				}
-				for _, fld := range fl.List {
-					if isCodecSliceType(fld.Type) {
-						for _, n := range fld.Names {
-							slices[n.Name] = true
-						}
-					}
-				}
-			}
-			collect(fd.Type.Params)
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				vs, ok := n.(*ast.ValueSpec)
-				if ok && isCodecSliceType(vs.Type) {
-					for _, id := range vs.Names {
-						slices[id.Name] = true
-					}
-				}
-				return true
-			})
-			if len(slices) == 0 {
-				continue
-			}
-
-			var reachesIntoOffers bool
-			var asksPredicate bool
-			var comparesToNil []string
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				switch x := n.(type) {
-				case *ast.Ident:
-					if x.Name == "isNilCodec" {
-						asksPredicate = true
-					}
-				case *ast.RangeStmt:
-					if id, ok := x.X.(*ast.Ident); ok && slices[id.Name] {
-						reachesIntoOffers = true
-						if v, ok := x.Value.(*ast.Ident); ok && v.Name != "_" {
-							comparesToNil = append(comparesToNil,
-								nilComparisons(x.Body, v.Name)...)
-						}
-					}
-				case *ast.IndexExpr:
-					if id, ok := x.X.(*ast.Ident); ok && slices[id.Name] {
-						reachesIntoOffers = true
-					}
-				}
-				return true
-			})
-			if !reachesIntoOffers {
-				continue
-			}
-			ranging = append(ranging, fd.Name.Name)
-			if !asksPredicate {
-				t.Errorf("%s (%s) reaches into caller-supplied codecs without asking isNilCodec",
-					fd.Name.Name, names[fi])
-			}
-			for _, c := range comparesToNil {
-				t.Errorf("%s (%s) tests a supplied codec with %s; that reads only the "+
-					"interface spelling of nil — ask isNilCodec", fd.Name.Name, names[fi], c)
-			}
-		}
-	}
-
-	// Fails the other way too: if the derivation stops finding the sites, the
-	// guard has gone blind rather than the package having gotten simpler.
-	slices2 := append([]string(nil), ranging...)
-	slices.Sort(slices2)
-	want := []string{"NewWriter", "closeCodecs", "resolveCodec"}
-	if !slices.Equal(slices2, want) {
-		t.Errorf("derivation found %v reaching into caller-supplied codecs, want %v; "+
-			"a site was added or the walk stopped seeing them", slices2, want)
-	}
-}
-
-func isCodecSliceType(e ast.Expr) bool {
-	at, ok := e.(*ast.ArrayType)
-	if !ok || at.Len != nil {
-		return false
-	}
-	id, ok := at.Elt.(*ast.Ident)
-	return ok && id.Name == "Codec"
-}
-
-// nilComparisons returns the source of every `name == nil` / `name != nil` in
-// body, which is the exact test that misses a typed nil.
-func nilComparisons(body *ast.BlockStmt, name string) []string {
-	var out []string
-	ast.Inspect(body, func(n ast.Node) bool {
-		be, ok := n.(*ast.BinaryExpr)
-		if !ok {
-			return true
-		}
-		op := be.Op.String()
-		if op != "==" && op != "!=" {
-			return true
-		}
-		x, xok := be.X.(*ast.Ident)
-		y, yok := be.Y.(*ast.Ident)
-		if xok && yok && x.Name == name && y.Name == "nil" {
-			out = append(out, name+" "+op+" nil")
-		}
-		return true
-	})
-	return out
-}
-
 // ocfWithHeaderCodec writes a one-datum OCF whose avro.codec metadata names
 // codec, without needing an implementation of it. The file is produced with the
 // null codec and its header rewritten, which is what a foreign producer's file
@@ -5464,69 +5561,6 @@ func TestCodecOwningConstructorsAreRowed(t *testing.T) {
 				t.Errorf("row %s names covering test %s, which is not declared in this package", r.ctor, name)
 			}
 		}
-	}
-}
-
-// TestEveryCodecOfferingConstructorReleasesUnadopted is the half of the rule a
-// table cannot hold: whether the *source* actually routes each constructor
-// through the shared release. Rows record which tests drive a constructor. This
-// asks the package which constructors take codec options and which of those
-// call closeCodecs, and reds on any that takes offers without releasing
-// what it declines. Deriving it this way is what makes the guard survive a
-// constructor added later. Scope it cannot see: a release extracted into a
-// helper not named here, a constructor in another package, and one that hands
-// its options to a collector rather than switching on them itself.
-func TestEveryCodecOfferingConstructorReleasesUnadopted(t *testing.T) {
-	files, _ := parsePackageFiles(t, false)
-	derived := codecOwningConstructors(t)
-
-	type facts struct{ offers, releases bool }
-	got := map[string]facts{}
-	for _, f := range files {
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Recv != nil || !slices.Contains(derived, fd.Name.Name) {
-				continue
-			}
-			var fa facts
-			ast.Inspect(fd, func(n ast.Node) bool {
-				id, ok := n.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				switch id.Name {
-				case "optCodec":
-					fa.offers = true
-				case "closeCodecs":
-					fa.releases = true
-				}
-				return true
-			})
-			got[fd.Name.Name] = fa
-		}
-	}
-
-	var offering int
-	for _, c := range derived {
-		fa, ok := got[c]
-		if !ok {
-			t.Errorf("derived constructor %s was not found again when reading bodies; the walk is broken", c)
-			continue
-		}
-		if !fa.offers {
-			continue
-		}
-		offering++
-		if !fa.releases {
-			t.Errorf("%s accepts WithCodec but never calls closeCodecs: a supplied codec it "+
-				"declines is dropped with no owner, and the constructor succeeds so nothing tells "+
-				"the caller", c)
-		}
-	}
-	// A derivation that matched nothing would pass silently, which is the way
-	// this kind of guard usually fails.
-	if offering == 0 {
-		t.Fatal("no derived constructor was found to accept codec options; the derivation is broken, not the package")
 	}
 }
 
@@ -6227,6 +6261,7 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 	hello := strings.Repeat("hello world ", 2000)
 	half := make([]byte, 512<<10)
 	tiny := make([]byte, 100)
+	large := make([]byte, 80<<20)
 	type capRow struct {
 		name   string
 		data   []byte
@@ -6253,6 +6288,8 @@ func TestMatrix_OCFDecompressedSizeCap(t *testing.T) {
 		{"deflate file under cap 0, the default cap", written(DeflateCodec(1), `"string"`, hello), nil, 0, false, hello},
 		{"deflate file under a 64 MiB cap", written(DeflateCodec(1), `"string"`, hello), nil, 64 << 20, false, hello},
 		{"deflate file under the default cap", written(DeflateCodec(1), `"string"`, "hello"), nil, -1, false, "hello"},
+		{"snappy block of 80 MiB under the default cap", written(SnappyCodec(), `"bytes"`, large), nil, -1, false, large},
+		{"snappy block one byte over the default cap", ocfWith(`"null"`, "snappy", 1, append(binary.AppendUvarint(nil, 256<<20+1), snap[len(snap)-8:]...)), nil, -1, true, nil},
 		{"512 KiB zstd block under a 256 KiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, 256 << 10, true, nil},
 		{"512 KiB zstd block under a 1 MiB cap", written(zstdInstance(), `"bytes"`, half), []ReaderOpt{WithCodec(zstdInstance())}, cap, false, half},
 		{"100 byte zstd block under a 512 byte cap", written(zstdInstance(), `"bytes"`, tiny), []ReaderOpt{WithCodec(zstdInstance())}, 512, false, tiny},
@@ -8926,6 +8963,27 @@ func TestMatrix_TruncationTerminalErrorIdentity(t *testing.T) {
 							t.Fatalf("reading on from the boundary %d: %v", L, err)
 						case !boundary && err != first:
 							t.Fatalf("reading on from the middle of a block, at %d: value %d, error %v, want the first error again: %v", L, v, err, first)
+						}
+					}
+				}
+			}
+
+			// The same file with one bit changed, which can be in a count, a
+			// size, a sync marker, or a value: once a Decode fails, every
+			// later one returns the same error.
+			for L := headerEnd; L < len(file); L++ {
+				for _, bit := range []byte{0x02, 0x80} {
+					bad := bytes.Clone(file)
+					bad[L] ^= bit
+					r := mustNewReader(t, bytes.NewReader(bad))
+					var v int32
+					var first error
+					for first == nil {
+						first = r.Decode(&v)
+					}
+					for range 3 {
+						if err := r.Decode(&v); err == nil || err.Error() != first.Error() {
+							t.Fatalf("byte %d ^ %#x: Decode returns %v, and then value %d, error %v", L, bit, first, v, err)
 						}
 					}
 				}

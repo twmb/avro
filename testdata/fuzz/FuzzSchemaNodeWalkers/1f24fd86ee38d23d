@@ -1,0 +1,4 @@
+go test fuzz v1
+byte('\f')
+uint64(129)
+[]byte("0\xc7\xc77")

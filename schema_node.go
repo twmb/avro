@@ -2,6 +2,7 @@ package avro
 
 import (
 	"bytes"
+	"cmp"
 	"encoding"
 	"encoding/json"
 	"errors"
@@ -57,13 +58,13 @@ type SchemaNode struct {
 	// fills it for every named type whose Name has no dot, and a child that
 	// inherits its enclosing namespace shows that namespace here. A dotted
 	// Name has its own namespace, and Namespace is then what the schema text
-	// has beside it. "" means the null
-	// namespace, never "inherit", unless the node's own Props hold a string
-	// "namespace", which is then the namespace. A child's "" is the null
-	// namespace whether its parent's namespace comes from this field or from
-	// Props. [SchemaNode.Schema] emits a "namespace":"" escape when a
-	// null-namespace type is inside a namespaced scope, so a round trip
-	// keeps the distinction. A dotted Name takes precedence over this field.
+	// has beside it. "" means the null namespace, never "inherit", unless the
+	// node's own Props hold a string "namespace", which is then the namespace.
+	// A child's "" is the null namespace whether its parent's namespace comes
+	// from this field or from Props. [SchemaNode.Schema] emits a
+	// "namespace":"" escape when a null-namespace type is inside a namespaced
+	// scope, so a round trip keeps the distinction. A dotted Name takes
+	// precedence over this field.
 	Namespace string
 
 	Aliases []string // alternate names for named types (record, enum, fixed)
@@ -99,7 +100,7 @@ type SchemaNode struct {
 	//
 	// Values use the natural Go types from JSON: string, bool, nil, []any,
 	// map[string]any, int64 for whole numbers, float64 for fractional. A
-	// number stays json.Number when neither fits: a whole number too large
+	// number stays json.Number when neither fits: an integer literal too large
 	// for int64, or a fractional literal over 1024 bytes, whose digits are
 	// kept verbatim rather than rounded. Whole-valued exponents collapse to
 	// int64 (1e3 reads as int64(1000)); exponents overflowing float64 give
@@ -111,33 +112,25 @@ type SchemaNode struct {
 	// error, and invalid UTF-8 in a string or key becomes U+FFFD. No part
 	// of this handling depends on the Go version: encoding/json changed
 	// all three behaviors between Go 1.26 and Go 1.27, so we name keys and
-	// replace bytes ourselves before encoding/json runs.
+	// replace bytes ourselves before encoding/json runs. A struct, and a
+	// value with a marshal method, is what encoding/json writes for it.
 	Props map[string]any
 
-	// refTarget is set only by [Schema.Root], on name-reference nodes, and
-	// points at the referenced definition inside the same tree. Schema emits
-	// that definition when the converted tree does not define the name
-	// itself, which is what lets a node extracted at any depth convert.
-	// Hand-built nodes leave it nil, copies carry it, and a node rebuilt
-	// field-by-field drops it.
+	// refTarget is the definition that a name-reference node names, inside the
+	// same tree. Only [Schema.Root] sets it. Schema emits it where the
+	// converted tree does not define the name, so a node extracted at any depth
+	// converts.
 	refTarget *SchemaNode
 
-	// present records which attributes were written, which the fields alone
-	// cannot: a doc written as "" or an aliases written as [] is
-	// indistinguishable from one nobody wrote. It is unexported because a
-	// hand-built node has no empty doc to express. We consult it per
-	// attribute, since the authority differs: Apache Avro emits doc when
-	// non-null, so an empty doc survives, and aliases when non-empty, so an
-	// empty list is dropped. A structural key on a kind that does not bind it
-	// survives as written, since nothing else carries it.
+	// present records which attributes were written, since a doc written as ""
+	// reads like one nobody wrote. Apache Avro keeps an empty doc and drops an
+	// empty aliases. A structural key on a kind that does not use it stays as
+	// written.
 	present presenceSet
 
-	// refNS is the namespace scope refTarget was resolved in. We record it
-	// alongside the stamp because the two are only meaningful together.
-	// Whether Type still names the target is a question about the scope you
-	// wrote the reference in, and an extracted node is re-rooted at the null
-	// namespace, losing it. Set and read only with refTarget
-	// (namespaces.agrees); a nil stamp means the value is unused.
+	// refNS is the namespace scope that refTarget was resolved in, which an
+	// extracted node loses. We set and read it only with refTarget
+	// (namespaces.agrees).
 	refNS string
 }
 
@@ -173,9 +166,8 @@ type SchemaField struct {
 	Order      string   // sort order: "ascending" (default), "descending", or "ignore"
 	Doc        string   // documentation string
 
-	// docSet is the field-level twin of SchemaNode's present: a field's
-	// "doc" written as the empty string is a written doc, and Apache Avro
-	// emits it.
+	// docSet is whether the field's doc was written, since we keep one written
+	// as "".
 	docSet bool
 
 	// Props holds custom (non-reserved) field properties; numbers decode as
@@ -201,9 +193,9 @@ type SchemaField struct {
 // sharing a short name across namespaces are distinct, and both emit
 // definitions.
 //
-// We return an error for a reference to a type in the null namespace where a
-// parse would bind its short name to a type in the namespace around the
-// reference. Avro has no other way to name the null-namespace type there.
+// Where a parse would bind the short name of a null-namespace type N to a type
+// in the namespace around the reference, we write the reference as ".N".
+// [Parse] and Java 1.11 read a leading dot, and Java 1.12 and fastavro do not.
 //
 // A node extracted from a [Schema.Root] tree may reference definitions living
 // elsewhere in the enclosing schema: an earlier field, a prior [SchemaCache]
@@ -222,20 +214,29 @@ type SchemaField struct {
 // [CustomType] registrations), pass the same opts here. Otherwise the rebuilt
 // schema fails to parse or silently lacks your custom types.
 func (n *SchemaNode) Schema(opts ...SchemaOpt) (*Schema, error) {
-	d := &deduper{
-		defined: new(nameTable[*SchemaNode]),
-		visited: make(map[*SchemaNode]int),
-	}
-	budget := newWalkBudget()
+	d, budget := new(deduper), newWalkBudget()
 	tree := n.toJSONDedup(d, &budget)
 	if d.err != nil {
 		return nil, d.err
 	}
+	return parseTree(tree, "schema node", opts...)
+}
+
+// parseTree returns the schema of tree, which toJSONDedup returned. what names
+// the tree in an error.
+func parseTree(tree any, what string, opts ...SchemaOpt) (*Schema, error) {
 	b, err := marshalSchemaTree(tree)
 	if err != nil {
-		return nil, fmt.Errorf("avro: marshaling schema node: %w", err)
+		return nil, fmt.Errorf("avro: marshaling %s: %w", what, err)
 	}
-	return Parse(string(b), opts...)
+	s, err := Parse(string(b), opts...)
+	if err == nil && writesNaN(b) {
+		err = checkNaNs(tree, s.node)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s, nil
 }
 
 // ExpandReferences returns a copy of n's tree with every name reference
@@ -290,10 +291,8 @@ func (n *SchemaNode) ExpandReferences() *SchemaNode {
 	return newExpander(n, newWalkBudget()).clone(n)
 }
 
-// newExpander runs the passes that decide what clone writes for n, marshaling
-// namespaces from Props within b. Where a tree has no node that resolve could
-// bind, or two definitions that one name could mean, nothing expands, so we
-// skip the passes that decide what does.
+// newExpander runs the passes that decide what clone writes for n, and skips
+// them where nothing can expand. Namespaces from Props marshal within b.
 func newExpander(n *SchemaNode, b walkBudget) *expander {
 	x := &expander{seen: map[*SchemaNode]bool{}, ns: &namespaces{b: &b}}
 	_, names, twice := collectTreeNames(n, x.ns, x.seen)
@@ -314,34 +313,26 @@ func newExpander(n *SchemaNode, b walkBudget) *expander {
 // names a kind only in the shape of a reference to a type of that name.
 func mayReference(nodes map[*SchemaNode]bool) bool {
 	for m := range nodes {
-		if _, prim := serPrimitive[m.Type]; !prim && (!reusedKindName(m.Type) || kindRefShape(m)) && nodeCarriesOnlyType(m) {
+		if maybeNameRef(m) && nodeCarriesOnlyType(m) {
 			return true
 		}
 	}
 	return false
 }
 
-// maxExpandedNodes bounds the node count a fully expanded tree may reach. It
-// sits well below [maxSchemaJSONNodes] for two reasons. The unit is heavier: a
-// SchemaNode is a few hundred bytes of Go struct where a JSON node is one map
-// entry. And the ceiling has to leave a result you can actually hold. It is
-// still far above any real schema, whose expanded node count is in the
-// hundreds.
+// maxExpandedNodes bounds the nodes of a fully expanded tree. It is well below
+// [maxSchemaJSONNodes], since a SchemaNode is a few hundred bytes where a JSON
+// node is one map entry. Real schemas expand to hundreds of nodes.
 const maxExpandedNodes = 1 << 18
 
-// expander carries one ExpandReferences run. markCycles, sizeOf, and clone
-// run after the first pass, each over the whole tree, because each needs the
-// answer of the one before it: cycles decide which references may be
-// followed, that set decides a name's expanded size, and that total decides
-// whether anything expands. markCycles and sizeOf remember each node they
-// finish, per scope, so a tree that holds one node on many paths costs them
-// what it holds, not what it unfolds to. sizeOf walks a node met again on its
-// own path only under a name opened since. clone then writes each node once
-// per scope as well, so the occurrences of one definition share one copy of
-// its body.
+// expander carries one ExpandReferences run. markCycles, sizeOf, and clone each
+// walk the whole tree and need the answer of the one before: the cycles decide
+// which references we follow, that decides the expanded size, and the size
+// decides whether anything expands. Each remembers what it finished per scope,
+// so a node on many paths costs one walk.
 //
-// We know a name by its definition in table, which is the one that resolve
-// returns for every reference to the name.
+// We know a name by its definition in table, which resolve returns for every
+// reference to the name.
 type expander struct {
 	table  *nameTable[*SchemaNode] // the first definition of each name
 	cyclic map[*SchemaNode]bool    // names that reach themselves; never expanded
@@ -374,24 +365,15 @@ type expander struct {
 
 	calls int // list and sizeOfFollow calls and markCycles steps, for tests
 
-	// nodes and the two slice maps hold what clone has copied, and work holds
-	// the slots clone has yet to place. copies holds the struct copies that
-	// clone makes once every node is written. lifts holds what liftOnto
-	// records.
+	// nodes and the two slice maps hold what clone has copied, work the slots
+	// it has yet to place, copies the struct copies it makes last, and lifts
+	// what liftFields records.
 	nodes    map[expandKey]*SchemaNode
 	fields   map[cloneSliceKey[SchemaField]][]SchemaField
 	branches map[cloneSliceKey[SchemaNode]][]SchemaNode
 	work     []cloneTask
 	copies   []cloneCopy
-	lifts    map[*SchemaNode]cloneLift // by the definition
-}
-
-// cloneLift is the LogicalType, Precision, and Scale that a record field's
-// logicalType lifts onto a named type's definition.
-type cloneLift struct {
-	logical   string
-	precision int
-	scale     int
+	lifts    map[*SchemaNode]nodeLogical // by the definition
 }
 
 // expandKey is a node as one pass of an expander meets it: the scope its names
@@ -408,14 +390,10 @@ func (x *expander) key(n *SchemaNode, ns string, follow bool) expandKey {
 }
 
 // resolve returns the definition n names, or nil when n is not a bare reference
-// to anything. Where toJSONWalk writes the target of n's [Schema.Root] stamp
-// (namespaces.stampedRef), the stamp wins, since the target is the type the
-// name bound where the name was written, as in Java and fastavro. The tree's
-// own definition of the target's fullname, where the tree has one, replaces the
-// target. Otherwise the name binds in the table, which collectTreeNames fills
-// with the tree's definitions and those that stamps bring in.
-// [SchemaNode.Schema] binds in the same order, so the two paths cannot bind one
-// reference to different definitions.
+// to anything. A [Schema.Root] stamp wins (namespaces.stampedRef), and the
+// tree's own definition of the target's fullname replaces the target. Otherwise
+// the name binds in the table. [SchemaNode.Schema] binds in the same order, so
+// the two cannot bind one reference to different definitions.
 func (x *expander) resolve(n *SchemaNode, ns string) *SchemaNode {
 	if !nodeCarriesOnlyType(n) {
 		return nil
@@ -435,21 +413,11 @@ func (x *expander) resolve(n *SchemaNode, ns string) *SchemaNode {
 	return t
 }
 
-// markCycles fills x.cyclic with a name from every reference cycle, by DFS
-// over the name graph: a reference to a name already open on the path is a
-// back edge, and its head goes in the set. Cutting the heads cuts every
-// cycle, so the expanded tree is finite.
-//
-// Opening a name walks the references in its definition's subtree. Definitions
-// nest, so one reference is in the subtree of every definition around it, and
-// walking each subtree in full costs the nodes times the nesting. But a
-// reference has nothing left to do once its name is marked or its walk has
-// ended, and we drop it from items then, so each reference is met about twice
-// however deep the nesting.
-//
-// Where a node holds itself, no name cuts the cycle, and we set cut. We set it
-// too when the tree is over the ceiling or the depth bound before anything
-// expands.
+// markCycles fills x.cyclic with a name from every reference cycle, so that the
+// expanded tree is finite without those names. We drop a reference from items
+// once its name is marked or its walk has ended, so we meet each about twice.
+// We set cut where a node holds itself, or where the tree is over the ceiling
+// or the depth bound before anything expands.
 func (x *expander) markCycles(n *SchemaNode) {
 	x.frameOf = make(map[expandKey]int32, len(x.seen))
 	x.frames = make([]cycleFrame, 0, len(x.seen))
@@ -552,20 +520,8 @@ func (x *expander) list(n *SchemaNode, ns string, depth int) int {
 	x.frameOf[k] = i
 	x.frames = append(x.frames, cycleFrame{lo: at, hi: -1})
 	nodes := 1
-	add := func(c *SchemaNode) { nodes = min(nodes+x.list(c, child, depth+1), maxExpandedNodes+1) }
-	switch {
-	case n.Type == "array":
-		add(n.Items)
-	case n.Type == "map":
-		add(n.Values)
-	case isRecordKind(n.Type):
-		for j := range n.Fields {
-			add(&n.Fields[j].Type)
-		}
-	case n.Type == "union":
-		for j := range n.Branches {
-			add(&n.Branches[j])
-		}
+	for i, c := 1, n.child(0); c != nil; i, c = i+1, n.child(i) {
+		nodes = min(nodes+x.list(c, child, depth+1), maxExpandedNodes+1)
 	}
 	x.frames[i].hi, x.frames[i].nodes = int32(len(x.items)), nodes
 	return nodes
@@ -591,9 +547,8 @@ func (x *expander) drop(i int32) {
 }
 
 // enter puts n on the path of sizeOf. again reports that n was on it already,
-// and opened is the count of onPath when the walk last entered n. When opened
-// is the count of onPath now, no name was opened since, and the path stays as
-// it was.
+// and opened is the count of onPath when the walk last entered n: if that is
+// the count now, no name was opened since.
 func (x *expander) enter(n *SchemaNode) (opened int, again bool) {
 	opened, again = x.path[n]
 	if again && opened == len(x.onPath) {
@@ -606,7 +561,6 @@ func (x *expander) enter(n *SchemaNode) (opened int, again bool) {
 	return opened, again
 }
 
-// leave takes n off the path, back to what enter returned.
 func (x *expander) leave(n *SchemaNode, opened int, again bool) {
 	if again {
 		x.path[n] = opened
@@ -615,10 +569,9 @@ func (x *expander) leave(n *SchemaNode, opened int, again bool) {
 	}
 }
 
-// sizeOf reports how many nodes n expands to, counting each occurrence of a
-// body, saturating at one past the ceiling so a doubling chain cannot
-// overflow the sum. A reference to a cyclic name counts as the one node it
-// stays.
+// sizeOf reports how many nodes n expands to, saturating at one past the
+// ceiling, so a doubling chain cannot overflow the sum. A reference to a cyclic
+// name counts as one node.
 func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
 	return x.sizeOfFollow(n, ns, depth, true).nodes
 }
@@ -628,13 +581,10 @@ func (x *expander) sizeOf(n *SchemaNode, ns string, depth int) int {
 // node's own level included. A reference and its definition are two levels.
 type expandSize struct{ nodes, height int }
 
-// sizeOfFollow is sizeOf for a node that clone reaches with follow. We count
-// every node clone copies, a body at a stray key included, and read references
-// only where clone follows them. A node reached along several paths counts
-// once per path, but we walk it once per scope, so where we meet it again, its
-// height tells whether the copy nests past the depth bound there. A node met
-// again on its own path with no name opened since closes a cycle that no name
-// cuts. Both set cut.
+// sizeOfFollow is sizeOf for a node that clone reaches with follow. It walks a
+// node once per scope and counts it once per path. It sets cut where the copy
+// would nest past the depth bound, or where a node is on its own path with no
+// name opened since.
 func (x *expander) sizeOfFollow(n *SchemaNode, ns string, depth int, follow bool) expandSize {
 	x.calls++
 	if n == nil || x.cut {
@@ -649,8 +599,7 @@ func (x *expander) sizeOfFollow(n *SchemaNode, ns string, depth int, follow bool
 			if x.cyclic[t] {
 				return expandSize{1, 1}
 			}
-			// The non-cyclic names form a DAG, so one memo per name is exact
-			// and the walk stays linear however many references reach it.
+			// The non-cyclic names form a DAG, so one memo per name is exact.
 			// The definition's own memo has its height.
 			if nodes, ok := x.sizes[t]; ok {
 				v := expandSize{nodes, x.nodeSizes[x.key(t, "", true)].height + 1}
@@ -747,24 +696,20 @@ type cloneSliceKey[T any] struct {
 	follow bool
 }
 
-// clone copies n's tree. Where follows returns a definition for a reference,
-// we write the definition in place of the reference. We write each node once
-// per key that cloneKey gives it, and each Fields or Branches slice once per
-// cloneSliceKey, so two owners of one slice share its copy. A reference gets a
-// struct copy of its definition's copy, and a second slot holding a node gets
-// a struct copy of the node's copy. We work from a list rather than recursing,
-// so no tree deepens the stack. We carry the hidden Root stamps, as an
-// extraction does.
+// clone copies n's tree, and writes a definition in place of each reference
+// that follows has one for. We copy each node once per cloneKey, and each
+// Fields or Branches slice once per cloneSliceKey, so two owners of one slice
+// share its copy. We work from a list rather than recursing, so no tree deepens
+// the stack.
 //
-// We clear follow for a definition-shaped body sitting at a stray key,
-// matching stampNameRefs: the parser binds no names there, so nothing in it is
-// a reference. We still copy such a body, we just do not read it for names.
+// We clear follow for a definition-shaped body at a stray key, since the parser
+// binds no names there.
 func (x *expander) clone(n *SchemaNode) *SchemaNode {
-	// sizeOf met each node once per key, and the first pass met each node
-	// once, so the larger count is close to the number of copies, and one
-	// allocation holds the list for most trees.
+	// The larger count is close to the number of copies.
 	hint := max(len(x.nodeSizes), len(x.seen))
 	x.nodes = make(map[expandKey]*SchemaNode, hint)
+	x.fields = make(map[cloneSliceKey[SchemaField]][]SchemaField)
+	x.branches = make(map[cloneSliceKey[SchemaNode]][]SchemaNode)
 	x.work = make([]cloneTask, 0, min(hint, 64))
 	root := x.pointer(n, "", true)
 	for len(x.work) > 0 {
@@ -772,14 +717,13 @@ func (x *expander) clone(n *SchemaNode) *SchemaNode {
 		x.work = x.work[:len(x.work)-1]
 		x.place(t)
 	}
-	// A struct copy whose source is filled by another struct copy must run
-	// after that one. A node's own struct copy is queued when the node gets
-	// its key, before any struct copy reads from it, so running x.copies in
-	// order reads only written sources.
+	// A struct copy whose source is another struct copy must run after that
+	// one. x.copies is in that order, since we queue a node's own copy when the
+	// node gets its key.
 	for _, c := range x.copies {
 		*c.dst = *c.src
 		if l, ok := x.lifts[c.def]; ok {
-			c.dst.LogicalType, c.dst.Precision, c.dst.Scale = l.logical, l.precision, l.scale
+			l.set(c.dst)
 		}
 	}
 	return root
@@ -795,11 +739,9 @@ func (x *expander) scope(ns string, follow bool) (string, bool) {
 }
 
 // cloneKey returns the key of n's copy, and the scope and follow that it is
-// copied with. A named type's children read only its own namespace, so a
-// definition's copy is the same in every scope, and every reference reaches it
-// with scope "" and follow set. Elsewhere the scope matters: an unstamped bare
-// name binds against it, so one node under records in two namespaces can bind
-// differently under each.
+// copied with. A definition's copy is the same in every scope, so its key has
+// scope "", with which a reference asks for it. Elsewhere, one node under
+// records in two namespaces can bind differently under each.
 func (x *expander) cloneKey(n *SchemaNode, ns string, follow bool) (expandKey, string, bool) {
 	ns, follow = x.scope(ns, follow)
 	if isNamedKind(n.Type) && (n.Name != "" || !nodeCarriesOnlyType(n)) {
@@ -808,9 +750,8 @@ func (x *expander) cloneKey(n *SchemaNode, ns string, follow bool) (expandKey, s
 	return x.key(n, ns, follow), ns, follow
 }
 
-// pointer returns the copy of n for a pointer: Items, Values, the root, or the
-// definition a reference follows. When n has no copy yet, we make one and
-// queue it to be written.
+// pointer returns the copy of n for a pointer. When n has no copy yet, we make
+// one and queue it to be written.
 func (x *expander) pointer(n *SchemaNode, ns string, follow bool) *SchemaNode {
 	k, ns, follow := x.cloneKey(n, ns, follow)
 	if home := x.nodes[k]; home != nil {
@@ -827,10 +768,9 @@ func (x *expander) pointer(n *SchemaNode, ns string, follow bool) *SchemaNode {
 	return dst
 }
 
-// place writes the copy of t.src at t.dst, or queues a struct copy there of
-// the copy t.src has already. We place a slot when we take it from the list,
-// so we meet nodes in the order a parse defines them, and a definition gets
-// its copy before a reference to it asks for one.
+// place writes the copy of t.src at t.dst, or queues a struct copy of the copy
+// t.src has already. We place slots in the order a parse defines nodes, so a
+// definition gets its copy before a reference asks for one.
 func (x *expander) place(t cloneTask) {
 	k, ns, follow := x.cloneKey(t.src, t.ns, t.follow)
 	switch home := x.nodes[k]; {
@@ -860,209 +800,153 @@ func (x *expander) place(t cloneTask) {
 	if n.Values != nil {
 		dst.Values = x.pointer(n.Values, child, follow && n.Type == "map")
 	}
-	dst.Fields = x.cloneFields(n.Fields, child, follow && isRecordKind(n.Type))
-	dst.Branches = x.cloneBranches(n.Branches, child, follow && n.Type == "union")
+	dst.Fields = cloneSlice(x, x.fields, n.Fields, child, follow && isRecordKind(n.Type), x.cloneField)
+	dst.Branches = cloneSlice(x, x.branches, n.Branches, child, follow && n.Type == "union", x.cloneBranch)
 }
 
-// cloneFields returns the copy of `in` and queues its types, which we copy in
-// scope ns with follow.
-func (x *expander) cloneFields(in []SchemaField, ns string, follow bool) []SchemaField {
+// cloneSlice returns the copy of `in`, a Fields or Branches slice, which done
+// has by its key, and queues its nodes, which we copy in scope ns with follow.
+// elem writes what a copied element has beside its node, and returns the task
+// for the node.
+func cloneSlice[T any](x *expander, done map[cloneSliceKey[T]][]T, in []T, ns string, follow bool, elem func(out, in *T, ns string, follow bool) cloneTask) []T {
 	if len(in) == 0 {
 		return in[:0:0]
 	}
 	ns, follow = x.scope(ns, follow)
-	k := cloneSliceKey[SchemaField]{&in[0], len(in), x.table.space(ns), follow}
-	if out, ok := x.fields[k]; ok {
+	k := cloneSliceKey[T]{&in[0], len(in), x.table.space(ns), follow}
+	if out, ok := done[k]; ok {
 		return out
 	}
 	out := slices.Clip(slices.Clone(in))
-	if x.fields == nil {
-		x.fields = map[cloneSliceKey[SchemaField]][]SchemaField{}
-	}
-	x.fields[k] = out
+	done[k] = out
 	for i := len(out) - 1; i >= 0; i-- {
-		f := &out[i]
-		f.Aliases = slices.Clip(slices.Clone(f.Aliases))
-		f.Props = maps.Clone(f.Props)
-		x.dropFieldLift(f, &in[i].Type, ns, follow)
-		if follow {
-			x.liftOnto(&in[i])
-		}
-		x.work = append(x.work, cloneTask{&f.Type, &in[i].Type, ns, follow})
+		x.work = append(x.work, elem(&out[i], &in[i], ns, follow))
 	}
 	return out
 }
 
-// cloneBranches returns the copy of `in` and queues its nodes, which we copy in
-// scope ns with follow.
-func (x *expander) cloneBranches(in []SchemaNode, ns string, follow bool) []SchemaNode {
-	if len(in) == 0 {
-		return in[:0:0]
-	}
-	ns, follow = x.scope(ns, follow)
-	k := cloneSliceKey[SchemaNode]{&in[0], len(in), x.table.space(ns), follow}
-	if out, ok := x.branches[k]; ok {
-		return out
-	}
-	out := make([]SchemaNode, len(in))
-	if x.branches == nil {
-		x.branches = map[cloneSliceKey[SchemaNode]][]SchemaNode{}
-	}
-	x.branches[k] = out
-	for i := len(out) - 1; i >= 0; i-- {
-		x.work = append(x.work, cloneTask{&out[i], &in[i], ns, follow})
-	}
-	return out
+func (x *expander) cloneField(out, in *SchemaField, ns string, follow bool) cloneTask {
+	out.Aliases = slices.Clip(slices.Clone(in.Aliases))
+	out.Props = maps.Clone(in.Props)
+	x.liftFields(out, &in.Type, ns, follow)
+	return cloneTask{&out.Type, &in.Type, ns, follow}
 }
 
-// dropFieldLift deletes the field-level logicalType, precision, and scale from
-// f's Props when the lift targets a definition that clone writes in place of a
-// reference. The lift targets the field's type, or its first non-null union
-// branch, and never a reference, so the keys did nothing beside the reference,
-// and a parse would lift them onto the definition. `in` is f's type in n's
-// tree, and ns and follow are what clone copies it with. The copy is not
-// written yet, so we read the types it will have from `in`.
-func (x *expander) dropFieldLift(f *SchemaField, in *SchemaNode, ns string, follow bool) {
-	if l, _ := f.Props["logicalType"].(string); l == "" {
-		return
-	}
-	typeOf := func(n *SchemaNode) string {
-		if t := x.follows(n, ns, follow); t != nil {
-			return t.Type
-		}
-		return n.Type
-	}
-	view := SchemaField{Props: f.Props, Type: SchemaNode{Type: typeOf(in)}}
-	if view.Type.Type == "union" && in.Branches != nil {
-		view.Type.Branches = make([]SchemaNode, len(in.Branches))
-		for i := range in.Branches {
-			view.Type.Branches[i].Type = typeOf(&in.Branches[i])
-		}
-	}
-	branch, ok := fieldLiftBranch(&view)
-	if !ok || branch >= len(in.Branches) {
-		return
-	}
-	at := in
-	if branch >= 0 {
-		at = &in.Branches[branch]
-	}
-	if x.follows(at, ns, follow) != nil {
-		delete(f.Props, "logicalType")
-		delete(f.Props, "precision")
-		delete(f.Props, "scale")
-	}
+func (x *expander) cloneBranch(out, in *SchemaNode, ns string, follow bool) cloneTask {
+	return cloneTask{out, in, ns, follow}
 }
 
-// liftOnto records the LogicalType, Precision, and Scale that f's logicalType
-// lifts onto a named type's definition in f's type, where that is the
-// definition references expand to. clone writes them on each copy of the
-// definition that replaces a reference, which has no such field beside it.
-func (x *expander) liftOnto(f *SchemaField) {
-	branch, ok := fieldLiftBranch(f)
-	if !ok || branch >= len(f.Type.Branches) {
+// liftFields applies the logicalType of the field f, whose type is `in`, where
+// clone writes a definition in place of a reference. A logicalType for such a
+// reference did nothing, so we delete its keys from f's Props, or a parse would
+// lift them onto the definition. For the definition that references expand to,
+// we record the lift, and clone writes it on each copy that replaces a
+// reference.
+func (x *expander) liftFields(f *SchemaField, in *SchemaNode, ns string, follow bool) {
+	at := in.liftAt(f.Props)
+	if at == nil {
 		return
 	}
-	at := &f.Type
-	if branch >= 0 {
-		at = &f.Type.Branches[branch]
-	}
-	if !isNamedKind(at.Type) || x.table.get(x.ns.nameOf(at)) != at {
-		return
-	}
-	if l, p, s, ok := liftOnNode(f.Props, at); ok {
+	if t := x.follows(at, ns, follow); t != nil {
+		if takesLift(t.Type, true) {
+			maps.DeleteFunc(f.Props, isLiftKey)
+		}
+	} else if follow && isNamedKind(at.Type) && x.table.get(x.ns.nameOf(at)) == at {
 		if x.lifts == nil {
-			x.lifts = make(map[*SchemaNode]cloneLift)
+			x.lifts = make(map[*SchemaNode]nodeLogical)
 		}
-		x.lifts[at] = cloneLift{l, p, s}
+		x.lifts[at] = at.lifted(f.Props)
 	}
 }
 
-// liftOnNode returns the LogicalType, Precision, and Scale that a record field
-// with Props fm lifts onto n, the definition in its type. ok is false when it
-// lifts nothing.
-func liftOnNode(fm map[string]any, n *SchemaNode) (logical string, precision, scale int, ok bool) {
-	// The type's top level as Schema writes it, which is all the lift reads.
-	view := map[string]any{"type": n.Type, "size": n.Size}
-	for k, v := range map[string]any{"logicalType": n.LogicalType, "precision": n.Precision, "scale": n.Scale} {
-		if logicalFieldWins(n, k) {
-			view[k] = v
-		} else if pv, ok := n.Props[k]; ok {
-			view[k] = pv
+// liftAt returns the node that the logicalType of a record field with Props fm
+// is for, where n is the field's type, as [aschema.liftAt] does, or nil where
+// the field has no logicalType.
+func (n *SchemaNode) liftAt(fm map[string]any) *SchemaNode {
+	switch {
+	case propString(fm["logicalType"]) == "":
+		return nil
+	case n.Type != "union" || len(n.Branches) == 0:
+		return n
+	}
+	if i := slices.IndexFunc(n.Branches, func(b SchemaNode) bool { return b.Type != "null" }); i >= 0 {
+		return &n.Branches[i]
+	}
+	return nil
+}
+
+// lift returns what a parse reads of n's logical type, once the logicalType of
+// a record field with Props fm applies to n, which the object's lifted reports.
+// nil fm lifts nothing. We read each key as Schema writes it: from n's field
+// where it is set, and otherwise from n.Props.
+func (n *SchemaNode) lift(fm map[string]any) *aobject {
+	size := laxInt(n.Size)
+	o := &aobject{Type: n.Type, Logical: n.LogicalType, Size: &size}
+	if o.Logical == "" {
+		o.Logical = propString(n.Props["logicalType"])
+	}
+	f := afield{Logical: propString(fm["logicalType"]), Type: &aschema{object: o}}
+	if cmp.Or(o.Logical, f.Logical) == "decimal" {
+		if o.Precision = &n.Precision; n.Precision == 0 {
+			o.Precision, o.precisionErr = intPtrFrom(n.Props, "precision")
 		}
-	}
-	_, o, ok := fieldLogicalLift(fm, view)
-	if !ok {
-		return "", 0, 0, false
-	}
-	logical, precision, scale = reportedLogical(o)
-	return logical, precision, scale, true
-}
-
-// fieldLiftBranch returns the union branch of f's type that f's logicalType
-// lifts onto, or -1 for the type itself; ok is false when f lifts nothing.
-func fieldLiftBranch(f *SchemaField) (branch int, ok bool) {
-	if l, _ := f.Props["logicalType"].(string); l == "" {
-		return 0, false
-	}
-	// fieldLogicalLift picks the target from the type at each position, so
-	// we pass it only the types.
-	var view any = map[string]any{"type": f.Type.Type}
-	if f.Type.Type == "union" && f.Type.Branches != nil {
-		branches := make([]any, len(f.Type.Branches))
-		for i := range f.Type.Branches {
-			branches[i] = map[string]any{"type": f.Type.Branches[i].Type}
+		if o.Scale = &n.Scale; n.Scale == 0 {
+			o.Scale, o.scaleErr = intPtrFrom(n.Props, "scale")
 		}
-		view = branches
+		f.Precision, _ = intPtrFrom(fm, "precision")
+		f.Scale, _ = intPtrFrom(fm, "scale")
 	}
-	branch, _, ok = fieldLogicalLift(f.Props, view)
-	return branch, ok
+	f.liftFieldLogicalIntoType()
+	return o
 }
 
-// liftedLogical returns, as one string, the LogicalType, Precision, and Scale
-// that Root reports on def, the JSON of a named-type definition, once the
-// record field with attributes fm lifts onto it; nil fm lifts nothing. We
-// compare what Root reports rather than the lifted JSON, which can differ for
-// the same decimal: an explicit "scale":0, or a precision on a record.
-func liftedLogical(fm map[string]any, def any) string {
-	m, _ := def.(map[string]any)
-	o := logicalCarrier(m)
-	if _, t, ok := fieldLogicalLift(fm, def); ok {
-		o = t
-	}
-	l, p, s := reportedLogical(o)
-	return fmt.Sprintf("%q/%d/%d", validUTF8(l), p, s) // as Schema writes l
+// nodeLogical is the LogicalType, Precision, and Scale of a node.
+type nodeLogical struct {
+	logical          string
+	precision, scale int
 }
 
-// deduper tracks named type definitions during toJSONDedup and records
-// conflicting redefinitions. It also detects cycles, which a SchemaNode tree
-// can have through Items and Values pointers or through a Fields or Branches
-// slice that holds its own owner.
+// lifted returns what [Schema.Root] reports on n once the logicalType of a
+// record field with Props fm applies to n. What n sets stays, on a type that is
+// no decimal as well.
+func (n *SchemaNode) lifted(fm map[string]any) nodeLogical {
+	l, p, s := reportedLogical(n.lift(fm))
+	return nodeLogical{l, cmp.Or(n.Precision, p), cmp.Or(n.Scale, s)}
+}
+
+func (l nodeLogical) set(n *SchemaNode) {
+	n.LogicalType, n.Precision, n.Scale = l.logical, l.precision, l.scale
+}
+
+// deduper tracks the named types that toJSONDedup has written, and finds
+// conflicting redefinitions and cycles.
 type deduper struct {
+	same  map[nameKey]nameKey // treeNames.same; a snapshot writes both as N
+	wrote *[]nameKey          // if set, each name that a snapshot writes; see findSame
+
+	// ownProps has a snapshot read each refProp as a property of its
+	// definition.
+	ownProps bool
+
 	defined *nameTable[*SchemaNode] // the first definition of each name
 	err     error                   // first conflict or cycle encountered
 	ns      *namespaces             // the namespaces the walk marshals from Props
 
-	// visited holds the nodes on the walk's current path, each with the value
-	// of `named` when the walk entered it. `named` counts the named types on
-	// that path. An unnamed node met again on its own path closes a cycle,
-	// and the cycle has a name to close on only if `named` has grown since.
-	visited map[*SchemaNode]int
-	named   int
+	// named counts the named types on the walk's current path, and toJSONWalk's
+	// visited has each node on that path with the count when the walk entered
+	// it. An unnamed node met again on its own path closes a cycle, and the
+	// cycle has a name to close on only if the count has grown since.
+	named int
 
-	// localNames holds every named type defined anywhere in the tree, by
-	// name, collected up front (collectLocalNames). The refTarget splice
-	// consults it so a reference whose definition is present, before or after
-	// the reference and forward references included, stays as-written and
-	// binds locally on re-parse. Only a reference to a name the tree nowhere
-	// defines splices the stamped target in.
+	// localNames holds every named type that the tree defines
+	// (collectLocalNames). A reference to one stays a reference. Only a
+	// reference to a name that the tree nowhere defines becomes the stamped
+	// target.
 	localNames *nameTable[*SchemaNode]
 
-	// allNames holds localNames and every named type that the walk writes
-	// from outside the tree in a stamped reference's place
-	// (collectTreeNames), each name with its first definition. bindRef and a
-	// snapshot bind a reference against it, as a parse of what the walk
-	// writes would.
+	// allNames is localNames and every named type that the walk writes from
+	// outside the tree (collectTreeNames), each name with its first definition.
+	// bindRef and a snapshot bind a reference against it.
 	allNames *nameTable[*SchemaNode]
 
 	// shadowed records that allNames holds a short name in the null
@@ -1081,11 +965,8 @@ type deduper struct {
 	// tree inside another.
 	qualify bool
 
-	// inferred marks a tree that SchemaFor infers. SchemaFor writes every
-	// reference to a namespaced type by its fullname, so a short name inside a
-	// namespace names the null-namespace type. The walk returns an error where
-	// a parse would bind that name to the namespace's own type, and, as
-	// SchemaFor always has, where the tree repeats a null-namespace type there.
+	// inferred marks the whole tree that SchemaFor infers, where the walk
+	// chooses the spelling of each reference.
 	inferred bool
 
 	// snapshot marks the walk behind toJSONShared. It reads localNames, so a
@@ -1093,18 +974,15 @@ type deduper struct {
 	// renders one, and it registers, splices, and compares no named type.
 	snapshot bool
 
-	// liftAt is the node that the record field the walk is in lifts its
-	// logicalType onto, and liftProps is that field's Props. The conflict check
-	// reads both, since a parse applies the lift to that definition only. lifts
-	// has the liftProps of each first definition.
-	liftAt    *SchemaNode
-	liftProps map[string]any
-	lifts     map[*SchemaNode]map[string]any
+	// lift is of the record field the walk is in. The conflict check reads it,
+	// since a parse applies the field's logicalType to that definition only.
+	// lifts has the Props of the field that lifts onto each first definition.
+	lift  fieldLift
+	lifts map[*SchemaNode]map[string]any
 
-	// nested is set on the snapshot of a repeated definition, and collects
-	// the named types inside it. repeats holds them, each with the Props of
-	// the field that lifts onto it, until checkRepeats compares each with the
-	// definition of its fullname after the walk. checked holds the repeated
+	// nested is set on the snapshot of a repeated definition, and collects the
+	// named types inside it. repeats holds them until checkRepeats compares
+	// each with the definition of its fullname. checked holds the repeated
 	// definitions whose named types are in repeats already.
 	nested  *[]repeat
 	in      *repeat // the repeat that a snapshot renders, set with nested
@@ -1113,48 +991,45 @@ type deduper struct {
 
 	// orphans holds, by fullname, a definition that only repeated
 	// definitions hold, which the walk writes at the first reference to its
-	// name. spliced holds each reference the walk replaced with an orphan's
-	// definition, and unliftFieldType reads it.
+	// name.
 	orphans *nameTable[*SchemaNode]
-	spliced map[*SchemaNode]bool
 
 	// home is the namespace that SchemaFor writes the tree in, when the tree's
-	// null-namespace types take it. moved holds those that do, and staying
-	// counts the definitions around the walk that do not: one in a namespace,
-	// and any null-namespace type inside one. Another CustomType's Schema can
-	// define a type that this tree names, so whether that type moves is known
-	// only once SchemaFor has the whole tree. Inside a definition that stays,
-	// we write a reference by short name behind nullMark or nameMark, and
-	// standIns.resolve writes it then.
+	// null-namespace types take it. staying counts the definitions around the
+	// walk that do not: one in a namespace, and any null-namespace type inside
+	// one. homeRef reads it.
 	home    string
-	moved   map[string]bool
 	staying int
 
-	// nullRefs holds each reference that noteNullRef leaves for
-	// checkNullRefs, as its fullname and the namespace around it.
-	nullRefs [][2]string
+	// stays has the short name of each null-namespace type that we wrote, and
+	// whether it keeps the null namespace rather than take home. homeRef reads
+	// it. In the second inference it is complete from the start.
+	stays map[string]bool
 
-	// standIns has the nodes that SchemaFor puts back after its walk of the
-	// whole tree; see standIns.
-	standIns *standIns
+	// early is whether we wrote a reference to a null-namespace type before the
+	// type, and so before we knew if it stays.
+	early bool
 
-	// nullErrs holds every null-namespace error the walk meets, so that
-	// toJSONDedup defers them all before it walks again.
-	nullErrs []nullRefError
+	// treeNames is set where SchemaFor renders a CustomType's Schema.
+	treeNames *treeNames
+}
 
-	// undecided reports that a snapshot under standIns rendered a union node
-	// with no Branches as an empty union, which a type named union that
-	// another CustomType defines would make a reference.
-	undecided bool
-
-	// deferred holds each null-namespace name from outside the tree whose
-	// definition the walk writes where the definition occurs, and not at the
-	// first stamped reference to it. The value is the error that writing it
-	// at the first reference gave.
-	deferred map[string]error
-	// behind holds the stamped definition of each reference that the walk
-	// writes before the definition that deferred leaves for later.
-	behind []repeat
+// fieldLift is a record field's logicalType as toJSONWalk writes the field's
+// type.
+type fieldLift struct {
+	at    *SchemaNode    // the node that the logicalType is for; see SchemaNode.liftAt
+	props map[string]any // the field's Props
+	depth int            // at's: a pointer can reach at again, deeper, where nothing lifts
+	// written is whether the logicalType, precision, and scale in props and in
+	// at's Props give at the ones it has set, so that the field keeps its form.
+	written bool
+	// drop is whether we write a definition in place of the reference `at`. The
+	// three did nothing beside it, and would lift onto the definition.
+	drop bool
+	// named is whether at is a named type in a snapshot. Two copies of the
+	// field are then the same whatever the three are, but a value that json
+	// cannot write is still an error.
+	named bool
 }
 
 // repeat is a definition of a fullname that the walk writes as a reference,
@@ -1213,9 +1088,7 @@ func (d *deduper) inItself(r repeat, def *SchemaNode) bool {
 // Every node outside a stray body converts back to a usable [*Schema] via
 // [SchemaNode.Schema], name-reference nodes included: the tree carries the
 // schema's named-type definitions, so any subtree you extract is
-// self-contained. The exception is a subtree that needs a reference to a
-// null-namespace type inside a namespace where that short name binds the
-// namespace's own type, which Schema refuses.
+// self-contained.
 //
 // Root re-parses the JSON on each call. Cache the result if you access it
 // repeatedly (e.g. in a per-message loop).
@@ -1224,170 +1097,70 @@ func (s *Schema) Root() *SchemaNode {
 	if err != nil {
 		panic("avro: Schema.Root: invalid stored JSON: " + err.Error())
 	}
-	// One shape memo for the whole walk: stray bodies nest, so re-validating
-	// each subtree once per enclosing level would be O(depth^2). The wire
-	// node tree rides alongside so each field default is read from the node
-	// the parse validated it against.
-	n := nodeFromJSON(raw, "", make(strayShapeMemo), s.node)
-	// We stamp each name-reference node with its resolved target so an
-	// extracted subtree converts even when the definition lives outside it.
-	table := new(nameTable[*SchemaNode])
-	collectLocalNames(&n, nil, table.set, nil, 0, nil)
-	if !table.empty() {
-		var before *nameTable[*SchemaNode]
-		if table.shadowed() {
-			before = new(nameTable[*SchemaNode])
-		}
-		stampNameRefs(&n, table, before, "")
-	}
-	return &n
+	return nodeFromJSON(raw, s.node)
 }
 
 // toJSONDedup renders n with named types deduplicated, charging b: the first
 // occurrence of a record, enum, or fixed emits the full definition, later
 // ones emit the name as a reference. When checkRepeats finds a name that only
-// repeated definitions define, we walk again, charging the same budget. The
-// walk reads each map in map order, so where it fails, we walk again with the
-// budget restored, in key order, and report the failure that order meets.
+// repeated definitions define, we walk again, charging the same budget.
 func (n *SchemaNode) toJSONDedup(d *deduper, b *walkBudget) any {
-	if d.ns == nil {
-		d.ns = &namespaces{b: b}
-	}
+	d.ns = &namespaces{b: b}
 	d.localNames, d.allNames, _ = collectTreeNames(n, d.ns, make(map[*SchemaNode]bool))
 	d.shadowed = d.allNames.shadowed()
-	saved, fresh := *b, *d
-	for {
-		tree := n.toJSONWalk(d.visited, d, "", 0, b, false)
-		for _, r := range d.behind {
-			if d.defined.get(d.ns.nameOf(r.n)) != nil {
-				d.repeats = append(d.repeats, r)
-			}
-		}
+	for fresh := *d; ; {
+		d.defined, d.within, d.checked = new(nameTable[*SchemaNode]), make(map[*SchemaNode]*SchemaNode), make(map[*SchemaNode]bool)
+		d.lifts = make(map[*SchemaNode]map[string]any)
+		tree := n.toJSONWalk(make(map[*SchemaNode]int), d, "", 0, b, false)
 		if !d.checkRepeats(b) {
-			d.checkNullRefs()
-			for _, fn := range slices.Sorted(maps.Keys(d.deferred)) {
-				if d.defined.get(splitName(fn)) == nil {
-					d.fail(d.deferred[fn])
-				}
-			}
-			// A stamp's definition written at its first reference can leave a
-			// later reference to it with no spelling, where the definition it
-			// came from is inside another namespace's type. Then we walk again
-			// and write it where it occurs, behind a forward reference. If we
-			// already do, we write the definition that shadows it where that
-			// occurs. We defer every such name a walk meets before we walk
-			// again, and each walk charges the same budget.
-			var nullRef nullRefError
-			if errors.As(d.err, &nullRef) && !b.sortMapKeys {
-				deferred := maps.Clone(d.deferred)
-				if deferred == nil {
-					deferred = make(map[string]error)
-				}
-				grew := false
-				for _, e := range d.nullErrs {
-					for _, fn := range []string{e.fn, e.shadow} {
-						if d.localNames.get(splitName(fn)) == nil && deferred[fn] == nil {
-							deferred[fn], grew = e, true
-							break
-						}
-					}
-				}
-				if grew {
-					*d = fresh
-					d.defined, d.visited, d.deferred = new(nameTable[*SchemaNode]), map[*SchemaNode]int{}, deferred
-					continue
-				}
-			}
-			if d.err == nil || b.sortMapKeys {
-				return tree
-			}
-			deferred := d.deferred
-			*b, *d = saved, fresh
-			d.defined, d.visited, d.deferred = new(nameTable[*SchemaNode]), map[*SchemaNode]int{}, deferred
-			b.sortMapKeys = true
-			continue
+			return tree
 		}
-		orphans, deferred := d.orphans, d.deferred
+		orphans := d.orphans
 		*d = fresh
-		d.defined, d.visited, d.orphans, d.deferred = new(nameTable[*SchemaNode]), map[*SchemaNode]int{}, orphans, deferred
+		d.orphans = orphans
 	}
 }
 
-// jsonSerializableValue returns v with the Avro-JSON shape fixups applied,
-// directly or under map[string]any / []any layers; applyJSONFixup documents
-// what they are. We deep-copy a container only when a descendant needs
-// converting, so the common case allocates nothing and we never mutate your
-// SchemaNode storage.
-func jsonSerializableValue(v any) any {
-	if !needsJSONFixup(v) {
-		return v
+// fixFloat returns the float rv as takeReflect writes it, and whether that
+// differs from rv. A NaN of a float type of your own keeps json.Marshal's
+// unsupported-value error, rather than change to a string.
+func fixFloat(rv reflect.Value) (any, bool) {
+	f, exact := rv.Float(), float64(1<<53)
+	if rv.Kind() == reflect.Float32 {
+		exact = 1 << 24
 	}
-	return applyJSONFixup(v)
-}
-
-func isNegativeZero(f float64) bool {
-	return f == 0 && math.Signbit(f)
-}
-
-// shortensIntoInt reports whether json writes f, which no int or long can
-// have, as a number that one can: float32(1<<31) is 2147483600, so a union
-// default of it would move to the int branch. We write the exact value.
-func shortensIntoInt(f float32) bool { return f == 1<<31 || f == 1<<63 }
-
-func needsJSONFixup(v any) bool {
-	switch tv := v.(type) {
-	case float64:
-		return math.IsInf(tv, 0) || math.IsNaN(tv) || isNegativeZero(tv)
-	case float32:
-		return math.IsInf(float64(tv), 0) || math.IsNaN(float64(tv)) || isNegativeZero(float64(tv)) || shortensIntoInt(tv)
-	case []byte:
-		return true
-	case string:
-		return !utf8.ValidString(tv)
-	case map[string]any:
-		for k, val := range tv {
-			if !utf8.ValidString(k) || needsJSONFixup(val) {
-				return true
-			}
-		}
-	case []any:
-		return slices.ContainsFunc(tv, needsJSONFixup)
-	case nil, bool, json.Number, int, int32, int64:
-	default:
-		return needsJSONFixupKind(v)
+	switch a := math.Abs(f); {
+	case a >= exact && a <= 1<<63:
+		// json shortens these to a nearby whole number: float32(1<<31) is
+		// 2147483600, which an int default would take. We write every digit.
+		return json.Number(strconv.FormatFloat(f, 'f', 0, 64)), true
+	case math.IsInf(f, 1):
+		return json.Number("1e1000"), true
+	case math.IsInf(f, -1):
+		return json.Number("-1e1000"), true
+	case math.IsNaN(f) && rv.Type().PkgPath() == "":
+		return nanText("NaN"), true
+	case f == 0 && math.Signbit(f):
+		return json.Number("-0.0"), true
 	}
-	return false
+	return nil, false
 }
 
-// validUTF8 replaces each invalid byte of s with U+FFFD. Every string and
-// map key we canonicalize goes through it, so the emitter never sees an
-// invalid byte and the two encoding/json implementations, which spell the
-// replacement differently (v1 as a six-byte escape, v2 as the three raw
-// bytes), have nothing left to disagree on. Parse applies the same
-// replacement on the way in, so a Root tree never carries one either.
+// validUTF8 replaces each invalid byte of s with U+FFFD, as Parse does. Every
+// string and map key we write goes through it, since the two encoding/json
+// implementations spell the replacement differently.
 func validUTF8(s string) string {
-	return strings.ToValidUTF8(s, string(utf8.RuneError))
+	if utf8.ValidString(s) {
+		return s
+	}
+	return string([]rune(s))
 }
 
 var jsonMarshalerType = reflect.TypeFor[json.Marshaler]()
 
-// treeValueMarshalOpaque reports whether v defines its own JSON form: a
-// MarshalJSON or MarshalText method, or json.Number. The fixups and the
-// canonicalizing copies leave such values alone. The assertions use the
-// value's own method set, as encoding/json does for an interface-carried
-// value.
-func treeValueMarshalOpaque(v any) bool {
-	switch v.(type) {
-	case json.Number, json.Marshaler, encoding.TextMarshaler:
-		return true
-	}
-	return false
-}
-
-// canonicalByteSliceKind reports whether t marshals as a raw byte string: a
-// uint8-kind slice whose element supplies no marshal of its own. Mirrors
-// encoding/json's byte-slice rule, which consults the element's *pointer*
-// method set because slice elements are addressable.
+// canonicalByteSliceKind reports whether json writes t as a byte string: a
+// uint8-kind slice whose element has no marshal method, a pointer method
+// included, since slice elements are addressable.
 func canonicalByteSliceKind(t reflect.Type) bool {
 	if t.Kind() != reflect.Slice || t.Elem().Kind() != reflect.Uint8 {
 		return false
@@ -1397,12 +1170,10 @@ func canonicalByteSliceKind(t reflect.Type) bool {
 }
 
 // marshalPositionDependent reports whether json marshals a value of type t
-// differently in an interface than in place in a slice, in an array, or
-// behind a pointer. In place the value is addressable, and json calls a
-// method of *t that t lacks only on an addressable value. A struct's fields
-// and an array's elements are addressable where the struct or the array is.
-// Containers of such values stay opaque rather than canonicalizing into a
-// different []any.
+// differently in an interface than in a slice, in an array, or behind a
+// pointer. There the value is addressable, so json calls a method of *t that t
+// lacks. We leave a container of such values as it is rather than convert it to
+// a []any.
 func marshalPositionDependent(t reflect.Type) bool {
 	// json takes the first of these that the value has.
 	p := reflect.PointerTo(t)
@@ -1429,38 +1200,23 @@ func marshalPositionDependent(t reflect.Type) bool {
 	return false
 }
 
-// canonicalStringKeyMap reports whether t's keys canonicalize to plain strings:
-// every string-kind key does, named as mapKeyName names it. A non-string-kind
-// key's JSON name comes from its MarshalText or its integer formatting under
-// both encoding/json implementations, so those maps stay marshal-opaque
-// image-owners and are never rewritten.
-func canonicalStringKeyMap(t reflect.Type) bool {
-	return t.Key().Kind() == reflect.String
-}
-
-// errBadMapKey is mapKeyName's verdict for a key kind with no JSON object
-// name: float, bool, complex, array, a struct with no text method, or a nil
-// interface.
+// errBadMapKey is mapKeyName's error for a key with no JSON object name.
 var errBadMapKey = errors.New("avro: SchemaNode default/property value contains a map whose key type has no JSON object-key form (not a string kind, an integer kind, or a usable encoding.TextMarshaler)")
 
-// mapKeyName returns the JSON object name we give map key k. The budget walk
-// charges it and both canonicalizing copies emit it, so the name cannot
-// depend on which encoding/json implementation the toolchain ships; v1 (Go
-// 1.26) and v2 (Go 1.27) disagree on two arms. A key with a MarshalText
-// method is named by that text whatever its kind (v2's rule; v1 skipped the
-// method for string kinds). A nil pointer key is named "" without calling
-// the method. A string kind is its raw string and an integer kind its
-// decimal. Everything else has no name: a float has no single text form, so
-// we keep v1's refusal where v2 formats one, and a nil interface key errors
-// where encoding/json panics. The name comes back as written; the copies
-// replace invalid UTF-8 in it.
+// mapKeyName returns the JSON object name of map key k. We name keys ourselves,
+// since encoding/json in Go 1.26 and Go 1.27 disagree on some. A key with a
+// MarshalText method has that text as its name whatever its kind, a nil pointer
+// key has "", a string kind its raw string, and an integer kind its decimal.
+// Any other key is an error, a float included, which has no single text form,
+// and so is a key whose method panics. The copy that takeMap writes replaces
+// invalid UTF-8 in the name.
 func mapKeyName(k reflect.Value) (string, error) {
 	if k.CanInterface() {
 		if tm, ok := k.Interface().(encoding.TextMarshaler); ok {
 			if k.Kind() == reflect.Pointer && k.IsNil() {
 				return "", nil
 			}
-			out, err := tm.MarshalText()
+			out, err := marshalOutput(tm.MarshalText)
 			if err != nil {
 				return "", fmt.Errorf("avro: SchemaNode default/property value map key MarshalText: %w", err)
 			}
@@ -1478,245 +1234,29 @@ func mapKeyName(k reflect.Value) (string, error) {
 	return "", errBadMapKey
 }
 
-// needsJSONFixupKind extends fixup detection to caller-typed values by
-// reflect kind, so a named []byte or named float behaves like its canonical
-// twin. Marshal-opaque values are exempt. The value-preserving fixups
-// (+/-Inf, -0.0) apply to named float kinds, but the type-changing NaN to
-// "NaN" stays canonical-only, so a named float NaN keeps json.Marshal's
-// unsupported-value error.
-func needsJSONFixupKind(v any) bool {
-	if treeValueMarshalOpaque(v) {
-		return false
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Float64, reflect.Float32:
-		f := rv.Float()
-		return math.IsInf(f, 0) || isNegativeZero(f)
-	case reflect.String:
-		return !utf8.ValidString(rv.String())
-	case reflect.Slice:
-		if canonicalByteSliceKind(rv.Type()) {
-			return true
-		}
-		fallthrough
-	case reflect.Array:
-		if marshalPositionDependent(rv.Type().Elem()) {
-			return false
-		}
-		for i := range rv.Len() {
-			if needsJSONFixup(rv.Index(i).Interface()) {
-				return true
-			}
-		}
-	case reflect.Map:
-		if !canonicalStringKeyMap(rv.Type()) {
-			return false
-		}
-		// Only the copy honors a MarshalText on the key type, so such a map
-		// always rebuilds. Left to json.Marshal, the name would depend on
-		// the toolchain.
-		if rv.Type().Key().Implements(textMarshalerType) {
-			return true
-		}
-		for it := rv.MapRange(); it.Next(); {
-			if !utf8.ValidString(it.Key().String()) || needsJSONFixup(it.Value().Interface()) {
-				return true
-			}
-		}
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() || rv.Kind() == reflect.Pointer && marshalPositionDependent(rv.Type().Elem()) {
-			return false
-		}
-		return needsJSONFixup(rv.Elem().Interface())
-	}
-	return false
-}
-
-// applyJSONFixup converts the four values encoding/json cannot round-trip
-// through an Avro schema:
-//
-//   - +/-Inf becomes json.Number("1e1000") or "-1e1000", which re-parses to
-//     Inf through parseFloatAcceptOverflow; Go's encoder rejects Inf outright.
-//   - NaN becomes the string "NaN", since JSON has no NaN literal. Re-parse
-//     restores NaN only for a float/double Default; in Props the string stays
-//     a string.
-//   - -0.0 becomes json.Number("-0.0"). Marshal renders "-0", integer syntax
-//     that re-parses as +0 and flips the rebuilt default's sign.
-//   - []byte becomes a codepoint-per-byte string. Marshal would base64 it and
-//     the Avro parser would read the base64 text back as raw bytes.
-func applyJSONFixup(v any) any {
-	switch tv := v.(type) {
-	case float64:
-		if math.IsInf(tv, 1) {
-			return json.Number("1e1000")
-		}
-		if math.IsInf(tv, -1) {
-			return json.Number("-1e1000")
-		}
-		if math.IsNaN(tv) {
-			return "NaN"
-		}
-		if isNegativeZero(tv) {
-			return json.Number("-0.0")
-		}
-		return tv
-	case float32:
-		if math.IsInf(float64(tv), 1) {
-			return json.Number("1e1000")
-		}
-		if math.IsInf(float64(tv), -1) {
-			return json.Number("-1e1000")
-		}
-		if math.IsNaN(float64(tv)) {
-			return "NaN"
-		}
-		if isNegativeZero(float64(tv)) {
-			return json.Number("-0.0")
-		}
-		if shortensIntoInt(tv) {
-			return float64(tv)
-		}
-		return tv
-	case []byte:
-		return bytesToAvroJSONString(tv)
-	case string:
-		return validUTF8(tv)
-	case map[string]any:
-		out := make(map[string]any, len(tv))
-		for k, val := range tv {
-			out[validUTF8(k)] = applyJSONFixup(val)
-		}
-		return out
-	case []any:
-		out := make([]any, len(tv))
-		for i, val := range tv {
-			out[i] = applyJSONFixup(val)
-		}
-		return out
-	}
-	return applyJSONFixupKind(v)
-}
-
-// applyJSONFixupKind is needsJSONFixupKind's conversion twin: it rebuilds the
-// caller-typed value in canonical shape with the same fixups the exact-type
-// arms apply, and leaves marshal-opaque values and the no-canonical-twin
-// residuals untouched. A named float NaN falls through un-fixed
-// (needsJSONFixupKind never selects it) so the marshal error stays loud.
-func applyJSONFixupKind(v any) any {
-	if v == nil || treeValueMarshalOpaque(v) {
-		return v
-	}
-	rv := reflect.ValueOf(v)
-	switch rv.Kind() {
-	case reflect.Float64, reflect.Float32:
-		f := rv.Float()
-		switch {
-		case math.IsInf(f, 1):
-			return json.Number("1e1000")
-		case math.IsInf(f, -1):
-			return json.Number("-1e1000")
-		case isNegativeZero(f):
-			return json.Number("-0.0")
-		}
-		return v
-	case reflect.String:
-		return validUTF8(rv.String())
-	case reflect.Slice:
-		if canonicalByteSliceKind(rv.Type()) {
-			b := make([]byte, rv.Len())
-			for i := range b {
-				b[i] = byte(rv.Index(i).Uint())
-			}
-			return bytesToAvroJSONString(b)
-		}
-		fallthrough
-	case reflect.Array:
-		if marshalPositionDependent(rv.Type().Elem()) {
-			return v
-		}
-		out := make([]any, rv.Len())
-		for i := range out {
-			out[i] = applyJSONFixup(rv.Index(i).Interface())
-		}
-		return out
-	case reflect.Map:
-		if !canonicalStringKeyMap(rv.Type()) {
-			return v
-		}
-		out := make(map[string]any, rv.Len())
-		for it := rv.MapRange(); it.Next(); {
-			name, err := mapKeyName(it.Key())
-			if err != nil {
-				// valueWalkLimit runs first and refuses every key it
-				// cannot name, so an error here comes from a MarshalText
-				// that failed on this later call. We keep the map as it is.
-				return v
-			}
-			out[validUTF8(name)] = applyJSONFixup(it.Value().Interface())
-		}
-		return out
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return nil
-		}
-		if rv.Kind() == reflect.Pointer && marshalPositionDependent(rv.Type().Elem()) {
-			return v
-		}
-		return applyJSONFixup(rv.Elem().Interface())
-	}
-	return v
-}
-
-// maxSchemaJSONNodes bounds the count of JSON nodes one SchemaNode-to-JSON
-// walk emits; walkBudget explains why counting is necessary. Far above any
-// real schema's node count, so a usable tree is never rejected.
+// maxSchemaJSONNodes bounds the JSON nodes that one walk emits, far above any
+// real schema's; see walkBudget.
 const maxSchemaJSONNodes = 1 << 20
 
 // maxSchemaJSONBytes bounds the total size of scalar payload one walk emits;
 // see walkBudget. Far above any real schema's serialized size.
 const maxSchemaJSONBytes = 1 << 26
 
-// walkBudget is the per-walk resource budget threaded through toJSONWalk and
-// valueWalkLimit. Both axes decrement across the whole walk, structural
-// nodes and Props values and Defaults alike. Neither is redundant with the
-// depth bound: nodes counts emitted JSON nodes, since a shared-reference
-// DAG is tiny in memory yet fans out exponentially when serialized; bytes
-// counts emitted scalar payload, since K nodes sharing one L-byte string are
-// O(K+L) in memory and K*L in the output. An over-budget walk stops with a
-// clean error rather than hanging.
+// walkBudget bounds what one walk of a SchemaNode tree emits, Props and
+// Defaults included. The depth bound is not enough: a DAG of shared nodes is
+// tiny in memory and fans out exponentially in the JSON, and K nodes that share
+// one string of L bytes write K*L bytes.
 type walkBudget struct {
 	nodes int
 	bytes int
-	// keyErr carries the map-key error behind a valueWalkBadMapKey verdict:
-	// a key kind with no JSON name, a MarshalText that failed, or two keys
-	// of one map that would share a name.
-	keyErr error
-
-	// sortMapKeys has valueWalkLimit and toJSONWalk read each map in key order
-	// rather than in map order. toJSONDedup sets it to walk again where a walk
-	// fails, so the failure does not depend on map order, except between keys
-	// that print alike.
-	sortMapKeys bool
 }
 
 func newWalkBudget() walkBudget {
 	return walkBudget{nodes: maxSchemaJSONNodes, bytes: maxSchemaJSONBytes}
 }
 
-// takeNode charges one emitted node, reporting false when the node budget is
-// already exhausted (this path never drives it below zero).
-func (b *walkBudget) takeNode() bool {
-	if b.nodes <= 0 {
-		return false
-	}
-	b.nodes--
-	return true
-}
-
-// takeNodes charges n emitted nodes (a slice's elements). When n exceeds the
-// remainder the budget is driven to zero and false is reported, so the caller
-// truncates rather than handing json.Marshal a giant array.
+// takeNodes charges n emitted nodes, and reports whether b had them. If not, b
+// has none from then on.
 func (b *walkBudget) takeNodes(n int) bool {
 	if n > b.nodes {
 		b.nodes = 0
@@ -1726,9 +1266,8 @@ func (b *walkBudget) takeNodes(n int) bool {
 	return true
 }
 
-// takeBytes charges n emitted payload bytes. Over-budget drives it negative,
-// so toJSONWalk's top-of-call check and valueWalkLimit both observe
-// exhaustion, and reports false, keeping the payload away from json.Marshal.
+// takeBytes charges n emitted bytes, and reports whether b had them. If not,
+// b.bytes stays negative, which toJSONWalk and takeValue check.
 func (b *walkBudget) takeBytes(n int) bool {
 	if n > b.bytes {
 		b.bytes = -1
@@ -1738,11 +1277,8 @@ func (b *walkBudget) takeBytes(n int) bool {
 	return true
 }
 
-// emitString charges a structural scalar string's escaped bytes, the same
-// charge the value walk makes for a string, and returns it for emission with
-// any invalid UTF-8 replaced (validUTF8), or "" (recording the over-budget
-// error) when the byte budget is exhausted, so json.Marshal never copies a
-// payload past the bound.
+// emitString charges the escaped bytes of s and returns s with any invalid
+// UTF-8 replaced, or records the error and returns "" where b is spent.
 func (b *walkBudget) emitString(d *deduper, s string) string {
 	if b.takeBytes(jsonEscapedLen(s, b.bytes)) {
 		return validUTF8(s)
@@ -1751,44 +1287,21 @@ func (b *walkBudget) emitString(d *deduper, s string) string {
 	return ""
 }
 
-// emitStrings charges a structural []string payload against both budgets and
-// returns it, or an empty slice, recording the over-budget error, when
-// either is exhausted. The truncation is deterministic so the dedup conflict
-// comparison stays meaningful.
+// emitStrings charges the elements of ss as nodes and as strings, and returns
+// them for emission, never as nil: an enum with no symbols has [].
 func (b *walkBudget) emitStrings(d *deduper, ss []string) []string {
 	if !b.takeNodes(len(ss)) {
 		d.fail(errSchemaTreeNodes())
 		return []string{}
 	}
-	total := 0
-	for _, s := range ss {
-		total += jsonEscapedLen(s, b.bytes)
-		if total > b.bytes {
-			break
-		}
-	}
-	if !b.takeBytes(total) {
-		d.fail(errSchemaTreeBytes())
-		return []string{}
-	}
-	// Your slice comes back as is unless an element carries invalid UTF-8,
-	// in which case we hand back a replaced copy rather than write into it.
+	out := make([]string, len(ss))
 	for i, s := range ss {
-		if utf8.ValidString(s) {
-			continue
-		}
-		out := make([]string, len(ss))
-		copy(out, ss[:i])
-		for j := i; j < len(ss); j++ {
-			out[j] = validUTF8(ss[j])
-		}
-		return out
+		out[i] = b.emitString(d, s)
 	}
-	return ss
+	return out
 }
 
-// fail records err as the deduper's first error, and never overwrites an
-// earlier error.
+// fail records err if it is the deduper's first.
 func (d *deduper) fail(err error) {
 	if d.err == nil {
 		d.err = err
@@ -1803,54 +1316,154 @@ func errSchemaTreeBytes() error {
 	return fmt.Errorf("avro: SchemaNode tree expands to more than the supported %d bytes", maxSchemaJSONBytes)
 }
 
-// valueWalkLimit result codes.
-const (
-	valueWalkOK        = iota // safe to hand to jsonSerializableValue / json.Marshal
-	valueWalkTooDeep          // nests past the depth budget (stack-overflow risk)
-	valueWalkTooWide          // expands to too many nodes (fan-out / json.Marshal cost)
-	valueWalkTooLarge         // expands to too many payload bytes (json.Marshal output size)
-	valueWalkBadMapKey        // a map key json.Marshal's key resolver cannot name
+// The limits that takeValue reports for a value.
+var (
+	errValueTooDeep  = fmt.Errorf("avro: SchemaNode default/property value nests deeper than the supported limit (%d)", maxSchemaJSONDepth)
+	errValueTooWide  = fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d nodes, enum symbols, aliases, and default and property values together in its tree", maxSchemaJSONNodes)
+	errValueTooLarge = fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d bytes", maxSchemaJSONBytes)
 )
 
-// marshalEmitLen reports how many bytes json.Marshal will emit for a value
-// that defines its own JSON form, checking json.Marshaler then
-// encoding.TextMarshaler in json.Marshal's order. json.Number is not here:
-// the String arm charges it by content. Measuring costs one call to the
-// caller's method, charged and dropped. A method returning an error is left
-// uncharged, since json.Marshal will return that same error.
-func marshalEmitLen(rv reflect.Value, limit int) (int, bool) {
-	if !rv.IsValid() || !rv.CanInterface() {
-		return 0, false
-	}
-	switch rv.Kind() {
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return 0, false // json.Marshal emits "null" without calling the method
+// jsonWrites reports whether takeReflect leaves a value of type t for
+// json.Marshal to write: a struct, a value with a marshal method, or a
+// container of a value whose method json.Marshal calls only in place.
+func jsonWrites(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Struct:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		if marshalPositionDependent(t.Elem()) {
+			return true
 		}
 	}
-	switch m := rv.Interface().(type) {
-	case json.Marshaler:
-		out, err := m.MarshalJSON()
-		if err != nil {
-			return 0, false
-		}
-		return compactedEmitLen(out, limit), true
-	case encoding.TextMarshaler:
-		out, err := m.MarshalText()
-		if err != nil {
-			return 0, false
-		}
-		// Emitted as a quoted JSON string, through the same escaper.
-		return jsonEscapedLenBytes(out, limit) + 2, true
-	}
-	return 0, false
+	return t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType)
 }
 
-// jsonInvalidUTF8EmitLen is what marshalSchemaTree writes for one invalid
-// UTF-8 byte in a string it receives uncanonicalized: a struct field, or text
-// a marshaler returned. v1 encoding/json writes a six-byte escape; v2, the
-// default from Go 1.27, writes the three raw bytes of U+FFFD. We measure it
-// once so a toolchain that changes the spelling moves the charge with it.
+// takeMarshaled charges what json.Marshal writes for rv. We ask json.Marshal,
+// since only it knows which fields and methods it reads. A value that it
+// refuses costs nothing: Schema returns the same error where it writes rv.
+func (b *walkBudget) takeMarshaled(rv reflect.Value, depthLeft int) error {
+	bound := *b
+	if err := bound.boundMarshal(rv, 10*maxSchemaJSONDepth, make(map[openValue]bool)); err != nil {
+		return err
+	}
+	out, err := marshalOutput(func() ([]byte, error) { return json.Marshal(rv.Interface()) })
+	switch {
+	case err != nil:
+		return nil
+	case nestsDeeper(out, depthLeft):
+		return errValueTooDeep
+	case !b.takeBytes(len(out)):
+		return errValueTooLarge
+	}
+	return nil
+}
+
+// openValue is a pointer, map, or slice that boundMarshal is inside.
+type openValue struct {
+	t reflect.Type
+	p unsafe.Pointer
+	n int
+}
+
+// boundMarshal returns an error if rv has more nodes or bytes than b, before
+// json.Marshal writes all of them. It takes a value with a marshal method for
+// one node, and a value inside itself for none, since json.Marshal refuses
+// that. It counts an embedded struct's field that another field hides, which
+// json.Marshal does not write.
+//
+// depthLeft only keeps this walk and json.Marshal from overflowing the stack. A
+// pointer, an interface, and an embedded struct each take a level here and none
+// in the JSON, so takeMarshaled checks the depth of what json.Marshal wrote.
+func (b *walkBudget) boundMarshal(rv reflect.Value, depthLeft int, open map[openValue]bool) error {
+	if depthLeft < 0 {
+		return errValueTooDeep
+	}
+	if !b.takeNodes(1) {
+		return errValueTooWide
+	}
+	if !rv.IsValid() {
+		return nil
+	}
+	t := rv.Type()
+	if rv.CanAddr() {
+		t = reflect.PointerTo(t) // which has the methods of both
+	}
+	if t.Implements(jsonMarshalerType) || t.Implements(textMarshalerType) {
+		if rv.Type() == reflect.TypeFor[json.RawMessage]() && !b.takeBytes(rv.Len()) {
+			return errValueTooLarge
+		}
+		return nil
+	}
+	switch k := rv.Kind(); k {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		at := openValue{rv.Type(), rv.UnsafePointer(), 0}
+		if k == reflect.Slice {
+			at.n = rv.Len()
+		}
+		if rv.IsNil() || open[at] {
+			return nil
+		}
+		open[at] = true
+		defer delete(open, at)
+		if k == reflect.Pointer {
+			return b.boundMarshal(rv.Elem(), depthLeft-1, open)
+		}
+	case reflect.Interface:
+		return b.boundMarshal(rv.Elem(), depthLeft-1, open)
+	}
+	switch rv.Kind() {
+	case reflect.String:
+		if !b.takeBytes(rv.Len()) {
+			return errValueTooLarge
+		}
+	case reflect.Map:
+		for it := rv.MapRange(); it.Next(); {
+			if k := it.Key(); k.Kind() == reflect.String && !b.takeBytes(k.Len()) {
+				return errValueTooLarge
+			}
+			if err := b.boundMarshal(it.Value(), depthLeft-1, open); err != nil {
+				return err
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if rv.Type().Elem().Kind() == reflect.Uint8 {
+			if !b.takeBytes(rv.Len()) {
+				return errValueTooLarge
+			}
+			return nil
+		}
+		for i := range rv.Len() {
+			if err := b.boundMarshal(rv.Index(i), depthLeft-1, open); err != nil {
+				return err
+			}
+		}
+	case reflect.Struct:
+		for i := range rv.NumField() {
+			if f := rv.Type().Field(i); (f.IsExported() || f.Anonymous) && f.Tag.Get("json") != "-" {
+				if err := b.boundMarshal(rv.Field(i), depthLeft-1, open); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// marshalOutput returns what the marshal method returns, or an error if it
+// panics. Where json.Marshal calls the method to write the value, it panics
+// itself.
+func marshalOutput(method func() ([]byte, error)) (out []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return method()
+}
+
+// jsonInvalidUTF8EmitLen is what marshalSchemaTree writes for an invalid UTF-8
+// byte that we do not replace, as in text that a marshaler returned. We measure
+// it, since it is six bytes in Go 1.26 and three in Go 1.27.
 var jsonInvalidUTF8EmitLen = func() int {
 	out, err := marshalSchemaTree(string([]byte{0x80}))
 	if err != nil || len(out) < 2 {
@@ -1859,52 +1472,37 @@ var jsonInvalidUTF8EmitLen = func() int {
 	return len(out) - 2 // minus the quotes
 }()
 
-// marshalSchemaTree is our one call that turns a rendered schema tree into
-// bytes. The walk budget charges against exactly this emitter's escaping, and
-// the census differential derives its expectation from it. A change here (an
-// Encoder with SetEscapeHTML(false), say) therefore moves the charge and the
-// check that proves the charge together, instead of silently parting them.
+// marshalSchemaTree is our one call that writes a schema tree. The walk budget
+// charges exactly this emitter's escaping, so a change here needs one in
+// jsonEscapedLen.
 func marshalSchemaTree(tree any) ([]byte, error) { return json.Marshal(tree) }
 
-// asciiEscapedLen is the emitted length of one byte below utf8.RuneSelf.
-// Escaping is byte-local there, since a byte's cost never depends on its
-// neighbours. This table plus the multi-byte arms below is therefore a complete
-// description of the emitter's string output, and checking all 256 values is a
-// domain proof rather than a sample.
-func asciiEscapedLen(b byte) int {
-	switch b {
-	case '\\', '"', '\b', '\f', '\n', '\r', '\t':
-		return 2 // two-character escape
-	case '<', '>', '&':
-		return 6 // < and friends: the emitter escapes HTML
-	}
-	if b < 0x20 {
-		return 6 // \u00XX
-	}
-	return 1
-}
-
-// asciiEscapedLens is asciiEscapedLen as a table. It has 256 entries so that
+// asciiEscapedLens is the emitted length of each byte below utf8.RuneSelf,
+// which never depends on the byte's neighbors. It has 256 entries so that
 // indexing by any byte needs no bounds check.
 var asciiEscapedLens = func() (t [256]uint8) {
 	for b := range utf8.RuneSelf {
-		t[b] = uint8(asciiEscapedLen(byte(b)))
+		switch {
+		case strings.IndexByte("\\\"\b\f\n\r\t", byte(b)) >= 0:
+			t[b] = 2 // two-character escape
+		case b < 0x20 || b == '<' || b == '>' || b == '&':
+			t[b] = 6 // \u00XX: the emitter escapes HTML
+		default:
+			t[b] = 1
+		}
 	}
 	return t
 }()
 
-// jsonEscapedLen reports how many bytes the emitter writes for s's content
-// between the quotes, stopping once the running total passes limit. We
-// count rather than emit, since emitting would allocate the image the budget
-// exists to prevent, which is why the escape rules are restated here. The
-// early exit bounds the scan by the budget rather than the input.
+// jsonEscapedLen reports how many bytes the emitter writes between the quotes
+// of s, stopping once past limit. We count rather than emit, since the budget
+// exists to prevent that allocation.
 func jsonEscapedLen(s string, limit int) int {
 	n := 0
 	for i := 0; i < len(s); {
 		if s[i] < utf8.RuneSelf {
-			// An ASCII byte costs at most 6, so a run this long passes limit
-			// by at most one byte's cost, and we check limit once per run
-			// rather than once per byte.
+			// An ASCII byte costs at most 6, so a run this long passes limit by
+			// at most one byte's cost.
 			end := min(len(s), i+max(0, limit-n)/6+1)
 			for ; i < end && s[i] < utf8.RuneSelf; i++ {
 				n += int(asciiEscapedLens[s[i]])
@@ -1928,293 +1526,236 @@ func jsonEscapedLen(s string, limit int) int {
 	return n
 }
 
-// jsonEscapedLenBytes is jsonEscapedLen over a byte slice, for text a
-// TextMarshaler returned (the emitter runs it through the same escaper).
-// The count only reads, so a string view of the bytes is safe.
-func jsonEscapedLenBytes(s []byte, limit int) int {
-	return jsonEscapedLen(unsafe.String(unsafe.SliceData(s), len(s)), limit)
-}
-
-// avroCodepointEscapedLen is the emitted length of a byte slice that the JSON
-// fixup renders as the Avro codepoint string. Byte v becomes U+00v, so a byte
-// at or above 0x80 costs the two bytes of its UTF-8 form and everything below
-// costs what the ASCII table says. We charge the value's json-facing image
-// rather than its Go shape: a []byte never reaches the emitter as a byte slice.
-func avroCodepointEscapedLen(rv reflect.Value, limit int) int {
-	n := 0
-	for i := range rv.Len() {
-		if b := byte(rv.Index(i).Uint()); b < utf8.RuneSelf {
-			n += asciiEscapedLen(b)
-		} else {
-			n += 2
-		}
-		if n > limit {
-			return n
-		}
+// takeValue charges what json.Marshal writes for v, a Props value or a
+// [SchemaField.Default], and returns v as we give it to json.Marshal. It
+// returns an error where v is over a limit: its depth, since this walk or
+// json.Marshal would overflow the stack, its nodes, which also ends the walk of
+// a cyclic Go value, or its bytes. We mirror what json.Marshal recurses into,
+// since a hand-built node can store any Go value.
+//
+// We convert the values that encoding/json cannot round-trip, wherever they are
+// in v:
+//
+//   - +/-Inf becomes the number 1e1000 or -1e1000, which re-parses to Inf.
+//   - NaN becomes the string "NaN", which a parse reads as a NaN only in the
+//     Default of a float or a double, outside a union.
+//   - -0.0 becomes the number -0.0. Marshal writes -0, which in Props re-parses
+//     as the int64 0.
+//   - []byte becomes a codepoint-per-byte string. Marshal writes base64.
+//   - Invalid UTF-8 is replaced; see validUTF8.
+//
+// We copy a container only when something in it changes, and we never write to
+// your SchemaNode storage.
+func (b *walkBudget) takeValue(v any, depthLeft int) (any, error) {
+	if out, changed, err := b.takeReflect(reflect.ValueOf(v), depthLeft); changed || err != nil {
+		return out, err
 	}
-	return n
+	return v, nil
 }
 
-// compactedEmitLen upper-bounds what the emitter writes for JSON a
-// json.Marshaler returned. That output is re-scanned by encoding/json's
-// compactor, which escapes <, > and & (one byte becoming six) and U+2028 /
-// U+2029 (three becoming six), and drops insignificant whitespace. We count
-// only the growth: ignoring the shrinkage over-charges slightly, which is
-// the safe direction for a cap, and it avoids re-running a JSON scanner.
-func compactedEmitLen(out []byte, limit int) int {
-	n := len(out)
-	for i := 0; i < len(out); i++ {
-		switch c := out[i]; {
-		case c == '<' || c == '>' || c == '&':
-			n += 5
-		case c == 0xE2 && i+2 < len(out) && out[i+1] == 0x80 && out[i+2]&^1 == 0xA8:
-			n += 3
-		}
-		if n > limit {
-			return n
-		}
-	}
-	return n
-}
-
-// valueWalkLimit walks an arbitrary Props value or SchemaField.Default the
-// way json.Marshal will, returning a non-OK code when it is unsafe to
-// serialize. Three limits apply: depth, since nested far enough the fixup
-// walk or json.Marshal overflows the stack uncatchably; expansion (b.nodes),
-// since a value sharing a sub-value across sibling paths fans out into a
-// 2^depth tree, and decrementing per node also terminates the walk on a
-// cyclic Go type; and payload size (b.bytes), since huge or widely shared
-// leaves are small in memory yet expand in the output. We mirror what
-// json.Marshal recurses into, not only the shapes Root produces, since a
-// hand-built node can store any Go value.
-func valueWalkLimit(rv reflect.Value, depthLeft int, b *walkBudget) int {
+// takeReflect is takeValue for rv. It returns what we write for rv only where
+// that is not rv itself. We go by reflect kind, so a named []byte or named
+// float converts as its unnamed twin does, and leave alone a value that defines
+// its own JSON form.
+func (b *walkBudget) takeReflect(rv reflect.Value, depthLeft int) (out any, changed bool, err error) {
 	if depthLeft < 0 {
-		return valueWalkTooDeep
+		return nil, false, errValueTooDeep
 	}
 	if b.bytes < 0 {
-		return valueWalkTooLarge
+		return nil, false, errValueTooLarge
 	}
-	if !b.takeNode() {
-		return valueWalkTooWide
+	if !b.takeNodes(1) {
+		return nil, false, errValueTooWide
 	}
-	// json.Marshal never walks a value carrying its own MarshalJSON /
-	// MarshalText: the method's return is the emission. Recursing here would
-	// charge the Go shape while json emits something else entirely (an empty
-	// struct whose MarshalJSON returns a megabyte charges one node, no bytes).
-	// Charge what the method emits and stop, mirroring json's own dispatch.
-	// Charging reads the output and discards it, so rendering is unchanged.
-	if n, ok := marshalEmitLen(rv, b.bytes); ok {
-		if !b.takeBytes(n) {
-			return valueWalkTooLarge
-		}
-		return valueWalkOK
+	if !rv.IsValid() {
+		return nil, false, nil
+	}
+	if jsonWrites(rv.Type()) {
+		return nil, false, b.takeMarshaled(rv, depthLeft)
 	}
 	switch rv.Kind() {
 	case reflect.Interface, reflect.Pointer:
-		if rv.IsNil() {
-			return valueWalkOK
+		// JSON writes neither as a bracket, so the value inside charges what
+		// it writes. We count the pointers of one chain, so that a cycle of
+		// them ends.
+		for ptrs := 0; (rv.Kind() == reflect.Interface || rv.Kind() == reflect.Pointer) && !jsonWrites(rv.Type()); rv = rv.Elem() {
+			if rv.IsNil() {
+				return nil, false, nil
+			}
+			if rv.Kind() == reflect.Pointer {
+				ptrs++
+			}
+			if ptrs > depthLeft {
+				return nil, false, errValueTooDeep
+			}
 		}
-		// JSON writes neither as a bracket. A pointer charges a level so that
-		// a cycle of pointers ends, and an interface holds no interface, so
-		// the value inside charges what it writes.
-		if rv.Kind() == reflect.Interface {
-			return valueWalkLimit(rv.Elem(), depthLeft, b)
-		}
-		return valueWalkLimit(rv.Elem(), depthLeft-1, b)
+		return b.takeReflect(rv, depthLeft)
 	case reflect.Map:
-		var keys []reflect.Value // nil walks the map in map order
-		if b.sortMapKeys {
-			// We sort keys by how they print. Keys that print alike, such
-			// as two NaNs, keep map order, and pointers print as their
-			// address, which can differ between runs.
-			keys = rv.MapKeys()
-			type printedKey struct {
-				print string
-				key   reflect.Value
-			}
-			printed := make([]printedKey, len(keys))
-			for i, k := range keys {
-				printed[i] = printedKey{fmt.Sprintf("%T:%#v", k.Interface(), k.Interface()), k}
-			}
-			slices.SortFunc(printed, func(x, y printedKey) int { return strings.Compare(x.print, y.print) })
-			for i, p := range printed {
-				keys[i] = p.key
-			}
-		}
-		return valueWalkMap(rv, keys, depthLeft, b)
+		return b.takeMap(rv, depthLeft)
 	case reflect.Slice, reflect.Array:
-		if canonicalByteSliceKind(rv.Type()) || (rv.Kind() == reflect.Array && rv.Type().Elem().Kind() == reflect.Uint8) {
-			// The JSON fixup renders these as the Avro codepoint string, so
-			// that is the image we charge, not the Go length. The gate is the
-			// fixup's own predicate. A byte slice whose element type carries
-			// a marshaler (which the fixup declines to rewrite, and json
-			// emits as an array) falls through to the walk below instead of
-			// being charged as a scalar it never becomes.
-			if !b.takeBytes(avroCodepointEscapedLen(rv, b.bytes)) {
-				return valueWalkTooLarge
+		if canonicalByteSliceKind(rv.Type()) || rv.Kind() == reflect.Array && rv.Type().Elem().Kind() == reflect.Uint8 {
+			// We charge an array as the string that a slice becomes, and
+			// json.Marshal writes it as a list. A slice whose element type has
+			// a marshal method, which json writes as a list too, goes to the
+			// walk below.
+			if rv.Len() > b.bytes {
+				b.takeBytes(rv.Len())
+				return nil, false, errValueTooLarge
 			}
-			return valueWalkOK
+			raw := make([]byte, rv.Len())
+			for i := range raw {
+				raw[i] = byte(rv.Index(i).Uint())
+			}
+			s := bytesToAvroJSONString(raw)
+			if !b.takeBytes(jsonEscapedLen(s, b.bytes)) {
+				return nil, false, errValueTooLarge
+			}
+			return s, rv.Kind() == reflect.Slice, nil
 		}
-		for i := 0; i < rv.Len(); i++ {
-			if r := valueWalkLimit(rv.Index(i), depthLeft-1, b); r != valueWalkOK {
-				return r
+		var list []any // once an element changes
+		for i := range rv.Len() {
+			e, fix, err := b.takeReflect(rv.Index(i), depthLeft-1)
+			if err != nil {
+				return nil, false, err
+			}
+			if fix && list == nil {
+				list = make([]any, rv.Len())
+				for j := range i {
+					list[j] = rv.Index(j).Interface()
+				}
+			}
+			if list != nil {
+				if !fix {
+					e = rv.Index(i).Interface()
+				}
+				list[i] = e
 			}
 		}
-	case reflect.Struct:
-		t := rv.Type()
-		for i := 0; i < rv.NumField(); i++ {
-			if !t.Field(i).IsExported() {
-				continue // json.Marshal skips unexported fields
-			}
-			// json.Marshal emits the field name (or json tag) as an object key.
-			if !b.takeBytes(len(t.Field(i).Name)) {
-				return valueWalkTooLarge
-			}
-			if r := valueWalkLimit(rv.Field(i), depthLeft-1, b); r != valueWalkOK {
-				return r
-			}
-		}
+		return list, list != nil, nil
 	case reflect.String:
-		// string and json.Number (type Number string): charge what the
-		// emitter writes, which is the escaped form. A control byte costs
-		// six output bytes, and the emitter escapes HTML.
-		if !b.takeBytes(jsonEscapedLen(rv.String(), b.bytes)) {
-			return valueWalkTooLarge
+		// string and json.Number: we charge the escaped form.
+		s := rv.String()
+		if !b.takeBytes(jsonEscapedLen(s, b.bytes)) {
+			return nil, false, errValueTooLarge
 		}
+		if rv.Type() != jsonNumberType && !utf8.ValidString(s) {
+			return validUTF8(s), true, nil
+		}
+	case reflect.Float32, reflect.Float64:
+		out, changed = fixFloat(rv)
 	}
-	return valueWalkOK
+	return out, changed, nil
 }
 
-// valueWalkMap is valueWalkLimit for the map rv, in the order of keys, or in
-// map order when keys is nil.
+// takeMap is takeReflect for the map rv.
 //
 // We name every key ourselves (mapKeyName), so a key we cannot name is
 // refused here rather than forwarded to encoding/json, and two keys that would
 // share one object name are refused rather than collapsed. Distinct Go keys
 // can share a name only through MarshalText, an interface key's dynamic types,
-// or invalid UTF-8 becoming U+FFFD, so in map order we track names for the
-// first two shapes only and check the third in a second pass only when a key
-// was invalid. With keys, we track every name, so that we report a shared name
-// where the order meets it.
-func valueWalkMap(rv reflect.Value, keys []reflect.Value, depthLeft int, b *walkBudget) int {
-	keyT := rv.Type().Key()
-	track := rv.Len() > 1 && (keys != nil || keyT.Kind() == reflect.Interface || keyT.Implements(textMarshalerType))
-	var seen map[string]struct{}
-	invalid := false
-	iter := rv.MapRange()
-	for i := 0; ; i++ {
-		var k, v reflect.Value
-		if keys == nil {
-			if !iter.Next() {
-				break
+// or invalid UTF-8 becoming U+FFFD.
+//
+// We convert a map only where its key is of a string kind. The JSON name of any
+// other key comes from its MarshalText or its integer formatting under both
+// encoding/json implementations. Left to json.Marshal, the name of a string
+// kind with a MarshalText would depend on the toolchain, so we always convert
+// that map.
+func (b *walkBudget) takeMap(rv reflect.Value, depthLeft int) (out any, changed bool, err error) {
+	type entry struct {
+		name string
+		v    reflect.Value
+	}
+	entries := make([]entry, 0, rv.Len())
+	changed = rv.Type().Key().Implements(textMarshalerType)
+	// Which failure we return does not depend on the map's order: the least of
+	// the keys' errors, or else the first failure in the order of the names.
+	for it := rv.MapRange(); it.Next(); {
+		key, keyErr := mapKeyName(it.Key())
+		if keyErr != nil {
+			if err == nil || keyErr.Error() < err.Error() {
+				err = keyErr
 			}
-			k, v = iter.Key(), iter.Value()
-		} else {
-			if i == len(keys) {
-				break
-			}
-			k, v = keys[i], rv.MapIndex(keys[i])
+			continue
 		}
-		name, err := mapKeyName(k)
+		if !b.takeBytes(jsonEscapedLen(key, b.bytes)) {
+			return nil, false, errValueTooLarge
+		}
+		name := validUTF8(key)
+		changed = changed || name != key
+		entries = append(entries, entry{name, it.Value()})
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	slices.SortFunc(entries, func(a, b entry) int { return strings.Compare(a.name, b.name) })
+	m := make(map[string]any, len(entries))
+	for i, e := range entries {
+		if i+1 < len(entries) && e.name == entries[i+1].name {
+			return nil, false, fmt.Errorf("avro: SchemaNode default/property value contains a map with two keys that share the JSON object name %q", e.name)
+		}
+		v, fix, err := b.takeReflect(e.v, depthLeft-1)
 		if err != nil {
-			b.keyErr = err
-			return valueWalkBadMapKey
+			return nil, false, err
 		}
-		if !b.takeBytes(jsonEscapedLen(name, b.bytes)) {
-			return valueWalkTooLarge
+		if !fix {
+			v = e.v.Interface()
 		}
-		if track {
-			if seen == nil {
-				seen = make(map[string]struct{}, rv.Len())
-			}
-			if r := b.noteMapKeyName(seen, validUTF8(name)); r != valueWalkOK {
-				return r
-			}
-		} else if !utf8.ValidString(name) {
-			invalid = true
-		}
-		if r := valueWalkLimit(v, depthLeft-1, b); r != valueWalkOK {
-			return r
-		}
+		m[e.name] = v
+		changed = changed || fix
 	}
-	if invalid && rv.Len() > 1 {
-		// Only a string-kind key can be invalid, and without a method its
-		// name is the key itself.
-		seen = make(map[string]struct{}, rv.Len())
-		for _, k := range rv.MapKeys() {
-			if r := b.noteMapKeyName(seen, validUTF8(k.String())); r != valueWalkOK {
-				return r
-			}
-		}
-	}
-	return valueWalkOK
+	return m, changed && rv.Type().Key().Kind() == reflect.String && !rv.IsNil(), nil
 }
 
-// noteMapKeyName records one emitted map key name in seen, refusing a repeat.
-func (b *walkBudget) noteMapKeyName(seen map[string]struct{}, name string) int {
-	if _, dup := seen[name]; dup {
-		b.keyErr = fmt.Errorf("avro: SchemaNode default/property value contains a map with two keys that share the JSON object name %q", name)
-		return valueWalkBadMapKey
-	}
-	seen[name] = struct{}{}
-	return valueWalkOK
-}
-
-// boundedSerializableValue applies jsonSerializableValue to a Props value or
-// SchemaField.Default after bounding it through valueWalkLimit. depth is the
-// structural nesting toJSONWalk has already accrued, so the value may add at
-// most maxSchemaJSONDepth-depth further levels. Exceeding any bound records the
-// error on d, so [SchemaNode.Schema] returns it, and truncates the value to
-// nil, matching toJSONWalk's own over-limit handling.
+// boundedSerializableValue is takeValue for a value at depth in toJSONWalk's
+// tree. Over a limit, it records the error on d and returns nil.
 func boundedSerializableValue(d *deduper, depth int, b *walkBudget, v any) any {
-	r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth-depth, b)
-	switch r {
-	case valueWalkTooDeep:
-		d.fail(fmt.Errorf("avro: SchemaNode default/property value nests deeper than the supported limit (%d)", maxSchemaJSONDepth))
-		return nil
-	case valueWalkTooWide:
-		d.fail(fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d nodes, enum symbols, aliases, and default and property values together in its tree", maxSchemaJSONNodes))
-		return nil
-	case valueWalkTooLarge:
-		d.fail(fmt.Errorf("avro: SchemaNode default/property value expands to more than the supported %d bytes", maxSchemaJSONBytes))
-		return nil
-	case valueWalkBadMapKey:
-		err := b.keyErr
-		if err == nil {
-			err = errBadMapKey
-		}
-		b.keyErr = nil
+	pv, err := b.takeValue(v, maxSchemaJSONDepth-depth)
+	if err != nil {
 		d.fail(err)
-		return nil
 	}
-	return jsonSerializableValue(v)
+	return pv
 }
 
-// toJSONShared renders r.n, a named type's definition, for compareRepeat,
-// charging the shared budget. A named type inside r.n renders as its fullname,
-// and a reference as the fullname it binds, so the rendering holds r.n's own
-// attributes and costs what they hold. With nested non-nil, we append to it
-// each named type inside r.n, and each definition outside the tree that a
-// reference in r.n names. On exhaustion the caller reports over-budget rather
-// than a spurious conflict, since asymmetric truncation could make identical
-// bodies compare unequal.
-func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) (any, bool) {
-	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, standIns: d.standIns, ns: d.ns}
+// boundedProp is boundedSerializableValue for the Props value v at key k, which
+// we charge as well. ok is false where the bytes of k are over budget.
+func boundedProp(d *deduper, depth int, b *walkBudget, k string, v any) (pv any, ok bool) {
+	if !b.takeBytes(len(k)) {
+		d.fail(errSchemaTreeBytes())
+		return nil, false
+	}
+	pv = boundedSerializableValue(d, depth, b, v)
+	if k == "logicalType" {
+		// What we write is compared and read as a tree, so a string type of
+		// your own is written as the string that it marshals as.
+		if s := propString(pv); s != "" {
+			pv = s
+		}
+	}
+	return pv, true
+}
+
+// toJSONShared renders r.n, a named type's definition, for compareRepeat. A
+// named type inside r.n renders as its fullname, and a reference as the
+// fullname it binds, so we charge only r.n's own attributes. With nested
+// non-nil, we append to it each named type inside r.n, and each definition
+// outside the tree that a reference in r.n names. Where b runs out, the caller
+// reports that, since two truncated bodies can differ where the definitions do
+// not.
+func (r repeat) toJSONShared(d *deduper, b *walkBudget, nested *[]repeat) any {
+	snap := &deduper{localNames: d.localNames, allNames: d.allNames, shadowed: d.shadowed, snapshot: true, nested: nested, in: &r, treeNames: d.treeNames, ns: d.ns, same: d.same, wrote: d.wrote, ownProps: d.ownProps}
 	out := r.n.toJSONWalk(make(map[*SchemaNode]int), snap, "", 0, b, false)
 	if snap.err != nil {
 		d.fail(snap.err)
 	}
-	return out, snap.undecided
+	return out
 }
 
-// compareRepeat compares r.n, a definition of a fullname that prev defined
-// first, with prev, and records the first conflict on d. The named types
-// inside r.n, and the definitions outside the tree that its references name,
-// go on d.repeats, and checkRepeats compares each with the definition we
-// write. We queue a node's named types once, so value copies that share
-// their subtrees cost what they hold. A field's logicalType applies only to
-// the definition we emit, so two copies also differ when their fields' lifts
-// leave different logical types on them.
+// compareRepeat compares r.n with prev, the first definition of its fullname,
+// and records the first conflict on d. What r.n nests, or names outside the
+// tree, goes on d.repeats for checkRepeats. We queue a node's named types once,
+// so copies that share subtrees cost what they hold. A field's logicalType
+// applies only to the definition we emit, so two copies also differ when their
+// fields lift different logical types onto them.
 func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 	prevLift := d.lifts[prev]
 	if r.lift == nil && prevLift == nil && (prev == r.n || d.checked[r.n] || sameStorage(prev, r.n)) {
@@ -2222,37 +1763,43 @@ func (d *deduper) compareRepeat(prev *SchemaNode, r repeat, b *walkBudget) {
 	}
 	var nested *[]repeat
 	if prev != r.n && !d.checked[r.n] {
-		if d.checked == nil {
-			d.checked = make(map[*SchemaNode]bool)
-		}
 		d.checked[r.n] = true
 		nested = &d.repeats
 	}
-	curJ, undecided := r.toJSONShared(d, b, nested)
-	prevJ := curJ
-	if prev != r.n {
-		var prevUndecided bool
-		prevJ, prevUndecided = repeat{n: prev}.toJSONShared(d, b, nil)
-		undecided = undecided || prevUndecided
+	differ := func(nested *[]repeat) bool {
+		curJ := r.toJSONShared(d, b, nested)
+		prevJ := curJ
+		if prev != r.n {
+			prevJ = repeat{n: prev}.toJSONShared(d, b, nil)
+		}
+		return definitionText(r.n, r.lift, curJ) != definitionText(prev, prevLift, prevJ)
 	}
-	cur, _ := json.Marshal(d.withoutSetLogical(r.n, curJ, b))
-	prevB, _ := json.Marshal(d.withoutSetLogical(prev, prevJ, b))
+	conflict := differ(nested)
+	if conflict && d.inferred {
+		// A copy that has gone through Schema has the property as its own.
+		d.ownProps = true
+		conflict = differ(nil)
+		d.ownProps = false
+	}
 	switch {
 	case b.nodes <= 0:
 		d.fail(errSchemaTreeNodes())
 	case b.bytes < 0:
 		d.fail(errSchemaTreeBytes())
-	case string(cur) != string(prevB) || liftedLogical(r.lift, curJ) != liftedLogical(prevLift, prevJ):
-		d.fail(conflictError(d.ns.fullnameOf(prev)))
-	case undecided:
-		d.standIns.pending = append(d.standIns.pending, pendingRepeat{prev, prevLift, r})
+	case conflict:
+		if s := d.treeNames; s != nil && s.names == nil {
+			// The two can name a type of another CustomType, one by its short
+			// name, which the second inference binds.
+			s.again = true
+		} else {
+			d.fail(conflictError(d.ns.fullnameOf(prev)))
+		}
 	}
 }
 
-// sameStorage reports whether a and b hold the same slices, maps, and
-// pointers, and equal values in every other field, as struct copies of one
-// node do, so they render alike and compareRepeat need not render them.
-// ExpandReferences writes each occurrence of a definition as such a copy.
+// sameStorage reports whether a and b are struct copies of one node, so that
+// compareRepeat need not render them. ExpandReferences writes each occurrence
+// of a definition as such a copy.
 func sameStorage(a, b *SchemaNode) bool {
 	va, vb := reflect.ValueOf(a).Elem(), reflect.ValueOf(b).Elem()
 	for i := range va.NumField() {
@@ -2275,161 +1822,90 @@ func sameStorage(a, b *SchemaNode) bool {
 	return true
 }
 
-// withoutSetLogical returns j, the snapshot of n, without its logicalType key,
-// and the precision and scale keys a decimal consumes, where n's Props does
-// not hold the key. compareRepeat compares those through liftedLogical, since
-// a field's lift can give one copy the logical type that another copy sets,
-// as ExpandReferences' copy of a lifted definition does. A precision or scale
-// that no decimal consumes stays, since liftedLogical does not compare it.
-// Where Props does hold the key and a field of n won over it, the copy has the
-// value in Props, unless json cannot write that value. Then the copy has the
-// field's value, which is what Schema writes.
-func (d *deduper) withoutSetLogical(n *SchemaNode, j any, b *walkBudget) any {
-	m, ok := j.(map[string]any)
-	if !ok {
-		return j
-	}
+// definitionText returns what compareRepeat compares of the definition n: its
+// snapshot j, without the logicalType that LogicalType sets and the precision
+// and scale that a decimal takes, and the three as Root reports them once lift
+// applies. A lift can give one copy the logical type that another copy sets,
+// and the JSON can differ for one decimal, as in an explicit "scale":0. A
+// logicalType in Props stays in the JSON, and so does a precision or scale that
+// no decimal takes, since Root does not report it.
+func definitionText(n *SchemaNode, lift map[string]any, j any) string {
+	m, _ := j.(map[string]any)
 	typ, _ := m["type"].(string)
-	logical, _ := m["logicalType"].(string)
-	var out map[string]any
-	for _, k := range [...]string{"logicalType", "precision", "scale"} {
-		if _, set := m[k]; !set || k != "logicalType" && !decimalConsumesPrecisionScale(typ, logical) {
-			continue
+	o := (&SchemaNode{Type: typ, Props: m}).lift(lift)
+	logical, precision, scale := reportedLogical(o)
+	if out := maps.Clone(m); out != nil {
+		if written, ok := n.Props["logicalType"]; !ok {
+			delete(out, "logicalType")
+		} else if n.LogicalType != "" {
+			out["logicalType"] = written
 		}
-		written, ok := n.Props[k]
-		if !ok || logicalFieldWins(n, k) {
-			if out == nil {
-				out = maps.Clone(m)
+		if decimalConsumesPrecisionScale(o.Type, o.Logical) {
+			if o.precisionErr == nil {
+				delete(out, "precision")
 			}
-			delete(out, k)
-			if ok {
-				// A scratch deduper takes the value's error, since we never
-				// write a value that a field wins over.
-				var scratch deduper
-				out[k] = boundedSerializableValue(&scratch, 0, b, written)
-				if scratch.err != nil {
-					out[k] = m[k]
-				}
+			if o.scaleErr == nil {
+				delete(out, "scale")
 			}
 		}
+		j = out
 	}
-	if out == nil {
-		return j
-	}
-	return out
+	text, _ := json.Marshal(j)
+	return fmt.Sprintf("%s %q/%d/%d", text, validUTF8(logical), precision, scale) // as Schema writes logical
 }
 
-// noteNullRef checks a reference to fn written as ref inside namespace ns, when
-// fn is in the null namespace and ref is a short name. Avro has no way to name
-// the null namespace from inside another. A parse binds ref to ns's own type of
-// that name if the walk wrote one before the reference, and we return an error
-// for that reference. A reference written before fn's definition binds once the
-// parse has read every definition, so checkNullRefs checks it after the walk.
-func (d *deduper) noteNullRef(fn, ref, ns string) {
-	if ns == "" || strings.Contains(fn, ".") || strings.Contains(ref, ".") {
-		return
+// nameRef returns how we write a reference to the type named k inside namespace
+// ns. A parse looks up a short name among the types defined before it, and then
+// among all types, and each time takes ns's own type before the null-namespace
+// one. Where N would bind ns's own type, we write ".N", which Parse reads as
+// the null-namespace N. A CustomType's Schema always takes ".N", since the
+// namespace that SchemaFor puts it in can have its own N, and the walk of the
+// whole tree then writes the short name where it can.
+func (d *deduper) nameRef(k nameKey, ns string) string {
+	if k.ns != "" {
+		return k.fullname()
 	}
-	shadowed := d.defined.get(nameKey{ns, fn}) != nil
-	if shadowed && d.home == "" {
-		d.failNullRef(fn, ns, nameKey{ns, fn}.fullname())
-	} else if shadowed || d.defined.get(nameKey{"", fn}) == nil {
-		d.nullRefs = append(d.nullRefs, [2]string{fn, ns})
+	own := nameKey{ns, k.short}
+	if d.qualify || ns != "" && (d.defined.get(own) != nil || d.defined.get(k) == nil && d.allNames.get(own) != nil) {
+		return d.homeRef("."+k.short, ns)
 	}
+	return d.homeRef(k.short, ns)
 }
 
-// nullMark starts a reference by short name to a null-namespace type that the
-// tree defines; see deduper.home. nameMark starts one to a name the tree does
-// not define, which binds as a parse of the whole tree binds it. dotMark
-// starts a reference written ".N", which names the null-namespace N from any
-// namespace. standIns.resolve writes the fullname that N moves to, or the
-// reference as written. No name starts with a mark, since a parse accepts no
-// NUL there, and markNull marks a reference that starts with NUL, so that
-// resolve writes it back as it was.
-const (
-	nullMark = "\x00null:"
-	nameMark = "\x00name:"
-	dotMark  = "\x00.null:"
-)
-
-// markNull returns how we write the reference ref where the walk is.
-func (d *deduper) markNull(ref string) string {
-	switch {
-	case d.home == "":
+// homeRef returns how we write the reference ref in namespace ns where the
+// tree's null-namespace types move to d.home. A reference to a type N that
+// moved names home.N. If this tree does not define N, N moved if the whole tree
+// defines home.N and no N, and the home.N is one that moved: moved has N, or no
+// CustomType's Schema defines home.N itself. Outside every definition that
+// stays, a short name needs no change, since it is in home too.
+func (d *deduper) homeRef(ref, ns string) string {
+	if d.home == "" {
 		return ref
-	case strings.LastIndexByte(ref, '.') == 0:
-		return dotMark + ref[1:]
-	case d.staying > 0 && !strings.Contains(ref, "."), strings.HasPrefix(ref, "\x00"):
-		if d.allNames.get(nameKey{"", ref}) != nil {
-			return nullMark + ref
-		}
-		return nameMark + ref
 	}
-	return ref
-}
-
-// resolve writes each reference in n's tree that markNull marked, once n is
-// the whole tree that SchemaFor infers. A null-namespace type N moved to home
-// if the tree defines home.N and no CustomType's Schema defines home.N itself,
-// and then a reference to N names home.N.
-func (s *standIns) resolve(n *SchemaNode, m *namespaces) {
-	if s == nil || s.home == "" {
-		return
+	short, dot := strings.CutPrefix(ref, ".") // ".N" names the null-namespace N from any namespace
+	if strings.Contains(short, ".") || !dot && d.staying == 0 {
+		return ref
 	}
-	names := new(nameTable[*SchemaNode])
-	collectLocalNames(n, m, names.set, nil, 0, nil)
-	var walk func(n *SchemaNode, ns string)
-	walk = func(n *SchemaNode, ns string) {
-		if n == nil {
-			return
-		}
-		mark, name := "", ""
-		for _, k := range []string{nullMark, nameMark, dotMark} {
-			if rest, ok := strings.CutPrefix(n.Type, k); ok {
-				mark, name = k, rest
-				break
+	stays, ours := d.stays[short]
+	if stays {
+		return ref
+	}
+	if !ours {
+		names := d.treeNames.names
+		if names == nil {
+			if d.allNames.get(nameKey{"", short}) != nil {
+				d.early = true
+			} else {
+				d.treeNames.again = true // another CustomType can define N
 			}
+			return ref
 		}
-		switch {
-		case mark == "":
-		case mark == nameMark && names.get(nameKey{ns, name}) != nil:
-			n.Type = name
-		case names.get(nameKey{s.home, name}) != nil && !s.kept[name]:
-			n.Type = nameKey{s.home, name}.fullname()
-		case mark == dotMark:
-			n.Type = "." + name
-		default:
-			n.Type = name
-		}
-		ns = m.scopeIn(n, ns)
-		switch {
-		case n.Type == "array":
-			walk(n.Items, ns)
-		case n.Type == "map":
-			walk(n.Values, ns)
-		case n.Type == "union":
-			for i := range n.Branches {
-				walk(&n.Branches[i], ns)
-			}
-		case isRecordKind(n.Type):
-			for i := range n.Fields {
-				walk(&n.Fields[i].Type, ns)
-			}
+		if !dot && names.get(nameKey{ns, short}) != nil || names.get(nameKey{"", short}) != nil ||
+			names.get(nameKey{d.home, short}) == nil || d.treeNames.kept[short] && !d.treeNames.moved[short] {
+			return ref
 		}
 	}
-	walk(n, "")
-}
-
-// checkNullRefs sets d.err for the first reference on d.nullRefs whose short
-// name binds a type in the namespace around the reference.
-func (d *deduper) checkNullRefs() {
-	for _, r := range d.nullRefs {
-		if d.moved[r[0]] {
-			continue // its fullname names it anywhere
-		}
-		if d.defined.get(nameKey{r[1], r[0]}) != nil {
-			d.failNullRef(r[0], r[1], nameKey{r[1], r[0]}.fullname())
-		}
-	}
+	return nameKey{d.home, short}.fullname()
 }
 
 // conflictError is the fullname of two definitions that differ.
@@ -2437,22 +1913,6 @@ type conflictError string
 
 func (fn conflictError) Error() string {
 	return fmt.Sprintf("avro: conflicting definitions for named type %q", truncForError(string(fn)))
-}
-
-// nullRefError is a reference to the null-namespace type fn inside namespace
-// ns, where its short name binds shadow.
-type nullRefError struct{ fn, ns, shadow string }
-
-func (e nullRefError) Error() string {
-	return fmt.Sprintf("avro: the null-namespace type %q recurs inside namespace %q, where a reference to it binds %q; give the type a namespace so a dotted reference can name it",
-		truncForError(e.fn), truncForError(e.ns), truncForError(e.shadow))
-}
-
-func errNullRef(fn, ns, shadow string) error { return nullRefError{fn, ns, shadow} }
-
-func (d *deduper) failNullRef(fn, ns, shadow string) {
-	d.nullErrs = append(d.nullErrs, nullRefError{fn, ns, shadow})
-	d.fail(errNullRef(fn, ns, shadow))
 }
 
 // bindRef returns the name that a reference written as ref binds in namespace
@@ -2470,13 +1930,11 @@ func (d *deduper) bindRef(ref, ns string) (nameKey, bool) {
 	return k, ok
 }
 
-// checkRepeats compares each named type on d.repeats with the definition of
-// its fullname. It runs once the walk has registered every definition, since
-// a repeat can hold a named type before we emit that type's definition. A
-// name that only repeated definitions define has no definition in what we
-// emit, so we add it to d.orphans and report that the walk must run again. A
-// name added on an earlier walk that still has no definition is an error,
-// since no bare reference was left to write it at.
+// checkRepeats compares each named type on d.repeats with the definition of its
+// fullname, once the walk has registered every definition. A name that only
+// repeated definitions define goes in d.orphans, and the walk must run again.
+// If the name still has no definition then, we record an error on d, since no
+// bare reference was left to write the definition at.
 func (d *deduper) checkRepeats(b *walkBudget) (again bool) {
 	var missing *SchemaNode
 	for d.err == nil && len(d.repeats) > 0 {
@@ -2484,6 +1942,9 @@ func (d *deduper) checkRepeats(b *walkBudget) (again bool) {
 		d.repeats = d.repeats[:len(d.repeats)-1]
 		k := d.ns.nameOf(r.n)
 		prev := d.defined.get(k)
+		if prev == nil && d.orphans.get(k) != nil {
+			prev = d.defined.get(d.same[k]) // no reference wrote the orphan
+		}
 		// A type inside its own definition is a reference to it, and a field's
 		// logicalType does nothing beside a reference.
 		cycle := (r.lift != nil || d.lifts[prev] != nil) && d.inItself(r, prev)
@@ -2504,17 +1965,16 @@ func (d *deduper) checkRepeats(b *walkBudget) (again bool) {
 			// its field, so the definition carries what its own field lifts
 			// onto it.
 			def := r.n
-			if l, p, s, ok := liftOnNode(r.lift, def); ok {
+			if r.lift != nil {
 				c := *def
-				c.LogicalType, c.Precision, c.Scale = l, p, s
+				def.lifted(r.lift).set(&c)
 				def = &c
 			}
 			d.orphans.set(k, def)
 			again = true
-			// The next walk writes def, so what it repeats can hold a
-			// further such definition. We walk it here to find those now,
-			// rather than one per walk. Where it fails, the next walk
-			// reports the failure.
+			// The next walk writes def, so what def repeats can hold another
+			// such definition. We walk def here to find those now, and leave a
+			// failure to the next walk.
 			def.toJSONWalk(make(map[*SchemaNode]int), d, "", 0, b, false)
 			if d.err != nil {
 				return true
@@ -2529,41 +1989,27 @@ func (d *deduper) checkRepeats(b *walkBudget) (again bool) {
 	return again && d.err == nil
 }
 
-// toJSONWalk is the cycle-aware walker behind both the dedup walk and the
-// snapshot. visited ends a cycle of pointers or of a slice that holds its
-// owner, unless a named type was entered since. d tracks named-type
-// definitions and reports conflicting redefinitions, unless d.snapshot is
-// set.
-//
-// enclosingNS is the scope at this node's position; named types emit their
-// namespace relative to it and name references emit the fullname. depth
-// bounds a distinct-node-per-level chain, which visited cannot see, at the
-// same ceiling as maxSchemaJSONDepth. stray is true when we reached n
-// through a structural key its parent's kind does not bind; the wire parser
-// binds no names there, so we render verbatim and the dedup skips it, or a
-// definition-shaped stray body would stand in for the real definition.
+// toJSONWalk returns the JSON tree of n at a position in namespace enclosingNS.
+// visited ends a cycle of pointers, or of a slice that holds its owner, unless
+// we entered a named type since. depth bounds a chain of distinct nodes, which
+// visited cannot see. stray is true under a key that its parent's kind does not
+// bind: a parse binds no names there, so we write the node as it is.
 func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosingNS string, depth int, b *walkBudget, stray bool) any {
 	if depth > maxSchemaJSONDepth {
 		d.fail(fmt.Errorf("avro: SchemaNode tree nests deeper than the supported limit (%d)", maxSchemaJSONDepth))
 		return nil
 	}
-	// Charge this node against the shared budget; walkBudget explains why the
-	// depth bound alone is not enough. Once either axis is exhausted every
-	// further node returns early without descending, pruning at the frontier.
+	// Once b is spent, every further node returns here.
 	if b.bytes < 0 {
 		d.fail(errSchemaTreeBytes())
 		return nil
 	}
-	if !b.takeNode() {
+	if !b.takeNodes(1) {
 		d.fail(errSchemaTreeNodes())
 		return nil
 	}
-	// We charge type / name / namespace *before* hashing them into the dedup
-	// map, scanning them, or emitting them as a reference, so a huge shared
-	// name or namespace cannot amplify per occurrence. The namespace is
-	// nsOf's, which fullnames and scopes read, Props included. The type
-	// switches below short-circuit on length, so charging once here covers
-	// every later emission of the three.
+	// We charge the three before we hash, scan, or write them, so a huge shared
+	// name cannot cost per occurrence. This covers every use of them below.
 	if !b.takeBytes(len(n.Type) + len(n.Name) + len(d.ns.nsOf(n))) {
 		d.fail(errSchemaTreeBytes())
 		return nil
@@ -2576,8 +2022,9 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	}
 	isName := nk != (nameKey{}) && !stray
 	var lift map[string]any // the Props of the field that lifts onto n
-	if n == d.liftAt {
-		lift = d.liftProps
+	liftWritten := false
+	if n == d.lift.at {
+		lift, liftWritten = d.lift.props, d.lift.written && depth == d.lift.depth
 	}
 	if isName && d.snapshot && depth > 0 {
 		// A snapshot renders a named type nested in the definition being
@@ -2586,26 +2033,37 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		if d.nested != nil {
 			*d.nested = append(*d.nested, repeat{n, lift, d.in})
 		}
-		return d.ns.fullnameOf(n)
+		d.lift.named = d.lift.named || n == d.lift.at
+		return d.refWithProps(d.snapshotName(nk), n)
 	}
 	named, cycle := visited[n]
-	if cycle {
-		// A cycle back to n. A named type emits the fullname as a reference.
-		// An unnamed node closes the cycle on a named type entered since we
-		// last entered n, if there is one: we walk n again, and meeting that
-		// type again emits its reference. With none, the cycle is unnamed,
-		// which is an error.
-		if isName {
-			fn := d.ns.fullnameOf(n)
-			d.noteNullRef(fn, fn, enclosingNS)
-			return d.markNull(fn)
-		}
-		if named == d.named {
-			if d.err == nil {
-				d.err = fmt.Errorf("avro: cyclic SchemaNode detected")
+
+	// Dedup: an already-emitted named type becomes a name reference, and a
+	// redefinition with a different body is a conflict. We key by fullname,
+	// as the spec defines name equality. Where the fullname we emit would bind
+	// another type at this position, nameRef writes another spelling.
+	if !d.snapshot && isName {
+		if prev := d.defined.get(nk); prev != nil {
+			// The same node again is equal by definition, and comparing only on
+			// a collision keeps the common case O(n). Where n is inside prev, n
+			// is a reference to prev, so no field lifts onto n, and we give it
+			// prev's lift.
+			if _, inside := visited[prev]; inside && prev != n {
+				lift = d.lifts[prev]
 			}
-			return nil
+			if d.err == nil && !cycle {
+				d.compareRepeat(prev, repeat{n: n, lift: lift}, b)
+			}
+			return d.refWithProps(d.nameRef(nk, enclosingNS), n)
 		}
+	}
+	// An unnamed node in a cycle closes it on a named type entered since we
+	// last entered the node, if there is one: we walk the node again, and
+	// meeting that type again emits its reference. With none, the cycle is
+	// unnamed, which is an error.
+	if cycle && named == d.named {
+		d.fail(fmt.Errorf("avro: cyclic SchemaNode detected"))
+		return nil
 	}
 	if isName {
 		d.named++
@@ -2622,274 +2080,203 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 		}
 	}()
 
-	// Dedup: an already-emitted named type becomes a name reference, and a
-	// redefinition with a different body is a conflict. We key by fullname,
-	// as the spec defines name equality. Where the fullname we emit would bind
-	// another type at this position, noteNullRef records an error.
-	if !d.snapshot && isName {
-		if prev := d.defined.get(nk); prev != nil {
-			// We compare only a distinct node, or a lift: a named type
-			// referenced repeatedly resolves to the same *SchemaNode and is
-			// definitionally equal. Deferring to an actual collision keeps
-			// the common case O(n) instead of eagerly marshaling every named
-			// type's subtree. Where n is inside prev, n is a reference to
-			// prev, so no field lifts onto n, and we give it prev's lift.
-			if _, inside := visited[prev]; inside && prev != n {
-				lift = d.lifts[prev]
-			}
-			if d.err == nil {
-				d.compareRepeat(prev, repeat{n: n, lift: lift}, b)
-			}
-			fn := d.ns.fullnameOf(n) // the reference we write
-			d.noteNullRef(fn, fn, enclosingNS)
-			if d.inferred && enclosingNS != "" && !strings.Contains(fn, ".") {
-				d.fail(fmt.Errorf("avro: SchemaFor: the null-namespace type %q recurs inside namespace %q, "+
-					"where no reference can denote it (a bare name binds in the enclosing namespace, and "+
-					"references have no \"namespace\":\"\" escape); give the type a namespace so a dotted "+
-					"reference can name it, or build without WithNamespace", truncForError(fn), truncForError(enclosingNS)))
-			}
-			return d.markNull(fn)
-		}
-	}
-
 	// The namespace scope inside this node: a named type opens its own.
 	childNS := d.ns.scopeIn(n, enclosingNS)
 	if d.home != "" && isNamedKind(n.Type) && !stray {
-		if d.staying == 0 && childNS == "" && !strings.Contains(n.Name, ".") {
-			if d.moved == nil {
-				d.moved = make(map[string]bool)
-			}
-			d.moved[n.Name] = true
-		} else {
+		if d.staying > 0 || childNS != "" || strings.Contains(n.Name, ".") {
 			d.staying++
 			defer func() { d.staying-- }()
 		}
 	}
 
-	// A reference to a name this tree does not define emits the stamped
-	// definition at its first occurrence through this same recursion, so an
-	// extracted subtree is self-contained. Gated on !stray, and a snapshot
-	// splices no named type. A reference the tree defines locally stays as
-	// written when the written name binds the stamped target at this position.
-	refType := n.Type
+	// We write the stamped definition in place of the first reference to a name
+	// that this tree does not define, so an extracted subtree is
+	// self-contained.
+	var def *SchemaNode // the definition that we write in place of the reference n
 	stampedRef := false // the stamp, not the written name, binds n here
+	var to nameKey      // the type n names
 	if !stray && d.ns.stampedRef(n) {
 		// The stamp's target has a name, or stampedRef would refuse it.
 		tk := d.ns.nameOf(n.refTarget)
 		if d.localNames.get(tk) == nil {
-			// In n's place, we write either fn or the target's definition under
-			// the name fn.
-			fn := d.ns.fullnameOf(n.refTarget)
+			// In n's place, we write either the target's fullname or its
+			// definition under that name.
+			//
 			// A target that names no type, as where you changed the Type of a
 			// definition in a Root tree, is never registered, so each
 			// reference emits it, in a snapshot too.
-			if d.defined.get(tk) == nil && d.deferred[fn] == nil && (!d.snapshot || !isNamedKind(n.refTarget.Type)) {
-				// A fresh visited map: a recursive definition reaches back
-				// through the extraction point, which the shared map would
-				// misread as an unnamed cycle. The revisit is finite because
-				// the target registers in d.defined before walking its
-				// children, and the shared budgets bound the emission.
-				spliced := n.refTarget.toJSONWalk(make(map[*SchemaNode]int), d, enclosingNS, depth, b, false)
-				// A wrapped reference's custom properties ride onto the
-				// spliced definition, definition-wins and reserved keys
-				// dropped, same as the SchemaCache splice's wrapper arm.
-				if m2, ok := spliced.(map[string]any); ok && len(n.Props) > 0 {
-					defTyp, _ := m2["type"].(string)
-					defLogical, _ := m2["logicalType"].(string)
-					for k, v := range mapEntries(n.Props, b.sortMapKeys) {
-						if _, has := m2[k]; has {
-							continue
-						}
-						if !b.takeBytes(len(k)) {
-							d.fail(errSchemaTreeBytes())
-							continue
-						}
-						pv := boundedSerializableValue(d, depth, b, v)
-						if schemaReservedKeyForObject(k, pv, defTyp, defLogical, strayPresence(k, pv)) {
-							continue
-						}
-						m2[k] = pv
-					}
+			if d.defined.get(tk) == nil && (!d.snapshot || !isNamedKind(n.refTarget.Type)) {
+				def = n.refTarget
+			} else {
+				// We wrote the definition already, so we reference it by a name
+				// that binds it at any position. A stamp from another Root tree
+				// can name a different definition of that name, so we compare
+				// the two as copies. Inside a repeated definition, that waits
+				// for checkRepeats.
+				if d.nested != nil {
+					*d.nested = append(*d.nested, repeat{n: n.refTarget, in: d.in})
+				} else if prev := d.defined.get(tk); prev != nil && d.err == nil {
+					d.compareRepeat(prev, repeat{n: n.refTarget}, b)
 				}
-				return spliced
+				stampedRef = true
 			}
-			// Already emitted (an earlier splice, or the walk passed the
-			// definition): reference it by fullname, the spelling that re-binds
-			// regardless of the standalone parse's namespace scope at this
-			// position. A stamp from another Root tree can name a different
-			// definition of fn, so we compare the two as copies. A reference
-			// inside a repeated definition waits for checkRepeats, as a named
-			// type nested there does.
-			if d.nested != nil {
-				*d.nested = append(*d.nested, repeat{n: n.refTarget, in: d.in})
-			} else if prev := d.defined.get(tk); prev != nil && d.err == nil {
-				d.compareRepeat(prev, repeat{n: n.refTarget}, b)
-			} else if d.deferred[fn] != nil {
-				d.behind = append(d.behind, repeat{n: n.refTarget})
-			}
-			refType, stampedRef = fn, true
 		} else if k, ok := d.bindRef(n.Type, enclosingNS); !ok || !d.allNames.same(k, tk) {
 			// The tree defines the target, but the written name binds another
-			// type or none here, as a short name can in an extracted subtree,
-			// which converts in the null namespace, or where the tree shadows
-			// it. We emit the fullname, so the reference keeps the target it
-			// had where it was written, as in Java and fastavro.
-			refType, stampedRef = d.ns.fullnameOf(n.refTarget), true
+			// type or none here, as in an extracted subtree, which converts in
+			// the null namespace. We write the target's name, as in Java and
+			// fastavro.
+			stampedRef = true
 		}
-		if tk.ns == "" { // a null-namespace fullname is its short name
-			d.noteNullRef(tk.short, refType, enclosingNS)
+		if stampedRef || tk.ns == "" {
+			to = tk
 		}
 	}
 
-	// A complex kind or "union" node of kindRefShape is a reference to a type
-	// of that name when the tree defines the name in scope or the stamp binds
-	// the node. A reference carrying nothing but its Type emits the bare name,
-	// since the object {"type":"array"} declares an array with no items. A
-	// reference to a type named "union" with a doc or props skips the union
-	// arm below and renders as its object. A CustomType's Schema can name a
-	// type that another CustomType defines, so SchemaFor writes such a node
-	// as a reference, and decides on the whole tree what it is.
+	// A node whose Type is a complex kind or "union" is a reference where the
+	// tree defines a type of that name in scope, or the stamp binds the node.
+	// For SchemaFor, another CustomType can define the type, so such a node is
+	// always a reference, except that a "union" with Props is one only once the
+	// second inference knows that the whole tree defines the name.
 	kindRef := false
-	if !stray && reusedKindName(n.Type) && kindRefShape(n) {
+	if !stray && def == nil && reusedKindName(n.Type) && kindRefShape(n) {
 		ok := d.allNames.lookup(n.Type, enclosingNS) != nil
 		kindRef = ok || stampedRef || d.qualify
-		if !ok && !stampedRef && d.standIns != nil && n.Type == "union" {
-			if d.snapshot {
-				d.undecided = true
-			} else if len(n.Props) > 0 {
-				if d.staying > 0 {
-					c := *n
-					c.Type = nameMark + c.Type
-					n = &c
+		if !ok && !stampedRef && d.treeNames != nil && n.Type == "union" {
+			d.treeNames.again = true
+			if d.snapshot || len(n.Props) > 0 {
+				ns := enclosingNS
+				if !d.snapshot && d.open == nil {
+					ns = d.treeNames.around
 				}
-				d.standIns.nodes = append(d.standIns.nodes, n)
-				return map[string]any{d.standIns.key: len(d.standIns.nodes) - 1}
+				kindRef = d.treeNames.defines(n.Type, ns)
 			}
+		}
+	}
+	_, prim := serPrimitive[n.Type]
+	isRef := !stray && !prim && (kindRef || !reusedKindName(n.Type))
+	bare := nodeCarriesOnlyType(n) // the bare name of n's type loses nothing
+	// We choose the spelling of a stamped reference, and of each reference in a
+	// tree for SchemaFor, so it binds the same wherever SchemaFor puts the
+	// tree.
+	spell := to != (nameKey{}) || d.qualify || d.inferred
+	if isRef && to == (nameKey{}) {
+		// A short name binds as a parse of the whole tree binds it.
+		var ok bool
+		to, ok = d.bindRef(n.Type, enclosingNS)
+		if tn := d.treeNames; !ok && d.snapshot && tn != nil && tn.names != nil {
+			to, _, _ = tn.names.lookupKey(n.Type, enclosingNS) // another CustomType's type
 		}
 	}
 	// A bare reference to a name that only repeated definitions define emits
-	// the definition, at the first reference, as the stamp splice above does.
-	if _, prim := serPrimitive[n.Type]; d.orphans != nil && !d.snapshot && !stray && !prim && (kindRef || !reusedKindName(n.Type)) && nodeCarriesOnlyType(n) {
-		if k, ok := d.bindRef(refType, enclosingNS); ok && d.orphans.get(k) != nil && d.defined.get(k) == nil {
-			if d.spliced == nil {
-				d.spliced = make(map[*SchemaNode]bool)
-			}
-			d.spliced[n] = true
-			return d.orphans.get(k).toJSONWalk(make(map[*SchemaNode]int), d, enclosingNS, depth, b, false)
-		}
+	// the definition, at the first reference, as a stamp does above.
+	if def == nil && d.orphans != nil && !d.snapshot && isRef && bare && d.defined.get(to) == nil {
+		def = d.orphans.get(to)
 	}
-	// A reference to a namespaced type in a tree for SchemaFor takes the
-	// fullname it binds here, which binds the same wherever SchemaFor puts
-	// the tree.
-	if _, prim := serPrimitive[n.Type]; d.qualify && !stampedRef && !stray && !prim && (kindRef || !reusedKindName(n.Type)) {
-		if k, ok := d.bindRef(n.Type, enclosingNS); ok && k.ns != "" {
-			refType = k.fullname()
-		}
-	}
-	if _, prim := serPrimitive[n.Type]; d.inferred && !d.snapshot && !stray && !prim && (kindRef || !reusedKindName(n.Type)) && d.allNames.has(n.Type) {
-		d.noteNullRef(n.Type, n.Type, enclosingNS)
-	}
-	if _, prim := serPrimitive[refType]; !stray && !prim && (kindRef || !reusedKindName(n.Type)) {
-		refType = d.markNull(refType)
-	}
-	// A snapshot writes a reference as the fullname it binds, so a reference
-	// compares equal to a definition of that name. A short name that both
-	// enclosingNS and the null namespace define binds by where a parse reads
-	// it, which a repeat does not have. Unless a stamp binds that name, we
-	// write it as an object no type renders as, equal only to the same name
-	// written in the same scope.
-	var ambiguous map[string]any
-	if _, prim := serPrimitive[n.Type]; d.snapshot && !stray && !stampedRef && !prim && (kindRef || !reusedKindName(n.Type)) {
-		if k, _, ok := d.allNames.lookupKey(n.Type, enclosingNS); ok {
-			refType = k.fullname()
-			if d.shadowed && refType != n.Type && d.allNames.has(n.Type) && !d.ns.stampedRef(n) {
-				ambiguous = map[string]any{"ref": n.Type, "in": enclosingNS}
-			}
-		}
-	}
-	if kindRef && nodeCarriesOnlyType(n) {
-		if ambiguous != nil {
-			return ambiguous
-		}
-		return refType
-	}
-
-	switch n.Type {
-	case "null", "boolean", "int", "long", "float", "double", "string", "bytes":
-		// Bare-string emission is only lossless when the node carries
-		// nothing but its Type: see nodeCarriesOnlyType, which derives that
-		// from the field set rather than listing the fields it remembers.
-		if nodeCarriesOnlyType(n) {
-			return n.Type
-		}
-	case "union":
-		if !kindRef {
-			branches := make([]any, len(n.Branches))
-			for i := range n.Branches {
-				branches[i] = n.Branches[i].toJSONWalk(visited, d, childNS, depth+1, b, stray)
-			}
-			return branches
-		}
-	}
-
-	// The same losslessness question as the primitive arm above, for a name
-	// reference: it may collapse to the bare name only when the node carries
-	// nothing else. Both sites ask nodeCarriesOnlyType rather than repeating
-	// a field list: two hand-written copies drift, and one that misses a
-	// field silently drops the stray attribute stored there.
-	if n.Type != "array" && n.Type != "map" && !isNamedKind(n.Type) &&
-		n.Type != "union" && nodeCarriesOnlyType(n) {
-		if ambiguous != nil {
-			return ambiguous
-		}
-		return refType
-	}
-
-	// We remember this named type's node for the next occurrence's conflict
-	// check, storing the node rather than its marshaled body: eager marshaling
-	// is O(depth*subtree), and we need the body only if a duplicate appears.
-	if !d.snapshot && !stray {
-		// Fullname-keyed like the duplicate check above. Fullname "" has no
-		// reference spelling so it stays un-deduped, and stray-reached names
-		// register nothing; the wire parser binds neither.
-		if nk != (nameKey{}) {
-			d.defined.set(nk, n)
-			if d.open != nil {
-				if d.within == nil {
-					d.within = make(map[*SchemaNode]*SchemaNode)
+	if def != nil {
+		d.lift.drop = d.lift.drop || n == d.lift.at && takesLift(def.Type, true)
+		// A fresh visited map: a recursive definition reaches back through this
+		// point, which the shared map would read as an unnamed cycle. d.defined
+		// and the budget end the walk.
+		out := def.toJSONWalk(make(map[*SchemaNode]int), d, enclosingNS, depth, b, false)
+		// The reference's custom properties move onto the definition, whose own
+		// win.
+		if m, ok := out.(map[string]any); ok && len(n.Props) > 0 {
+			typ, _ := m["type"].(string)
+			logical, _ := m["logicalType"].(string)
+			props := make(map[string]any)
+			d.writeProps(props, n.Props, depth, b, func(k string, _ any) bool { _, has := m[k]; return has })
+			for k, v := range props {
+				// The JSON that we write decides, not the Go type: a string
+				// type of your own under "items" is a schema too.
+				read := v
+				if _, stray := strayKeyBit(k); stray {
+					if j, err := marshalSchemaTree(v); err == nil {
+						read, _ = decodeSchemaAny(string(j))
+					}
 				}
-				d.within[n] = d.open
-			}
-			defer func(open *SchemaNode) { d.open = open }(d.open)
-			d.open = n
-			if lift != nil {
-				if d.lifts == nil {
-					d.lifts = make(map[*SchemaNode]map[string]any)
+				if schemaReservedKeyForObject(k, read, typ, logical, strayPresence(k, read)) {
+					continue
 				}
-				d.lifts[n] = lift
+				if d.treeNames != nil {
+					v, d.treeNames.refProps = refProp{v}, true
+				}
+				m[k] = v
 			}
+		}
+		return out
+	}
+	var typ any = n.Type
+	d.lift.named = d.lift.named || d.snapshot && isRef && n == d.lift.at
+	switch {
+	case !isRef:
+	case to == (nameKey{}) || !d.snapshot && !spell:
+		typ = d.homeRef(n.Type, enclosingNS)
+	case d.snapshot:
+		// A snapshot writes a reference as the fullname it binds, so a
+		// reference compares equal to a definition of that name. A short name
+		// that both enclosingNS and the null namespace define binds by where a
+		// parse reads it, which a repeat does not have. Unless a stamp binds
+		// that name, we write it as an object no type renders as, equal only to
+		// the same name written in the same scope.
+		typ = d.snapshotName(to)
+		if d.shadowed && to.fullname() != n.Type && d.allNames.has(n.Type) && !d.ns.stampedRef(n) {
+			typ = map[string]any{"ref": n.Type, "in": enclosingNS}
+		}
+	default:
+		if same := d.same[to]; d.defined.get(to) == nil && d.defined.get(same) != nil {
+			to = same // Java reads no reference to a type that is defined later
+		}
+		ref := d.nameRef(to, enclosingNS)
+		if !bare && isComplexKind(ref) {
+			ref = "." + ref // {"type":"array","w":1} is an array, with no items
+		}
+		typ = ref
+	}
+	// Only a node with nothing but its Type can be a bare string.
+	if bare && (kindRef || !reusedKindName(n.Type)) {
+		return typ
+	}
+	if n.Type == "union" && !kindRef {
+		branches := make([]any, len(n.Branches))
+		for i := range n.Branches {
+			branches[i] = n.Branches[i].toJSONWalk(visited, d, childNS, depth+1, b, stray)
+		}
+		return branches
+	}
+
+	// We keep the node rather than its JSON, which we need only if a duplicate
+	// appears. Fullname "" has no spelling as a reference, and a parse binds no
+	// stray name, so we register neither.
+	if !d.snapshot && isName {
+		d.defined.set(nk, n)
+		if d.home != "" && nk.ns == "" && d.treeNames.names == nil {
+			if d.stays == nil {
+				d.stays = make(map[string]bool)
+			}
+			d.stays[nk.short] = d.staying > 0
+		}
+		if d.open != nil {
+			d.within[n] = d.open
+		}
+		defer func(open *SchemaNode) { d.open = open }(d.open)
+		d.open = n
+		if lift != nil {
+			d.lifts[n] = lift
 		}
 	}
 
-	m := map[string]any{"type": refType}
-	if ambiguous != nil {
-		m["type"] = ambiguous
-	}
-	// A named kind always emits its name, the empty short name a WithLaxNames
-	// fn can accept included, matching canonWriter.object and the parser, for
-	// which a missing and an empty name are the same fullname. The Name != ""
-	// check keeps a name on a non-named kind, parsed or hand-built, as written.
+	m := map[string]any{"type": typ}
+	// We write a named kind's name even if it is "", which a WithLaxNames fn
+	// can accept. A name on any other kind stays as written.
 	if n.Name != "" || isNamedKind(n.Type) || n.present.has(presName) {
 		m["name"] = n.Name
 	}
 	if d.snapshot && isName {
-		m["name"] = d.ns.fullnameOf(n) // however the copy spells its namespace
+		m["name"] = d.snapshotName(nk) // however the copy spells its namespace
 	} else if isNamedKind(n.Type) && !strings.Contains(n.Name, ".") {
-		// Namespace relative to the enclosing scope, mirroring Java's
-		// Name.writeName: omitted when equal (re-parse inherits it),
-		// "namespace":"" to escape inheritance for a null-namespace type in a
-		// namespaced scope, the value otherwise. A dotted Name carries its own
-		// namespace and gets no attribute, since the spec ignores it there.
+		// The namespace is relative to the enclosing scope, as Java writes it:
+		// none when equal, "" for a null-namespace type in a namespaced scope,
+		// and the value otherwise. A dotted Name has its own.
 		switch eff := d.ns.nsOf(n); {
 		case d.inferred && n.present.has(presNamespace):
 			m["namespace"] = eff // as SchemaFor wrote it
@@ -2906,53 +2293,45 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			m["namespace"] = eff
 		}
 	} else if (n.Namespace != "" || n.present.has(presNamespace)) && !isNamedKind(n.Type) {
-		// Unnamed node with a namespace attribute: we preserve it as-written
-		// (the parser ignores it; fidelity only). Presence carries the
-		// explicit-empty form, which the value alone cannot show.
+		// The parser ignores a namespace here, so we write it as it was, ""
+		// included.
 		m["namespace"] = n.Namespace
 	}
-	// Where a kind binds aliases, Apache Avro emits only a non-empty list.
-	// Where it does not bind, presence decides, since the
-	// key is carried nowhere else.
+	// Apache Avro writes only a non-empty list where a kind binds aliases.
+	// Elsewhere, we write what was written.
 	if len(n.Aliases) > 0 || (n.present.has(presAliases) && !strayKeyBinds(n.Type, "aliases")) {
 		m["aliases"] = b.emitStrings(d, n.Aliases)
 	}
-	// doc emits when written, not when non-empty: an empty doc is a doc, and
-	// Apache Avro emits it.
+	// An empty doc is a doc, and Apache Avro writes it.
 	if n.Doc != "" || n.present.has(presDoc) {
 		m["doc"] = b.emitString(d, n.Doc)
 	}
 	if n.HasEnumDefault {
 		m["default"] = b.emitString(d, n.EnumDefault)
 	}
-	// A set LogicalType, Precision, or Scale wins over the same key in Props
-	// (the Props loop below skips it). A parsed tree holds the key as written
-	// in Props, valid or not, so an invalid one survives from there.
-	if n.LogicalType != "" {
-		m["logicalType"] = b.emitString(d, n.LogicalType)
+	// These win over the same keys in Props, which in a parsed tree hold what
+	// was written, valid or not.
+	//
+	// Where the field that n is the type of has the three, n's Props say what n
+	// itself was written with.
+	if liftWritten = liftWritten && !isRef; !liftWritten {
+		if n.LogicalType != "" {
+			m["logicalType"] = b.emitString(d, n.LogicalType)
+		}
+		if n.Precision != 0 {
+			m["precision"] = n.Precision
+		}
+		if n.Scale != 0 {
+			m["scale"] = n.Scale
+		}
 	}
-	if n.Precision != 0 {
-		m["precision"] = n.Precision
-	}
-	if n.Scale != 0 {
-		m["scale"] = n.Scale
-	}
-	// size is required on fixed and 0 is a legal size, so omitting the zero
-	// would make the re-emitted schema unparseable. On any other kind it is a
-	// stray, surfaced as-written: the same required-or-as-written shape the
-	// symbols and fields rules below use.
+	// A fixed must have a size, and 0 is legal. On any other kind, a size is
+	// stray, and stays as written.
 	if n.Type == "fixed" || n.Size != 0 || n.present.has(presSize) {
 		m["size"] = n.Size
 	}
-	// symbols is required on enum (spec, Complex Types > Enums), so it emits
-	// even when empty, and as [] rather than null, which is unparseable.
-	if n.Type == "enum" {
-		if n.Symbols == nil {
-			m["symbols"] = []string{}
-		} else {
-			m["symbols"] = b.emitStrings(d, n.Symbols)
-		}
-	} else if len(n.Symbols) > 0 || n.present.has(presSymbols) {
+	// An enum must have symbols, and null does not parse.
+	if n.Type == "enum" || len(n.Symbols) > 0 || n.present.has(presSymbols) {
 		m["symbols"] = b.emitStrings(d, n.Symbols)
 	}
 	if n.Items != nil {
@@ -2961,8 +2340,7 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 	if n.Values != nil {
 		m["values"] = n.Values.toJSONWalk(visited, d, childNS, depth+1, b, stray || n.Type != "map")
 	}
-	// fields is required on record/error (spec, Complex Types > Records), so
-	// it emits even when empty.
+	// A record must have "fields", which can be empty.
 	if isRecordKind(n.Type) || len(n.Fields) > 0 || n.present.has(presFields) {
 		fieldStray := stray || !isRecordKind(n.Type)
 		fields := make([]map[string]any, len(n.Fields))
@@ -2972,25 +2350,22 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			// Values pointer back to the field's Type.
 			f := &n.Fields[i]
 			name := b.emitString(d, f.Name)
-			at, props := d.liftAt, d.liftProps
-			d.liftAt, d.liftProps = nil, f.Props
-			if branch, ok := fieldLiftBranch(f); ok {
-				d.liftAt = &f.Type
-				if branch >= 0 {
-					d.liftAt = &f.Type.Branches[branch]
+			outer := d.lift
+			d.lift = fieldLift{at: f.Type.liftAt(f.Props), props: f.Props, depth: depth + 1}
+			if at := d.lift.at; at != nil {
+				if at != &f.Type {
+					d.lift.depth++ // a branch
 				}
+				o := (&SchemaNode{Type: at.Type, Props: at.Props}).lift(f.Props)
+				l, p, s := reportedLogical(o)
+				d.lift.written = o.lifted && l == at.LogicalType && p == at.Precision && s == at.Scale
 			}
-			tj := f.Type.toJSONWalk(visited, d, childNS, depth+1, b, fieldStray)
-			d.liftAt, d.liftProps = at, props
-			fd := map[string]any{"name": name, "type": tj}
-			var drop []string
-			if d.err == nil {
-				fd["type"], drop = unliftFieldType(d, depth+1, b, f, fd["type"])
-			}
+			fd := map[string]any{"name": name, "type": f.Type.toJSONWalk(visited, d, childNS, depth+1, b, fieldStray)}
+			lift := d.lift
+			d.lift = outer
 			if f.HasDefault || f.Default != nil {
-				// Inverse of the metadata-API normalization: a Root() of
-				// "default":1e1000 holds +/-Inf, which json.Marshal rejects,
-				// so applyJSONFixup puts the literal back.
+				// Root reads "default":1e1000 as +Inf, which takeValue writes
+				// back.
 				fd["default"] = boundedSerializableValue(d, depth, b, f.Default)
 			}
 			if len(f.Aliases) > 0 {
@@ -3002,101 +2377,153 @@ func (n *SchemaNode) toJSONWalk(visited map[*SchemaNode]int, d *deduper, enclosi
 			if f.Doc != "" || f.docSet {
 				fd["doc"] = b.emitString(d, f.Doc)
 			}
-			for k, v := range mapEntries(f.Props, b.sortMapKeys) {
-				// A key the field's attributes wrote above wins over the
-				// same key in Props, so Props cannot change the field's
-				// type or name. We leave out a key in drop before we read
-				// its value, which json may not be able to write.
-				if _, wrote := fd[k]; wrote || slices.Contains(drop, k) {
-					continue
-				}
-				// We emit the Props key as a JSON object key, so charge it,
-				// then the value through the depth+node+byte-bounded walk.
-				if !b.takeBytes(len(k)) {
-					d.fail(errSchemaTreeBytes())
-					continue
-				}
-				fd[k] = boundedSerializableValue(d, depth, b, v)
-			}
-			if d.snapshot {
-				dropNamedLift(fd)
+			d.writeProps(fd, f.Props, depth, b, func(k string, v any) bool { return lift.drop && isLiftKey(k, v) })
+			if lift.named {
+				maps.DeleteFunc(fd, isLiftKey)
 			}
 			fields[i] = fd
 		}
 		m["fields"] = fields
 	}
-	for k, v := range mapEntries(n.Props, b.sortMapKeys) {
-		// A key the node's fields wrote above wins over the same key in
-		// Props, so Props cannot change the node's type, size, or name, and
-		// a set LogicalType, Precision, or Scale wins. A named type's set
-		// Namespace wins too where we omit it as inherited. A snapshot has the
-		// namespace in the name, so it leaves out a namespace in Props that
-		// nsOf reads as a string, "" included. Props still supplies a key the
-		// fields left out. In SchemaFor's tree, the key is in Props only where
-		// it is not a string, which the parse must refuse.
-		if _, wrote := m[k]; wrote || k == "namespace" && isNamedKind(n.Type) && !d.inferred && (n.Namespace != "" || d.snapshot && d.ns.propsString(n)) {
-			continue
+	d.writeProps(m, n.Props, depth, b, func(k string, v any) bool {
+		if _, ref := v.(refProp); ref && d.snapshot && !d.ownProps {
+			return true // not of the definition
 		}
-		if !b.takeBytes(len(k)) {
-			d.fail(errSchemaTreeBytes())
-			continue
-		}
-		m[k] = boundedSerializableValue(d, depth, b, v)
+		// A named type's set Namespace wins too where we omit it as inherited.
+		// A snapshot has the namespace in the name, so it leaves out a
+		// namespace in Props that nsOf reads as a string, "" included. In
+		// SchemaFor's tree, the key is in Props only where it is not a string,
+		// which the parse must refuse.
+		return k == "namespace" && isNamedKind(n.Type) && !d.inferred && (n.Namespace != "" || d.snapshot && d.ns.propsString(n))
+	})
+	if liftWritten && prim && len(m) == 1 {
+		return typ // a primitive with nothing but its type is bare, as it was written
 	}
 	return m
 }
 
-// dropNamedLift deletes the logicalType, precision, and scale of fd, a field
-// of a record rendered for a comparison, where its type, or its union's first
-// non-null branch, is a named type. Beside a reference the three do nothing,
-// and beside a definition they apply to the type, which we compare with its
-// own definition, so two copies of the record can differ in them.
-func dropNamedLift(fd map[string]any) {
-	if l, _ := fd["logicalType"].(string); l == "" {
-		return
-	}
-	t := fd["type"]
-	if u, ok := t.([]any); ok {
-		i := slices.IndexFunc(u, func(b any) bool { return !isNullBranchTree(b) })
-		if i < 0 {
-			return
+// writeProps writes to m each of props that m does not have and that skip does
+// not leave out, so Props cannot change what the node or field sets. We ask
+// skip before we read the value, which json may not be able to write.
+func (d *deduper) writeProps(m, props map[string]any, depth int, b *walkBudget, skip func(k string, v any) bool) {
+	for k, v := range inOrder(props) {
+		if _, wrote := m[k]; wrote || skip(k, v) {
+			continue
 		}
-		t = u[i]
-	}
-	// A name on its own is a named type even where it is a kind's name. In an
-	// object, a kind is the type itself.
-	m, object := t.(map[string]any)
-	if object {
-		t = m["type"]
-	}
-	typ, _ := t.(string)
-	if _, prim := serPrimitive[typ]; !prim && !(object && reusedKindName(typ)) {
-		delete(fd, "logicalType")
-		delete(fd, "precision")
-		delete(fd, "scale")
+		if r, ok := v.(refProp); ok {
+			v = r.v
+		}
+		if pv, ok := boundedProp(d, depth, b, k, v); ok {
+			m[k] = pv
+		}
 	}
 }
 
-// mapEntries yields m's entries in key order when sorted is set, and in map
-// order otherwise. A walk that stops at its first failure walks in map order
-// and, where it fails, again in key order, so a success skips the sort and a
-// failure is the same on every run.
-func mapEntries(m map[string]any, sorted bool) iter.Seq2[string, any] {
-	return func(yield func(string, any) bool) {
-		if !sorted || len(m) < 2 {
-			for k, v := range m {
-				if !yield(k, v) {
-					return
-				}
+// refProp is a property that a definition has only because we wrote the
+// definition in place of a reference with the property. SchemaFor compares two
+// definitions without it, and writes it on the reference where the definition
+// is a repeat.
+type refProp struct{ v any }
+
+func (r refProp) MarshalJSON() ([]byte, error) { return json.Marshal(r.v) }
+
+// snapshotName returns the name of k in a snapshot.
+func (d *deduper) snapshotName(k nameKey) string {
+	if d.wrote != nil {
+		*d.wrote = append(*d.wrote, k)
+	}
+	if null, ok := d.same[k]; ok && null.ns == "" {
+		k = null
+	}
+	return k.fullname()
+}
+
+// refWithProps returns the reference ref to the type that n defines, with each
+// refProp of n.
+func (d *deduper) refWithProps(ref string, n *SchemaNode) any {
+	var m map[string]any
+	for k, v := range n.Props {
+		if r, ok := v.(refProp); ok && !d.ownProps {
+			if m == nil {
+				m = make(map[string]any)
 			}
-			return
+			m[k] = r.v
 		}
-		keys := make([]string, 0, len(m))
-		for k := range m {
-			keys = append(keys, k)
+	}
+	if m == nil {
+		return ref
+	}
+	if !d.snapshot && isComplexKind(ref) {
+		ref = "." + ref // {"type":"array","w":1} is an array, with no items
+	}
+	m["type"] = ref
+	return m
+}
+
+// nanText is a NaN as we write it, which a parse reads as a NaN only for a
+// float or a double outside a union.
+type nanText string
+
+// writesNaN reports whether b, the JSON of a schema tree, can have a nanText.
+func writesNaN(b []byte) bool { return bytes.Contains(b, []byte(`"NaN"`)) }
+
+// checkNaNs returns an error if a default in tree, which Schema wrote and node
+// is the parse of, has a NaN that the parse read as a string.
+func checkNaNs(tree any, node *schemaNode) (err error) {
+	switch t := tree.(type) {
+	case []any:
+		for i := range t {
+			err = cmp.Or(err, checkNaNs(t[i], wireBranch(node, i)))
 		}
-		slices.Sort(keys)
-		for _, k := range keys {
+	case map[string]any:
+		err = cmp.Or(checkNaNs(t["items"], wireItems(node)), checkNaNs(t["values"], wireValues(node)))
+		fields, _ := t["fields"].([]map[string]any)
+		for i, fd := range fields {
+			if wf := wireField(node, i); wf != nil {
+				if lostNaN(fd["default"], wf.defaultVal) {
+					return fmt.Errorf("avro: field %q: there is no JSON default for NaN here", wf.name)
+				}
+				err = cmp.Or(err, checkNaNs(fd["type"], wf.node))
+			}
+		}
+	}
+	return err
+}
+
+// lostNaN reports whether v, a default as we wrote it, has a NaN where got, the
+// default as the parse resolved it, has none.
+func lostNaN(v, got any) (lost bool) {
+	if u, ok := got.(unionDefault); ok {
+		got = u.val
+	}
+	switch v := v.(type) {
+	case nanText:
+		switch got.(type) {
+		case float32, float64:
+			return false
+		}
+		return true
+	case []any:
+		g, _ := got.([]any)
+		for i := range min(len(v), len(g)) {
+			lost = lost || lostNaN(v[i], g[i])
+		}
+	case map[string]any:
+		g, _ := got.(map[string]any)
+		for k := range v {
+			if e, ok := g[k]; ok {
+				lost = lost || lostNaN(v[k], e)
+			}
+		}
+	}
+	return lost
+}
+
+// inOrder yields m's entries in key order, so that a walk that stops at its
+// first failure stops at the same one on every run.
+func inOrder[V any](m map[string]V) iter.Seq2[string, V] {
+	return func(yield func(string, V) bool) {
+		for _, k := range slices.Sorted(maps.Keys(m)) {
 			if !yield(k, m[k]) {
 				return
 			}
@@ -3104,59 +2531,154 @@ func mapEntries(m map[string]any, sorted bool) iter.Seq2[string, any] {
 	}
 }
 
-// logicalFieldWins reports whether n's LogicalType, Precision, or Scale, the
-// field for the Props key k, is set. Schema then writes the field for k and
-// ignores Props[k].
-func logicalFieldWins(n *SchemaNode, k string) bool {
-	switch k {
-	case "logicalType":
-		return n.LogicalType != ""
-	case "precision":
-		return n.Precision != 0
-	case "scale":
-		return n.Scale != 0
-	}
-	return false
-}
-
-// nodeFromJSON converts a parsed JSON value into a SchemaNode. parentNS
-// is the enclosing namespace scope; named types without an explicit
-// "namespace" attribute resolve into it (see [SchemaNode].Namespace). wire
-// is the compiled node at this position, or nil where the parse built none
-// (a stray body); the walk descends the two in step, since the JSON is what
-// the node tree was built from.
-func nodeFromJSON(v any, parentNS string, memo strayShapeMemo, wire *schemaNode) SchemaNode {
-	switch s := v.(type) {
-	case string:
-		return SchemaNode{Type: s}
-	case []any:
-		branches := make([]SchemaNode, len(s))
-		for i, b := range s {
-			branches[i] = nodeFromJSON(b, parentNS, memo, wireBranch(wire, i))
+// nodeFromJSON returns the SchemaNode of v, a schema's JSON value. Where a
+// key's value has the wrong shape, the node has what is in the right shape.
+// wire is the schema's compiled node, or nil, and gives each reference the
+// definition it bound.
+func nodeFromJSON(v any, wire *schemaNode) *SchemaNode {
+	var s aschema
+	_ = aschemaFromAny(v, &s)
+	n := new(SchemaNode)
+	r := rootWalk{defs: new(nameTable[*SchemaNode])}
+	r.rootNode(n, &s, "", wire)
+	var parsed *namespaces // of a tree that a parse accepted
+	for _, ref := range r.refs {
+		t := r.defs.get(ref.to)
+		if t == nil {
+			continue // the text does not define it
 		}
-		return SchemaNode{Type: "union", Branches: branches}
-	case map[string]any:
-		return nodeFromJSONObject(s, parentNS, memo, wire)
-	default:
-		return SchemaNode{}
+		ref.n.refTarget, ref.n.refNS = t, ref.ns
+		// Where the short name binds a type in namespace ns, we keep the
+		// type's own string for ns. namespaces.agrees then compares the two
+		// by address, without reading them.
+		if k := parsed.nameOf(t); k.ns != "" && strings.LastIndexByte(ref.n.Type, '.') < 0 {
+			ref.n.refNS = k.ns
+		}
+	}
+	return n
+}
+
+// rootWalk writes the SchemaNode tree of a parse tree. It walks the compiled
+// nodes in step, which say what each reference bound and what each default
+// decodes to. The compiled node is nil where the parse built none, as in a
+// stray body.
+type rootWalk struct {
+	defs *nameTable[*SchemaNode] // each named type that the parse tree defines
+	refs []rootRef
+}
+
+// rootRef is a reference n, written in namespace ns, to the type named to.
+type rootRef struct {
+	n  *SchemaNode
+	ns string
+	to nameKey
+}
+
+// rootNode writes s to n. ns is the enclosing namespace scope; named types
+// without an explicit "namespace" attribute resolve into it (see
+// [SchemaNode].Namespace).
+func (r *rootWalk) rootNode(n *SchemaNode, s *aschema, ns string, wire *schemaNode) {
+	if s.union != nil {
+		n.Type, n.Branches = "union", make([]SchemaNode, len(s.union))
+		for i := range s.union {
+			r.rootNode(&n.Branches[i], &s.union[i], ns, wireBranch(wire, i))
+		}
+		return
+	}
+	o := s.object
+	named := o != nil && isNamedKind(o.Type)
+	if wire != nil && isNamedKind(wire.kind) {
+		if named {
+			r.defs.set(wire.name, n)
+		} else {
+			r.refs = append(r.refs, rootRef{n, ns, wire.name})
+		}
+	}
+	if o == nil {
+		n.Type = s.primitive
+		return
+	}
+	n.Type, n.Name, n.Doc, n.Aliases, n.Symbols, n.Props, n.present = o.Type, o.Name, o.doc, o.Aliases, o.Symbols, o.extra, o.present
+	if o.Namespace != nil {
+		n.Namespace = *o.Namespace
+	}
+	// A dotted name has its own namespace. We keep the attribute beside it, and
+	// one on an unnamed kind, as written.
+	if named {
+		k := scopeKey(o.Name, o.Namespace, ns)
+		if ns = k.ns; !strings.Contains(o.Name, ".") {
+			n.Namespace = ns
+		}
+	}
+	n.LogicalType, n.Precision, n.Scale = reportedLogical(o)
+	if o.Size != nil {
+		n.Size = int(*o.Size)
+	}
+	if n.Type == "enum" {
+		n.EnumDefault, n.HasEnumDefault = o.m["default"].(string)
+	}
+	if o.Fields != nil {
+		n.Fields = make([]SchemaField, len(o.Fields))
+		for i := range o.Fields {
+			r.rootField(&n.Fields[i], &o.Fields[i], ns, wireField(wire, i))
+		}
+	}
+	if o.Items != nil {
+		n.Items = new(SchemaNode)
+		r.rootNode(n.Items, o.Items, ns, wireItems(wire))
+	}
+	if o.Values != nil {
+		n.Values = new(SchemaNode)
+		r.rootNode(n.Values, o.Values, ns, wireValues(wire))
 	}
 }
 
-// wireField, wireItems, wireValues and wireBranch return the compiled node
-// at one child position of n, or nil when n is nil or its kind does not
-// bind that position: a stray body has no compiled twin.
+// rootField writes f to sf. wire is the compiled field, whose default the parse
+// validated and coerced; a field inside a stray body has none and carries its
+// default as written. A flat field's type has the keys that define it, so they
+// stay out of the field's Props, and the doc is the type's.
+func (r *rootWalk) rootField(sf *SchemaField, f *afield, ns string, wire *fieldNode) {
+	sf.Name, sf.Aliases, sf.Order = f.Name, f.Aliases, f.Order
+	sf.Default, sf.HasDefault = f.m["default"]
+	var node *schemaNode
+	if wire != nil {
+		if node = wire.node; sf.HasDefault {
+			sf.Default = metadataDefault(wire.defaultVal)
+		}
+	}
+	if f.Type != nil { // which only a field inside a stray "fields" can lack
+		r.rootNode(&sf.Type, f.Type, ns, node)
+	}
+	if !f.flat {
+		sf.Doc, sf.docSet = f.m["doc"].(string)
+	}
+	// We keep every key that no attribute above holds, a case variant of a
+	// reserved key included, as we do for a type object
+	// (schemaReservedKeyForObject). No parse accepts an empty order, so one in
+	// a stray body stays here.
+	for k, v := range f.m {
+		if fieldReservedKeys[k] && (k != "aliases" || sf.Aliases != nil) && (k != "order" || sf.Order != "") {
+			continue
+		}
+		if f.flat {
+			if _, moved := f.Type.object.m[k]; moved {
+				continue
+			}
+		}
+		if sf.Props == nil {
+			sf.Props = make(map[string]any)
+		}
+		sf.Props[k] = v
+	}
+}
+
+// wireField and the three below return the compiled node at a child position of
+// n, or nil in a stray body, which has none.
 func wireField(n *schemaNode, i int) *fieldNode {
 	if n == nil || !isRecordKind(n.kind) || i >= len(n.fields) {
 		return nil
 	}
 	return &n.fields[i]
-}
-
-func wireFieldNode(n *schemaNode, i int) *schemaNode {
-	if f := wireField(n, i); f != nil {
-		return f.node
-	}
-	return nil
 }
 
 func wireItems(n *schemaNode) *schemaNode {
@@ -3194,32 +2716,14 @@ var fieldReservedKeys = map[string]bool{
 	"aliases": true, "order": true,
 }
 
-// getString reads m[key] into dst when the body is a JSON string, and
-// reports whether it did, which is the attribute's presence as distinct from
-// its value. Reserved names match only their exact lowercase spelling, as in
-// Java and fastavro; a case variant is an ordinary custom property.
-func getString(m map[string]any, key string, dst *string) bool {
-	s, ok := m[key].(string)
-	if ok {
-		*dst = s
-	}
-	return ok
-}
-
-// isRecordKind reports whether typ names the Avro record kind in
-// [SchemaNode.Type]. "record" and "error" are both JSON literals for the same
-// on-wire kind (the RPC convention names error-record types "error"), and the
-// builder normalizes both to node.kind=="record". SchemaNode.Type keeps the
-// name as written, so every metadata dispatcher branching on the record kind
-// must accept either alias. Centralizing it here stops the set drifting.
+// isRecordKind reports whether typ is a record. "error" is another name for
+// one, which SchemaNode.Type keeps as written.
 func isRecordKind(typ string) bool {
 	return typ == "record" || typ == "error"
 }
 
-// isNamedKind reports whether typ is one of the four Avro named-type kinds
-// (record / error / enum / fixed), the set that carries a Name and can be
-// referenced, deduped, and aliased. "error" is the record alias and always
-// travels with "record". The named-type analogue of [isRecordKind].
+// isNamedKind reports whether typ is a kind that has a name and can be
+// referenced.
 func isNamedKind(typ string) bool {
 	return typ == "record" || typ == "error" || typ == "enum" || typ == "fixed"
 }
@@ -3236,13 +2740,10 @@ func reusedKindName(typ string) bool {
 	return isComplexKind(typ) || typ == "union"
 }
 
-// kindRefShape reports whether n, whose Type is a reusedKindName, has the
-// shape of a reference to a type of that name. A complex kind's name is a
-// reference only as the bare string "array", which Root() builds as a node
-// carrying nothing but its Type. No object declares a union, so an object
-// such as {"type":"union","doc":"x"} also references a type named "union",
-// and a union node with nil Branches has the shape when it carries only what
-// such an object may carry.
+// kindRefShape reports whether n, whose Type is a reusedKindName, has the shape
+// of a reference to a type of that name: the bare string "array", which is a
+// node with only a Type. No object declares a union, so
+// {"type":"union","doc":"x"} is a reference as well.
 func kindRefShape(n *SchemaNode) bool {
 	if n.Type == "union" {
 		return nodeIsNameRefShape(n)
@@ -3250,11 +2751,10 @@ func kindRefShape(n *SchemaNode) bool {
 	return nodeCarriesOnlyType(n)
 }
 
-// namespaces remembers, for one call, the namespace that Schema writes for each
-// named type whose Namespace is "" and whose Props have a "namespace" that is
-// not a Go string. We marshal each such value once a call, charging b, so that
-// it costs once per node however often a walk asks for it. A nil namespaces is
-// for a tree that Parse built, whose namespaces are strings.
+// namespaces remembers, for one call, the namespace of each hand-built named
+// type that has it in Props and not as a Go string. We marshal each once,
+// charging b. A nil namespaces is for a tree that Parse built, whose namespaces
+// are strings.
 type namespaces struct {
 	props map[*SchemaNode]propsNS
 	b     *walkBudget
@@ -3268,27 +2768,8 @@ type propsNS struct {
 	str bool
 }
 
-// fullnameOf returns n's fullname by scopeKey over the node's own Name and
-// nsOf. The namespace is already resolved, so it stands in for a written
-// attribute and "" means the null namespace; a dotted Name takes precedence
-// over it, as at parse.
 func (m *namespaces) fullnameOf(n *SchemaNode) string {
-	return scopeKey(n.Name, m.nsOf(n), true, "").fullname()
-}
-
-// nodeName returns the nameKey of n's fullname. Unlike fullnameOf, nodeName
-// does not build the fullname. A dotted Name splits at its last dot, so ".x" is
-// "x" in the null namespace, and an undotted Name is in Namespace.
-//
-// nodeName and nsForChildren run only on a tree that Root builds, where no
-// named type has a "namespace" in Props, so they call no method of namespaces:
-// nsOf keeps a node in a map, which would move every node that a caller passes
-// from the caller's stack to the heap.
-func nodeName(n *SchemaNode) nameKey {
-	if strings.LastIndexByte(n.Name, '.') >= 0 {
-		return splitName(n.Name)
-	}
-	return nameKey{n.Namespace, n.Name}
+	return m.nameOf(n).fullname()
 }
 
 func (m *namespaces) nameOf(n *SchemaNode) nameKey {
@@ -3298,10 +2779,9 @@ func (m *namespaces) nameOf(n *SchemaNode) nameKey {
 	return nameKey{m.nsOf(n), n.Name}
 }
 
-// nsOf returns the namespace Schema writes for n: Namespace, or a
-// "namespace" in Props that marshals as a string, on a named type you build by
-// hand with Namespace "". Every scope and fullname the walk computes reads it,
-// so the namespace Props supply also scopes the node's children.
+// nsOf returns the namespace Schema writes for n: Namespace, or on a hand-built
+// named type with Namespace "", a "namespace" in Props that marshals as a
+// string.
 func (m *namespaces) nsOf(n *SchemaNode) string {
 	if n.Namespace != "" || !isNamedKind(n.Type) {
 		return n.Namespace
@@ -3341,125 +2821,65 @@ func (m *namespaces) propsString(n *SchemaNode) bool {
 }
 
 // marshaledString returns the string that Schema writes for v, a Props value
-// that is not a Go string but can marshal as one: a []byte, a NaN, or a type
-// of your own, and ok reports that v marshals as a string. It returns "" where
-// v marshals as anything else. We walk v before we marshal it, charging b.
-// Where the walk refuses v, we return "", and spent reports that b ran out.
+// that is not a Go string, and whether v marshals as one, as a []byte, a NaN,
+// or a type of your own can. We walk v first, charging b, and spent reports
+// that b ran out.
 func marshaledString(v any, b *walkBudget) (s string, ok, spent bool) {
-	r := valueWalkLimit(reflect.ValueOf(v), maxSchemaJSONDepth, b)
-	b.keyErr = nil // a map whose key we cannot name is no string either
-	if r != valueWalkOK {
-		return "", false, r == valueWalkTooWide || r == valueWalkTooLarge
+	v, err := b.takeValue(v, maxSchemaJSONDepth)
+	if err != nil {
+		return "", false, err == errValueTooWide || err == errValueTooLarge
 	}
-	out, err := json.Marshal(jsonSerializableValue(v))
-	if err != nil || json.Unmarshal(out, &s) != nil {
+	out, err := json.Marshal(v)
+	if err != nil || jsonNullBody(out) || json.Unmarshal(out, &s) != nil {
 		return "", false, false
 	}
 	return s, true, false
 }
 
-// nsForChildren returns the namespace scope in effect inside n: a named
-// type opens its own scope; unnamed nodes pass the enclosing scope
-// through.
-func nsForChildren(n *SchemaNode, enclosing string) string {
-	if n != nil && isNamedKind(n.Type) {
-		return nodeName(n).ns
+// propString returns the string that Schema writes for the Props value v, or ""
+// where it writes anything else.
+func propString(v any) string {
+	switch v := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
 	}
-	return enclosing
+	b := newWalkBudget()
+	s, _, _ := marshaledString(v, &b)
+	return s
 }
 
 func (m *namespaces) scopeIn(n *SchemaNode, enclosing string) string {
-	// Named *kinds* open their own scope even with an empty short name (a user
-	// WithLaxNames fn can accept ""; Namespace carries the resolved namespace
-	// either way). A name on any other kind scopes nothing, as in the parser
-	// and nodeChildScope. The scope is the namespace of n's fullname.
+	// A named kind opens its own scope, even with the empty name that a
+	// WithLaxNames fn can accept. No other kind does.
 	if n != nil && isNamedKind(n.Type) {
 		return m.nameOf(n).ns
 	}
 	return enclosing
 }
 
-// lookupNameRef returns the named target of t when t.Type is a name reference
-// (not a structural or primitive kind) and table has it, else nil. ns is the
-// enclosing namespace scope at the reference site. The lookup binds in
-// refKeys order, the wire's own, so the metadata binding cannot drift from it.
+// lookupNameRef returns the definition in table that t references from
+// namespace ns, in refKeys order, as on the wire, or nil.
 func lookupNameRef(t *SchemaNode, table *nameTable[*SchemaNode], ns string) *SchemaNode {
-	if t == nil || !maybeNameRef(t) {
+	if !maybeNameRef(t) {
 		return nil
 	}
 	return table.lookup(t.Type, ns)
 }
 
-// maybeNameRef reports whether t.Type can name a type. A primitive is never a
-// reference. A complex kind, "error" included per [isRecordKind], or "union"
-// is a definition, unless the node has the shape of a reference to a type
-// named after the kind.
+// maybeNameRef reports whether t.Type can name a type: it is no primitive, and
+// is a kind only in the shape of a reference to a type named after it.
 func maybeNameRef(t *SchemaNode) bool {
 	_, prim := serPrimitive[t.Type]
 	return !prim && (!reusedKindName(t.Type) || kindRefShape(t))
 }
 
-// stampNameRefs records, on every node whose Type is a name reference that
-// resolves in table, the referenced definition. A reference binds as the parse
-// bound it: against the definitions written before it, ns's own first, and
-// against every definition in table only when none of those matches. `before`
-// collects the definitions as the walk meets them; it is nil when table has no
-// shadowed name, since every reference binds the same either way without one.
-// Descent is kind-bound, so nothing inside a stray body is stamped. Root trees
-// are acyclic and depth-bounded by the parse.
-func stampNameRefs(n *SchemaNode, table, before *nameTable[*SchemaNode], ns string) {
-	if n == nil {
-		return
-	}
-	var t *SchemaNode
-	if before != nil {
-		if isNamedKind(n.Type) {
-			if k := nodeName(n); table.get(k) == n {
-				before.set(k, n)
-			}
-		}
-		t = lookupNameRef(n, before, ns)
-	}
-	if t == nil {
-		t = lookupNameRef(n, table, ns)
-	}
-	if t != nil {
-		n.refTarget = t
-		n.refNS = ns
-		// Where n's short name binds a type in namespace ns, we keep the
-		// type's own string for ns. namespaces.agrees then compares the
-		// two by address, without reading them.
-		if k := nodeName(t); k.ns != "" && strings.LastIndexByte(n.Type, '.') < 0 {
-			n.refNS = k.ns
-		}
-	}
-	child := nsForChildren(n, ns)
-	if n.Type == "array" {
-		stampNameRefs(n.Items, table, before, child)
-	}
-	if n.Type == "map" {
-		stampNameRefs(n.Values, table, before, child)
-	}
-	if isRecordKind(n.Type) {
-		for i := range n.Fields {
-			stampNameRefs(&n.Fields[i].Type, table, before, child)
-		}
-	}
-	if n.Type == "union" {
-		for i := range n.Branches {
-			stampNameRefs(&n.Branches[i], table, before, child)
-		}
-	}
-}
-
 // collectTreeNames returns, as local, the named types that n's tree defines,
-// and as all, those together with the named types that a stamped reference
-// brings in from outside the tree, which toJSONWalk writes in the reference's
-// place. Each has the first definition of each name, the tree's own before
-// one from outside. all is local when no stamp brings one in. twice reports
-// that stamps bring in two definitions of one fullname, whether a stamp names
-// the definition or it nests in the one a stamp names. We add each node we
-// walk to seen.
+// and as all, those and the ones that toJSONWalk writes from outside the tree
+// in place of stamped references. Each has the first definition of each name,
+// the tree's own first. twice reports that stamps bring in two definitions of
+// one fullname. We add each node we walk to seen.
 func collectTreeNames(n *SchemaNode, m *namespaces, seen map[*SchemaNode]bool) (local, all *nameTable[*SchemaNode], twice bool) {
 	local = new(nameTable[*SchemaNode])
 	var stamps []*SchemaNode
@@ -3502,19 +2922,14 @@ func collectTreeNames(n *SchemaNode, m *namespaces, seen map[*SchemaNode]bool) (
 	return local, all, twice
 }
 
-// collectLocalNames calls define for every named type defined in n's tree,
-// with its name, descending the same kind-bound structure the emission walk
-// treats as non-stray. It runs before the emission walk's own guards on
-// arbitrary hand-built input, so it carries its own cycle and depth guards:
-// seen holds the nodes walked. A tree from [Schema.Root] has no cycle, so Root
-// passes a nil seen and nil stamps. Otherwise we append to stamps each node
+// collectLocalNames calls define for every named type in n's tree outside stray
+// bodies. It runs before the walk's own guards, so it has its own: depth, and
+// seen, the nodes walked. seen and stamps are nil for a tree that we built,
+// which has no cycle and no stamps. Otherwise we append to stamps each node
 // with a stamp whose target we have not walked yet, or whose target defines no
 // type, since you changed it.
 func collectLocalNames(n *SchemaNode, m *namespaces, define func(k nameKey, def *SchemaNode), seen map[*SchemaNode]bool, depth int, stamps *[]*SchemaNode) {
-	if n == nil || depth > maxSchemaJSONDepth {
-		return
-	}
-	if seen[n] {
+	if n == nil || depth > maxSchemaJSONDepth || seen[n] {
 		return
 	}
 	if seen != nil {
@@ -3528,73 +2943,31 @@ func collectLocalNames(n *SchemaNode, m *namespaces, define func(k nameKey, def 
 			define(k, n)
 		}
 	}
-	if n.Type == "array" {
-		collectLocalNames(n.Items, m, define, seen, depth+1, stamps)
-	}
-	if n.Type == "map" {
-		collectLocalNames(n.Values, m, define, seen, depth+1, stamps)
-	}
-	if isRecordKind(n.Type) {
-		for i := range n.Fields {
-			collectLocalNames(&n.Fields[i].Type, m, define, seen, depth+1, stamps)
-		}
-	}
-	if n.Type == "union" {
-		for i := range n.Branches {
-			collectLocalNames(&n.Branches[i], m, define, seen, depth+1, stamps)
-		}
+	for i, c := 1, n.child(0); c != nil; i, c = i+1, n.child(i) {
+		collectLocalNames(c, m, define, seen, depth+1, stamps)
 	}
 }
 
-// nodeCarriesNothingBut walks n's exported fields and reports whether every
-// one other than Type is zero, skipping the fields exempt reports as carrying
-// no loss. We derive the walk from the struct's field set rather than a
-// written list, so a field added later cannot be overlooked. Unexported
-// state is derived bookkeeping, not as-written content, so it is skipped.
-func nodeCarriesNothingBut(n *SchemaNode, exempt func(*SchemaNode, string) bool) bool {
-	rv := reflect.ValueOf(n).Elem()
-	for _, f := range schemaNodeContentFields {
-		if exempt(n, f.name) {
-			continue
-		}
-		if !rv.Field(f.index).IsZero() || n.present.has(f.bit) {
-			return false
-		}
+// child returns the i'th node that n has directly inside it by n's type, or nil
+// past the last one.
+func (n *SchemaNode) child(i int) *SchemaNode {
+	switch {
+	case n.Type == "array" && i == 0:
+		return n.Items
+	case n.Type == "map" && i == 0:
+		return n.Values
+	case n.Type == "union" && i < len(n.Branches):
+		return &n.Branches[i]
+	case isRecordKind(n.Type) && i < len(n.Fields):
+		return &n.Fields[i].Type
 	}
-	return true
+	return nil
 }
 
-// schemaNodeContentFields lists the fields nodeCarriesNothingBut walks:
-// SchemaNode's exported fields other than Type, each with its presence bit, or
-// 0 where it has none. We derive it from the struct once, at init, so a field
-// added later is in it and no call repeats reflect's field lookup.
-var schemaNodeContentFields = func() []schemaNodeContentField {
-	t := reflect.TypeFor[SchemaNode]()
-	var fs []schemaNodeContentField
-	for i := range t.NumField() {
-		f := t.Field(i)
-		if !f.IsExported() || f.Name == "Type" {
-			continue
-		}
-		bit, _ := presenceBitFor(f.Name)
-		fs = append(fs, schemaNodeContentField{index: i, name: f.Name, bit: bit})
-	}
-	return fs
-}()
-
-type schemaNodeContentField struct {
-	index int
-	name  string
-	bit   presenceSet
-}
-
-// presenceSet is a bit per attribute a decoding arm consumed from a body of
-// the attribute's shape. On a SchemaNode it tells a written zero from an
-// unwritten one (a doc written as "", an aliases written as []), which the
-// field alone cannot. On both the SchemaNode and the parser's aobject it is
-// the stray-key routing verdict: a structural key the kind does not bind
-// stays out of Props iff its arm set the bit. One field rather than one
-// bool each keeps every consumer asking the same question.
+// presenceSet has a bit per attribute that a body of the right shape set. On a
+// SchemaNode it tells a written zero, such as a doc of "", from an unwritten
+// one. A structural key that the kind does not bind stays out of Props if its
+// bit is set.
 type presenceSet uint16
 
 const (
@@ -3617,107 +2990,49 @@ func (p *presenceSet) setIf(cond bool, b presenceSet) {
 	}
 }
 
-// presenceBits is the one table behind the presence vocabulary: each bit's
-// JSON key, the exported SchemaNode field it lands on, and whether the key
-// is stray-routed (carried as written on a kind that does not bind it, when
-// its body has the key's shape). The emptiness walk, the emitter, the
-// guards, and the Props routing all key on it.
-var presenceBits = [...]struct {
-	key, field string
-	bit        presenceSet
-	stray      bool
-}{
-	{"doc", "Doc", presDoc, false},
-	{"name", "Name", presName, true},
-	{"namespace", "Namespace", presNamespace, true},
-	{"aliases", "Aliases", presAliases, true},
-	{"symbols", "Symbols", presSymbols, true},
-	{"size", "Size", presSize, true},
-	{"fields", "Fields", presFields, true},
-	{"items", "Items", presItems, true},
-	{"values", "Values", presValues, true},
-}
-
-// presenceBitFor maps an exported SchemaNode field name to its bit.
-func presenceBitFor(field string) (presenceSet, bool) {
-	for i := range presenceBits {
-		if presenceBits[i].field == field {
-			return presenceBits[i].bit, true
-		}
-	}
-	return 0, false
-}
-
-// strayKeyBit returns the presence bit a stray-routed key's decoding arm
-// records, and false for any other key.
+// strayKeyBit returns the presence bit of k, a structural or naming key, and
+// false for any other key.
 func strayKeyBit(k string) (presenceSet, bool) {
-	for i := range presenceBits {
-		if presenceBits[i].stray && presenceBits[i].key == k {
-			return presenceBits[i].bit, true
-		}
+	switch k {
+	case "name":
+		return presName, true
+	case "namespace":
+		return presNamespace, true
+	case "aliases":
+		return presAliases, true
+	case "symbols":
+		return presSymbols, true
+	case "size":
+		return presSize, true
+	case "fields":
+		return presFields, true
+	case "items":
+		return presItems, true
+	case "values":
+		return presValues, true
 	}
 	return 0, false
-}
-
-// bareEmissionExempt classifies the fields whose value cannot be lost by
-// collapsing a node to its bare type name, because they have no emitted form
-// there at all. An exemption is a claim with two halves, both checked: an
-// exempt field must not block, and a non-exempt field must both block and
-// survive the emit and re-parse round trip.
-func bareEmissionExempt(n *SchemaNode, field string) bool {
-	switch field {
-	case "Branches":
-		// No JSON key routes to Branches outside a union (the union arm
-		// returns before reaching here), so a hand-built value on another
-		// kind is inert and collapsing cannot lose it.
-		return n.Type != "union"
-	case "EnumDefault":
-		// HasEnumDefault is the carrier: the "default" key is emitted from
-		// it, and a node with EnumDefault set but HasEnumDefault false
-		// declares no default at all, so there is nothing to carry. The
-		// carrier itself is *not* exempt.
-		return !n.HasEnumDefault
-	}
-	return false
-}
-
-// nameRefUsageSiteExempt classifies the fields a node may carry and still be
-// emitted as a pure name reference. Doc, Aliases, Namespace and LogicalType
-// are usage-site attributes on a wrapped reference that the splice drops,
-// since a definition cannot carry a second doc per usage site, and Props are
-// the wrapper's custom properties, which the splice merges onto the
-// definition. An empty name, symbols list, or fields list defines nothing, so
-// Parse takes a wrapper with such a key for a reference. Every other field
-// blocks, so the node renders as written and the re-parse judges the hybrid.
-// Precision and Scale are not exempt: the parse routes an unconsumed pair to
-// Props, so a value here can only come from you writing the field directly.
-func nameRefUsageSiteExempt(n *SchemaNode, field string) bool {
-	switch field {
-	case "Doc", "Aliases", "Namespace", "LogicalType", "Props":
-		return true
-	case "Name":
-		return n.Name == ""
-	case "Symbols":
-		return len(n.Symbols) == 0
-	case "Fields":
-		return len(n.Fields) == 0
-	}
-	return false
 }
 
 // nodeCarriesOnlyType reports whether n holds no information beyond its
 // Type, so collapsing it to the bare type name (`"int"` rather than
-// `{"type":"int"}`) loses nothing.
+// `{"type":"int"}`) loses nothing. Branches has no JSON key outside a union,
+// and EnumDefault is no default without HasEnumDefault, so neither counts.
 func nodeCarriesOnlyType(n *SchemaNode) bool {
-	return nodeCarriesNothingBut(n, bareEmissionExempt)
+	return n.present == 0 && n.LogicalType == "" && n.Name == "" && n.Namespace == "" && n.Doc == "" &&
+		n.Aliases == nil && n.Symbols == nil && n.Fields == nil && n.Items == nil && n.Values == nil &&
+		(n.Branches == nil || n.Type != "union") && n.Size == 0 && !n.HasEnumDefault &&
+		n.Precision == 0 && n.Scale == 0 && n.Props == nil
 }
 
-// nodeIsNameRefShape reports whether n can be emitted as a pure name
-// reference, bare or wrapped with custom properties. A stamped node that
-// fails this renders as written instead of splicing, so nothing it carries
-// is discarded.
+// nodeIsNameRefShape reports whether n can be written as a reference, bare or
+// with custom properties. We write any other stamped node as it is. Doc,
+// Aliases, Namespace, and LogicalType do not count, since we drop them where a
+// definition replaces the reference: a definition cannot have a second doc.
 func nodeIsNameRefShape(n *SchemaNode) bool {
-	return nodeCarriesNothingBut(n, nameRefUsageSiteExempt)
+	return n.Name == "" && len(n.Symbols) == 0 && len(n.Fields) == 0 && n.Items == nil && n.Values == nil &&
+		n.Branches == nil && n.Size == 0 && n.EnumDefault == "" && !n.HasEnumDefault &&
+		n.Precision == 0 && n.Scale == 0 && !n.present.has(presSize|presItems|presValues)
 }
 
 // stampedRef reports whether n is a reference whose stamped definition
@@ -3727,14 +3042,11 @@ func (m *namespaces) stampedRef(n *SchemaNode) bool {
 	return m.agrees(n) && nodeIsNameRefShape(n)
 }
 
-// agrees reports whether n's stamped refTarget is still the type n's
-// exported Type names. The stamp survives a struct copy, which is how you
-// extract a sub-node, so if you then edit Type, or edit the definition so
-// that it has no fullname, the stamp is stale and we ignore it; the node then
-// behaves like a hand-built reference. We ask whether one of the names that
-// refKeys gives n.Type is the target's, rather than restate which spellings
-// bind, at the stamp's own scope rather than the walk's, since an extracted
-// node is re-rooted at the null namespace.
+// agrees reports whether n's refTarget is still the type that n.Type names. The
+// stamp survives a struct copy, so where you then edit Type, or edit the
+// definition so that it has no fullname, the stamp is stale and we ignore it.
+// We look the name up in the stamp's own scope, since an extracted node is in
+// the null namespace.
 func (m *namespaces) agrees(n *SchemaNode) bool {
 	t := n.refTarget
 	if t == nil || !maybeNameRef(n) {
@@ -3748,275 +3060,26 @@ func (m *namespaces) agrees(n *SchemaNode) bool {
 	return slices.Contains(refKeys(&keys, n.Type, n.refNS), tk)
 }
 
-func nodeFromJSONObject(m map[string]any, parentNS string, memo strayShapeMemo, wire *schemaNode) SchemaNode {
-	n := SchemaNode{}
-
-	getString(m, "type", &n.Type)
-	n.present.setIf(getString(m, "name", &n.Name), presName)
-	// Namespace resolves at build through scopeKey, the parser's rule.
-	// A dotted name carries its own namespace; we preserve any attribute
-	// beside it as written but it scopes nothing. Named kinds with an empty
-	// short name resolve like any undotted name (the parser registers
-	// "name":"" under an enclosing namespace as fullname "ns."). Unnamed kinds
-	// keep their namespace as written, since a stray name there scopes nothing.
-	n.present.setIf(getString(m, "namespace", &n.Namespace), presNamespace)
-	if isNamedKind(n.Type) && !strings.Contains(n.Name, ".") {
-		n.Namespace = scopeKey(n.Name, n.Namespace, n.present.has(presNamespace), parentNS).ns
-	}
-	childNS := nsForChildren(&n, parentNS)
-	// getString consumes only a string body, so recording presence off the
-	// same read keeps the two in step. We record doc on every kind: Apache
-	// Avro has no doc slot on a primitive or container, and we already side
-	// with fastavro by preserving {"type":"int","doc":"d"}.
-	n.present.setIf(getString(m, "doc", &n.Doc), presDoc)
-	n.LogicalType, n.Precision, n.Scale = reportedLogical(logicalCarrier(m))
-	// We capture size/aliases/symbols through the same decodes the parser's
-	// arms run, so a structural field is set exactly when the parse consumes
-	// the key. A malformed stray body rides to Props verbatim as its only
-	// surface.
-	if v, ok := m["size"]; ok {
-		if l, err := decodeLaxInt("size", v); err == nil {
-			n.Size = int(l)
-			n.present |= presSize
+// metadataDefault returns a copy of a default that resolveDefault made, as
+// [SchemaField.Default] documents it: without the union branches.
+func metadataDefault(val any) any {
+	return mapTree(val, func(leaf any) any {
+		switch leaf := leaf.(type) {
+		case json.Number: // of a key that a record does not have
+			return normalizeJSONNumber(leaf)
+		case []byte:
+			return bytes.Clone(leaf)
+		case unionDefault:
+			return metadataDefault(leaf.val)
 		}
-	}
-	if ss, ok, err := stringSliceFrom(m, "aliases"); err == nil && ok {
-		n.Aliases = ss
-		n.present |= presAliases
-	}
-	if ss, ok, err := stringSliceFrom(m, "symbols"); err == nil && ok {
-		n.Symbols = ss
-		n.present |= presSymbols
-	}
-
-	if n.Type == "enum" {
-		if d, ok := m["default"].(string); ok {
-			n.EnumDefault = d
-			n.HasEnumDefault = true
-		}
-	}
-
-	// Child schemas come from walkNodeChildren, so the child set, the lift
-	// decision and each child's namespace scope cannot drift from the wire
-	// parser. Inside a stray "fields" the record build never runs, so a
-	// typeless element is parseable and fires fieldNoType. This walker alone
-	// also enumerates container keys the kind does not bind, since SchemaNode
-	// promises to carry them as written; that is read-only, which is why the
-	// stray positions are gated off for every other walker.
-	walkNodeChildren(m, childNS, nodeChildVisitor{
-		strayKeys:      true,
-		strayShapeMemo: memo,
-		fields:         func(arr []any) { n.Fields = make([]SchemaField, len(arr)); n.present |= presFields },
-		field: func(i int, fm map[string]any, typeKey, scope string) {
-			typ := nodeFromJSON(fm[typeKey], scope, memo, wireFieldNode(wire, i))
-			reportFieldLogicalLift(fm, fm[typeKey], &typ)
-			n.Fields[i] = metadataField(fm, typ, nil, wireField(wire, i))
-		},
-		fieldNoType: func(i int, fm map[string]any) {
-			// Typeless element inside a stray "fields": we carry the
-			// written attributes (name / doc / aliases / order / default
-			// / props) on the field with a zero Type, as-written, never
-			// a fabricated zero element.
-			n.Fields[i] = metadataField(fm, SchemaNode{}, nil, nil)
-		},
-		flatField: func(i int, fm map[string]any, kind, scope string) {
-			// Flat goavro-style field format: the wire parser lifts the
-			// field's defining keys into a nested type named after the field,
-			// and the metadata tree must describe that same post-lift schema
-			// or the rebuild emits an empty shell.
-			flatType := flatLiftTypeMap(fm, kind)
-			n.Fields[i] = metadataField(fm, nodeFromJSONObject(flatType, scope, memo, wireFieldNode(wire, i)), flatType, wireField(wire, i))
-		},
-		items: func(key, scope string) {
-			node := nodeFromJSON(m[key], scope, memo, wireItems(wire))
-			n.Items = &node
-			n.present |= presItems
-		},
-		values: func(key, scope string) {
-			node := nodeFromJSON(m[key], scope, memo, wireValues(wire))
-			n.Values = &node
-			n.present |= presValues
-		},
+		return leaf
 	})
-
-	// Props holds every attribute that is not structural, as written:
-	// logicalType, precision, and scale appear here beside the values we
-	// parsed from them above. The structural reads above recorded their
-	// verdicts in n.present, so the routing decodes nothing a second time. A
-	// reserved key whose value is the wrong JSON type set nothing above, and
-	// stays in Props, so that Schema writes it back for a parse to reject.
-	for k, v := range m {
-		set := true
-		switch k {
-		case "logicalType", "precision", "scale":
-			set = false
-		case "aliases":
-			set = n.present.has(presAliases)
-		case "namespace":
-			set = n.present.has(presNamespace)
-		case "default":
-			set = n.HasEnumDefault
-		}
-		if set && schemaReservedKeyForObject(k, v, n.Type, "", n.present) {
-			continue
-		}
-		if n.Props == nil {
-			n.Props = make(map[string]any)
-		}
-		n.Props[k] = v
-	}
-
-	return n
 }
 
-// metadataField builds one SchemaField from its raw field object and
-// already-built type node. flatType, non-nil for a flat-form field, is the
-// lifted key set. We keep the keys the lift routed into the type out of Props,
-// and the routed doc belongs to the lifted type rather than the field, as
-// the wire lift routes it. wf is the compiled field, whose default the
-// parse validated and coerced; a field inside a stray body has none and
-// carries its default as written.
-func metadataField(fm map[string]any, typ SchemaNode, flatType map[string]any, wf *fieldNode) SchemaField {
-	sf := SchemaField{Type: typ}
-	getString(fm, "name", &sf.Name)
-	if d, ok := fm["default"]; ok {
-		sf.Default = d
-		if wf != nil {
-			sf.Default = metadataDefault(wf.defaultVal, wf.node)
-		}
-		sf.HasDefault = true
-	}
-	if flatType == nil {
-		sf.docSet = getString(fm, "doc", &sf.Doc)
-	}
-	// Field aliases read through the parser's own decode (stringSliceFrom):
-	// bound fields are parse-validated and stray-fields elements are
-	// shape-checked before this runs, so the gate never declines here. It
-	// exists so this path cannot coerce a malformed body.
-	if ss, ok, err := stringSliceFrom(fm, "aliases"); err == nil && ok {
-		sf.Aliases = ss
-	}
-	getString(fm, "order", &sf.Order)
-	// We consume the exact-lowercase field reserved keys into the SchemaField
-	// attributes above and preserve every other key verbatim, a case-variant
-	// spelling of a reserved key included, which is an ordinary custom
-	// property. Same rule as the type-object Props routing
-	// (schemaReservedKeyForObject), for a value of the wrong type as well.
-	for k, v := range fm {
-		if fieldReservedKeys[k] && (k != "aliases" || sf.Aliases != nil) && (k != "order" || sf.Order != "") {
-			continue
-		}
-		if _, routed := flatType[k]; routed {
-			continue
-		}
-		if sf.Props == nil {
-			sf.Props = make(map[string]any)
-		}
-		sf.Props[k] = v
-	}
-	return sf
-}
-
-// metadataDefault converts a field's wire default, which the parse validated
-// and coerced, into the Go form [SchemaField.Default] promises: int32 for
-// int, int64 for long, float32 for float, float64 for double, with
-// containers rebuilt leaf by leaf. A union narrows along the branch the wire
-// selected, so the metadata cannot report a branch the encoder does not
-// fill. Every container and byte slice is a fresh copy: the wire value is
-// shared by every Root call and must not be reachable through the tree we
-// hand back.
-func metadataDefault(val any, node *schemaNode) any {
-	if node == nil {
-		return deepCopyTree(val)
-	}
-	switch node.kind {
-	case "int":
-		if n, err := defaultAsInt32(val); err == nil {
-			return n
-		}
-	case "long":
-		if n, err := defaultAsInt64(val); err == nil {
-			return n
-		}
-	case "float":
-		if f, err := defaultAsFloat(val, 32); err == nil {
-			return float32(f)
-		}
-	case "double":
-		if f, err := defaultAsFloat(val, 64); err == nil {
-			return f
-		}
-	case "bytes", "fixed":
-		if b, ok := val.([]byte); ok {
-			return bytes.Clone(b)
-		}
-	case "union":
-		if branch, v, err := pickedBranch(val, node); err == nil {
-			return metadataDefault(v, node.branches[branch])
-		}
-	case "record":
-		if m, ok := val.(map[string]any); ok {
-			out := make(map[string]any, len(m))
-			for k, v := range m {
-				out[k] = normalizeJSONValue(v)
-			}
-			for _, f := range node.fields {
-				if v, ok := m[f.name]; ok {
-					out[f.name] = metadataDefault(v, f.node)
-				}
-			}
-			return out
-		}
-	case "array":
-		if a, ok := val.([]any); ok {
-			out := make([]any, len(a))
-			for i, v := range a {
-				out[i] = metadataDefault(v, node.items)
-			}
-			return out
-		}
-	case "map":
-		if m, ok := val.(map[string]any); ok {
-			out := make(map[string]any, len(m))
-			for k, v := range m {
-				out[k] = metadataDefault(v, node.values)
-			}
-			return out
-		}
-	}
-	return val
-}
-
-// decimalConsumesPrecisionScale reports whether a type object with the given
-// type and logicalType, matched exactly as written, is a recognized decimal
-// carrier, the one placement where the parser consumes and validates
-// "precision"/"scale". Everywhere else they are inert metadata.
+// decimalConsumesPrecisionScale reports whether the type object is a decimal,
+// the one place where "precision" and "scale" are not inert metadata.
 func decimalConsumesPrecisionScale(typ, logical string) bool {
 	return logical == "decimal" && (typ == "bytes" || typ == "fixed")
-}
-
-// logicalCarrier reads the keys a logical type depends on from the type
-// object m into a parse-tree object, the input of the parser's own logical
-// checks. A key whose body is malformed reads as absent.
-//
-// The body is in fillLogicalCarrier so that this wrapper inlines, and a caller
-// that only reads the object gets it on the stack.
-func logicalCarrier(m map[string]any) *aobject {
-	o := &aobject{}
-	fillLogicalCarrier(o, m)
-	return o
-}
-
-func fillLogicalCarrier(o *aobject, m map[string]any) {
-	o.Type, _ = m["type"].(string)
-	o.Logical, _ = m["logicalType"].(string)
-	o.Precision, _ = intPtrFrom(m, "precision")
-	o.Scale, _ = intPtrFrom(m, "scale")
-	if v, ok := m["size"]; ok {
-		if l, err := decodeLaxInt("size", v); err == nil {
-			o.Size = &l
-		}
-	}
 }
 
 // reportedLogical returns the LogicalType, Precision, and Scale that
@@ -4039,223 +3102,31 @@ func reportedLogical(o *aobject) (logical string, precision, scale int) {
 // allows. It is false for an unknown name like Iceberg's "map" and for a
 // misplaced one like a "uuid" on fixed[4].
 func (n *SchemaNode) OkLogicalType() bool {
-	// We read each key as Schema writes it: from the field when set,
-	// otherwise from Props, which the parse reads.
-	o := &aobject{Type: n.Type, Logical: n.LogicalType}
-	if !logicalFieldWins(n, "logicalType") {
-		o.Logical, _ = n.Props["logicalType"].(string)
-	}
-	if o.Logical != "decimal" && logicalUnderlyingAccept[o.Logical] == nil {
-		return false
-	}
 	// We ask the parser's own checks, so the answer is the codec's.
-	if n.Type == "fixed" {
-		size := laxInt(n.Size)
-		o.Size = &size
-	}
-	if o.Logical == "decimal" {
-		var perr, serr error
-		o.Precision, perr = n.logicalParam("precision", n.Precision)
-		o.Scale, serr = n.logicalParam("scale", n.Scale)
-		if perr != nil || serr != nil {
-			return false
-		}
-	}
-	return o.validateLogical() == nil && o.Logical != ""
+	o := n.lift(nil)
+	return o.validateLogical() == nil && o.scaleErr == nil && o.Logical != ""
 }
 
-// logicalParam returns the decimal parameter v, the field for the Props key
-// k, when it is set, and otherwise Props[k] read as the parse reads it.
-func (n *SchemaNode) logicalParam(k string, v int) (*int, error) {
-	if logicalFieldWins(n, k) {
-		return &v, nil
-	}
-	return intPtrFrom(n.Props, k)
-}
-
-// fieldLogicalLift runs the parser's field-level logical lift
-// (liftFieldLogicalIntoType) for a record field with attributes fm and type
-// tv as written, over the top level of the type, which is all the lift reads.
-// It returns the union branch the lift chose, or -1 for the type itself, and
-// the object there after the lift; ok is false when the field lifts nothing.
-func fieldLogicalLift(fm map[string]any, tv any) (branch int, target *aobject, ok bool) {
-	f := afield{Type: &aschema{}}
-	if f.Logical, _ = fm["logicalType"].(string); f.Logical == "" {
-		return 0, nil, false
-	}
-	f.Precision, _ = intPtrFrom(fm, "precision")
-	f.Scale, _ = intPtrFrom(fm, "scale")
-	switch t := tv.(type) {
-	case string:
-		f.Type.primitive = t
-	case map[string]any:
-		f.Type.object = logicalCarrier(t)
-	case []any:
-		// A branch that is neither a string nor an object (a nested union)
-		// stays empty: the lift changes nothing there, as in the parser.
-		f.Type.union = make([]aschema, len(t))
-		for i, b := range t {
-			switch b := b.(type) {
-			case string:
-				f.Type.union[i].primitive = b
-			case map[string]any:
-				f.Type.union[i].object = logicalCarrier(b)
-			}
-		}
-	}
-	t := f.liftTarget()
-	if t == nil {
-		return 0, nil, false
-	}
-	f.liftFieldLogicalIntoType()
-	if t.object == nil {
-		return 0, nil, false
-	}
-	branch = -1
-	for i := range f.Type.union {
-		if &f.Type.union[i] == t {
-			branch = i
-		}
-	}
-	return branch, t.object, true
-}
-
-// reportFieldLogicalLift sets the logical type that the parser lifts from the
-// record field fm on typ, the field's type node, or on the union branch of
-// typ that the lift chose, so the tree reports the logical type the lift puts
-// there. tv is the field's type as written.
-func reportFieldLogicalLift(fm map[string]any, tv any, typ *SchemaNode) {
-	branch, target, ok := fieldLogicalLift(fm, tv)
-	if !ok {
-		return
-	}
-	node := typ
-	if branch >= 0 {
-		node = &typ.Branches[branch]
-	}
-	node.LogicalType, node.Precision, node.Scale = reportedLogical(target)
-}
-
-// unliftFieldType is reportFieldLogicalLift's inverse for emission. tj is the
-// JSON we emitted for f's type, and the lift picks a target object in tj: the
-// type itself, or one of its union branches. When the field's own Props lift
-// the same values back on parse, we remove a logicalType, precision, or scale
-// key from that object where the node behind it (f.Type, or the chosen branch
-// of f.Type) does not hold the key in its Props, and we write back the value
-// it does hold. A rebuild then keeps the field-level form as written, rather
-// than also writing the values on the type.
-//
-// drop lists the field's keys to leave out. We set it where Schema wrote a
-// definition in place of a reference at the lift's target: the lift targets
-// no reference, so the field's keys did nothing in the original.
-func unliftFieldType(d *deduper, depth int, b *walkBudget, f *SchemaField, tj any) (out any, drop []string) {
-	branch, _, ok := fieldLogicalLift(f.Props, tj)
-	if !ok {
-		return tj, nil
-	}
-	node := &f.Type
-	m, _ := tj.(map[string]any)
-	union, isUnion := tj.([]any)
-	if isUnion {
-		if branch < 0 || branch >= len(union) || branch >= len(node.Branches) {
-			return tj, nil
-		}
-		node = &node.Branches[branch]
-		m, _ = union[branch].(map[string]any)
-	}
-	if m == nil {
-		return tj, nil
-	}
-	// Where Schema wrote a definition in place of a reference, node is the
-	// reference and m is the definition. m's keys are the definition's own
-	// and stay. The lift targets no reference, so the field's keys did
-	// nothing in the original, and we leave them out rather than let the
-	// parse lift them onto the definition. We ask toJSONWalk's own splice
-	// tests, since comparing m's type with node.Type misses a type named
-	// after its own kind (a fixed named "fixed"). A reference the walk did
-	// not splice emits its name, where the lift finds no target.
-	if d.ns.stampedRef(node) || d.spliced[node] {
-		return tj, []string{"logicalType", "precision", "scale"}
-	}
-	// A key the type wrote goes back as written, where a set LogicalType,
-	// Precision, or Scale won over it, and the relift below checks that the
-	// field's keys lift the same result onto the type.
-	stripped := maps.Clone(m)
-	for _, k := range [...]string{"logicalType", "precision", "scale"} {
-		switch w, written := node.Props[k]; {
-		case !written:
-			delete(stripped, k)
-		case logicalFieldWins(node, k) && w != m[k]:
-			// m[k] is a string or an int, so the comparison cannot panic.
-			stripped[k] = boundedSerializableValue(d, depth, b, w)
-		default:
-			// The node wrote w to m, from its Props or from the field that
-			// holds the same value, bounded and charged, so stripped has it.
-		}
-	}
-	// A primitive left with nothing but its type emits bare, as it was
-	// written.
-	var bare any = stripped
-	if t, ok := stripped["type"].(string); ok && len(stripped) == 1 {
-		if _, prim := serPrimitive[t]; prim {
-			bare = t
-		}
-	}
-	out = bare
-	if isUnion {
-		branches := slices.Clone(union)
-		branches[branch] = bare
-		out = branches
-	}
-	_, relifted, ok := fieldLogicalLift(f.Props, out)
-	if !ok {
-		return tj, nil
-	}
-	l, p, s := reportedLogical(relifted)
-	if l != node.LogicalType || p != node.Precision || s != node.Scale {
-		return tj, nil
-	}
-	return out, nil
-}
-
-// schemaKeyBinds reports whether a type object of the given kind/logical
-// binds reserved key k with raw value v: strayKeyBinds for the keys the kind
-// alone decides, plus the two that also depend on the value or the logical.
-// schemaReservedKeyForObject asks this once rather than enumerating consumed
-// keys; a hand-written list once dropped type-level "default" and "order".
+// schemaKeyBinds reports whether a type object of the given kind and logical
+// type binds reserved key k with value v.
 func schemaKeyBinds(k string, v any, typ, logical string) bool {
 	switch k {
 	case "precision", "scale":
-		// Decimal parameters only on a recognized carrier; anywhere else
-		// the pair is inert metadata (#71).
 		return decimalConsumesPrecisionScale(typ, logical)
 	case "logicalType":
-		// Consumed only when string-typed: a non-string value can never
-		// name a logical, so it is an ordinary custom property (Java reads
-		// only textual logicalType props; fastavro and goavro treat any
-		// non-matching value as inert). Mirrors the parse arm's
-		// string-conditional read.
+		// A value that is no string can never name a logical type, so it is a
+		// custom property, as in Java.
 		_, isString := v.(string)
-		return isString
+		return isString || propString(v) != ""
 	}
 	return strayKeyBinds(typ, k)
 }
 
-// schemaReservedKeyForObject reports whether key k with value v on a type
-// object of the given kind/logical is consumed or structurally carried, and
-// so kept out of props. The parser's extra properties and [Schema.Root]'s
-// Props keep logicalType, precision, and scale without asking, and a wrapped
-// reference's merged props ask about every key. Reserved names match only
-// their exact lowercase spelling. A reserved key stays out of props in two
-// ways: the kind binds it, or the kind does not bind it but carries it as
-// written on a structural field, which needs both a field and a body of that
-// key's shape. A key that is neither goes only to props, which is where
-// type-level "default" and "order" go; Java and fastavro keep both as
-// properties too.
-//
-// present carries the shape verdicts the caller's decoding arms recorded,
-// so the routing never decodes a body itself; a caller with no arms asks
-// strayPresence for the one key in hand.
+// schemaReservedKeyForObject reports whether key k with value v stays out of
+// Props on a type object of kind typ: the kind binds k, or a field carries k as
+// written, which needs a body of k's shape. A "default" on any type but an
+// enum, and an "order", go to Props, as in Java and fastavro. present has the
+// keys that parsed as their shape.
 func schemaReservedKeyForObject(k string, v any, typ, logical string, present presenceSet) bool {
 	if !schemaReservedKeys[k] {
 		return false

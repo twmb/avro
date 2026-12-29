@@ -617,7 +617,7 @@ func TestDifferentialOCFCorpus(t *testing.T) {
 // TestRegression_OCFLargeDatumReaderCap documents, via test, the OCF
 // block-size contract: the writer writes freely (no producer-side cap,
 // matching Java's DataFileWriter and fastavro), while the reader caps block
-// size for DoS safety (defaults 64 MiB). A single Avro datum cannot be split
+// size for DoS safety (64 MiB by default). A single Avro datum cannot be split
 // across blocks. A value larger than the reader default therefore forms one
 // block a default reader refuses, with an actionable error naming the option to
 // raise, and it reads back once the reader's caps are raised to match. We
@@ -625,7 +625,7 @@ func TestDifferentialOCFCorpus(t *testing.T) {
 // knob lives.
 func TestRegression_OCFLargeDatumReaderCap(t *testing.T) {
 	s := avro.MustParse(`"bytes"`)
-	const n = 80 << 20 // 80 MiB > the 64 MiB reader default
+	const n = 80 << 20 // 80 MiB > the 64 MiB default of WithMaxBlockBytes
 	blob := make([]byte, n)
 	blob[0], blob[n-1] = 0xAB, 0xCD // sentinels for an integrity spot-check
 

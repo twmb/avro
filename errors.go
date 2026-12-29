@@ -3,6 +3,7 @@ package avro
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 )
@@ -26,16 +27,12 @@ func (e *SemanticError) Error() string {
 	var s string
 	switch {
 	case e.Field != "" && gt != "" && e.AvroType != "":
-		// Field is built from schema field names, which have no length cap
-		// (WithLaxNames admits any non-empty string), so we truncate it here
-		// rather than let a hostile name amplify into an equally large error
-		// on every mismatched datum. The public e.Field keeps the full value.
+		// A field's name has no length cap, so we cap it here. e.Field has all
+		// of it.
 		s = fmt.Sprintf("avro: field %s: cannot use %s with Avro type %s", truncForError(e.Field), gt, e.AvroType)
 	case e.Field != "":
-		// The field is what tells you where the cause is. A field that
-		// failed for a cause other than a type mismatch has no Avro type,
-		// and a record that decodes into an any or a map has no Go type to
-		// name. With no cause, the Avro type is all there is to say.
+		// Without a type mismatch there is no Avro type, and a record in an any
+		// has no Go type.
 		s = fmt.Sprintf("avro: field %s", truncForError(e.Field))
 		if e.Err == nil && e.AvroType != "" {
 			s += ": unsupported Avro type " + e.AvroType
@@ -55,9 +52,8 @@ func (e *SemanticError) Error() string {
 	return s
 }
 
-// causeText returns the text of err for the end of one of our messages. We
-// drop a leading "avro: " or "avro json: ", which starts each of our own
-// errors, so that a chain of our errors names the package once.
+// causeText returns err's text without the "avro: " or "avro json: " that our
+// own errors start with, so that a chain says it once.
 func causeText(err error) string {
 	s := err.Error()
 	if t, ok := strings.CutPrefix(s, "avro: "); ok {
@@ -66,8 +62,7 @@ func causeText(err error) string {
 	return strings.TrimPrefix(s, "avro json: ")
 }
 
-// causeError is an error that reads "msg: cause", where the cause's text is
-// as causeText returns it, and that unwraps to the cause.
+// causeError is an error "msg: cause" that unwraps to the cause.
 type causeError struct {
 	msg   string
 	cause error
@@ -76,8 +71,7 @@ type causeError struct {
 func (e *causeError) Error() string { return e.msg + ": " + causeText(e.cause) }
 func (e *causeError) Unwrap() error { return e.cause }
 
-// boundedError is an error with a shortened message. It unwraps to the error
-// whose message it shortens.
+// boundedError unwraps to the error whose message it shortens.
 type boundedError struct {
 	msg string
 	err error
@@ -95,9 +89,8 @@ func formatGoType(t reflect.Type) string {
 
 func (e *SemanticError) Unwrap() error { return e.Err }
 
-// semErr is the error for a value v that cannot be avroType. A v that is still
-// a pointer is one past maxIndirectDepth pointers, since we follow pointers
-// before we look at a value, and we name that limit.
+// semErr is the error for a v that cannot be avroType. If v is a pointer, it is
+// past maxIndirectDepth, which the error then says.
 func semErr(v reflect.Value, avroType string) error {
 	if v.Kind() == reflect.Pointer {
 		return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: errIndirectDeep}
@@ -109,10 +102,8 @@ func semErrW(v reflect.Value, avroType string, err error) error {
 	return &SemanticError{GoType: v.Type(), AvroType: avroType, Err: err}
 }
 
-// semErrText is semErr for a string or an enum that we cannot encode from v,
-// or cannot decode into v if decode is true. If v's type has a text method
-// for the other direction only, the error names the interface that the type
-// lacks.
+// semErrText is semErr for a string or an enum. If v's type has a text method
+// for the other direction only, the error names the missing one.
 func semErrText(v reflect.Value, avroType string, decode bool) error {
 	switch enc, dec := implementsTextMarshaler(v.Type()), implementsTextUnmarshaler(v.Type()); {
 	case decode && enc && !dec:
@@ -130,18 +121,16 @@ var (
 
 var errNonPointerTarget = errors.New("avro: decode requires a non-nil pointer")
 
-// The constructors below build the error for one failure. The binary and JSON
-// codecs both call them, so the two return the same error for the same input.
+// The binary and the JSON code share the functions below, so that one failure
+// has one error.
 
-// nilEncodeError is the error for an untyped nil encoded as kind, where kind
-// has no null.
+// nilEncodeError is the error for a nil of a kind that has no null.
 func nilEncodeError(kind string) error {
 	return &SemanticError{AvroType: kind, Err: errEncodeNil}
 }
 
-// errEncodeNil is what indirect and unwrapElemPtr return for an untyped nil: a
-// nil interface, or no value at all. Their caller knows its kind and returns
-// nilEncodeError through nilAs.
+// errEncodeNil is what indirect returns for a nil. Its caller adds the kind
+// with nilAs.
 var errEncodeNil = errors.New("cannot encode nil")
 
 func nilAs(err error, kind string) error {
@@ -155,14 +144,12 @@ func unknownSymbolError(t reflect.Type, symbol string) error {
 	return &SemanticError{GoType: t, AvroType: "enum", Err: fmt.Errorf("unknown symbol %q", truncForError(symbol))}
 }
 
-// fixedSizeError is the error for a value of Go type t, got bytes long, for a
-// fixed of size need.
+// fixedSizeError is the error of a t with got bytes for a fixed of size need.
 func fixedSizeError(t reflect.Type, got, need int) error {
 	return &SemanticError{GoType: t, AvroType: "fixed", Err: fmt.Errorf("size mismatch: got %d bytes, need %d", got, need)}
 }
 
-// byteArrayLenError is the error for n bytes of avroType decoded into the byte
-// array type t of another length.
+// byteArrayLenError is the error of n bytes for the array t of another length.
 func byteArrayLenError(t reflect.Type, avroType string, n int) error {
 	return &SemanticError{GoType: t, AvroType: avroType, Err: fmt.Errorf("cannot decode %d bytes into array of length %d", n, t.Len())}
 }
@@ -173,9 +160,8 @@ func missingKeyError(t reflect.Type, field string) error {
 	return &SemanticError{GoType: t, AvroType: "record", Field: field, Err: errors.New("missing key")}
 }
 
-// branchErr returns the error a union keeps when a branch fails with err and
-// prev is the error kept so far: prev if prev names a text interface that the
-// Go type lacks, and err otherwise.
+// branchErr returns which error a union keeps: prev if it names a missing text
+// method, or else err.
 func branchErr(prev, err error) error {
 	if errors.Is(prev, errNoTextUnmarshaler) || errors.Is(prev, errNoTextMarshaler) {
 		return prev
@@ -183,11 +169,9 @@ func branchErr(prev, err error) error {
 	return err
 }
 
-// recordFieldError builds the dotted path for nested records. For an inner
-// SemanticError we prepend the field name to the path and keep the inner
-// error's type information, so the chain does not fill with misleading
-// intermediate "record" types. Any other cause is not a type mismatch, so the
-// error names the record's Go type and no Avro type.
+// recordFieldError puts fieldName before the path of an inner SemanticError,
+// which keeps its types. Any other err is no type mismatch, so there is no Avro
+// type.
 func recordFieldError(goType reflect.Type, fieldName string, err error) error {
 	var inner *SemanticError
 	if errors.As(err, &inner) {
@@ -205,9 +189,8 @@ func recordFieldError(goType reflect.Type, fieldName string, err error) error {
 	return &SemanticError{GoType: goType, Field: fieldName, Err: err}
 }
 
-// defaultFieldError reports a field whose default could not go into the
-// target. Unlike recordFieldError, it keeps the cause behind "default", so the
-// text says the value came from the default and not from the document.
+// defaultFieldError is the error of a default that does not fit the target. It
+// says "default", so that you do not look in the data.
 func defaultFieldError(goType reflect.Type, fieldName string, err error) error {
 	return &SemanticError{GoType: goType, Field: fieldName, Err: &causeError{"default", err}}
 }
@@ -221,6 +204,12 @@ type ShortBufferError struct {
 	Need int
 	// Have is the number of bytes available.
 	Have int
+}
+
+// shortBuffer returns the error for a typ whose size in the data is need, which
+// can be any number.
+func shortBuffer(typ string, need int64, have int) error {
+	return &ShortBufferError{Type: typ, Need: int(min(max(need, 0), math.MaxInt)), Have: have}
 }
 
 func (e *ShortBufferError) Error() string {
@@ -244,10 +233,8 @@ type CompatibilityError struct {
 }
 
 func (e *CompatibilityError) Error() string {
-	// Path, ReaderType, and WriterType carry user-controlled names with no
-	// length cap at parse, so we truncate them here; the public fields keep
-	// their full values. Detail truncates its own embedded names when it is
-	// built.
+	// The names have no length cap, so we cap them here. The fields have all of
+	// them, and Detail has capped its own.
 	return fmt.Sprintf("avro: incompatible at %s: reader %s vs writer %s: %s",
 		truncForError(e.Path), truncForError(e.ReaderType), truncForError(e.WriterType), e.Detail)
 }
