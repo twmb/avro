@@ -2,7 +2,7 @@ module github.com/twmb/avro
 
 go 1.26
 
-require github.com/klauspost/compress v1.18.4
+require github.com/klauspost/compress v1.21.0
 
 retract (
 	v1.2.0 // Realized API flaws during integration; fixed in v1.3.0 within a day
